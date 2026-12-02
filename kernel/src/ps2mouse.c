@@ -3,6 +3,8 @@
 #include <kernel/serial.h>
 #include <kernel/gfx2d.h>
 
+static void p2dec(int v){ char t[12]; int j=0; if(v==0){serial_write("0");return;} if(v<0){serial_write("-");v=-v;} while(v>0){t[j++]='0'+(v%10);v/=10;} for(int k=j-1;k>=0;--k){char s[2]={t[k],0}; serial_write(s);} }
+
 static int ready, mx, my, mbtn;
 static uint8_t pkt[3];
 static uint8_t cycle;
@@ -39,6 +41,7 @@ void ps2mouse_handle_irq(void){
     if(cycle<3) return;
     cycle=0;
     pkt_count++;
+    if(pkt_count <= 4) { serial_write("[KLOG] PS2 mouse pkt "); p2dec(pkt_count); serial_write(" b0="); p2dec(pkt[0]); serial_write(" b1="); p2dec(pkt[1]); serial_write(" b2="); p2dec(pkt[2]); serial_write(" ready="); p2dec(ready); serial_write("\n"); }
     mbtn = pkt[0] & 0x07;
     int dx = (int)pkt[1]; int dy = (int)pkt[2];
     if(pkt[0]&0x10) dx |= ~0xFF;

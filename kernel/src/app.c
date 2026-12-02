@@ -148,9 +148,12 @@ static int txpk_extract(const char *pkg_path, const char *id){
 int app_ensure_installed(const char *id){
     app_info_t *a = (app_info_t*)app_find(id);
     if(!a) return -1;
-    if(a->pkg[0] == 0) return 0; /* directory bundle, already there */
+    if(a->pkg[0] == 0) return 0; /* directory bundle / kernel builtin, already there */
+    /* Fast path: already extracted to .cache AND binary present -> skip slow
+     * pendrive re-extract on every open. (real-HW: slow USB app latency.) */
     vfs_stat_t st;
-    if(a->exec[0] && vfs_stat(a->exec, &st)==0) return 0; /* already extracted */
+    if(a->exec[0] && vfs_stat(a->exec, &st)==0) return 0;
+    /* cache dir exists but exec missing -> still re-extract */
     serial_write("[KLOG] APP: extraindo "); serial_write(a->pkg); serial_write("\n");
     if(txpk_extract(a->pkg, a->id)!=0) return -1;
     return 0;

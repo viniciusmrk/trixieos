@@ -1255,11 +1255,18 @@ static void hid_rearm(void) {
     xhci_ring_doorbell(hid_slot, hid_dci);
 }
 
+static int ms_reports_logged;
 static void ms_handle_report(const uint8_t *r) {
     if(!r) return;
     ms_btn = r[0] & 7;
     int dx = (int8_t)r[1];
     int dy = (int8_t)r[2];
+    /* input evidence: prove USB mouse events actually arrive (first + moves) */
+    if (ms_reports_logged < 4 || dx || dy || ms_btn) {
+        serial_write("[KLOG] USB mouse event dx="); putdec(dx); serial_write(" dy="); putdec(dy);
+        serial_write(" btn="); putdec(ms_btn); serial_write(" ready="); putdec(ms_ready); serial_write("\n");
+        ++ms_reports_logged;
+    }
     ms_x += dx; ms_y += dy;
     gfx_fb_t fb; gfx2d_get_fb(&fb);
     int maxx = fb.width ? (int)fb.width-1 : 32767;

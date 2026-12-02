@@ -124,7 +124,7 @@ static void boot_step(const char *msg, uint32_t color) {
 
 static char boot_last_ok[128] = "inicio";
 
-static void boot_error(const char *title, const char *detail) {
+__attribute__((unused)) static void boot_error(const char *title, const char *detail) {
     serial_write("[BOOT ERROR] "); serial_write(title); serial_write(": "); serial_write(detail); serial_write("\n");
     if (boot_fb_ready) {
         /* Red error background */
@@ -296,7 +296,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     fb_draw_string(16, 16, "TrixieOS - boot verbose", 0x00FFFFFF, 0x00204060);
     boot_fb_ready = 1; boot_y = 64;
     boot_step("GDT/IDT/SYSCALL/PMM/VMM/Heap: OK", 0x007CFC00);
-    boot_step("BUILD: 2026-11-30b PCI-fix", 0x00FFD700);
+    boot_step("BUILD: 2026-12-02 scratchpad+drivercore+mounterr+nohalt+logapp", 0x00FFD700);
 
     timer_init(100);        boot_step("PIT timer: OK", 0x007CFC00);
     keyboard_init();        boot_step("Teclado PS/2: OK", 0x007CFC00);
@@ -372,7 +372,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         int vfsr = vfs_mount_first_ext2(rs);
         if (vfsr != 0) {
             /* Boot-media independent: rescan USB (late/hotplug) + retry any
-             * newly registered block (AHCI + USB MSC) before halting.
+             * newly registered block (AHCI + USB MSC) before continuing.
              * PCI/AHCI/USB init already ran unconditionally; scan ALL blocks. */
             usb_poll();
             usb_auto_detect();                 /* rescan xHCI/EHCI ports + MSC */
@@ -380,8 +380,8 @@ void kmain(uint32_t magic, uint32_t info_addr) {
             if (vfsr != 0 && vfs_mount_first_ext2(rs) == 0 && vfs_is_mounted()) vfsr = 0;
             if (vfs_is_mounted()) vfsr = 0;
         }
-        /* User requirement: if the partition did NOT mount, show an error
-         * screen with WHY and HALT; never advance to apps/desktop. */
+        /* Per latest requirement: do NOT halt; show WHY and keep going
+         * (vfs_auto_retry/app_scan can recover late storage). */
         if (vfsr != 0 || !vfs_is_mounted()) {
             char detail[384]; detail[0]=0;
             strcat(detail, "Particao nao montou.\n");
@@ -391,11 +391,11 @@ void kmain(uint32_t magic, uint32_t info_addr) {
             char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)blk_count());
             strcat(detail, "blocos_registrados="); strcat(detail, nb); strcat(detail, "\n");
             strcat(detail, "montado="); strcat(detail, vfs_is_mounted()?"sim":"nao");
-            serial_write("[BOOT ERROR] PARTICAO NAO MONTOU: "); serial_write(detail); serial_write("\n");
-            boot_error("PARTICAO NAO MONTOU", detail); /* halts; does not advance */
+            serial_write("[BOOT ERROR] PARTICAO NAO MONTOU (nao trava): "); serial_write(detail); serial_write("\n");
+            boot_step("AVISO: PARTICAO NAO MONTOU (continua; retry automatico)", 0x00FFD700);
         }
     }
-    boot_step_ok("VFS/ext2: OK", 0x007CFC00);
+    boot_step_ok(vfs_is_mounted() ? "VFS/ext2: OK" : "VFS/ext2: sem montar (continua)", vfs_is_mounted()?0x007CFC00:0x00FFD700);
     /* Partition mounted, but apps are separate: don't claim OK with 0 apps. */
     int apps_found = app_scan();
     char appmsg[64]; appmsg[0]=0;
