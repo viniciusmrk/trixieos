@@ -1340,6 +1340,9 @@ void usb_poll(void) {
                 else if (cc==6 || cc==4) { usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); }
                 ms_rearm();
             }
+            /* event-ring discipline: rearm mouse interrupt every event batch
+             * so slow-pendrive traffic can't leave it unarmed (replug=reset). */
+            if (ms_ready && !got_ms) ms_rearm();
         }
     }
     /* Stall recovery */
