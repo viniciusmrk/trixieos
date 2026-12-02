@@ -1,0 +1,332 @@
+#include <kernel/syscall.h>
+#include <kernel/serial.h>
+#include <kernel/elf.h>
+#include <kernel/vmm.h>
+#include <kernel/string.h>
+#include <kernel/gfx2d.h>
+#include <kernel/keyboard.h>
+#include <kernel/ps2mouse.h>
+#include <kernel/usb.h>
+#include <kernel/timer.h>
+#include <kernel/sched.h>
+#include <kernel/port.h>
+
+extern void syscall_entry(void);
+
+typedef struct { uint32_t w,h,pitch,bpp; } fb_info_t;
+
+static char pending_app[32];
+
+#define MAX_APP_WINS 8
+static app_win_t app_wins[MAX_APP_WINS];
+static int focused_app_tid = 0;
+
+static int pending_win_slot = -1;
+static app_win_t *win_by_tid(int tid){
+    if(tid<=0) return 0;
+    for(int i=0;i<MAX_APP_WINS;i++) if(app_wins[i].used && app_wins[i].tid==tid) return &app_wins[i];
+    return 0;
+}
+static app_win_t *win_current(void){
+    int tid=sched_current_id();
+    app_win_t *w=win_by_tid(tid);
+    if(w) return w;
+    if(pending_win_slot>=0 && app_wins[pending_win_slot].used && app_wins[pending_win_slot].tid==-1){
+        app_wins[pending_win_slot].tid=tid;
+        pending_win_slot=-1;
+        return &app_wins[pending_win_slot];
+    }
+    return 0;
+}
+
+const char *syscall_pending_app(void){ return pending_app[0] ? pending_app : 0; }
+void syscall_clear_pending_app(void){ pending_app[0]=0; }
+
+int syscall_win_register(int tid, int x,int y,int w,int h, int wx,int wy,int ww2,int wh2, const char *title, gfx2d_winbuf_t *wb){
+    app_win_t *slot=0; int slot_idx=-1;
+    for(int i=0;i<MAX_APP_WINS;i++) if(!app_wins[i].used){ slot=&app_wins[i]; slot_idx=i; break; }
+    if(!slot) return -1;
+    memset(slot,0,sizeof(*slot));
+    slot->used=1; slot->tid=tid; slot->x=x; slot->y=y; slot->w=w; slot->h=h;
+    slot->wx=wx; slot->wy=wy; slot->ww=ww2; slot->wh=wh2;
+    if(title){ strncpy(slot->title,title,47); slot->title[47]=0; }
+    slot->wb=wb;
+    if(tid==-1) pending_win_slot=slot_idx;
+    else focused_app_tid = tid;
+    return 0;
+}
+void syscall_win_unregister(int tid){
+    for(int i=0;i<MAX_APP_WINS;i++) if(app_wins[i].used && app_wins[i].tid==tid){ app_wins[i].used=0; app_wins[i].wb=0; }
+    if(focused_app_tid==tid){
+        focused_app_tid=0;
+        for(int i=MAX_APP_WINS-1;i>=0;i--) if(app_wins[i].used){ focused_app_tid=app_wins[i].tid; break; }
+    }
+}
+void syscall_win_set_focus(int tid){ if(tid==0 || win_by_tid(tid)) focused_app_tid=tid; }
+int  syscall_win_focused_tid(void){ return focused_app_tid; }
+void syscall_win_bring_to_front(int tid){
+    int idx=-1; for(int i=0;i<MAX_APP_WINS;i++) if(app_wins[i].used && app_wins[i].tid==tid){ idx=i; break; }
+    if(idx<0) return;
+    app_win_t tmp=app_wins[idx];
+    for(int i=idx;i<MAX_APP_WINS-1;i++) app_wins[i]=app_wins[i+1];
+    app_wins[MAX_APP_WINS-1]=tmp;
+}
+app_win_t *syscall_win_get(int tid){ return win_by_tid(tid); }
+int syscall_win_count(void){ int n=0; for(int i=0;i<MAX_APP_WINS;i++) if(app_wins[i].used) n++; return n; }
+app_win_t *syscall_win_at(int idx){ int n=0; for(int i=0;i<MAX_APP_WINS;i++) if(app_wins[i].used){ if(n==idx) return &app_wins[i]; n++; } return 0; }
+
+void syscall_win_push_event(int tid, int type, int key, int mx, int my, int mb){
+    app_win_t *wn = win_by_tid(tid); if(!wn) return;
+    if(wn->qc >= 32){ wn->qh = (wn->qh+1)%32; wn->qc--; }
+    app_event_t *e=&wn->q[wn->qt]; e->type=type; e->key=key; e->mx=mx; e->my=my; e->mb=mb;
+    wn->qt=(wn->qt+1)%32; wn->qc++;
+}
+void syscall_win_attach_pending(int tid){
+    if(pending_win_slot>=0 && app_wins[pending_win_slot].used && app_wins[pending_win_slot].tid==-1){
+        if(tid!=-1) app_wins[pending_win_slot].tid=tid;
+    }
+    pending_win_slot=-1;
+}
+
+/* legacy compat for old single-window path */
+void syscall_set_app_window(int x,int y,int w,int h){
+    int tid=sched_current_id(); app_win_t *wn=win_by_tid(tid);
+    if(wn){ wn->x=x; wn->y=y; wn->w=w; wn->h=h; }
+}
+void syscall_set_app_winbuf(gfx2d_winbuf_t *wb){
+    int tid=sched_current_id(); app_win_t *wn=win_by_tid(tid);
+    if(wn) wn->wb=wb;
+}
+void syscall_clear_app_window(void){ syscall_win_unregister(sched_current_id()); }
+gfx2d_winbuf_t *syscall_get_app_winbuf(void){ app_win_t *wn=win_current(); return wn?wn->wb:0; }
+
+static inline void wrmsr(uint32_t msr, uint64_t val){ uint32_t lo=(uint32_t)val, hi=(uint32_t)(val>>32); __asm__ volatile("wrmsr"::"c"(msr),"a"(lo),"d"(hi)); }
+static inline uint64_t rdmsr(uint32_t msr){ uint32_t lo,hi; __asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(msr)); return ((uint64_t)hi<<32)|lo; }
+
+
+uint64_t syscall_handler_c(syscall_frame_t *f) {
+    switch (f->rax) {
+        case 0: /* exit */
+            {
+                extern uint64_t sched_current_cr3(void);
+                if (sched_current_cr3()) {
+                    vmm_switch_pml4(vmm_kernel_pml4());
+                    return 0xC0DEC0DE00000002ULL;
+                }
+            }
+            vmm_switch_pml4(vmm_kernel_pml4());
+            return 0xC0DEC0DE00000001ULL;
+        case 1: /* write serial */
+            if (f->rdi) serial_write((const char*)(uintptr_t)f->rdi);
+            return 0;
+        case 2: /* app_open(id) - transitional bridge */
+            if (f->rdi) {
+                const char *s = (const char*)(uintptr_t)f->rdi;
+                size_t n = strlen(s); if (n > 31) n = 31;
+                memcpy(pending_app, s, n); pending_app[n] = 0;
+            }
+            return 0;
+        case 10: { /* fb_info(out*) */
+            fb_info_t *o = (fb_info_t*)(uintptr_t)f->rdi; app_win_t *wn=win_current();
+            if (o) { if(wn){ o->w=(uint32_t)wn->w; o->h=(uint32_t)wn->h; } else { o->w=gfx2d_width(); o->h=gfx2d_height(); } o->pitch=0; o->bpp=32; }
+            return 0;
+        }
+        case 11: /* fb_clear(rgb) */ {
+            app_win_t *wn=win_current();
+            gfx2d_lock();
+            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_clear((uint32_t)f->rdi); gfx2d_winbuf_unbind(); }
+            else if(wn){ gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); gfx2d_fill_rect(wn->x,wn->y,wn->w,wn->h,(uint32_t)f->rdi); gfx2d_reset_clip(); }
+            else gfx2d_clear((uint32_t)f->rdi);
+            gfx2d_unlock();
+            return 0;
+        }
+        case 12: /* fb_fill_rect(x,y,w,h,rgb) */ {
+            int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
+            gfx2d_lock();
+            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); gfx2d_winbuf_unbind(); }
+            else { if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn) gfx2d_reset_clip(); }
+            gfx2d_unlock();
+            return 0;
+        }
+        case 13: /* fb_draw_rect(x,y,w,h,rgb) */ {
+            int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
+            gfx2d_lock();
+            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); gfx2d_winbuf_unbind(); }
+            else { if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn) gfx2d_reset_clip(); }
+            gfx2d_unlock();
+            return 0;
+        }
+        case 14: /* fb_text(x,y,str,fg,bg) */ if (f->rdx) {
+            int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
+            gfx2d_lock();
+            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); gfx2d_winbuf_unbind(); }
+            else { if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } gfx2d_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn) gfx2d_reset_clip(); }
+            gfx2d_unlock();
+        } return 0;
+        case 15: /* fb_present */ { 
+            app_win_t *wn=win_current(); 
+            if(wn && wn->wb){ 
+                gfx2d_lock();
+                gfx2d_winbuf_t *wb=wn->wb;
+                uint32_t sz = wb->pitch * wb->h;
+                if(wb->display_buf && wb->display_buf!=wb->buf && wb->buf && sz>0 && sz < 8*1024*1024){
+                    memcpy(wb->display_buf, wb->buf, (size_t)sz);
+                }
+                wb->dirty=1;
+                gfx2d_unlock();
+            } else gfx2d_present(); 
+            return 0; 
+        }
+        case 16: { /* get_event(out*) -> 1 if event */
+            usb_poll();
+            app_event_t *e = (app_event_t*)(uintptr_t)f->rdi;
+            if (!e) return 0;
+            app_win_t *wn = win_current();
+            int mx = usb_mouse_ready()?usb_mouse_x():ps2mouse_x();
+            int my = usb_mouse_ready()?usb_mouse_y():ps2mouse_y();
+            int mb = usb_mouse_ready()?usb_mouse_btn():ps2mouse_btn();
+            if(wn){ mx-=wn->x; my-=wn->y; }
+            e->type=0; e->key=0; e->mx=mx; e->my=my; e->mb=mb;
+            if(wn && wn->qc>0){
+                app_event_t *q=&wn->q[wn->qh];
+                e->type=q->type; e->key=q->key; e->mx=q->mx; e->my=q->my; e->mb=q->mb;
+                wn->qh=(wn->qh+1)%32; wn->qc--;
+                return 1;
+            }
+            /* fallback for non-windowed or empty queue */
+            if(!wn){
+                int k = keyboard_try_getchar();
+                if (k != -1) { e->type=1; e->key=k; return 1; }
+            }
+            return 0;
+        }
+        case 17: /* sleep_ms */ sleep_ms((uint32_t)f->rdi); return 0;
+        case 18: /* get_ticks */ return timer_get_ticks();
+        case 19: /* fb_put_pixel(x,y,rgb) */ {
+            int x=(int)f->rdi,y=(int)f->rsi; app_win_t *wn=win_current();
+            gfx2d_lock();
+            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); gfx2d_winbuf_unbind(); }
+            else { if(wn){x+=wn->x;y+=wn->y;} gfx2d_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); }
+            gfx2d_unlock();
+            return 0;
+        }
+        case 20: /* fb_draw_bmp(path,x,y) */ {
+            if(!f->rdi) return (uint64_t)-1;
+            int x=(int)f->rsi,y=(int)f->rdx; app_win_t *wn=win_current();
+            gfx2d_lock();
+            int r;
+            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); r=gfx2d_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); gfx2d_winbuf_unbind(); }
+            else { if(wn){x+=wn->x;y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h);} r=gfx2d_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); if(wn) gfx2d_reset_clip(); }
+            gfx2d_unlock();
+            return (uint64_t)(int64_t)r;
+        }
+        case 30: /* vfs_read(path,buf,max) */ {
+            extern int vfs_read(const char*,void*,unsigned long);
+            if(!f->rdi||!f->rsi) return (uint64_t)-1;
+            return (uint64_t)(int64_t)vfs_read((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(unsigned long)f->rdx);
+        }
+        case 31: /* vfs_write(path,buf,len) */ {
+            extern int vfs_write(const char*,const void*,unsigned long);
+            if(!f->rdi||!f->rsi) return (uint64_t)-1;
+            return (uint64_t)(int64_t)vfs_write((const char*)(uintptr_t)f->rdi,(const void*)(uintptr_t)f->rsi,(unsigned long)f->rdx);
+        }
+        case 32: /* vfs_list(path,buf,max_entries) - buf is vfs_node_t-like */ {
+            extern int vfs_list(const char*,void*,int);
+            if(!f->rdi||!f->rsi) return (uint64_t)-1;
+            return (uint64_t)(int64_t)vfs_list((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(int)f->rdx);
+        }
+        case 33: { /* vfs_stat(path, &size, &type) */
+            extern int vfs_stat(const char*,void*);
+            typedef struct { uint32_t inode; uint8_t type; uint32_t size; } stat_t;
+            stat_t st;
+            if(!f->rdi) return (uint64_t)-1;
+            if(vfs_stat((const char*)(uintptr_t)f->rdi,&st)!=0) return (uint64_t)-1;
+            if(f->rsi) *(uint32_t*)(uintptr_t)f->rsi = st.size;
+            if(f->rdx) *(uint32_t*)(uintptr_t)f->rdx = st.type;
+            return 0;
+        }
+        case 34: { extern int vfs_mkdir(const char*); return f->rdi? (uint64_t)(int64_t)vfs_mkdir((const char*)(uintptr_t)f->rdi):(uint64_t)-1; }
+        case 35: { extern int vfs_create(const char*); return f->rdi? (uint64_t)(int64_t)vfs_create((const char*)(uintptr_t)f->rdi):(uint64_t)-1; }
+        case 36: { extern int vfs_unlink(const char*); return f->rdi? (uint64_t)(int64_t)vfs_unlink((const char*)(uintptr_t)f->rdi):(uint64_t)-1; }
+        case 37: { extern int vfs_rename(const char*,const char*); return (f->rdi&&f->rsi)? (uint64_t)(int64_t)vfs_rename((const char*)(uintptr_t)f->rdi,(const char*)(uintptr_t)f->rsi):(uint64_t)-1; }
+        case 40: /* reboot */ outb(0x64,0xFE); for(;;) __asm__ volatile("hlt"); return 0;
+        case 41: /* shutdown */ outw(0x604,0x2000); outw(0xB004,0x2000); for(;;) __asm__ volatile("hlt"); return 0;
+        case 42: { /* ps(out,max) */ sched_task_info_t *out=(sched_task_info_t*)(uintptr_t)f->rdi; int max=(int)f->rsi; if(!out||max<=0) return 0; return (uint64_t)sched_list(out,max); }
+        case 43: { /* kill(id) */ int id=(int)f->rdi; if(id<=0) return (uint64_t)-1; sched_kill(id); return 0; }
+        case 44: /* getpid */ return (uint64_t)sched_current_id();
+        case 45: { /* waitpid(pid,&status) */ int pid=(int)f->rdi; int *st=(int*)(uintptr_t)f->rsi; return (uint64_t)(int64_t)sched_waitpid(pid,st); }
+        case 46: { /* exec(path,argv) */ const char *p=(const char*)(uintptr_t)f->rdi; char **av=(char**)(uintptr_t)f->rsi; char *kav[17]; int ac=0; if(av){ while(ac<16 && av[ac]){ kav[ac]=av[ac]; ac++; } } kav[ac]=0; if(!p) return (uint64_t)-1; return (uint64_t)(int64_t)proc_exec(p, ac? kav:0); }
+        case 48: { /* sbrk(inc) */ int64_t inc=(int64_t)f->rdi; return sched_sbrk(inc); }
+        case 50: { /* open(path,flags) */ if(!f->rdi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_open((const char*)(uintptr_t)f->rdi,(uint32_t)f->rsi); }
+        case 51: { /* close(fd) */ return (uint64_t)(int64_t)sched_fd_close((int)f->rdi); }
+        case 52: { /* read(fd,buf,len) */ if(!f->rsi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_read((int)f->rdi,(void*)(uintptr_t)f->rsi,(int)f->rdx); }
+        case 53: { /* write(fd,buf,len) */ if(!f->rsi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_write((int)f->rdi,(const void*)(uintptr_t)f->rsi,(int)f->rdx); }
+        case 54: { /* lseek(fd,off,whence) */ return (uint64_t)(int64_t)sched_fd_lseek((int)f->rdi,(int)f->rsi,(int)f->rdx); }
+        case 55: { /* fstat(fd,&size,&type) */ uint32_t sz=0,tp=0; int r=sched_fd_stat((int)f->rdi,&sz,&tp); if(r==0){ if(f->rsi)*(uint32_t*)(uintptr_t)f->rsi=sz; if(f->rdx)*(uint32_t*)(uintptr_t)f->rdx=tp; } return (uint64_t)(int64_t)r; }
+        default:
+            serial_write("[KLOG] unknown syscall\n");
+            return (uint64_t)-1;
+    }
+}
+
+void syscall_init(void) {
+    uint64_t efer = rdmsr(0xC0000080);
+    efer |= 1; /* SCE */
+    wrmsr(0xC0000080, efer);
+    /* STAR: kernel CS=0x08, user base=0x10 => sysret CS=0x20, SS=0x18 */
+    uint64_t star = ((uint64_t)0x08 << 32) | ((uint64_t)0x10 << 48);
+    wrmsr(0xC0000081, star);
+    wrmsr(0xC0000082, (uint64_t)(uintptr_t)syscall_entry);
+    wrmsr(0xC0000084, 0); /* SFMASK */
+    serial_write("[KLOG] SYSCALL habilitado\n");
+}
+
+
+extern void proc_enter_user(uint64_t entry, uint64_t user_rsp, uint64_t pml4_phys);
+extern int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name);
+
+static int proc_last_tid = 0;
+int proc_last_task_id(void){ return proc_last_tid; }
+
+static void push_user_qword(uint64_t *rsp, uint64_t pml4, uint64_t val){
+    *rsp -= 8;
+    uint64_t pa = vmm_virt_to_phys_in((uint64_t*)pml4, *rsp);
+    if(pa) *(uint64_t*)(uintptr_t)pa = val;
+}
+static uint64_t push_user_str(uint64_t *rsp, uint64_t pml4, const char *s){
+    size_t n = strlen(s)+1;
+    *rsp -= n;
+    *rsp &= ~7ULL;
+    for(size_t i=0;i<n;i++){
+        uint64_t pa = vmm_virt_to_phys_in((uint64_t*)pml4, *rsp+i);
+        if(pa) *(uint8_t*)(uintptr_t)pa = (uint8_t)s[i];
+    }
+    return *rsp;
+}
+
+int proc_exec(const char *path, char *const argv[]) {
+    uint64_t entry=0, pml4=0, stack_top=0;
+    if (elf_load_user(path, &entry, &pml4, &stack_top) != 0) {
+        serial_write("[KLOG] exec: load fail "); serial_write(path); serial_write("\n");
+        return -1;
+    }
+    serial_write("[KLOG] exec: entering user "); serial_write(path); serial_write("\n");
+    uint64_t rsp = stack_top - 8;
+    int argc=0;
+    if(argv){ while(argv[argc] && argc<16) argc++; }
+    uint64_t arg_ptrs[16];
+    for(int i=argc-1;i>=0;i--) arg_ptrs[i]=push_user_str(&rsp,pml4,argv[i]);
+    uint64_t prog_ptr = push_user_str(&rsp,pml4,path);
+    rsp &= ~15ULL;
+    push_user_qword(&rsp,pml4,0); /* envp null */
+    push_user_qword(&rsp,pml4,0); /* argv terminator */
+    for(int i=argc-1;i>=0;i--) push_user_qword(&rsp,pml4,arg_ptrs[i]);
+    if(argc==0) push_user_qword(&rsp,pml4,prog_ptr);
+    uint64_t final_argc = (uint64_t)(argc==0?1:argc);
+    push_user_qword(&rsp,pml4,final_argc);
+    { uint64_t *p=(uint64_t*)pml4; for(int i=0;i<256;i++){ if(p[i]&1) p[i]|=4; } }
+    int tid = sched_spawn_user(entry, rsp, pml4, path);
+    if (tid < 0) return -1;
+    proc_last_tid = tid;
+    return 0;
+}

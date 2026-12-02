@@ -1,0 +1,628 @@
+#include <kernel/gfx2d.h>
+#include <kernel/font8x16.h>
+#include <kernel/heap.h>
+#include <kernel/string.h>
+#include <kernel/spinlock.h>
+#include <kernel/pmm.h>
+#include <kernel/vmm.h>
+#include <kernel/vfs.h>
+#include <kernel/serial.h>
+#include <kernel/smp.h>
+
+static gfx_fb_t front;
+static uint8_t *back;
+static uint32_t back_size_bytes;
+static uint32_t bppb;
+static uint32_t clip_x, clip_y, clip_w, clip_h;
+#define GFX_DIRTY_MAX 32
+typedef struct { uint32_t x0,y0,x1,y1; } dirty_rect_t;
+static dirty_rect_t dirty_rects[GFX_DIRTY_MAX];
+static int dirty_count;
+static int dirty_full;
+static spinlock_t gfx_lock;
+static uint64_t gfx_lock_flags[32];
+
+/* Per-window render target */
+static uint8_t *rt_buf;
+static uint32_t rt_pitch, rt_w, rt_h;
+static uint32_t rt_clip_x, rt_clip_y, rt_clip_w, rt_clip_h;
+static int rt_is_winbuf;
+static volatile int winbuf_dirty;
+static gfx2d_winbuf_t *cur_wb;
+
+/* PSF2 font */
+#define PSF2_MAGIC 0x864ab572u
+typedef struct { uint32_t magic,version,headersize,flags,length,charsize,height,width; } __attribute__((packed)) psf2_hdr_t;
+static uint8_t psf_glyphs[512][32];
+static uint32_t psf_glyph_count;
+static uint32_t psf_glyph_h;
+static uint32_t psf_glyph_w;
+static uint32_t psf_charsize;
+static uint16_t psf_map[256]; /* codepoint 0-255 -> glyph index, 0xFFFF = missing */
+static int psf_ready;
+
+int gfx2d_load_psf2(const char *path){
+    vfs_stat_t st;
+    if(vfs_stat(path,&st)!=0 || st.size < sizeof(psf2_hdr_t) || st.size > 128*1024) return -1;
+    uint8_t *buf = (uint8_t*)kmalloc(st.size);
+    if(!buf) return -1;
+    if(vfs_read(path,buf,st.size)!=(int)st.size){ kfree(buf); return -1; }
+    psf2_hdr_t *h=(psf2_hdr_t*)buf;
+    if(h->magic!=PSF2_MAGIC || h->headersize<sizeof(psf2_hdr_t)){ kfree(buf); return -1; }
+    if(h->height==0 || h->height>32 || h->width==0 || h->width>8) { kfree(buf); return -1; }
+    if(h->charsize < h->height || h->length==0 || h->length>512){ kfree(buf); return -1; }
+    uint32_t needed = h->headersize + h->length*h->charsize;
+    if(needed > st.size){ kfree(buf); return -1; }
+    memset(psf_glyphs,0,sizeof(psf_glyphs));
+    for(uint32_t i=0;i<256;i++) psf_map[i]=0xFFFF;
+    psf_glyph_count=h->length; psf_glyph_h=h->height; psf_glyph_w=h->width; psf_charsize=h->charsize;
+    for(uint32_t i=0;i<h->length && i<512;i++) memcpy(psf_glyphs[i], buf+h->headersize+i*h->charsize, h->charsize);
+    /* unicode table */
+    if(h->flags & 1){
+        uint32_t off = needed;
+        uint32_t gi=0;
+        while(off + 1 < st.size && gi < h->length){
+            uint16_t uc = (uint16_t)buf[off] | ((uint16_t)buf[off+1]<<8); off+=2;
+            if(uc==0xFFFF){ gi++; continue; }
+            if(uc==0xFFFE){ continue; } /* sequence separator */
+            if(uc<256 && psf_map[uc]==0xFFFF) psf_map[uc]=(uint16_t)gi;
+        }
+    } else {
+        for(uint32_t i=0;i<256 && i<h->length;i++) psf_map[i]=(uint16_t)i;
+    }
+    psf_ready=1;
+    kfree(buf);
+    serial_write("[KLOG] PSF2 carregado: "); serial_write(path); serial_write("\n");
+    return 0;
+}
+
+static inline void write_px(uint8_t *p, uint32_t packed) {
+    if (bppb == 3) { p[0]=packed&0xFF; p[1]=(packed>>8)&0xFF; p[2]=(packed>>16)&0xFF; }
+    else { *(uint32_t*)p = packed; }
+}
+static inline uint32_t read_px(const uint8_t *p) {
+    if (bppb == 3) return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16);
+    return *(const uint32_t*)p;
+}
+
+static void mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (rt_is_winbuf) { winbuf_dirty = 1; if (cur_wb) cur_wb->dirty = 1; return; }
+    if (w == 0 || h == 0 || dirty_full) return;
+    uint32_t x0=x, y0=y, x1=x+w, y1=y+h;
+    if (x1 > front.width) x1 = front.width;
+    if (y1 > front.height) y1 = front.height;
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int i=0;i<dirty_count;i++) {
+        dirty_rect_t *r=&dirty_rects[i];
+        uint32_t ix0=x0<r->x0?x0:r->x0, iy0=y0<r->y0?y0:r->y0;
+        uint32_t ix1=x1>r->x1?x1:r->x1, iy1=y1>r->y1?y1:r->y1;
+        uint32_t area_r=(r->x1-r->x0)*(r->y1-r->y0), area_n=(x1-x0)*(y1-y0), area_u=(ix1-ix0)*(iy1-iy0);
+        if (area_u <= area_r + area_n + 4096u) { r->x0=ix0; r->y0=iy0; r->x1=ix1; r->y1=iy1; return; }
+    }
+    if (dirty_count < GFX_DIRTY_MAX) { dirty_rects[dirty_count++] = (dirty_rect_t){x0,y0,x1,y1}; }
+    else { dirty_full = 1; }
+}
+
+static int clip_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) {
+    uint32_t x0=*x, y0=*y, x1=*x+*w, y1=*y+*h;
+    uint32_t cx1=rt_clip_x+rt_clip_w, cy1=rt_clip_y+rt_clip_h;
+    if (x0 < rt_clip_x) x0 = rt_clip_x;
+    if (y0 < rt_clip_y) y0 = rt_clip_y;
+    if (x1 > cx1) x1 = cx1;
+    if (y1 > cy1) y1 = cy1;
+    if (x1 <= x0 || y1 <= y0) return 0;
+    *x=x0; *y=y0; *w=x1-x0; *h=y1-y0; return 1;
+}
+
+static inline uint32_t pack(uint32_t rgb) {
+    uint32_t r=(rgb>>16)&0xFF,g=(rgb>>8)&0xFF,b=rgb&0xFF;
+    uint32_t rm=(1u<<front.rsz)-1u, gm=(1u<<front.gsz)-1u, bm=(1u<<front.bsz)-1u;
+    return ((r*rm/255u)<<front.rpos)|((g*gm/255u)<<front.gpos)|((b*bm/255u)<<front.bpos);
+}
+
+#define GFX2D_MAX_BACKBUF (256u * 1024u * 1024u)
+static uint64_t gfx_back_va_base = 0x0000000100000000ULL; /* 4GB, mapped on demand */
+
+void gfx2d_init(const gfx_fb_t *fb) {
+    front = *fb;
+    bppb = front.bpp / 8; if (bppb != 3 && bppb != 4) bppb = 4;
+    back_size_bytes = front.pitch * front.height;
+    /* Try to map framebuffer as write-combining for faster present */
+    vmm_map_wc((uint64_t)(uintptr_t)front.addr, back_size_bytes);
+    back = 0;
+    if (back_size_bytes > 0 && back_size_bytes <= GFX2D_MAX_BACKBUF) {
+        back = (uint8_t *)kmalloc(back_size_bytes);
+        if (!back) {
+            /* fallback: allocate pages from PMM and map contiguously */
+            uint32_t pages = (back_size_bytes + 4095u) / 4096u;
+            uint64_t va = gfx_back_va_base;
+            int ok = 1;
+            for (uint32_t i=0;i<pages;++i) {
+                void *pg = pmm_alloc_page();
+                if (!pg) { ok = 0; break; }
+                if (vmm_map_page(va + (uint64_t)i*4096u, (uint64_t)(uintptr_t)pg, VMM_FLAG_PRESENT|VMM_FLAG_WRITE) != 0) { ok = 0; break; }
+            }
+            if (ok) back = (uint8_t*)(uintptr_t)va;
+        }
+    }
+    if (back) memset(back, 0, back_size_bytes);
+    clip_x = 0; clip_y = 0; clip_w = front.width; clip_h = front.height;
+    dirty_count=0; dirty_full=0;
+    spinlock_init(&gfx_lock);
+    rt_buf = back; rt_pitch = front.pitch; rt_w = front.width; rt_h = front.height;
+    rt_clip_x=clip_x; rt_clip_y=clip_y; rt_clip_w=clip_w; rt_clip_h=clip_h; rt_is_winbuf=0; winbuf_dirty=0;
+}
+
+void gfx2d_set_clip(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    uint32_t bw=rt_w, bh=rt_h;
+    if (x >= bw || y >= bh) { rt_clip_w=0; rt_clip_h=0; return; }
+    if (x+w > bw) w = bw-x;
+    if (y+h > bh) h = bh-y;
+    rt_clip_x=x; rt_clip_y=y; rt_clip_w=w; rt_clip_h=h;
+    if (!rt_is_winbuf){ clip_x=rt_clip_x; clip_y=rt_clip_y; clip_w=rt_clip_w; clip_h=rt_clip_h; }
+}
+void gfx2d_reset_clip(void) {
+    rt_clip_x=0; rt_clip_y=0; rt_clip_w=rt_w; rt_clip_h=rt_h;
+    if (!rt_is_winbuf){ clip_x=0; clip_y=0; clip_w=front.width; clip_h=front.height; }
+}
+
+void gfx2d_clear(uint32_t rgb) {
+    if (!rt_buf) return;
+    uint32_t p = pack(rgb);
+    for (uint32_t y=0;y<rt_h;++y) {
+        uint8_t *row = rt_buf + (uint64_t)y*rt_pitch;
+        if (bppb == 4) {
+            uint32_t *r32=(uint32_t*)row;
+            for (uint32_t x=0;x<rt_w;++x) r32[x]=p;
+        } else {
+            uint8_t b0=p&0xFF,b1=(p>>8)&0xFF,b2=(p>>16)&0xFF;
+            for (uint32_t x=0;x<rt_w;++x){ uint8_t *pp=row+x*3; pp[0]=b0; pp[1]=b1; pp[2]=b2; }
+        }
+    }
+    mark_dirty(0,0,rt_w,rt_h);
+}
+
+static inline uint32_t unpack_to_rgb(uint32_t p) {
+    uint32_t rm=(1u<<front.rsz)-1u, gm=(1u<<front.gsz)-1u, bm=(1u<<front.bsz)-1u;
+    uint32_t r=((p>>front.rpos)&rm)*255u/rm;
+    uint32_t g=((p>>front.gpos)&gm)*255u/gm;
+    uint32_t b=((p>>front.bpos)&bm)*255u/bm;
+    return (r<<16)|(g<<8)|b;
+}
+
+void gfx2d_put_pixel(uint32_t x, uint32_t y, uint32_t rgb) {
+    if (!rt_buf || x < rt_clip_x || y < rt_clip_y || x >= rt_clip_x+rt_clip_w || y >= rt_clip_y+rt_clip_h) return;
+    uint8_t *p = rt_buf + (uint64_t)y * rt_pitch + x * bppb;
+    write_px(p, pack(rgb));
+    mark_dirty(x,y,1,1);
+}
+
+void gfx2d_put_pixel_alpha(uint32_t x, uint32_t y, uint32_t rgb, uint8_t alpha) {
+    if (!rt_buf || x < rt_clip_x || y < rt_clip_y || x >= rt_clip_x+rt_clip_w || y >= rt_clip_y+rt_clip_h) return;
+    if (alpha == 255) { gfx2d_put_pixel(x,y,rgb); return; }
+    if (alpha == 0) return;
+    uint8_t *p = rt_buf + (uint64_t)y * rt_pitch + x * bppb;
+    uint32_t dst = unpack_to_rgb(read_px(p));
+    uint32_t sr=(rgb>>16)&0xFF, sg=(rgb>>8)&0xFF, sb=rgb&0xFF;
+    uint32_t dr=(dst>>16)&0xFF, dg=(dst>>8)&0xFF, db=dst&0xFF;
+    uint32_t a=alpha, ia=255u-a;
+    uint32_t r=(sr*a+dr*ia)/255u, g=(sg*a+dg*ia)/255u, b=(sb*a+db*ia)/255u;
+    write_px(p, pack((r<<16)|(g<<8)|b));
+    mark_dirty(x,y,1,1);
+}
+
+void gfx2d_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    if (!rt_buf) return;
+    if (!clip_rect(&x,&y,&w,&h)) return;
+    uint32_t p = pack(rgb);
+    for (uint32_t yy = 0; yy < h; ++yy) {
+        uint8_t *row = rt_buf + (uint64_t)(y + yy) * rt_pitch + x*bppb;
+        if (bppb == 4) {
+            uint32_t *r32 = (uint32_t*)row;
+            for (uint32_t xx = 0; xx < w; ++xx) r32[xx] = p;
+        } else {
+            uint8_t b0=p&0xFF,b1=(p>>8)&0xFF,b2=(p>>16)&0xFF;
+            for (uint32_t xx=0; xx<w; ++xx){ uint8_t *pp=row+xx*3; pp[0]=b0; pp[1]=b1; pp[2]=b2; }
+        }
+    }
+    mark_dirty(x,y,w,h);
+}
+
+void gfx2d_fill_rect_alpha(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb, uint8_t alpha) {
+    if (!rt_buf) return;
+    if (!clip_rect(&x,&y,&w,&h)) return;
+    if (alpha == 255) { gfx2d_fill_rect(x,y,w,h,rgb); return; }
+    if (alpha == 0) return;
+    uint32_t sr=(rgb>>16)&0xFF, sg=(rgb>>8)&0xFF, sb=rgb&0xFF, a=alpha, ia=255u-a;
+    for (uint32_t yy=0; yy<h; ++yy) {
+        uint8_t *row = rt_buf + (uint64_t)(y+yy)*rt_pitch + x*bppb;
+        for (uint32_t xx=0; xx<w; ++xx) {
+            uint8_t *p=row + xx*bppb;
+            uint32_t dst=unpack_to_rgb(read_px(p));
+            uint32_t dr=(dst>>16)&0xFF,dg=(dst>>8)&0xFF,db=dst&0xFF;
+            write_px(p, pack(((sr*a+dr*ia)/255u<<16)|((sg*a+dg*ia)/255u<<8)|((sb*a+db*ia)/255u)));
+        }
+    }
+    mark_dirty(x,y,w,h);
+}
+
+void gfx2d_draw_line(int x0, int y0, int x1, int y1, uint32_t rgb) {
+    int dx = (x1>x0)?(x1-x0):(x0-x1);
+    int sx = (x0<x1)?1:-1;
+    int dy = -((y1>y0)?(y1-y0):(y0-y1));
+    int sy = (y0<y1)?1:-1;
+    int err = dx + dy;
+    for (;;) {
+        if (x0>=0 && y0>=0) gfx2d_put_pixel((uint32_t)x0,(uint32_t)y0,rgb);
+        if (x0==x1 && y0==y1) break;
+        int e2 = 2*err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+void gfx2d_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    if (w==0||h==0) return;
+    gfx2d_fill_rect(x,y,w,1,rgb);
+    gfx2d_fill_rect(x,y+h-1,w,1,rgb);
+    gfx2d_fill_rect(x,y,1,h,rgb);
+    gfx2d_fill_rect(x+w-1,y,1,h,rgb);
+}
+
+void gfx2d_fill_circle(int cx, int cy, int r, uint32_t rgb) {
+    if (r < 0) return;
+    for (int y = -r; y <= r; ++y) {
+        int yy = cy+y; if (yy < (int)rt_clip_y || yy >= (int)(rt_clip_y+rt_clip_h)) continue;
+        int xxspan = 0; while ((xxspan+1)*(xxspan+1) + y*y <= r*r) xxspan++;
+        int x0 = cx-xxspan, x1 = cx+xxspan;
+        if (x0 < (int)rt_clip_x) x0 = rt_clip_x;
+        if (x1 >= (int)(rt_clip_x+rt_clip_w)) x1 = rt_clip_x+rt_clip_w-1;
+        uint32_t p = pack(rgb);
+        uint8_t *row = rt_buf + (uint64_t)(uint32_t)yy * rt_pitch;
+        for (int x=x0; x<=x1; ++x) write_px(row + (uint32_t)x*bppb, p);
+    }
+    int dx0=cx-r; if(dx0<0) dx0=0; int dy0=cy-r; if(dy0<0) dy0=0;
+    int dx1=cx+r+1; int dy1=cy+r+1;
+    mark_dirty((uint32_t)dx0,(uint32_t)dy0,(uint32_t)(dx1-dx0),(uint32_t)(dy1-dy0));
+}
+
+static inline int iabs_i(int v){ return v<0?-v:v; }
+void gfx2d_draw_line_aa(int x0, int y0, int x1, int y1, uint32_t rgb) {
+    int steep = iabs_i(y1-y0) > iabs_i(x1-x0);
+    if (steep) { int t=x0;x0=y0;y0=t; t=x1;x1=y1;y1=t; }
+    if (x0 > x1) { int t=x0;x0=x1;x1=t; t=y0;y0=y1;y1=t; }
+    int dx=x1-x0, dy=y1-y0;
+    int grad = dx==0 ? 65536 : (dy * 65536) / dx;
+    int intery = y0 * 65536;
+    for (int x=x0; x<=x1; ++x) {
+        int y = intery >> 16;
+        uint8_t frac = (intery >> 8) & 0xFF;
+        uint8_t a1 = 255 - frac;
+        uint8_t a2 = frac;
+        if (steep) { gfx2d_put_pixel_alpha((uint32_t)y,(uint32_t)x,rgb,a1); gfx2d_put_pixel_alpha((uint32_t)(y+1),(uint32_t)x,rgb,a2); }
+        else { gfx2d_put_pixel_alpha((uint32_t)x,(uint32_t)y,rgb,a1); gfx2d_put_pixel_alpha((uint32_t)x,(uint32_t)(y+1),rgb,a2); }
+        intery += grad;
+    }
+}
+
+void gfx2d_fill_gradient_linear(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c0, uint32_t c1, int vertical) {
+    if (!rt_buf || !clip_rect(&x,&y,&w,&h)) return;
+    static const uint8_t bayer[4][4]={{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,13,5}};
+    uint32_t r0=(c0>>16)&0xFF,g0=(c0>>8)&0xFF,b0=c0&0xFF;
+    uint32_t r1=(c1>>16)&0xFF,g1=(c1>>8)&0xFF,b1c=c1&0xFF;
+    for (uint32_t yy=0; yy<h; ++yy) {
+        uint8_t *row = rt_buf + (uint64_t)(y+yy)*rt_pitch;
+        for (uint32_t xx=0; xx<w; ++xx) {
+            uint32_t t = vertical ? (yy*255u/(h?h-1:1)) : (xx*255u/(w?w-1:1));
+            int d = (int)bayer[(y+yy)&3][(x+xx)&3] - 8;
+            int r = (int)r0 + ((int)(r1-r0)*(int)t)/255 + d; if(r<0)r=0; if(r>255)r=255;
+            int g = (int)g0 + ((int)(g1-g0)*(int)t)/255 + d; if(g<0)g=0; if(g>255)g=255;
+            int b = (int)b0 + ((int)(b1c-b0)*(int)t)/255 + d; if(b<0)b=0; if(b>255)b=255;
+            write_px(row + (x+xx)*bppb, pack(((uint32_t)r<<16)|((uint32_t)g<<8)|(uint32_t)b));
+        }
+    }
+    mark_dirty(x,y,w,h);
+}
+
+void gfx2d_draw_char(uint32_t x, uint32_t y, uint32_t cp, uint32_t fg, uint32_t bgc) {
+    if (!rt_buf) return;
+    const uint8_t *glyph;
+    uint32_t gh=16, gw=8;
+    if(psf_ready){
+        uint16_t gi = 0xFFFF;
+        if(cp < 256) gi = psf_map[cp];
+        if(gi==0xFFFF && cp<256) gi = psf_map['?'];
+        if(gi==0xFFFF) gi = 0;
+        glyph = psf_glyphs[gi];
+        gh = psf_glyph_h; gw = psf_glyph_w; if(gw>8) gw=8; if(gh>32) gh=32;
+    } else {
+        if (cp > 255) cp = '?';
+        if (cp < 32 || (cp >= 127 && cp < 160)) cp = (cp == 127) ? '?' : cp;
+        if (cp < 32) cp = '?';
+        glyph = font8x16[cp & 0xFF];
+    }
+    uint32_t pfg = pack(fg), pbg = pack(bgc);
+    uint32_t cx0=rt_clip_x, cy0=rt_clip_y, cx1=rt_clip_x+rt_clip_w, cy1=rt_clip_y+rt_clip_h;
+    for (uint32_t row = 0; row < gh; ++row) {
+        uint32_t yy = y + row; if (yy < cy0 || yy >= cy1) continue;
+        uint8_t bits = glyph[row];
+        uint8_t *line = rt_buf + (uint64_t)yy * rt_pitch;
+        for (uint32_t col = 0; col < gw; ++col) {
+            uint32_t xx = x + col; if (xx < cx0 || xx >= cx1) continue;
+            write_px(line + xx*bppb, (bits & (0x80u >> col)) ? pfg : pbg);
+        }
+    }
+    mark_dirty(x, y, gw, gh);
+}
+
+void gfx2d_draw_string(uint32_t x, uint32_t y, const char *s, uint32_t fg, uint32_t bgc) {
+    uint32_t cx = x;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ) {
+        uint32_t cp;
+        if (*p == '\n') { cx = x; y += 16; ++p; continue; }
+        if (*p < 0x80) { cp = *p++; }
+        else if ((*p & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) { cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
+        else if ((*p & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) { cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F); p += 3; }
+        else if ((*p & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) { cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) | ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F); p += 4; }
+        else { cp = *p; ++p; } /* fallback: Latin-1 byte */
+        gfx2d_draw_char(cx, y, cp, fg, bgc);
+        cx += 8;
+    }
+}
+
+__attribute__((target("sse2"))) static inline void gfx_copy_row(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+    uint32_t i=0;
+    /* 16-byte copies when aligned; fallback to memcpy for simplicity/safety */
+    for (; i+16 <= bytes; i+=16) { __asm__ volatile("movdqu (%1), %%xmm0; movdqu %%xmm0, (%0)"::"r"(dst+i),"r"(src+i):"memory","xmm0"); }
+    for (; i < bytes; i++) dst[i]=src[i];
+}
+__attribute__((target("sse2")))
+static void gfx_present_rect(uint32_t x0,uint32_t y0,uint32_t x1,uint32_t y1){
+    uint32_t bytes = (x1-x0)*bppb;
+    for (uint32_t y=y0; y<y1; ++y) {
+        uint8_t *src = back + (uint64_t)y*front.pitch + x0*bppb;
+        uint8_t *dst = (uint8_t*)front.addr + (uint64_t)y*front.pitch + x0*bppb;
+        gfx_copy_row(dst,src,bytes);
+    }
+}
+void gfx2d_present(void) {
+    if (rt_is_winbuf) { winbuf_dirty = 1; return; }
+    uint64_t f; __asm__ volatile("pushfq; pop %0; cli":"=r"(f)::"memory");
+    spinlock_acquire(&gfx_lock);
+    if (!back || (dirty_count==0 && !dirty_full)) { spinlock_release(&gfx_lock); __asm__ volatile("push %0; popfq"::"r"(f):"memory","cc"); return; }
+    if (dirty_full) {
+        gfx_present_rect(0,0,front.width,front.height);
+    } else {
+        for (int i=0;i<dirty_count;i++) {
+            dirty_rect_t *r=&dirty_rects[i];
+            uint32_t x0=r->x0,y0=r->y0,x1=r->x1,y1=r->y1;
+            if (x1>front.width) x1=front.width; if (y1>front.height) y1=front.height;
+            if (x0<x1 && y0<y1) gfx_present_rect(x0,y0,x1,y1);
+        }
+    }
+    dirty_count=0; dirty_full=0;
+    spinlock_release(&gfx_lock);
+    __asm__ volatile("push %0; popfq"::"r"(f):"memory","cc");
+}
+
+void gfx2d_sync_from_front(void) {
+    if (!back) return;
+    memcpy(back, front.addr, back_size_bytes);
+    dirty_count=0; dirty_full=0;
+}
+
+uint32_t gfx2d_width(void) { return front.width; }
+uint32_t gfx2d_height(void) { return front.height; }
+void gfx2d_get_fb(gfx_fb_t *out){ if(out) *out = front; }
+typedef struct { char path[64]; int32_t w,h; uint8_t *rgba; } bmp_cache_t;
+static bmp_cache_t bmp_cache[16];
+
+static bmp_cache_t *bmp_cache_get(const char *path) {
+    for (int i=0;i<16;++i) if (bmp_cache[i].rgba && strcmp(bmp_cache[i].path,path)==0) return &bmp_cache[i];
+    for (int i=0;i<16;++i) {
+        if (bmp_cache[i].rgba) continue;
+        vfs_stat_t st;
+        if (vfs_stat(path, &st) != 0 || st.size < 54 || st.size > 512*1024) { serial_write("[KLOG] BMP: stat fail "); serial_write(path); serial_write("\n"); return 0; }
+        uint8_t *buf = (uint8_t*)kmalloc(st.size);
+        if (!buf) return 0;
+        int rd = vfs_read(path, buf, st.size);
+        if (rd < 54) { serial_write("[KLOG] BMP: read fail\n"); kfree(buf); return 0; }
+        if (buf[0]!='B'||buf[1]!='M'){ serial_write("[KLOG] BMP: bad magic\n"); kfree(buf); return 0; }
+        uint32_t data_off = *(uint32_t*)(buf+10);
+        uint32_t dib = *(uint32_t*)(buf+14);
+        if (dib < 40 || data_off >= (uint32_t)rd) { serial_write("[KLOG] BMP: bad hdr\n"); kfree(buf); return 0; }
+        int32_t bw=*(int32_t*)(buf+18), bh=*(int32_t*)(buf+22);
+        uint16_t bpp=*(uint16_t*)(buf+28); uint32_t comp=*(uint32_t*)(buf+30);
+        if (bw<=0||bh==0){ kfree(buf); return 0; }
+        int top_down=0; if (bh<0){ bh=-bh; top_down=1; }
+        if (comp!=0 || (bpp!=32&&bpp!=24)) { serial_write("[KLOG] BMP: bad fmt\n"); kfree(buf); return 0; }
+        uint32_t row_bytes=((uint32_t)bw*(bpp/8)+3u)&~3u;
+        uint32_t need=data_off + row_bytes*(uint32_t)bh;
+        if (need > (uint32_t)rd) { serial_write("[KLOG] BMP: short\n"); kfree(buf); return 0; }
+        int has_alpha=0;
+        if (bpp==32){ for(int32_t ry=0;ry<bh&&!has_alpha;++ry){ uint8_t*row=buf+data_off+(uint32_t)ry*row_bytes; for(int32_t rx=0;rx<bw;++rx){ if(row[rx*4+3]!=0){has_alpha=1;break;} } } }
+        uint8_t *rgba=(uint8_t*)kmalloc((uint32_t)bw*(uint32_t)bh*4u);
+        if(!rgba){ kfree(buf); return 0; }
+        for(int32_t syi=0; syi<bh; ++syi){
+            int32_t ry = top_down ? syi : (bh-1-syi);
+            uint8_t *row = buf + data_off + (uint32_t)ry*row_bytes;
+            for(int32_t rx=0; rx<bw; ++rx){
+                uint8_t b,g,r,a;
+                if (bpp==32){ b=row[rx*4]; g=row[rx*4+1]; r=row[rx*4+2]; a=row[rx*4+3]; if(!has_alpha) a=255; }
+                else { b=row[rx*3]; g=row[rx*3+1]; r=row[rx*3+2]; a=255; }
+                uint32_t o=((uint32_t)syi*(uint32_t)bw + (uint32_t)rx)*4u;
+                rgba[o]=r; rgba[o+1]=g; rgba[o+2]=b; rgba[o+3]=a;
+            }
+        }
+        kfree(buf);
+        strncpy(bmp_cache[i].path,path,63); bmp_cache[i].path[63]=0;
+        bmp_cache[i].w=bw; bmp_cache[i].h=bh; bmp_cache[i].rgba=rgba;
+        serial_write("[KLOG] BMP: cached "); serial_write(path); serial_write("\n");
+        return &bmp_cache[i];
+    }
+    return 0;
+}
+
+int gfx2d_draw_bmp_file_scaled(const char *path, int x, int y, int dw, int dh) {
+    if (!rt_buf || !path) return -1;
+    bmp_cache_t *c = bmp_cache_get(path);
+    if (!c) return -1;
+    int outw=(dw>0)?dw:c->w, outh=(dh>0)?dh:c->h;
+    /* Bilinear interpolation for smoother scaling */
+    for (int syi=0; syi<outh; ++syi) {
+        int dy = y + syi;
+        if (dy < (int)rt_clip_y || dy >= (int)(rt_clip_y+rt_clip_h)) continue;
+        /* Source Y with sub-pixel precision (fixed point 8.8) */
+        uint32_t fy = ((uint32_t)syi * (uint32_t)c->h * 256u) / (uint32_t)outh;
+        uint32_t y0 = fy >> 8, y1 = y0 + 1;
+        if (y1 >= (uint32_t)c->h) y1 = (uint32_t)c->h - 1;
+        uint32_t wy = fy & 0xFF;
+        uint8_t *dst_line = rt_buf + (uint64_t)(uint32_t)dy * rt_pitch;
+        for (int sxi=0; sxi<outw; ++sxi) {
+            int dx = x + sxi;
+            if (dx < (int)rt_clip_x || dx >= (int)(rt_clip_x+rt_clip_w)) continue;
+            uint32_t fx = ((uint32_t)sxi * (uint32_t)c->w * 256u) / (uint32_t)outw;
+            uint32_t x0 = fx >> 8, x1 = x0 + 1;
+            if (x1 >= (uint32_t)c->w) x1 = (uint32_t)c->w - 1;
+            uint32_t wx = fx & 0xFF;
+
+            /* Sample 4 pixels */
+            uint32_t o00=((uint32_t)y0*(uint32_t)c->w + x0)*4u;
+            uint32_t o10=((uint32_t)y0*(uint32_t)c->w + x1)*4u;
+            uint32_t o01=((uint32_t)y1*(uint32_t)c->w + x0)*4u;
+            uint32_t o11=((uint32_t)y1*(uint32_t)c->w + x1)*4u;
+
+            /* Bilinear blend (fixed point) */
+            uint32_t w00 = (256-wx)*(256-wy);
+            uint32_t w10 = wx*(256-wy);
+            uint32_t w01 = (256-wx)*wy;
+            uint32_t w11 = wx*wy;
+
+            uint32_t r = (c->rgba[o00]*w00 + c->rgba[o10]*w10 + c->rgba[o01]*w01 + c->rgba[o11]*w11) >> 16;
+            uint32_t g = (c->rgba[o00+1]*w00 + c->rgba[o10+1]*w10 + c->rgba[o01+1]*w01 + c->rgba[o11+1]*w11) >> 16;
+            uint32_t b = (c->rgba[o00+2]*w00 + c->rgba[o10+2]*w10 + c->rgba[o01+2]*w01 + c->rgba[o11+2]*w11) >> 16;
+            uint32_t a = (c->rgba[o00+3]*w00 + c->rgba[o10+3]*w10 + c->rgba[o01+3]*w01 + c->rgba[o11+3]*w11) >> 16;
+            if (a==0) continue;
+            uint32_t rgb=((uint32_t)r<<16)|((uint32_t)g<<8)|b;
+            uint8_t *dst = dst_line + (uint32_t)dx * bppb;
+            if (a==255) { write_px(dst, pack(rgb)); }
+            else {
+                uint32_t drgb = unpack_to_rgb(read_px(dst));
+                uint32_t drc=(drgb>>16)&0xFF, dgc=(drgb>>8)&0xFF, dbc=(drgb)&0xFF;
+                uint32_t nr=(r*a + drc*(255-a))/255;
+                uint32_t ngc=(g*a + dgc*(255-a))/255;
+                uint32_t nbc=(b*a + dbc*(255-a))/255;
+                write_px(dst, pack((nr<<16)|(ngc<<8)|nbc));
+            }
+        }
+    }
+    mark_dirty((uint32_t)(x<0?0:x), (uint32_t)(y<0?0:y), (uint32_t)outw, (uint32_t)outh);
+    return 0;
+}
+
+int gfx2d_draw_bmp_file(const char *path, int x, int y) {
+    return gfx2d_draw_bmp_file_scaled(path, x, y, 0, 0);
+}
+
+static uint64_t winbuf_va_next = 0x0000000180000000ULL; /* 6GB, kernel VA for winbufs */
+static uint8_t *winbuf_alloc_pmm(uint32_t sz, uint32_t *out_pages){
+    uint32_t pages = (sz + 4095u) / 4096u;
+    uint64_t va = winbuf_va_next;
+    for (uint32_t i=0;i<pages;++i) {
+        void *pg = pmm_alloc_page();
+        if (!pg) return 0;
+        if (vmm_map_page(va + (uint64_t)i*4096u, (uint64_t)(uintptr_t)pg, VMM_FLAG_PRESENT|VMM_FLAG_WRITE) != 0) return 0;
+    }
+    winbuf_va_next += (uint64_t)pages * 4096u;
+    if(out_pages) *out_pages = pages;
+    return (uint8_t*)(uintptr_t)va;
+}
+
+gfx2d_winbuf_t *gfx2d_winbuf_create(uint32_t w, uint32_t h) {
+    if (!w || !h) return 0;
+    gfx2d_winbuf_t *wb = (gfx2d_winbuf_t*)kmalloc(sizeof(gfx2d_winbuf_t));
+    if (!wb) return 0;
+    memset(wb, 0, sizeof(*wb));
+    uint32_t sz = w * h * bppb;
+    /* Always use pmm-backed high VA to avoid user-CR3 low-half VA collisions. */
+    wb->buf = winbuf_alloc_pmm(sz, &wb->pages);
+    if (!wb->buf) { kfree(wb); return 0; }
+    wb->pmm_backed = 1;
+    wb->display_buf = winbuf_alloc_pmm(sz, &wb->display_pages);
+    if (!wb->display_buf) wb->display_buf = wb->buf; /* fallback: no double buffer */
+    else wb->display_pmm_backed = 1;
+    memset(wb->buf, 0, sz);
+    if (wb->display_buf != wb->buf) memset(wb->display_buf, 0, sz);
+    wb->w=w; wb->h=h; wb->pitch=w*bppb; wb->dirty=1;
+    return wb;
+}
+void gfx2d_winbuf_destroy(gfx2d_winbuf_t *wb) {
+    if (!wb) return;
+    if (cur_wb == wb) gfx2d_winbuf_unbind();
+    if (wb->display_buf && wb->display_buf != wb->buf && !wb->display_pmm_backed) kfree(wb->display_buf);
+    if (wb->buf && !wb->pmm_backed) kfree(wb->buf);
+    /* pmm_backed: pages leak (no unmap); acceptable for now */
+    kfree(wb);
+}
+void gfx2d_winbuf_bind(gfx2d_winbuf_t *wb) {
+    if (!wb || !wb->buf) return;
+    cur_wb = wb;
+    rt_buf = wb->buf; rt_pitch = wb->pitch; rt_w = wb->w; rt_h = wb->h;
+    rt_clip_x=0; rt_clip_y=0; rt_clip_w=wb->w; rt_clip_h=wb->h;
+    rt_is_winbuf = 1;
+    winbuf_dirty = 0;
+}
+void gfx2d_winbuf_unbind(void) {
+    cur_wb = 0;
+    rt_buf = back; rt_pitch = front.pitch; rt_w = front.width; rt_h = front.height;
+    rt_clip_x=0; rt_clip_y=0; rt_clip_w=front.width; rt_clip_h=front.height;
+    rt_is_winbuf = 0;
+    winbuf_dirty = 0;
+}
+void gfx2d_winbuf_blit(gfx2d_winbuf_t *wb, int x, int y) {
+    if (!wb || !wb->buf || !back) return;
+    uint8_t *sbuf = wb->display_buf ? wb->display_buf : wb->buf;
+    for (uint32_t row=0; row<wb->h; ++row) {
+        int dy = y + (int)row;
+        if (dy < 0 || dy >= (int)front.height) continue;
+        uint32_t sx=0, sw=wb->w;
+        int dx = x;
+        if (dx < 0) { sx = (uint32_t)(-dx); dx=0; }
+        if ((uint32_t)dx + sw - sx > front.width) sw = front.width - (uint32_t)dx + sx;
+        if (sw <= sx) continue;
+        uint32_t bytes = (sw-sx)*bppb;
+        uint8_t *src = sbuf + (uint64_t)row*wb->pitch + sx*bppb;
+        uint8_t *dst = back + (uint64_t)(uint32_t)dy*front.pitch + (uint32_t)dx*bppb;
+        memcpy(dst, src, bytes);
+    }
+    mark_dirty((uint32_t)(x<0?0:x),(uint32_t)(y<0?0:y), wb->w, wb->h);
+}
+void gfx2d_winbuf_blit_scaled(gfx2d_winbuf_t *wb, int x, int y, int dw, int dh) {
+    if (!wb || !wb->buf || !back || dw <= 0 || dh <= 0) return;
+    uint8_t *sbuf = wb->display_buf ? wb->display_buf : wb->buf;
+    for (int row=0; row<dh; ++row) {
+        int dy = y + row;
+        if (dy < 0 || dy >= (int)front.height) continue;
+        uint32_t sy = (uint32_t)((uint64_t)row * wb->h / (uint32_t)dh);
+        uint8_t *srcrow = sbuf + (uint64_t)sy * wb->pitch;
+        uint8_t *dstrow = back + (uint64_t)(uint32_t)dy * front.pitch;
+        for (int col=0; col<dw; ++col) {
+            int dx = x + col;
+            if (dx < 0 || dx >= (int)front.width) continue;
+            uint32_t sx = (uint32_t)((uint64_t)col * wb->w / (uint32_t)dw);
+            uint8_t *s = srcrow + sx*bppb;
+            uint8_t *d = dstrow + (uint32_t)dx*bppb;
+            d[0]=s[0]; d[1]=s[1]; d[2]=s[2]; if (bppb==4) d[3]=s[3];
+        }
+    }
+    mark_dirty((uint32_t)(x<0?0:x),(uint32_t)(y<0?0:y),(uint32_t)dw,(uint32_t)dh);
+}
+int gfx2d_winbuf_is_dirty(gfx2d_winbuf_t *wb){ return wb ? wb->dirty : 0; }
+void gfx2d_winbuf_clear_dirty(gfx2d_winbuf_t *wb){ if(wb) wb->dirty=0; }
+void gfx2d_mark_dirty_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h){
+    int prev = rt_is_winbuf; rt_is_winbuf = 0;
+    mark_dirty(x,y,w,h);
+    rt_is_winbuf = prev;
+}
+void gfx2d_lock(void){ uint64_t f; __asm__ volatile("pushfq; pop %0; cli":"=r"(f)::"memory"); int cpu=smp_cpu_index(); if(cpu<0||cpu>=32) cpu=0; gfx_lock_flags[cpu]=f; spinlock_acquire(&gfx_lock); }
+void gfx2d_unlock(void){ int cpu=smp_cpu_index(); if(cpu<0||cpu>=32) cpu=0; uint64_t f=gfx_lock_flags[cpu]; spinlock_release(&gfx_lock); __asm__ volatile("push %0; popfq"::"r"(f):"memory","cc"); }

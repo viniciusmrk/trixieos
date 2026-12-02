@@ -1,0 +1,67 @@
+#ifndef TRIXIEOS_SCHED_H
+#define TRIXIEOS_SCHED_H
+
+#include <stdint.h>
+#include <kernel/idt.h>
+
+#define TASK_READY 0
+#define TASK_RUNNING 1
+#define TASK_DEAD 2
+#define TASK_BLOCKED 3
+#define TASK_ZOMBIE 4
+
+#define TASK_FD_MAX 16
+typedef struct { int used; uint32_t flags; uint64_t off; char path[128]; } fd_ent_t;
+
+typedef struct task {
+    uint64_t rsp;
+    uint64_t cr3;
+    int state;
+    int id;
+    int parent_id;
+    int exit_code;
+    uint64_t wake_tick;
+    uint64_t heap_brk;
+    void *stack_base;
+    uint32_t stack_pages;
+    char name[32];
+    fd_ent_t fds[TASK_FD_MAX];
+    struct task *next;
+} task_t;
+
+void sched_init(void);
+uint64_t sched_tick(struct interrupt_frame *f);
+int sched_spawn(void (*entry)(void), const char *name);
+int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name);
+void sched_kill_current(int code);
+void sched_kill(int id);
+uint64_t sched_current_cr3(void);
+void sched_yield(void);
+int sched_task_count(void);
+void sched_block_current(void);
+void sched_wake(int id);
+void sched_sleep_ms(uint32_t ms);
+void sched_stats(uint64_t *ticks, uint64_t *switches, uint64_t *steals, int cpu);
+int sched_current_id(void);
+int sched_task_alive(int id);
+
+typedef struct { int id; int state; char name[32]; } sched_task_info_t;
+int sched_list(sched_task_info_t *out, int max);
+int sched_waitpid(int pid, int *status);
+uint64_t sched_sbrk(int64_t inc);
+int sched_fd_open(const char *path, uint32_t flags);
+int sched_fd_close(int fd);
+int sched_fd_read(int fd, void *buf, int len);
+int sched_fd_write(int fd, const void *buf, int len);
+int sched_fd_lseek(int fd, int off, int whence);
+int sched_fd_stat(int fd, uint32_t *size, uint32_t *type);
+
+typedef struct { volatile int lock; int count; int ids[16]; } waitqueue_t;
+void waitqueue_init(waitqueue_t *wq);
+void waitqueue_wait(waitqueue_t *wq);
+void waitqueue_wake_one(waitqueue_t *wq);
+void waitqueue_wake_all(waitqueue_t *wq);
+void waitqueue_remove(waitqueue_t *wq, int id);
+void waitqueue_add(waitqueue_t *wq, int id);
+
+#endif

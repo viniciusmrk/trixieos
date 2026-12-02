@@ -1,0 +1,11 @@
+build/
+*.o
+*.d
+*.img
+*.iso
+*.log
+__pycache__/
+full*.png
+full*-view.html
+OVMF_VARS.fd
+*.png

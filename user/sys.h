@@ -1,0 +1,61 @@
+#ifndef USER_SYS_H
+#define USER_SYS_H
+#include <stdint.h>
+
+typedef struct { uint32_t w,h,pitch,bpp; } fb_info_t;
+typedef struct { int32_t type; int32_t key; int32_t mx,my,mb; } app_event_t;
+typedef struct { char name[64]; uint32_t inode; uint8_t type; uint32_t size; } vfs_node_t;
+
+static inline long _sc(long n,long a1,long a2,long a3,long a4,long a5,long a6){
+    long ret; register long r10 __asm__("r10")=a4; register long r8 __asm__("r8")=a5; register long r9 __asm__("r9")=a6;
+    __asm__ volatile("syscall":"=a"(ret):"a"(n),"D"(a1),"S"(a2),"d"(a3),"r"(r10),"r"(r8),"r"(r9):"rcx","r11","memory");
+    return ret;
+}
+static inline long sys_write(const char*s){ return _sc(1,(long)s,0,0,0,0,0); }
+static inline void sys_exit(void){ _sc(0,0,0,0,0,0,0); for(;;){} }
+static inline long sys_fb_info(fb_info_t*o){ return _sc(10,(long)o,0,0,0,0,0); }
+static inline long sys_fb_clear(uint32_t c){ return _sc(11,(long)c,0,0,0,0,0); }
+static inline long sys_fill(int x,int y,int w,int h,uint32_t c){ return _sc(12,x,y,w,h,c,0); }
+static inline long sys_rect(int x,int y,int w,int h,uint32_t c){ return _sc(13,x,y,w,h,c,0); }
+static inline long sys_text(int x,int y,const char*s,uint32_t fg,uint32_t bg){ return _sc(14,x,y,(long)s,fg,bg,0); }
+static inline long sys_present(void){ return _sc(15,0,0,0,0,0,0); }
+static inline long sys_get_event(app_event_t*e){ return _sc(16,(long)e,0,0,0,0,0); }
+static inline long sys_sleep(uint32_t ms){ return _sc(17,ms,0,0,0,0,0); }
+static inline long sys_ticks(void){ return _sc(18,0,0,0,0,0,0); }
+static inline long sys_put_pixel(int x,int y,uint32_t c){ return _sc(19,x,y,c,0,0,0); }
+static inline long sys_draw_bmp(const char*path,int x,int y){ return _sc(20,(long)path,x,y,0,0,0); }
+static inline long sys_vfs_read(const char*path,void*buf,unsigned long max){ return _sc(30,(long)path,(long)buf,(long)max,0,0,0); }
+static inline long sys_vfs_write(const char*path,const void*buf,unsigned long len){ return _sc(31,(long)path,(long)buf,(long)len,0,0,0); }
+static inline long sys_vfs_list(const char*path,void*buf,int max){ return _sc(32,(long)path,(long)buf,max,0,0,0); }
+typedef struct { uint32_t inode; uint8_t type; uint32_t size; } vfs_stat_t;
+static inline long sys_vfs_stat(const char*path,vfs_stat_t*st){ uint32_t sz=0,tp=0; long r=_sc(33,(long)path,(long)&sz,(long)&tp,0,0,0); if(r==0&&st){ st->inode=0; st->type=(uint8_t)tp; st->size=sz; } return r; }
+static inline long sys_vfs_mkdir(const char*path){ return _sc(34,(long)path,0,0,0,0,0); }
+static inline long sys_vfs_create(const char*path){ return _sc(35,(long)path,0,0,0,0,0); }
+static inline long sys_vfs_unlink(const char*path){ return _sc(36,(long)path,0,0,0,0,0); }
+static inline long sys_vfs_rename(const char*oldp,const char*newp){ return _sc(37,(long)oldp,(long)newp,0,0,0,0); }
+typedef struct { int id; int state; char name[32]; } task_info_t;
+static inline long sys_ps(task_info_t*buf,int max){ return _sc(42,(long)buf,max,0,0,0,0); }
+static inline long sys_kill(int id){ return _sc(43,id,0,0,0,0,0); }
+static inline long sys_getpid(void){ return _sc(44,0,0,0,0,0,0); }
+static inline long sys_waitpid(int pid,int *status){ return _sc(45,pid,(long)status,0,0,0,0); }
+static inline long sys_exec(const char*path,char *const argv[]){ return _sc(46,(long)path,(long)argv,0,0,0,0); }
+static inline void* sys_sbrk(long inc){ long r=_sc(48,inc,0,0,0,0,0); if(r==(long)-1) return (void*)0; return (void*)r; }
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_RDWR   2
+#define O_CREAT  0x40
+#define O_TRUNC  0x200
+#define O_APPEND 0x400
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+static inline long sys_open(const char*path,int flags){ return _sc(50,(long)path,flags,0,0,0,0); }
+static inline long sys_close(int fd){ return _sc(51,fd,0,0,0,0,0); }
+static inline long sys_read(int fd,void*buf,int len){ return _sc(52,fd,(long)buf,len,0,0,0); }
+static inline long sys_fwrite(int fd,const void*buf,int len){ return _sc(53,fd,(long)buf,len,0,0,0); }
+static inline long sys_lseek(int fd,int off,int whence){ return _sc(54,fd,off,whence,0,0,0); }
+static inline long sys_fstat(int fd,uint32_t*sz,uint32_t*type){ return _sc(55,fd,(long)sz,(long)type,0,0,0); }
+static inline void sys_reboot(void){ _sc(40,0,0,0,0,0,0); for(;;){} }
+static inline void sys_shutdown(void){ _sc(41,0,0,0,0,0,0); for(;;){} }
+
+#endif

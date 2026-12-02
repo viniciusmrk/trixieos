@@ -1,0 +1,59 @@
+#ifndef TRIXIEOS_GFX2D_H
+#define TRIXIEOS_GFX2D_H
+
+#include <stdint.h>
+
+typedef struct {
+    uint32_t *addr;
+    uint32_t width, height, pitch, bpp;
+    uint8_t rpos, rsz, gpos, gsz, bpos, bsz;
+} gfx_fb_t;
+
+typedef struct gfx2d_winbuf {
+    uint8_t *buf;
+    uint8_t *display_buf;
+    uint32_t w, h, pitch;
+    volatile int dirty;
+    int pmm_backed;
+    uint32_t pages;
+    int display_pmm_backed;
+    uint32_t display_pages;
+} gfx2d_winbuf_t;
+
+void gfx2d_init(const gfx_fb_t *fb);
+void gfx2d_clear(uint32_t rgb);
+void gfx2d_put_pixel(uint32_t x, uint32_t y, uint32_t rgb);
+void gfx2d_put_pixel_alpha(uint32_t x, uint32_t y, uint32_t rgb, uint8_t alpha);
+void gfx2d_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
+void gfx2d_fill_rect_alpha(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb, uint8_t alpha);
+void gfx2d_draw_line(int x0, int y0, int x1, int y1, uint32_t rgb);
+void gfx2d_draw_line_aa(int x0, int y0, int x1, int y1, uint32_t rgb);
+void gfx2d_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
+void gfx2d_fill_circle(int cx, int cy, int r, uint32_t rgb);
+void gfx2d_fill_gradient_linear(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c0, uint32_t c1, int vertical);
+int  gfx2d_draw_bmp_file(const char *path, int x, int y);
+int  gfx2d_draw_bmp_file_scaled(const char *path, int x, int y, int dw, int dh);
+int gfx2d_load_psf2(const char *path);
+void gfx2d_draw_char(uint32_t x, uint32_t y, uint32_t cp, uint32_t fg, uint32_t bg);
+void gfx2d_draw_string(uint32_t x, uint32_t y, const char *s, uint32_t fg, uint32_t bg);
+void gfx2d_set_clip(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+void gfx2d_reset_clip(void);
+void gfx2d_present(void);
+void gfx2d_sync_from_front(void);
+uint32_t gfx2d_width(void);
+uint32_t gfx2d_height(void);
+void gfx2d_get_fb(gfx_fb_t *out);
+
+gfx2d_winbuf_t *gfx2d_winbuf_create(uint32_t w, uint32_t h);
+void gfx2d_winbuf_destroy(gfx2d_winbuf_t *wb);
+void gfx2d_winbuf_bind(gfx2d_winbuf_t *wb);
+void gfx2d_winbuf_unbind(void);
+void gfx2d_winbuf_blit(gfx2d_winbuf_t *wb, int x, int y);
+void gfx2d_winbuf_blit_scaled(gfx2d_winbuf_t *wb, int x, int y, int dw, int dh);
+int  gfx2d_winbuf_is_dirty(gfx2d_winbuf_t *wb);
+void gfx2d_winbuf_clear_dirty(gfx2d_winbuf_t *wb);
+void gfx2d_mark_dirty_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+void gfx2d_lock(void);
+void gfx2d_unlock(void);
+
+#endif /* TRIXIEOS_GFX2D_H */

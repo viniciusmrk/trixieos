@@ -1,0 +1,229 @@
+#include <kernel/pci.h>
+#include <kernel/acpi.h>
+#include <kernel/vmm.h>
+#include <kernel/port.h>
+#include <kernel/serial.h>
+#include <kernel/spinlock.h>
+
+#define PCI_CONFIG_ADDR 0xCF8
+#define PCI_CONFIG_DATA 0xCFC
+#define PCI_MAX_DEVICES 128
+
+static pci_device_t devices[PCI_MAX_DEVICES];
+int device_count;
+static spinlock_t pci_lock;
+
+static inline uint32_t pci_addr(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    return (uint32_t)(1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) |
+           ((uint32_t)func << 8) | (offset & 0xFCu);
+}
+
+static uint64_t ecam_addr(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    return 0; /* ECAM disabled - use I/O ports */
+}
+
+uint32_t pci_read_config32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    uint64_t ea = ecam_addr(bus, slot, func, offset);
+    if (ea != 0) {
+        /* ECAM (MMIO) access */
+        uint32_t *ptr = (uint32_t*)(uint64_t)(ea & ~3u);
+        return *ptr;
+    }
+    /* Fallback: legacy I/O port access */
+    spinlock_acquire(&pci_lock);
+    __asm__ volatile ("outl %0, %1" : : "a"(pci_addr(bus, slot, func, offset)), "Nd"((uint16_t)PCI_CONFIG_ADDR));
+    __asm__ volatile ("outb %%al, $0x80" : : "a"(0) : "memory"); /* I/O delay */
+    uint32_t val;
+    __asm__ volatile ("inl %1, %0" : "=a"(val) : "Nd"((uint16_t)PCI_CONFIG_DATA));
+    spinlock_release(&pci_lock);
+    return val;
+}
+
+uint16_t pci_read_config16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    uint32_t v = pci_read_config32(bus, slot, func, offset);
+    return (uint16_t)((v >> ((offset & 2) * 8)) & 0xFFFFu);
+}
+
+uint8_t pci_read_config8(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
+    uint32_t v = pci_read_config32(bus, slot, func, offset);
+    return (uint8_t)((v >> ((offset & 3) * 8)) & 0xFFu);
+}
+
+void pci_write_config32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
+    uint64_t ea = ecam_addr(bus, slot, func, offset);
+    if (ea != 0) {
+        uint32_t *ptr = (uint32_t*)(uint64_t)(ea & ~3u);
+        *ptr = val;
+        return;
+    }
+    spinlock_acquire(&pci_lock);
+    __asm__ volatile ("outl %0, %1" : : "a"(pci_addr(bus, slot, func, offset)), "Nd"((uint16_t)PCI_CONFIG_ADDR));
+    __asm__ volatile ("outb %%al, $0x80" : : "a"(0) : "memory"); /* I/O delay */
+    __asm__ volatile ("outl %0, %1" : : "a"(val), "Nd"((uint16_t)PCI_CONFIG_DATA));
+    spinlock_release(&pci_lock);
+}
+
+void pci_write_config16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint16_t val) {
+    uint32_t v = pci_read_config32(bus, slot, func, offset & 0xFCu);
+    int shift = (offset & 2) * 8;
+    v &= ~(0xFFFFu << shift);
+    v |= ((uint32_t)val << shift);
+    pci_write_config32(bus, slot, func, offset & 0xFCu, v);
+}
+
+void pci_write_config8(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint8_t val) {
+    uint32_t v = pci_read_config32(bus, slot, func, offset & 0xFCu);
+    int shift = (offset & 3) * 8;
+    v &= ~(0xFFu << shift);
+    v |= ((uint32_t)val << shift);
+    pci_write_config32(bus, slot, func, offset & 0xFCu, v);
+}
+
+uint8_t pci_find_capability(const pci_device_t *d, uint8_t cap_id) {
+    if (!d) return 0;
+    uint16_t status = pci_read_config16(d->bus, d->slot, d->func, 0x06);
+    if (!(status & (1u << 4))) return 0; /* capabilities list not present */
+    uint8_t cap = pci_read_config8(d->bus, d->slot, d->func, 0x34) & 0xFCu;
+    for (int i = 0; cap >= 0x40 && i < 48; ++i) {
+        uint8_t id = pci_read_config8(d->bus, d->slot, d->func, cap + 0);
+        if (id == cap_id) return cap;
+        cap = pci_read_config8(d->bus, d->slot, d->func, cap + 1) & 0xFCu;
+    }
+    return 0;
+}
+
+void pci_enable_busmaster(const pci_device_t *d) {
+    if (!d) return;
+    uint16_t cmd = pci_read_config16(d->bus, d->slot, d->func, 0x04);
+    cmd |= (1u << 2); /* Bus Master */
+    pci_write_config16(d->bus, d->slot, d->func, 0x04, cmd);
+}
+
+void pci_enable_mmio(const pci_device_t *d) {
+    if (!d) return;
+    uint16_t cmd = pci_read_config16(d->bus, d->slot, d->func, 0x04);
+    cmd |= (1u << 1); /* Memory Space */
+    cmd |= (1u << 2); /* Bus Master */
+    pci_write_config16(d->bus, d->slot, d->func, 0x04, cmd);
+}
+
+uint64_t pci_get_bar(const pci_device_t *d, int bar_index) {
+    if (!d || bar_index < 0 || bar_index > 5) return 0;
+    uint8_t off = (uint8_t)(0x10 + bar_index * 4);
+    uint32_t lo = pci_read_config32(d->bus, d->slot, d->func, off);
+    if (lo & 1) return (uint64_t)(lo & ~0x3u); /* I/O BAR */
+    uint32_t type = (lo >> 1) & 0x3u;
+    uint64_t addr = (uint64_t)(lo & ~0xFu);
+    if (type == 2 && bar_index < 5) {
+        uint32_t hi = pci_read_config32(d->bus, d->slot, d->func, off + 4);
+        addr |= ((uint64_t)hi << 32);
+    }
+    return addr;
+}
+
+uint64_t pci_bar_size(const pci_device_t *d, int bar_index) {
+    if (!d || bar_index < 0 || bar_index > 5) return 0;
+    uint8_t off = (uint8_t)(0x10 + bar_index * 4);
+    uint32_t orig_lo = pci_read_config32(d->bus, d->slot, d->func, off);
+    uint32_t orig_hi = 0;
+    uint32_t type = (orig_lo & 1) ? 0xFFFFFFFFu : ((orig_lo >> 1) & 0x3u);
+    if (!(orig_lo & 1) && type == 2 && bar_index < 5) orig_hi = pci_read_config32(d->bus, d->slot, d->func, off + 4);
+
+    uint16_t cmd = pci_read_config16(d->bus, d->slot, d->func, 0x04);
+    pci_write_config16(d->bus, d->slot, d->func, 0x04, cmd & ~(uint16_t)(0x3)); /* disable IO/MEM decode */
+
+    pci_write_config32(d->bus, d->slot, d->func, off, 0xFFFFFFFFu);
+    uint32_t mask_lo = pci_read_config32(d->bus, d->slot, d->func, off);
+    uint64_t mask = 0;
+    if (orig_lo & 1) {
+        mask = mask_lo & ~0x3u;
+    } else {
+        if (type == 2 && bar_index < 5) {
+            pci_write_config32(d->bus, d->slot, d->func, off + 4, 0xFFFFFFFFu);
+            uint32_t mask_hi = pci_read_config32(d->bus, d->slot, d->func, off + 4);
+            pci_write_config32(d->bus, d->slot, d->func, off + 4, orig_hi);
+            mask = ((uint64_t)mask_hi << 32) | (mask_lo & ~0xFu);
+        } else {
+            mask = mask_lo & ~0xFu;
+        }
+    }
+    pci_write_config32(d->bus, d->slot, d->func, off, orig_lo);
+    pci_write_config16(d->bus, d->slot, d->func, 0x04, cmd);
+
+    if (mask == 0) return 0;
+    uint64_t size = (~mask) + 1;
+    /* for 32-bit MMIO BAR, size can be 4GB; clamp */
+    if (!(orig_lo & 1) && type != 2) size &= 0xFFFFFFFFu;
+    return size;
+}
+
+static void pci_scan_function(uint8_t bus, uint8_t slot, uint8_t func);
+
+static void pci_scan_bus(uint8_t bus) {
+    for (uint8_t slot = 0; slot < 32; ++slot) {
+        /* Check func 0 first */
+        uint16_t vendor0 = pci_read_config16(bus, slot, 0, 0x00);
+        if (vendor0 == 0xFFFF) continue;
+        pci_scan_function(bus, slot, 0);
+        /* Always check all functions (some devices have multiple funcs without multi-function bit) */
+        for (uint8_t func = 1; func < 8; ++func) {
+            if (pci_read_config16(bus, slot, func, 0x00) != 0xFFFF)
+                pci_scan_function(bus, slot, func);
+        }
+    }
+}
+
+static void pci_scan_function(uint8_t bus, uint8_t slot, uint8_t func) {
+    if (device_count >= PCI_MAX_DEVICES) return;
+    pci_device_t *d = &devices[device_count++];
+    d->bus = bus; d->slot = slot; d->func = func;
+    d->vendor = pci_read_config16(bus, slot, func, 0x00);
+    d->device = pci_read_config16(bus, slot, func, 0x02);
+    uint32_t cd = pci_read_config32(bus, slot, func, 0x08);
+    d->progif = (cd >> 8) & 0xFF;
+    d->subclass = (cd >> 16) & 0xFF;
+    d->class_id = (cd >> 24) & 0xFF;
+    d->header_type = (uint8_t)(pci_read_config16(bus, slot, func, 0x0E) & 0xFF);
+    uint32_t intr = pci_read_config32(bus, slot, func, 0x3C);
+    d->irq_line = (uint8_t)(intr & 0xFF);
+    d->irq_pin = (uint8_t)((intr >> 8) & 0xFF);
+
+    /* If PCI-to-PCI bridge, scan secondary bus */
+    if (d->class_id == 0x06 && d->subclass == 0x04) {
+        uint32_t buses = pci_read_config32(bus, slot, func, 0x18);
+        uint8_t secondary = (buses >> 8) & 0xFF;
+        if (secondary != 0) pci_scan_bus(secondary);
+    }
+}
+
+void pci_init(void) {
+    device_count = 0;
+    spinlock_init(&pci_lock);
+    /* ECAM disabled for now - using I/O ports */
+    serial_write("[KLOG] PCI: usando I/O ports (ECAM desabilitado)\n");
+    /* Scan buses with retry (real HW may need settling time) */
+    for (int retry = 0; retry < 5; ++retry) {
+        device_count = 0;
+        /* Scan bus 0 */
+        pci_scan_bus(0);
+        if (device_count > 0) break;
+        /* busy-wait 50ms */
+        for (volatile int d = 0; d < 50000000; ++d) __asm__ volatile("pause");
+    }
+    /* Scan buses 1-7 */
+    for (uint8_t b = 1; b <= 7; ++b) {
+        uint16_t v = pci_read_config16(b, 0, 0, 0x00);
+        if (v != 0xFFFF && v != 0x0000) {
+            pci_scan_bus(b);
+        }
+    }
+    serial_write("[KLOG] PCI enumerado: "); {
+        char n[8]; int i=0, v=device_count; if(v==0){n[i++]='0';} else { char t[8]; int j=0; while(v>0){t[j++]='0'+(v%10); v/=10;} while(j>0) n[i++]=t[--j]; } n[i]=0; serial_write(n);
+    } serial_write(" dispositivos\n");
+}
+
+int pci_get_device_count(void) { return device_count; }
+const pci_device_t *pci_get_device(int idx) {
+    if (idx < 0 || idx >= device_count) return 0;
+    return &devices[idx];
+}
