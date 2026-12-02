@@ -1,0 +1,23 @@
+TrixieOS is licensed under the GNU General Public License v3.0 or later.
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Copyright (C) 2026 TrixieOS contributors.
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License (file
+"LICENSE") for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program. If not, see <https://www.gnu.org/licenses/gpl-3.0.html>.
+
+---- Third-party reference sources (not linked; used as study reference) ----
+Linux `drivers/` : GPL-2.0-only or GPL-2.0-or-later (see its per-file SPDX).
+  `libahci.c`/`ahci.c` GPL-2.0-or-later; `xhci*.c` GPL-2.0. Linux GPL-2.0-or-later
+  is compatible with GPL-3.0-or-later. Any code carried over keeps its notice.
+SaguiOS : GPL-3.0. Compatible. Keep attribution if any code is carried over.
