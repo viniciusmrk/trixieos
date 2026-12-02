@@ -174,6 +174,8 @@ static void launch_external(const app_info_t *a,uint32_t sw,uint32_t sh){
     /* Built-in in-kernel `log` app: render RAM bootlog, no .txpk/proc_exec. */
     if(strcmp(a->id,"log")==0){ open_internal(IW_LOG,"Log do Kernel",(int)sw,(int)sh); return; }
     if(a->exec[0]!='/') return;
+    /* pump input before any slow disk work so the mouse doesn't freeze */
+    usb_poll();
     int ww=clampi((int)sw-160,480,900), wh=clampi((int)sh-180,340,620);
     if(str_contains(a->name,"Calculadora") || str_contains(a->exec,"calculadora")){ ww=340; wh=480; }
     else if(str_contains(a->name,"Hello") || str_contains(a->exec,"hello")){ ww=420; wh=260; }
@@ -182,6 +184,7 @@ static void launch_external(const app_info_t *a,uint32_t sw,uint32_t sh){
     gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch); if(!wb) return;
     syscall_win_register(-1,cx,cy,cw,ch,wx,wy,ww,wh,a->name,wb);
     if(app_ensure_installed(a->id)!=0){ syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb); return; }
+    usb_poll();   /* pump input after extraction, before proc_exec */
     if(proc_exec(a->exec,0)!=0){ syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb); return; }
     int tid=proc_last_task_id(); syscall_win_attach_pending(tid); syscall_win_set_focus(tid);
 }
