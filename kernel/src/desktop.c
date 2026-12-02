@@ -32,10 +32,16 @@ static void ext_content_to_winbuf(app_win_t *wn,int mx,int my,int *ox,int *oy){
 }
 
 static void wallpaper(uint32_t sw,uint32_t sh){
+    /* macOS-like deep blue gradient: visible but easy on the eyes. */
     for(uint32_t y=0;y<sh;y+=2){
         uint32_t t=y*255/(sh?sh:1);
-        uint32_t r=14+t*18/255, g=16+t*20/255, b=32+t*38/255;
+        uint32_t r=30+t*10/255, g=52+t*14/255, b=96+t*24/255;
         gfx2d_fill_rect(0,(int)y,(int)sw,2,(r<<16)|(g<<8)|b);
+    }
+    /* soft highlight band near the top */
+    for(uint32_t y=0;y<sh/3;y+=2){
+        uint32_t a=(uint32_t)(40*(sh/3-y)/(sh/3?sh/3:1));
+        gfx2d_fill_rect_alpha(0,(int)y,(int)sw,2,0x6FA8FF,(uint8_t)a);
     }
 }
 static void cursor(int x,int y){
@@ -114,8 +120,14 @@ static void draw_taskbar(uint32_t sw,uint32_t sh,int mx,int my){
         if(hov) gfx2d_fill_rect_alpha(bx,dy+4,iw-4,dh-10,0xFFFFFF,28);
         int ix=bx+(iw-36)/2, iy=y+16;
         if(!a->icon[0] || gfx2d_draw_bmp_file_scaled(a->icon,ix,iy,36,36)!=0){
-            gfx2d_fill_rect(ix,iy,36,36,0x3A86FF);
-            gfx2d_draw_rect(ix,iy,36,36,0x6AA0FF);
+            /* nicer fallback: rounded colour tile with the app initial */
+            static const uint32_t pal[8]={0x3A86FF,0x2ECC71,0xE74C3C,0xF39C12,0x9B59B6,0x1ABC9C,0xE67E22,0x3498DB};
+            uint32_t col = pal[(uint32_t)i & 7];
+            gfx2d_fill_rect(ix,iy,36,36,col);
+            gfx2d_fill_rect(ix,iy,36,4,0xFFFFFF);
+            gfx2d_draw_rect(ix,iy,36,36,0xFFFFFF);
+            char in[2]; in[0]=a->name[0]?a->name[0]:'?'; in[1]=0;
+            gfx2d_draw_string((uint32_t)(ix+14),(uint32_t)(iy+10),in,0xFFFFFF,col);
         }
         int running=0; int wc=syscall_win_count();
         for(int wi=0;wi<wc;wi++){ app_win_t *wn=syscall_win_at(wi); if(wn && strncmp(wn->title,a->name,47)==0){ running=1; break; } }
@@ -203,9 +215,9 @@ static void cleanup_dead(void){
 }
 
 void desktop_run(void){
-    /* Clear screen and draw desktop background */
+    /* Desktop wallpaper: vertical gradient instead of flat colour. */
     uint32_t sw=gfx2d_width(), sh=gfx2d_height();
-    gfx2d_fill_rect(0, 0, sw, sh, 0x00101828);
+    gfx2d_fill_gradient_linear(0, 0, sw, sh, 0x001A2340, 0x000A0F1A, 1);
     gfx2d_present();
     int mx=(int)sw/2,my=(int)sh/2,pmx=mx,pmy=my,btn=0,pbtn=0;
     int start_open=0, drag_ext=0, drag_ix=-1, resize_ext=0, resize_ix=-1, drag_dx=0, drag_dy=0;
