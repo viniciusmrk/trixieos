@@ -12,6 +12,7 @@ typedef struct {
 } app_info_t;
 int app_scan(void);
 int app_count(void);
+int app_preinstall_all(void);
 const app_info_t *app_get(int idx);
 const app_info_t *app_find(const char *id);
 int app_ensure_installed(const char *id);

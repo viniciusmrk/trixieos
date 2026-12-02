@@ -24,7 +24,10 @@ static void heap_grow(size_t min_size) {
     uint8_t *base = (uint8_t *)pmm_alloc_page();
     if (!base) return;
     size_t got = 1;
-    while (got < pages) {
+    /* Bounded: non-contiguous pages reset 'got' and the loop could keep
+     * pulling pages (heap_lock held, IRQs off) until PMM runs dry -> hang. */
+    size_t tries = 0, max_tries = pages * 8u;
+    while (got < pages && tries++ < max_tries) {
         uint8_t *next = (uint8_t *)pmm_alloc_page();
         if (!next) break;
         if (next == base + got * PAGE_SIZE) {

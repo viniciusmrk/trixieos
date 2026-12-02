@@ -29,6 +29,8 @@
 #define PORT_CI    0x38
 
 #define PORT_CMD_ST  (1u << 0)
+#define PORT_CMD_POD (1u << 2)   /* Power On Device */
+#define PORT_CMD_SUD (1u << 1)   /* Spin Up Device */
 #define PORT_CMD_FRE (1u << 4)
 #define PORT_CMD_FR  (1u << 14)
 #define PORT_CMD_CR  (1u << 15)
@@ -112,13 +114,21 @@ static int wait_clear(v32 *reg, uint32_t bit, uint32_t ms) {
 
 static void port_stop(struct hba_port *p) {
     p->cmd &= ~PORT_CMD_ST;
+    for(volatile int d=0; d<100000; ++d) __asm__ volatile("pause");
     p->cmd &= ~PORT_CMD_FRE;
-    wait_clear(&p->cmd, PORT_CMD_FR, 500);
-    wait_clear(&p->cmd, PORT_CMD_CR, 500);
+    wait_clear(&p->cmd, PORT_CMD_CR, 500);   /* engine stop first... */
+    wait_clear(&p->cmd, PORT_CMD_FR, 500);   /* ...then FIS RX (Linux order) */
+    p->serr = 0xFFFFFFFFu;
+    p->is   = 0xFFFFFFFFu;
 }
 
 static void port_start(struct hba_port *p) {
     while (p->cmd & PORT_CMD_CR) {}
+    /* clear SATA errors + interrupt status, power on + spin up (Linux) */
+    p->serr = 0xFFFFFFFFu;
+    p->is   = 0xFFFFFFFFu;
+    p->cmd |= PORT_CMD_POD | PORT_CMD_SUD;
+    for(volatile int d=0; d<100000; ++d) __asm__ volatile("pause"); /* settle */
     p->cmd |= PORT_CMD_FRE;
     p->cmd |= PORT_CMD_ST;
 }
@@ -157,6 +167,7 @@ static int find_cmdslot(struct hba_port *p) {
 
 static int ahci_cmd(struct hba_port *p, uint8_t command, uint64_t lba, uint32_t count, uint16_t *buf, int write) {
     p->is = (uint32_t)-1;
+    p->serr = 0xFFFFFFFFu;   /* clear SATA errors */
     int slot = find_cmdslot(p);
     if (slot < 0) return -1;
 
@@ -214,12 +225,20 @@ int ahci_init(void) {
 
     uint32_t bar5 = pci_read_config32(dev->bus, dev->slot, dev->func, 0x24) & 0xFFFFFFF0u;
     hba = (struct hba_mem *)(uint64_t)bar5;
+    pci_enable_mmio(dev);   /* Memory Space + Bus Master for DMA (was missing) */
     /* Map MMIO pages (ABAR usually 0x1100 bytes, map 8K to be safe) */
     for (uint64_t off = 0; off < 0x2000; off += 0x1000) {
         vmm_map_page(bar5 + off, bar5 + off, VMM_FLAG_PRESENT | VMM_FLAG_WRITE);
     }
 
+    /* Global host reset first (Linux ahci_reset_controller): AHCI mode,
+     * HOST_RESET, restore, then AHCI again. Must not touch anything before. */
     hba->ghc |= GHC_AE;
+    hba->ghc |= GHC_HR;                 /* HBA_GHC hard reset */
+    for(volatile int d=0; d<100000; ++d) __asm__ volatile("pause");
+    for(int i=0;i<1000;++i){ if(!(hba->ghc & GHC_HR)) break; __asm__ volatile("pause"); }
+    hba->ghc |= GHC_AE;                 /* re-enable AHCI mode after reset */
+    hba->is = 0xFFFFFFFFu;   /* clear HBA interrupt status */
     uint32_t pi = hba->pi;
     for (int i = 0; i < 32; ++i) {
         if (!(pi & (1u << i))) continue;
@@ -273,29 +292,29 @@ int ahci_init(void) {
 
 int ahci_read(uint8_t port_idx, uint64_t lba, uint32_t count, void *buf) {
     if (!hba || port_idx >= (uint8_t)ready_count || count == 0) return -1;
-    spinlock_acquire(&ahci_lock);
+    uint64_t fl = spinlock_acquire_irqsave(&ahci_lock);
     struct hba_port *p = &hba->ports[ready_ports[port_idx]];
     uint8_t *out = (uint8_t *)buf;
     while (count > 0) {
         uint32_t chunk = count > 8 ? 8 : count;
-        if (ahci_cmd(p, ATA_CMD_READ_DMA_EXT, lba, chunk, (uint16_t *)out, 0) != 0) { spinlock_release(&ahci_lock); return -1; }
+        if (ahci_cmd(p, ATA_CMD_READ_DMA_EXT, lba, chunk, (uint16_t *)out, 0) != 0) { spinlock_release_irqrestore(&ahci_lock, fl); return -1; }
         lba += chunk; count -= chunk; out += chunk * 512;
     }
-    spinlock_release(&ahci_lock);
+    spinlock_release_irqrestore(&ahci_lock, fl);
     return 0;
 }
 
 int ahci_write(uint8_t port_idx, uint64_t lba, uint32_t count, const void *buf) {
     if (!hba || port_idx >= (uint8_t)ready_count || count == 0) return -1;
-    spinlock_acquire(&ahci_lock);
+    uint64_t fl = spinlock_acquire_irqsave(&ahci_lock);
     struct hba_port *p = &hba->ports[ready_ports[port_idx]];
     const uint8_t *in = (const uint8_t *)buf;
     while (count > 0) {
         uint32_t chunk = count > 8 ? 8 : count;
-        if (ahci_cmd(p, ATA_CMD_WRITE_DMA_EXT, lba, chunk, (uint16_t *)(uintptr_t)in, 1) != 0) { spinlock_release(&ahci_lock); return -1; }
+        if (ahci_cmd(p, ATA_CMD_WRITE_DMA_EXT, lba, chunk, (uint16_t *)(uintptr_t)in, 1) != 0) { spinlock_release_irqrestore(&ahci_lock, fl); return -1; }
         lba += chunk; count -= chunk; in += chunk * 512;
     }
-    spinlock_release(&ahci_lock);
+    spinlock_release_irqrestore(&ahci_lock, fl);
     return 0;
 }
 

@@ -47,9 +47,12 @@ static int mkdir_p(const char *path){
 }
 
 static int write_file(const char *path,const void *data,size_t len){
+    serial_write("[KLOG] EXT: write "); serial_write(path); serial_write("\n");
     char parent[128]; strncpy(parent,path,sizeof(parent)-1); parent[sizeof(parent)-1]=0;
     for(int i=(int)strlen(parent)-1;i>0;--i){ if(parent[i]=='/'){ parent[i]=0; mkdir_p(parent); break; } }
-    return vfs_write(path,data,len);
+    int wr = vfs_write(path,data,len);
+    serial_write("[KLOG] EXT: done "); serial_write(path); serial_write("\n");
+    return wr;
 }
 
 static uint32_t tar_oct(const char *s, int n){
@@ -203,5 +206,18 @@ int app_scan(void){
     return apps_n;
 }
 int app_count(void){ return apps_n; }
+
+/* Extract every .txpk once at boot (before the desktop loop). Opening an app
+ * then only runs proc_exec. Doing it on click froze the desktop loop: slow
+ * USB writes run with interrupts off and usb_poll() never runs, so the mouse
+ * stops and the xHCI event ring backs up. */
+int app_preinstall_all(void){
+    int ok = 0;
+    for(int i=0;i<apps_n;++i){
+        if(apps[i].pkg[0]==0) continue;
+        if(app_ensure_installed(apps[i].id)==0) ++ok;
+    }
+    return ok;
+}
 const app_info_t *app_get(int idx){ if(idx<0||idx>=apps_n) return 0; return &apps[idx]; }
 const app_info_t *app_find(const char *id){ for(int i=0;i<apps_n;++i) if(strcmp(apps[i].id,id)==0) return &apps[i]; return 0; }
