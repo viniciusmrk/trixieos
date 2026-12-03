@@ -44,7 +44,7 @@ static inline uint64_t rd64(uint64_t b,uint32_t o){ uint32_t lo=rd32(b,o), hi=rd
 static inline void wr64(uint64_t b,uint32_t o,uint64_t v){ wr32(b,o,(uint32_t)v); wr32(b,o+4,(uint32_t)(v>>32)); }
 
 #define CMD_RING_SIZE 32
-#define EVT_RING_SIZE 32
+#define EVT_RING_SIZE 64
 #define TRB_TYPE(x) (((x)&0x3F)<<10)
 #define TRB_CYCLE 1
 
