@@ -56,6 +56,17 @@ static void send_resched(int cpu) {
 
 static void idle_fn(void) { for(;;) __asm__ volatile("hlt"); }
 
+static int worker_cpu_count(void){
+    int n = acpi_cpu_count(); if(n<=0) n=1;
+    /* reserve last CPU for gfx/render when there are 2+ CPUs */
+    if(n > 1) n = n - 1;
+    return n;
+}
+static int is_render_cpu(int cpu){
+    int n = acpi_cpu_count(); if(n<=0) n=1;
+    return (n>1 && cpu == n-1);
+}
+
 
 #define KSTACK_PAGES 4
 static uint8_t *alloc_kstack(uint32_t *pages_out){
@@ -100,14 +111,16 @@ static int rq_contains(int cpu, task_t *x){ for(task_t *p=runq[cpu]; p; p=p->nex
 static int rq_contains_any(task_t *x){ int n=acpi_cpu_count(); if(n<=0) n=1; for(int c=0;c<n;c++) if(rq_contains(c,x)) return 1; return 0; }
 
 static task_t *pick_next(int cpu) {
+    /* render CPU stays mostly free (reserved for gfx/render path) */
+    if(is_render_cpu(cpu)) return idle_task[cpu];
     for (int tries=0; tries<MAX_TASKS; ++tries) {
         task_t *t = rq_pop(cpu);
         if (!t) break;
         if (t->state != TASK_DEAD) return t;
         /* drop dead task from rq */
     }
-    /* steal */
-    int n = acpi_cpu_count(); if (n<=0) n=1;
+    /* steal only among worker CPUs */
+    int n = worker_cpu_count();
     for (int k=1;k<n;++k) {
         int o = (cpu + k) % n;
         for (int tries=0; tries<MAX_TASKS; ++tries) {
@@ -130,7 +143,7 @@ uint64_t sched_tick(struct interrupt_frame *f) {
     for (int i=0;i<MAX_TASKS;++i) {
         if (tasks[i].state==TASK_BLOCKED && tasks[i].wake_tick!=0 && now>=tasks[i].wake_tick) {
             tasks[i].state=TASK_READY; tasks[i].wake_tick=0;
-            int ncpu=acpi_cpu_count(); if(ncpu<=0) ncpu=1;
+            int ncpu=worker_cpu_count(); if(ncpu<=0) ncpu=1;
             int target=(i+cpu)%ncpu; rq_push(target,&tasks[i]);
         }
     }
@@ -206,7 +219,7 @@ int sched_spawn(void (*entry)(void), const char *name) {
     f->rdi = (uint64_t)(uintptr_t)entry;
     t->rsp = top; t->state = TASK_READY; t->id = next_id++; t->parent_id = sched_current_id(); t->stack_base=stack; t->stack_pages=ksp; task_count++;
     if(name){ int i=0; for(;i<31 && name[i];i++) t->name[i]=name[i]; t->name[i]=0; }
-    int ncpu = acpi_cpu_count(); if(ncpu<=0) ncpu=1;
+    int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
     int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
     rq_push(target, t);
     send_resched(target);
@@ -231,7 +244,7 @@ void sched_wake(int id) {
     for (int i=0;i<MAX_TASKS;++i) {
         if (tasks[i].id==id && tasks[i].state==TASK_BLOCKED) {
             tasks[i].state=TASK_READY; tasks[i].wake_tick=0;
-            int ncpu = acpi_cpu_count(); if(ncpu<=0) ncpu=1;
+            int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
             int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
             rq_push(target, &tasks[i]);
             send_resched(target);
@@ -262,7 +275,7 @@ int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char
     t->heap_brk = 0x40000000ULL;
     t->stack_base = stack; t->stack_pages = ksp; task_count++;
     if(name){ int i=0; for(;i<31 && name[i];i++) t->name[i]=name[i]; t->name[i]=0; }
-    int ncpu = acpi_cpu_count(); if(ncpu<=0) ncpu=1;
+    int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
     int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
     rq_push(target, t);
     send_resched(target);
