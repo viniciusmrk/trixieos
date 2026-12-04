@@ -58,13 +58,13 @@ static void idle_fn(void) { for(;;) __asm__ volatile("hlt"); }
 
 static int worker_cpu_count(void){
     int n = acpi_cpu_count(); if(n<=0) n=1;
-    /* reserve last CPU for gfx/render when there are 2+ CPUs */
-    if(n > 1) n = n - 1;
+    /* reserve last CPU for gfx/render only when there are 3+ CPUs */
+    if(n > 2) n = n - 1;
     return n;
 }
 static int is_render_cpu(int cpu){
     int n = acpi_cpu_count(); if(n<=0) n=1;
-    return (n>1 && cpu == n-1);
+    return (n>2 && cpu == n-1);
 }
 
 
