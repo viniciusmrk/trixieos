@@ -357,13 +357,26 @@ static void draw_iw_content(iwin_t *w0){
         gfx2d_fill_rect(cx+16,cy+82,(int)(bw*pct/100),12,0x0A84FF);
         gfx2d_draw_rect(cx+16,cy+82,bw,12,0x4A5565);
 
-        /* cpu per core */
-        gfx2d_draw_string(cx+16,cy+108,"Uso por nucleo:",0xFFFFFF,0x1F2125);
+        /* cpu per core (real-time via delta) */
+        gfx2d_draw_string(cx+16,cy+108,"Uso por nucleo (tempo real):",0xFFFFFF,0x1F2125);
         int cpus = smp_cpu_online(); if(cpus<1) cpus=1; if(cpus>8) cpus=8;
+        static uint64_t last_tt[8];
+        static uint64_t last_id[8];
+        static uint32_t last_usage[8];
+        static uint64_t last_sample_tick=0;
+        uint64_t nowt = timer_get_ticks();
+        int do_sample = (last_sample_tick==0 || (nowt - last_sample_tick) >= 50); /* ~0.5s */
         for(int c=0;c<cpus;c++){
             uint64_t tt=0,id=0; sched_cpu_usage(c,&tt,&id);
-            uint32_t usage = 0;
-            if(tt>0){ uint64_t busy = tt - (id>tt?tt:id); usage = (uint32_t)((busy*100)/tt); }
+            if(do_sample){
+                uint64_t dtt = tt - last_tt[c];
+                uint64_t did = id - last_id[c];
+                if(did > dtt) did = dtt;
+                if(dtt > 0) last_usage[c] = (uint32_t)(((dtt-did)*100)/dtt);
+                last_tt[c]=tt; last_id[c]=id;
+            }
+            uint32_t usage = last_usage[c];
+            if(usage>100) usage=100;
             char line[64]; int lp=0; const char *cp="CPU"; while(*cp) line[lp++]=*cp++;
             line[lp++]='0'+(c%10); line[lp++]=':'; line[lp++]=' ';
             char pn[8]; int pi2=0; uint32_t uv=usage; if(uv==0) pn[pi2++]='0'; else { char tmp[8]; int ti=0; while(uv>0&&ti<7){ tmp[ti++]='0'+(uv%10); uv/=10;} while(ti>0) pn[pi2++]=tmp[--ti]; } pn[pi2]=0;
@@ -373,6 +386,7 @@ static void draw_iw_content(iwin_t *w0){
             gfx2d_fill_rect(cx+120,cy+130+c*26,(int)((bw-120)*usage/100),12,0x34C759);
             gfx2d_draw_rect(cx+120,cy+130+c*26,bw-120,12,0x4A5565);
         }
+        if(do_sample) last_sample_tick = nowt;
 
         /* disk */
         int dy = cy+130+cpus*26+10;
