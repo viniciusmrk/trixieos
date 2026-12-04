@@ -5,7 +5,6 @@
 #include <kernel/timer.h>
 #include <kernel/ps2mouse.h>
 #include <kernel/app.h>
-#include <kernel/logapp.h>
 #include <kernel/vfs.h>
 #include <kernel/port.h>
 #include <kernel/serial.h>
@@ -14,7 +13,7 @@
 #include <kernel/sched.h>
 
 #define MAX_IW 4
-enum { IW_ABOUT=1, IW_SETTINGS=2, IW_LOG=3 };
+enum { IW_ABOUT=1, IW_SETTINGS=2 };
 typedef struct { int used,id; int x,y,w,h,rx,ry,rw,rh; int min,max; char title[48]; } iwin_t;
 static iwin_t iws[MAX_IW];
 
@@ -31,22 +30,111 @@ static void ext_content_to_winbuf(app_win_t *wn,int mx,int my,int *ox,int *oy){
     *ox=lx; *oy=ly;
 }
 
-static void wallpaper(uint32_t sw,uint32_t sh){
-    /* macOS-like deep blue gradient: visible but easy on the eyes. */
-    for(uint32_t y=0;y<sh;y+=2){
-        uint32_t t=y*255/(sh?sh:1);
-        uint32_t r=30+t*10/255, g=52+t*14/255, b=96+t*24/255;
-        gfx2d_fill_rect(0,(int)y,(int)sw,2,(r<<16)|(g<<8)|b);
+static void draw_fox_mascot(int cx, int cy, int s){
+    /* Stylized fox mascot with soft shading */
+    uint32_t O=0xF07828, D=0xCC5A18, L=0xFF9A52, W=0xFFF6EE, Bk=0x1E1E1E;
+    /* glow */
+    for(int r=18*s;r>10*s;r-=2) gfx2d_fill_circle_alpha(cx, cy+4*s, r, 0xFF8A30, (uint8_t)(8 + (18*s-r)/2));
+    /* tail behind */
+    for(int i=0;i<14*s;i++){
+        int tw = 4*s - (i*i)/(55*s+1);
+        if(tw<2*s) tw=2*s;
+        int tx = cx + 8*s + (i*3)/4;
+        int ty = cy + 10*s - (i*2)/5;
+        uint32_t tc = (i > 10*s) ? W : ((i>7*s)?L:O);
+        gfx2d_fill_circle(tx, ty, tw/2+1, tc);
     }
-    /* soft highlight band near the top */
-    for(uint32_t y=0;y<sh/3;y+=2){
-        uint32_t a=(uint32_t)(40*(sh/3-y)/(sh/3?sh/3:1));
-        gfx2d_fill_rect_alpha(0,(int)y,(int)sw,2,0x6FA8FF,(uint8_t)a);
+    /* body */
+    gfx2d_fill_circle(cx, cy+10*s, 8*s, O);
+    gfx2d_fill_circle(cx, cy+12*s, 5*s, W);
+    /* head */
+    gfx2d_fill_circle(cx, cy, 9*s, O);
+    /* ears */
+    for(int e=0;e<8*s;e++){
+        int ew = (8*s-e)*3/4;
+        gfx2d_fill_rect(cx-6*s-ew/2, cy-9*s-e, ew, 1, O);
+        gfx2d_fill_rect(cx+6*s-ew/2, cy-9*s-e, ew, 1, O);
+        int iw = ew*3/5;
+        if(iw>0){ gfx2d_fill_rect(cx-6*s-iw/2, cy-9*s-e, iw, 1, 0xFFB088); gfx2d_fill_rect(cx+6*s-iw/2, cy-9*s-e, iw, 1, 0xFFB088); }
     }
+    /* white muzzle */
+    gfx2d_fill_circle(cx-3*s, cy+3*s, 4*s, W);
+    gfx2d_fill_circle(cx+3*s, cy+3*s, 4*s, W);
+    gfx2d_fill_circle(cx, cy+4*s, 3*s+1, W);
+    /* eyes */
+    gfx2d_fill_circle(cx-3*s, cy-s, 2*s, 0xFFFFFF);
+    gfx2d_fill_circle(cx+3*s, cy-s, 2*s, 0xFFFFFF);
+    gfx2d_fill_circle(cx-3*s+s/3, cy-s, s+s/3, Bk);
+    gfx2d_fill_circle(cx+3*s+s/3, cy-s, s+s/3, Bk);
+    gfx2d_put_pixel((uint32_t)(cx-3*s-s/3),(uint32_t)(cy-s-s/2),0xFFFFFF);
+    gfx2d_put_pixel((uint32_t)(cx+3*s-s/3),(uint32_t)(cy-s-s/2),0xFFFFFF);
+    /* nose */
+    gfx2d_fill_circle(cx, cy+2*s, s+1, Bk);
+    /* feet */
+    gfx2d_fill_rect(cx-6*s, cy+17*s, 4*s, 2*s+1, D);
+    gfx2d_fill_rect(cx+2*s, cy+17*s, 4*s, 2*s+1, D);
 }
+
+static void wallpaper(uint32_t sw,uint32_t sh){
+    /* Prefer the high-quality fox wallpaper asset when available. */
+    if (gfx2d_draw_bmp_file_scaled("/system/wallpapers/fox.bmp", 0, 0, (int)sw, (int)sh) == 0) return;
+    /* Rich dark gradient with dithering */
+    gfx2d_fill_gradient_linear(0,0,sw,sh,0x0F1830,0x1A2E52,1);
+    /* top glow */
+    for(uint32_t y=0;y<sh/4;y++){
+        uint8_t a=(uint8_t)(28 - y*28/(sh/4?sh/4:1));
+        gfx2d_fill_rect_alpha(0,(int)y,(int)sw,1,0x5A8FFF,a);
+    }
+    /* subtle stars */
+    uint32_t seed=0xC0FFEE;
+    for(int i=0;i<80;i++){
+        seed = seed*1664525u + 1013904223u;
+        uint32_t sx = seed % sw;
+        seed = seed*1664525u + 1013904223u;
+        uint32_t sy = seed % (sh*2/3);
+        uint8_t a = (uint8_t)(40 + (seed>>24)%120);
+        gfx2d_fill_rect_alpha((int)sx,(int)sy,2,2,0xFFFFFF,a);
+    }
+    /* fox mascot */
+    draw_fox_mascot((int)sw - 150, (int)sh/2 - 30, 3);
+}
+
 static void cursor(int x,int y){
-    static const uint8_t bm[16][12]={{1},{1,1},{1,2,1},{1,2,2,1},{1,2,2,2,1},{1,2,2,2,2,1},{1,2,2,2,2,2,1},{1,2,2,2,2,2,2,1},{1,2,2,2,2,2,2,2,1},{1,2,2,2,2,2,1,1,1,1},{1,2,2,1,2,2,1},{1,2,1,0,1,2,2,1},{1,1,0,0,1,2,2,1},{0,0,0,0,0,1,2,2,1},{0,0,0,0,0,1,2,2,1},{0,0,0,0,0,0,1,1}};
-    for(int j=0;j<16;j++) for(int i=0;i<12;i++){ uint8_t v=bm[j][i]; if(v) gfx2d_put_pixel((uint32_t)(x+i),(uint32_t)(y+j),v==1?0x000000:0xFFFFFF); }
+    /* Windows 11-style arrow: black fill, white border, drop shadow */
+    static const unsigned char cur[22][13] = {
+        {2,0,0,0,0,0,0,0,0,0,0,0,0},
+        {2,2,0,0,0,0,0,0,0,0,0,0,0},
+        {2,1,2,0,0,0,0,0,0,0,0,0,0},
+        {2,1,1,2,0,0,0,0,0,0,0,0,0},
+        {2,1,1,1,2,0,0,0,0,0,0,0,0},
+        {2,1,1,1,1,2,0,0,0,0,0,0,0},
+        {2,1,1,1,1,1,2,0,0,0,0,0,0},
+        {2,1,1,1,1,1,1,2,0,0,0,0,0},
+        {2,1,1,1,1,1,1,1,2,0,0,0,0},
+        {2,1,1,1,1,1,1,1,1,2,0,0,0},
+        {2,1,1,1,1,1,1,1,1,1,2,0,0},
+        {2,1,1,1,1,1,1,2,2,2,2,2,0},
+        {2,1,1,1,2,1,1,2,0,0,0,0,0},
+        {2,1,1,2,0,2,1,1,2,0,0,0,0},
+        {2,1,2,0,0,2,1,1,2,0,0,0,0},
+        {2,2,0,0,0,0,2,1,1,2,0,0,0},
+        {2,0,0,0,0,0,2,1,1,2,0,0,0},
+        {0,0,0,0,0,0,0,2,1,1,2,0,0},
+        {0,0,0,0,0,0,0,2,1,1,2,0,0},
+        {0,0,0,0,0,0,0,0,2,1,1,2,0},
+        {0,0,0,0,0,0,0,0,2,1,1,2,0},
+        {0,0,0,0,0,0,0,0,0,2,2,0,0},
+    };
+    /* soft shadow */
+    for(int j=0;j<22;j++) for(int i=0;i<13;i++){
+        unsigned char v=cur[j][i];
+        if(v) gfx2d_fill_rect_alpha(x+i+1, y+j+1, 1, 1, 0x000000, 45);
+    }
+    for(int j=0;j<22;j++) for(int i=0;i<13;i++){
+        unsigned char v=cur[j][i];
+        if(v==2) gfx2d_put_pixel((uint32_t)(x+i),(uint32_t)(y+j),0x000000);
+        else if(v==1) gfx2d_put_pixel((uint32_t)(x+i),(uint32_t)(y+j),0xFFFFFF);
+    }
 }
 static void draw_chrome(int x,int y,int w,int h,const char *title,int focused){
     uint32_t tb=focused?0x2F323A:0x272A31;
@@ -86,8 +174,6 @@ static void draw_iw_content(iwin_t *w0){
         gfx2d_draw_string(cx+20,cy+24,"TrixieOS",0xFFFFFF,0x1F2125);
         gfx2d_draw_string(cx+20,cy+48,"Sistema operacional x86_64",0xC8C8C8,0x1F2125);
         gfx2d_draw_string(cx+20,cy+68,"UEFI | SMP | ext3 | gfx2d | GUI",0xA8A8A8,0x1F2125);
-    } else if(w0->id==IW_LOG){
-        log_app_render(cx, cy, (uint32_t)cw, (uint32_t)ch);
     } else if(w0->id==IW_SETTINGS){
         gfx2d_draw_string(cx+20,cy+24,"Configuracoes",0xFFFFFF,0x1F2125);
         gfx2d_draw_string(cx+20,cy+52,"Tema: Escuro (macOS-like)",0xC8C8C8,0x1F2125);
@@ -171,14 +257,11 @@ static void open_internal(int id,const char *title,uint32_t sw,uint32_t sh);
 
 static void launch_external(const app_info_t *a,uint32_t sw,uint32_t sh){
     if(!a) return;
-    /* Built-in in-kernel `log` app: render RAM bootlog, no .txpk/proc_exec. */
-    if(strcmp(a->id,"log")==0){ open_internal(IW_LOG,"Log do Kernel",(int)sw,(int)sh); return; }
     if(a->exec[0]!='/') return;
     /* pump input before any slow disk work so the mouse doesn't freeze */
     usb_poll();
     int ww=clampi((int)sw-160,480,900), wh=clampi((int)sh-180,340,620);
     if(str_contains(a->name,"Calculadora") || str_contains(a->exec,"calculadora")){ ww=340; wh=480; }
-    else if(str_contains(a->name,"Hello") || str_contains(a->exec,"hello")){ ww=420; wh=260; }
     int wx=((int)sw-ww)/2, wy=52;
     int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
     gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch); if(!wb) return;
@@ -217,6 +300,24 @@ static void cleanup_dead(void){
     for(int i=n-1;i>=0;i--){ app_win_t *wn=syscall_win_at(i); if(!wn) continue; if(!sched_task_alive(wn->tid)){ gfx2d_winbuf_t *wb=wn->wb; syscall_win_unregister(wn->tid); if(wb) gfx2d_winbuf_destroy(wb); } }
 }
 
+static void draw_ctx_menu(int x,int y,const char *items[],int n,int mx,int my){
+    int w=180, ih=30, h=n*ih+8;
+    gfx2d_fill_rect_alpha(x+4,y+6,w,h,0x000000,50);
+    gfx2d_fill_rect(x,y,w,h,0x2A2E36);
+    gfx2d_draw_rect(x,y,w,h,0x555B66);
+    for(int i=0;i<n;i++){
+        int iy=y+4+i*ih;
+        int hov=inr(mx,my,x+4,iy,w-8,ih);
+        if(hov) gfx2d_fill_rect(x+4,iy,w-8,ih,0x0A84FF);
+        gfx2d_draw_string((uint32_t)(x+14),(uint32_t)(iy+7),items[i],hov?0xFFFFFF:0xE6EAF0,hov?0x0A84FF:0x2A2E36);
+    }
+}
+static int ctx_hit(int x,int y,int n,int mx,int my){
+    int w=180, ih=30, h=n*ih+8;
+    if(!inr(mx,my,x,y,w,h)) return -2;
+    int idx=(my-(y+4))/ih; if(idx>=0&&idx<n) return idx; return -1;
+}
+
 void desktop_run(void){
     /* Desktop wallpaper: vertical gradient instead of flat colour. */
     uint32_t sw=gfx2d_width(), sh=gfx2d_height();
@@ -225,6 +326,8 @@ void desktop_run(void){
     int mx=(int)sw/2,my=(int)sh/2,pmx=mx,pmy=my,btn=0,pbtn=0;
     int start_open=0, drag_ext=0, drag_ix=-1, resize_ext=0, resize_ix=-1, drag_dx=0, drag_dy=0;
     int resize_ow=0, resize_oh=0, resize_smx=0, resize_smy=0;
+    int last_dock_click=-1; uint64_t last_dock_tick=0;
+    int ctx_open=0, ctx_x=0, ctx_y=0, ctx_app=-1; /* ctx_app>=0 dock app, -2 desktop */
     uint64_t last=timer_get_ticks();
     for(;;){
 
@@ -241,10 +344,43 @@ void desktop_run(void){
         if(usb_mouse_ready()){ nmx=usb_mouse_x(); nmy=usb_mouse_y(); nbtn=usb_mouse_btn(); }
         else if(ps2mouse_ready()){ nmx=ps2mouse_x(); nmy=ps2mouse_y(); nbtn=ps2mouse_btn(); }
         mx=clampi(nmx,0,(int)sw-1); my=clampi(nmy,0,(int)sh-1); btn=nbtn;
-        int click=(btn&1)&&!(pbtn&1), release=!(btn&1)&&(pbtn&1);
+        int click=(btn&1)&&!(pbtn&1), rclick=(btn&2)&&!(pbtn&2), release=!(btn&1)&&(pbtn&1);
+
+        if(rclick){
+            ctx_open=0; start_open=0;
+            int ai=taskbar_app_hit(sw,sh,mx,my);
+            if(ai>=0){ ctx_open=1; ctx_x=mx; ctx_y=my-90; if(ctx_y<40) ctx_y=40; ctx_app=ai; }
+            else {
+                /* right click on desktop empty area */
+                int on_win=0; int wc=syscall_win_count();
+                for(int wi=wc-1;wi>=0;wi--){ app_win_t *wn=syscall_win_at(wi); if(!wn||wn->minimized) continue; if(inr(mx,my,wn->wx,wn->wy,wn->ww,wn->wh)){ on_win=1; break; } }
+                if(!on_win){ for(int i=0;i<MAX_IW;i++){ iwin_t *w0=&iws[i]; if(w0->used&&!w0->min && inr(mx,my,w0->x,w0->y,w0->w,w0->h)){ on_win=1; break; } } }
+                if(!on_win && !inr(mx,my,0,(int)sh-72,(int)sw,72) && !inr(mx,my,0,0,(int)sw,34)) { ctx_open=1; ctx_x=mx; ctx_y=my; ctx_app=-2; }
+            }
+        }
 
         if(click){
-            if(inr(mx,my,8,5,120,24)) start_open=!start_open;
+            /* context menu click */
+            if(ctx_open){
+                const char *app_items[]={"Abrir","Fechar janela"};
+                const char *desk_items[]={"Configuracoes","Sobre o TrixieOS"};
+                const char **items = (ctx_app>=0)?app_items:desk_items;
+                int nitems = (ctx_app>=0)?2:2;
+                int ci = ctx_hit(ctx_x,ctx_y,nitems,mx,my);
+                if(ctx_app>=0){
+                    const app_info_t *a=app_get(ctx_app);
+                    if(ci==0 && a){ launch_external(a,sw,sh); }
+                    else if(ci==1 && a){
+                        int wc2=syscall_win_count();
+                        for(int wi2=0;wi2<wc2;wi2++){ app_win_t *wn2=syscall_win_at(wi2); if(!wn2) continue; if(strncmp(wn2->title,a->name,47)==0){ sched_kill(wn2->tid); break; } }
+                    }
+                } else if(ctx_app==-2){
+                    if(ci==0) open_internal(IW_SETTINGS,"Configuracoes",sw,sh);
+                    else if(ci==1) open_internal(IW_ABOUT,"Sobre o TrixieOS",sw,sh);
+                }
+                ctx_open=0;
+            }
+            else if(inr(mx,my,8,5,120,24)) start_open=!start_open;
             else if(start_open){
                 int map[16], n=0, ac=app_count(); for(int i=0;i<ac&&n<14;i++){ const app_info_t *a=app_get(i); if(a&&a->exec[0]=='/') map[n++]=i; }
                 int extra_base=n; int n_total=n+4; /* Settings, About, Reboot, Shutdown */
@@ -258,9 +394,13 @@ void desktop_run(void){
             } else {
                 int ai=taskbar_app_hit(sw,sh,mx,my);
                 if(ai>=0){ const app_info_t *a=app_get(ai); if(a){
+                    uint64_t now=timer_get_ticks();
+                    int dbl = (ai==last_dock_click && (now-last_dock_tick) < 50);
+                    last_dock_click=ai; last_dock_tick=now;
                     int found=0; int wc2=syscall_win_count();
                     for(int wi2=0;wi2<wc2;wi2++){ app_win_t *wn2=syscall_win_at(wi2); if(!wn2) continue; if(strncmp(wn2->title,a->name,47)==0){ wn2->minimized=0; syscall_win_set_focus(wn2->tid); syscall_win_bring_to_front(wn2->tid); found=1; break; } }
-                    if(!found) launch_external(a,sw,sh);
+                    if(!found){ launch_external(a,sw,sh); last_dock_click=-1; }
+                    (void)dbl;
                 }}
                 else {
                     int kind=0, idx=0; if(taskbar_win_hit(sw,sh,mx,my,&kind,&idx)){
@@ -319,6 +459,12 @@ void desktop_run(void){
         draw_taskbar(sw,sh,mx,my);
         draw_topbar(sw,sec,start_open);
         if(start_open){ int map[16],n=0,ac=app_count(); for(int i=0;i<ac&&n<14;i++){ const app_info_t *a=app_get(i); if(a&&a->exec[0]=='/') map[n++]=i; } draw_start(mx,my,map,n,n+4); }
+        if(ctx_open){
+            const char *app_items[]={"Abrir","Fechar janela"};
+            const char *desk_items[]={"Configuracoes","Sobre o TrixieOS"};
+            if(ctx_app>=0) draw_ctx_menu(ctx_x,ctx_y,app_items,2,mx,my);
+            else if(ctx_app==-2) draw_ctx_menu(ctx_x,ctx_y,desk_items,2,mx,my);
+        }
         cursor(mx,my);
         gfx2d_unlock(); gfx2d_present();
 

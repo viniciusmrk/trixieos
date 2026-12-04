@@ -40,7 +40,7 @@ void _start(void){
     shortcut_t sc[]={{"Computador","::computer",1},{"Sistema","/",0},{"Usuario","/usuario",0},{"Desktop","/usuario/Desktop",0},{"Documentos","/usuario/Documentos",0},{"Downloads","/usuario/Downloads",0},{"Aplicativos","/aplicativos",0}};
     int scn=7;
     int in_computer=0;
-    int last_mb=0;
+    int last_mb=0, last_click_idx=-2; long last_click_tick=0;
 
     for(;;){
         /* refresh list */
@@ -97,14 +97,28 @@ void _start(void){
             else if(inr(mx,my,listX,y0,listW,mshow*rowH)){
                 int idx=scroll + (my-y0)/rowH;
                 if(idx>=0 && idx<n){
-                    if(in_computer){
-                        if(idx==0){ scpy(path,"/"); in_computer=0; push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0; }
-                        else if(nodes[idx].name[0]=='/'){ scpy(path,nodes[idx].name); in_computer=0; push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0; }
-                    } else if(nodes[idx].type==2){
-                        char np[128]; scpy(np,path); if(np[slen(np)-1]!='/') scat(np,"/"); scat(np,nodes[idx].name);
-                        scpy(path,np); in_computer=0; push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0;
-                    } else sel=idx;
+                    long now = sys_ticks();
+                    int dbl = (idx==last_click_idx && (now-last_click_tick) < 45);
+                    int was_sel = (sel==idx);
+                    last_click_idx=idx; last_click_tick=now;
+                    sel=idx;
+                    int activate = dbl || was_sel;
+                    if(activate){
+                        if(in_computer){
+                            if(idx==0){ scpy(path,"/"); in_computer=0; push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0; }
+                            else if(nodes[idx].name[0]=='/'){ scpy(path,nodes[idx].name); in_computer=0; push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0; }
+                        } else if(nodes[idx].type==2){
+                            char np[128]; scpy(np,path); if(np[slen(np)-1]!='/') scat(np,"/"); scat(np,nodes[idx].name);
+                            scpy(path,np); in_computer=0; push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0;
+                        } else {
+                            char fp[128]; scpy(fp,path); if(fp[slen(fp)-1]!='/') scat(fp,"/"); scat(fp,nodes[idx].name);
+                            sys_launch_gui(fp, nodes[idx].name);
+                        }
+                        last_click_idx=-2;
+                    }
                 }
+            } else {
+                sel=-1; last_click_idx=-2;
             }
         }
 
@@ -115,6 +129,7 @@ void _start(void){
                 else if(nodes[sel].name[0]=='/'){ scpy(path,nodes[sel].name); in_computer=0; push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0; }
             }
             else if(nodes[sel].type==2){ char np[128]; scpy(np,path); if(np[slen(np)-1]!='/') scat(np,"/"); scat(np,nodes[sel].name); scpy(path,np); push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0; }
+            else { char fp[128]; scpy(fp,path); if(fp[slen(fp)-1]!='/') scat(fp,"/"); scat(fp,nodes[sel].name); sys_launch_gui(fp, nodes[sel].name); }
         }
         if(key=='\b'||key==127){ if(!in_computer){ char p2[128]; scpy(p2,path); parent(p2); scpy(path,p2); push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0; } }
         if((key=='j'||key==2) && sel<n-1) sel++;

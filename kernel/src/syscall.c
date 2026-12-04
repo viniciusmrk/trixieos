@@ -256,6 +256,29 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 44: /* getpid */ return (uint64_t)sched_current_id();
         case 45: { /* waitpid(pid,&status) */ int pid=(int)f->rdi; int *st=(int*)(uintptr_t)f->rsi; return (uint64_t)(int64_t)sched_waitpid(pid,st); }
         case 46: { /* exec(path,argv) */ const char *p=(const char*)(uintptr_t)f->rdi; char **av=(char**)(uintptr_t)f->rsi; char *kav[17]; int ac=0; if(av){ while(ac<16 && av[ac]){ kav[ac]=av[ac]; ac++; } } kav[ac]=0; if(!p) return (uint64_t)-1; return (uint64_t)(int64_t)proc_exec(p, ac? kav:0); }
+        case 47: { /* launch_gui(path,title_or0) - spawn GUI app with window */
+            const char *p=(const char*)(uintptr_t)f->rdi;
+            const char *title=(const char*)(uintptr_t)f->rsi;
+            if(!p) return (uint64_t)-1;
+            uint32_t sw=gfx2d_width(), sh=gfx2d_height();
+            int ww=(int)sw-160, wh=(int)sh-180;
+            if(ww<480) ww=480; if(ww>900) ww=900;
+            if(wh<340) wh=340; if(wh>620) wh=620;
+            const char *bn=p; for(const char *q=p; *q; q++) if(*q=='/') bn=q+1;
+            char tbuf[48]; if(title && title[0]){ strncpy(tbuf,title,47); tbuf[47]=0; }
+            else { strncpy(tbuf,bn,47); tbuf[47]=0; }
+            int is_calc=0;
+            for(int i=0;tbuf[i];i++){ const char *x=tbuf+i; if(x[0]=='c'&&x[1]=='a'&&x[2]=='l'&&x[3]=='c'){ is_calc=1; break; } }
+            if(is_calc){ ww=340; wh=480; }
+            int wx=((int)sw-ww)/2, wy=52;
+            int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
+            gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch);
+            if(!wb) return (uint64_t)-1;
+            syscall_win_register(-1,cx,cy,cw,ch,wx,wy,ww,wh,tbuf,wb);
+            if(proc_exec(p,0)!=0){ syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb); return (uint64_t)-1; }
+            syscall_win_attach_pending(proc_last_task_id());
+            return 0;
+        }
         case 48: { /* sbrk(inc) */ int64_t inc=(int64_t)f->rdi; return sched_sbrk(inc); }
         case 50: { /* open(path,flags) */ if(!f->rdi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_open((const char*)(uintptr_t)f->rdi,(uint32_t)f->rsi); }
         case 51: { /* close(fd) */ return (uint64_t)(int64_t)sched_fd_close((int)f->rdi); }

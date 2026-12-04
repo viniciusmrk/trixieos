@@ -4,6 +4,7 @@
 #include <kernel/serial.h>
 #include <kernel/heap.h>
 #include <kernel/spinlock.h>
+#include <kernel/usb.h>
 
 #define EXT2_SUPER_MAGIC 0xEF53
 #define EXT2_ROOT_INO 2
@@ -95,8 +96,26 @@ static int get_inode_block(struct ext2_inode *in, uint32_t n, uint32_t *out_blk)
         if (read_block(in->i_block[12], tmp) != 0) { kfree(tmp); return -1; }
         *out_blk = tmp[n]; kfree(tmp); return 0;
     }
+    n -= ptrs;
+    if (n < ptrs * ptrs) {
+        uint32_t outer = n / ptrs;
+        uint32_t inner = n % ptrs;
+        if (in->i_block[13] == 0) { *out_blk = 0; return 0; }
+        uint32_t *l1 = (uint32_t *)kmalloc(block_size);
+        if (!l1) return -1;
+        if (read_block(in->i_block[13], l1) != 0) { kfree(l1); return -1; }
+        uint32_t mid = l1[outer];
+        kfree(l1);
+        if (mid == 0) { *out_blk = 0; return 0; }
+        uint32_t *l2 = (uint32_t *)kmalloc(block_size);
+        if (!l2) return -1;
+        if (read_block(mid, l2) != 0) { kfree(l2); return -1; }
+        *out_blk = l2[inner];
+        kfree(l2);
+        return 0;
+    }
     *out_blk = 0;
-    return -1; /* double indirect not supported yet */
+    return -1; /* triple indirect not supported */
 }
 
 static int write_inode(uint32_t ino, const struct ext2_inode *in) {
@@ -712,9 +731,9 @@ int vfs_mount_first_ext2(const char *root_spec) {
         }
     }
     spinlock_init(&vfs_lock);
-    uint64_t __vlf0 = spinlock_acquire_irqsave(&vfs_lock);
+    spinlock_acquire(&vfs_lock);
     int ndev = blk_count();
-    if (ndev <= 0) { serial_write("[KLOG] VFS: sem bloco\n"); vfs_err_set("VFS: sem bloco (nenhum block device; AHCI/USB MSC nao registrou)"); dev = 0; block_size = 0; strcpy(mount_info,"none"); spinlock_release_irqrestore(&vfs_lock, __vlf0); return -1; }
+    if (ndev <= 0) { serial_write("[KLOG] VFS: sem bloco\n"); vfs_err_set("VFS: sem bloco (nenhum block device; AHCI/USB MSC nao registrou)"); dev = 0; block_size = 0; strcpy(mount_info,"none"); spinlock_release(&vfs_lock); return -1; }
 
     uint8_t sect[512];
     int uuid_was_set = root_want_uuid_set;
@@ -752,7 +771,7 @@ int vfs_mount_first_ext2(const char *root_spec) {
                         if (guid_is_zero(e)) continue;
                         uint32_t first_lba = *(uint32_t *)(e + 32);
                         if (first_lba == 0) continue;
-                        if (try_mount_at(first_lba) == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf0); return 0; }
+                        if (try_mount_at(first_lba) == 0) { spinlock_release(&vfs_lock); return 0; }
                     }
                 }
             }
@@ -764,12 +783,12 @@ int vfs_mount_first_ext2(const char *root_spec) {
                     uint8_t type = p[4];
                     uint32_t lba = (uint32_t)p[8] | ((uint32_t)p[9] << 8) | ((uint32_t)p[10] << 16) | ((uint32_t)p[11] << 24);
                     if (type == 0 || lba == 0) continue;
-                    if (try_mount_at(lba) == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf0); return 0; }
+                    if (try_mount_at(lba) == 0) { spinlock_release(&vfs_lock); return 0; }
                 }
             }
 
             /* Fallback: whole disk at LBA 0 */
-            if (try_mount_at(0) == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf0); return 0; }
+            if (try_mount_at(0) == 0) { spinlock_release(&vfs_lock); return 0; }
         }
         if (pass == 0 && uuid_was_set && root_want_uuid_set) {
             serial_write("[KLOG] VFS: UUID não encontrado, fallback auto\n");
@@ -783,17 +802,17 @@ int vfs_mount_first_ext2(const char *root_spec) {
     strcpy(mount_info, "none");
     if (!vfs_err[0]) vfs_err_set("particao ext2/ext3 nao encontrada (GPT/MBR/LBA0 ou leitura falhou)");
     serial_write("[KLOG] EXT2: não encontrado\n");
-    spinlock_release_irqrestore(&vfs_lock, __vlf0);
+    spinlock_release(&vfs_lock);
     return -1;
 }
 
 int vfs_list(const char *path, vfs_node_t *out, int max) {
-    uint64_t __vlf1 = spinlock_acquire_irqsave(&vfs_lock);
-    if (!dev || block_size == 0 || inodes_per_group == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf1); return -1; }
+    spinlock_acquire(&vfs_lock);
+    if (!dev || block_size == 0 || inodes_per_group == 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode dir;
-    if (resolve_path(path, &dir, 0) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf1); return -1; }
+    if (resolve_path(path, &dir, 0) != 0) { spinlock_release(&vfs_lock); return -1; }
     uint8_t *buf = (uint8_t *)kmalloc(block_size);
-    if (!buf) { spinlock_release_irqrestore(&vfs_lock, __vlf1); return -1; }
+    if (!buf) { spinlock_release(&vfs_lock); return -1; }
     int count = 0;
     uint32_t blocks = (dir.i_size + block_size - 1) / block_size;
     for (uint32_t bi = 0; bi < blocks && count < max; ++bi) {
@@ -818,21 +837,21 @@ int vfs_list(const char *path, vfs_node_t *out, int max) {
         }
     }
     kfree(buf);
-    spinlock_release_irqrestore(&vfs_lock, __vlf1);
+    spinlock_release(&vfs_lock);
     return count;
 }
 
 int vfs_read_at(const char *path, void *buf, size_t max, size_t off) {
-    uint64_t __vlf2 = spinlock_acquire_irqsave(&vfs_lock);
-    if (!dev || block_size == 0 || inodes_per_group == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf2); return -1; }
+    spinlock_acquire(&vfs_lock);
+    if (!dev || block_size == 0 || inodes_per_group == 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode ino;
-    if (resolve_path(path, &ino, 0) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf2); return -1; }
-    if (off >= ino.i_size) { spinlock_release_irqrestore(&vfs_lock, __vlf2); return 0; }
+    if (resolve_path(path, &ino, 0) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (off >= ino.i_size) { spinlock_release(&vfs_lock); return 0; }
     uint32_t avail = ino.i_size - (uint32_t)off;
     uint32_t to_read = avail < (uint32_t)max ? avail : (uint32_t)max;
     uint8_t *out = (uint8_t *)buf;
     uint8_t *blkbuf = (uint8_t *)kmalloc(block_size);
-    if (!blkbuf) { spinlock_release_irqrestore(&vfs_lock, __vlf2); return -1; }
+    if (!blkbuf) { spinlock_release(&vfs_lock); return -1; }
     uint32_t remaining = to_read, pos = 0;
     uint32_t bi = (uint32_t)(off / block_size);
     uint32_t boff = (uint32_t)(off % block_size);
@@ -845,9 +864,10 @@ int vfs_read_at(const char *path, void *buf, size_t max, size_t off) {
         if (chunk > remaining) chunk = remaining;
         memcpy(out + pos, blkbuf + boff, chunk);
         pos += chunk; remaining -= chunk; boff = 0;
+        if((bi & 0x7) == 0) usb_poll();
     }
     kfree(blkbuf);
-    spinlock_release_irqrestore(&vfs_lock, __vlf2);
+    spinlock_release(&vfs_lock);
     return (int)pos;
 }
 
@@ -871,39 +891,39 @@ static int split_path(const char *path, char *parent, size_t pcap, char *name, s
 }
 
 int vfs_create(const char *path) {
-    uint64_t __vlf3 = spinlock_acquire_irqsave(&vfs_lock);
-    if (!dev || block_size == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf3); return -1; }
+    spinlock_acquire(&vfs_lock);
+    if (!dev || block_size == 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode tmp; uint32_t tmp_inum;
-    if (resolve_path(path, &tmp, &tmp_inum) == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf3); return 0; }
+    if (resolve_path(path, &tmp, &tmp_inum) == 0) { spinlock_release(&vfs_lock); return 0; }
     char parent[128], name[64];
-    if (split_path(path, parent, sizeof(parent), name, sizeof(name)) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf3); return -1; }
+    if (split_path(path, parent, sizeof(parent), name, sizeof(name)) != 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode dir; uint32_t dir_inum;
-    if (resolve_path(parent, &dir, &dir_inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf3); return -1; }
-    if ((dir.i_mode & 0xF000) != 0x4000) { spinlock_release_irqrestore(&vfs_lock, __vlf3); return -1; }
+    if (resolve_path(parent, &dir, &dir_inum) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if ((dir.i_mode & 0xF000) != 0x4000) { spinlock_release(&vfs_lock); return -1; }
     uint32_t inum;
-    if (alloc_inode(&inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf3); return -1; }
+    if (alloc_inode(&inum) != 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode ino;
     memset(&ino, 0, sizeof(ino));
     ino.i_mode = 0x81A4; /* regular 0644 */
     ino.i_links_count = 1;
-    if (write_inode(inum, &ino) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf3); return -1; }
-    if (dir_add_entry(dir_inum, &dir, inum, name, EXT2_FT_FILE) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf3); return -1; }
-    spinlock_release_irqrestore(&vfs_lock, __vlf3);
+    if (write_inode(inum, &ino) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (dir_add_entry(dir_inum, &dir, inum, name, EXT2_FT_FILE) != 0) { spinlock_release(&vfs_lock); return -1; }
+    spinlock_release(&vfs_lock);
     return 0;
 }
 
 int vfs_mkdir(const char *path) {
-    uint64_t __vlf4 = spinlock_acquire_irqsave(&vfs_lock);
-    if (!dev || block_size == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf4); return -1; }
+    spinlock_acquire(&vfs_lock);
+    if (!dev || block_size == 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode tmp; uint32_t tmp_inum;
-    if (resolve_path(path, &tmp, &tmp_inum) == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf4); return 0; }
+    if (resolve_path(path, &tmp, &tmp_inum) == 0) { spinlock_release(&vfs_lock); return 0; }
     char parent[128], name[64];
-    if (split_path(path, parent, sizeof(parent), name, sizeof(name)) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf4); return -1; }
+    if (split_path(path, parent, sizeof(parent), name, sizeof(name)) != 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode dir; uint32_t dir_inum;
-    if (resolve_path(parent, &dir, &dir_inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf4); return -1; }
+    if (resolve_path(parent, &dir, &dir_inum) != 0) { spinlock_release(&vfs_lock); return -1; }
     uint32_t inum, blk;
-    if (alloc_inode(&inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf4); return -1; }
-    if (alloc_block(&blk) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf4); return -1; }
+    if (alloc_inode(&inum) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (alloc_block(&blk) != 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode ino;
     memset(&ino, 0, sizeof(ino));
     ino.i_mode = 0x41ED; /* dir 0755 */
@@ -913,7 +933,7 @@ int vfs_mkdir(const char *path) {
     ino.i_block[0] = blk;
     /* . and .. */
     uint8_t *buf = (uint8_t*)kmalloc(block_size);
-    if (!buf) { spinlock_release_irqrestore(&vfs_lock, __vlf4); return -1; }
+    if (!buf) { spinlock_release(&vfs_lock); return -1; }
     memset(buf, 0, block_size);
     struct ext2_dirent *d1 = (struct ext2_dirent*)buf;
     d1->inode = inum; d1->rec_len = 12; d1->name_len = 1; d1->file_type = EXT2_FT_DIR; d1->name[0] = '.';
@@ -921,34 +941,34 @@ int vfs_mkdir(const char *path) {
     d2->inode = dir_inum; d2->rec_len = (uint16_t)(block_size - 12); d2->name_len = 2; d2->file_type = EXT2_FT_DIR; d2->name[0]='.'; d2->name[1]='.';
     write_block(blk, buf);
     kfree(buf);
-    if (write_inode(inum, &ino) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf4); return -1; }
-    if (dir_add_entry(dir_inum, &dir, inum, name, EXT2_FT_DIR) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf4); return -1; }
+    if (write_inode(inum, &ino) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (dir_add_entry(dir_inum, &dir, inum, name, EXT2_FT_DIR) != 0) { spinlock_release(&vfs_lock); return -1; }
     dir.i_links_count++;
     write_inode(dir_inum, &dir);
     /* update group desc used_dirs_count */
     uint32_t g = (inum - 1) / inodes_per_group;
     struct ext2_group_desc gd;
     if (read_gd(g, &gd, 0, 0) == 0) { gd.bg_used_dirs_count++; write_gd(g, &gd); }
-    spinlock_release_irqrestore(&vfs_lock, __vlf4);
+    spinlock_release(&vfs_lock);
     return 0;
 }
 
 int vfs_write_at(const char *path, const void *buf, size_t len, size_t off) {
-    uint64_t __vlf5 = spinlock_acquire_irqsave(&vfs_lock);
-    if (!dev || block_size == 0 || inodes_per_group == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf5); return -1; }
+    spinlock_acquire(&vfs_lock);
+    if (!dev || block_size == 0 || inodes_per_group == 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode ino; uint32_t inum = 0;
     if (resolve_path(path, &ino, &inum) != 0) {
-        spinlock_release_irqrestore(&vfs_lock, __vlf5);
+        spinlock_release(&vfs_lock);
         if (vfs_create(path) != 0) return -1;
-        __vlf5 = spinlock_acquire_irqsave(&vfs_lock);
-        if (resolve_path(path, &ino, &inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf5); return -1; }
+        spinlock_acquire(&vfs_lock);
+        if (resolve_path(path, &ino, &inum) != 0) { spinlock_release(&vfs_lock); return -1; }
     }
-    if ((ino.i_mode & 0xF000) == 0x4000) { spinlock_release_irqrestore(&vfs_lock, __vlf5); return -1; }
+    if ((ino.i_mode & 0xF000) == 0x4000) { spinlock_release(&vfs_lock); return -1; }
     if (off > ino.i_size) off = ino.i_size; /* no sparse holes beyond simple case; clamp to EOF */
 
     const uint8_t *in = (const uint8_t *)buf;
     uint8_t *blkbuf = (uint8_t *)kmalloc(block_size);
-    if (!blkbuf) { spinlock_release_irqrestore(&vfs_lock, __vlf5); return -1; }
+    if (!blkbuf) { spinlock_release(&vfs_lock); return -1; }
     uint32_t remaining = (uint32_t)len, pos = 0;
     uint32_t bi = (uint32_t)(off / block_size);
     uint32_t boff = (uint32_t)(off % block_size);
@@ -970,6 +990,7 @@ int vfs_write_at(const char *path, const void *buf, size_t len, size_t off) {
             if (write_block(b, in + pos) != 0) { ok = 0; break; }
         }
         pos += chunk; remaining -= chunk; bi++; boff = 0;
+        if((bi & 0x7) == 0) usb_poll();
     }
     uint32_t endpos = (uint32_t)off + (uint32_t)pos;
     if (endpos > ino.i_size) ino.i_size = endpos;
@@ -978,7 +999,7 @@ int vfs_write_at(const char *path, const void *buf, size_t len, size_t off) {
     ino.i_blocks = (data_blocks + overhead) * (block_size / 512);
     write_inode(inum, &ino);
     kfree(blkbuf);
-    spinlock_release_irqrestore(&vfs_lock, __vlf5);
+    spinlock_release(&vfs_lock);
     return ok ? (int)pos : (pos > 0 ? (int)pos : -1);
 }
 
@@ -987,7 +1008,7 @@ int vfs_write(const char *path, const void *buf, size_t len) {
     int r = vfs_write_at(path, buf, len, 0);
     if (r < 0) return r;
     /* truncate if new size smaller */
-    uint64_t __vlf7 = spinlock_acquire_irqsave(&vfs_lock);
+    spinlock_acquire(&vfs_lock);
     struct ext2_inode ino; uint32_t inum=0;
     if (resolve_path(path,&ino,&inum)==0 && ino.i_size > (uint32_t)len) {
         ino.i_size = (uint32_t)len;
@@ -996,39 +1017,39 @@ int vfs_write(const char *path, const void *buf, size_t len) {
         ino.i_blocks = (data_blocks + overhead) * (block_size / 512);
         write_inode(inum,&ino);
     }
-    spinlock_release_irqrestore(&vfs_lock, __vlf7);
+    spinlock_release(&vfs_lock);
     return r;
 }
 
 int vfs_stat(const char *path, vfs_stat_t *st) {
     if (!st) return -1;
-    uint64_t __vlf8 = spinlock_acquire_irqsave(&vfs_lock);
+    spinlock_acquire(&vfs_lock);
     struct ext2_inode ino; uint32_t inum;
-    if (resolve_path(path, &ino, &inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf8); return -1; }
+    if (resolve_path(path, &ino, &inum) != 0) { spinlock_release(&vfs_lock); return -1; }
     st->inode = inum; st->size = ino.i_size;
     st->type = ((ino.i_mode & 0xF000) == 0x4000) ? 2 : 1;
-    spinlock_release_irqrestore(&vfs_lock, __vlf8);
+    spinlock_release(&vfs_lock);
     return 0;
 }
 
 int vfs_unlink(const char *path) {
-    uint64_t __vlf9 = spinlock_acquire_irqsave(&vfs_lock);
-    if (!dev || block_size == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf9); return -1; }
+    spinlock_acquire(&vfs_lock);
+    if (!dev || block_size == 0) { spinlock_release(&vfs_lock); return -1; }
     char parent[128], name[64];
-    if (split_path(path, parent, sizeof(parent), name, sizeof(name)) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf9); return -1; }
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf9); return -1; }
+    if (split_path(path, parent, sizeof(parent), name, sizeof(name)) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode dir; uint32_t dir_inum;
-    if (resolve_path(parent, &dir, &dir_inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf9); return -1; }
+    if (resolve_path(parent, &dir, &dir_inum) != 0) { spinlock_release(&vfs_lock); return -1; }
     uint32_t child_inum = 0; uint8_t ft = 0;
-    if (dir_remove_entry(dir_inum, &dir, name, &child_inum, &ft) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf9); return -1; }
+    if (dir_remove_entry(dir_inum, &dir, name, &child_inum, &ft) != 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode ino;
-    if (read_inode(child_inum, &ino) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf9); return -1; }
+    if (read_inode(child_inum, &ino) != 0) { spinlock_release(&vfs_lock); return -1; }
     int is_dir = ((ino.i_mode & 0xF000) == 0x4000);
     if (is_dir) {
         if (!dir_is_empty(child_inum, &ino)) {
             /* re-add entry - best effort rollback not perfect; just fail */
             dir_add_entry(dir_inum, &dir, child_inum, name, EXT2_FT_DIR);
-            spinlock_release_irqrestore(&vfs_lock, __vlf9);
+            spinlock_release(&vfs_lock);
             return -1;
         }
         free_inode_blocks(&ino);
@@ -1051,36 +1072,36 @@ int vfs_unlink(const char *path) {
             write_inode(child_inum, &ino);
         }
     }
-    spinlock_release_irqrestore(&vfs_lock, __vlf9);
+    spinlock_release(&vfs_lock);
     return 0;
 }
 
 int vfs_rename(const char *oldpath, const char *newpath) {
-    uint64_t __vlf10 = spinlock_acquire_irqsave(&vfs_lock);
-    if (!dev || block_size == 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
+    spinlock_acquire(&vfs_lock);
+    if (!dev || block_size == 0) { spinlock_release(&vfs_lock); return -1; }
     char op[128], on[64], np[128], nn[64];
-    if (split_path(oldpath, op, sizeof(op), on, sizeof(on)) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
-    if (split_path(newpath, np, sizeof(np), nn, sizeof(nn)) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
-    if (strcmp(on,".")==0||strcmp(on,"..")==0||strcmp(nn,".")==0||strcmp(nn,"..")==0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
+    if (split_path(oldpath, op, sizeof(op), on, sizeof(on)) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (split_path(newpath, np, sizeof(np), nn, sizeof(nn)) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (strcmp(on,".")==0||strcmp(on,"..")==0||strcmp(nn,".")==0||strcmp(nn,"..")==0) { spinlock_release(&vfs_lock); return -1; }
 
     struct ext2_inode old_dir; uint32_t old_dir_inum;
-    if (resolve_path(op, &old_dir, &old_dir_inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
+    if (resolve_path(op, &old_dir, &old_dir_inum) != 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode new_dir; uint32_t new_dir_inum;
-    if (resolve_path(np, &new_dir, &new_dir_inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
+    if (resolve_path(np, &new_dir, &new_dir_inum) != 0) { spinlock_release(&vfs_lock); return -1; }
 
     /* find source */
     uint32_t src_inum=0; uint8_t src_ft=0;
     struct ext2_inode src_ino;
-    if (ext2_find_in_dir(old_dir_inum, on, &src_ino, &src_inum, &src_ft) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
+    if (ext2_find_in_dir(old_dir_inum, on, &src_ino, &src_inum, &src_ft) != 0) { spinlock_release(&vfs_lock); return -1; }
     int src_is_dir = ((src_ino.i_mode & 0xF000) == 0x4000);
 
     /* if target exists, remove it */
     struct ext2_inode tgt_ino; uint32_t tgt_inum=0; uint8_t tgt_ft=0;
     if (ext2_find_in_dir(new_dir_inum, nn, &tgt_ino, &tgt_inum, &tgt_ft) == 0) {
         int tgt_is_dir = ((tgt_ino.i_mode & 0xF000) == 0x4000);
-        if (tgt_is_dir) { if (!dir_is_empty(tgt_inum, &tgt_ino)) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; } }
+        if (tgt_is_dir) { if (!dir_is_empty(tgt_inum, &tgt_ino)) { spinlock_release(&vfs_lock); return -1; } }
         /* remove target */
-        struct ext2_inode nd2; if (resolve_path(np, &nd2, &new_dir_inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
+        struct ext2_inode nd2; if (resolve_path(np, &nd2, &new_dir_inum) != 0) { spinlock_release(&vfs_lock); return -1; }
         new_dir = nd2;
         uint32_t rin=0; uint8_t rft=0;
         if (dir_remove_entry(new_dir_inum, &new_dir, nn, &rin, &rft) == 0) {
@@ -1099,13 +1120,13 @@ int vfs_rename(const char *oldpath, const char *newpath) {
     }
 
     /* re-read dirs after potential changes */
-    if (resolve_path(op, &old_dir, &old_dir_inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
-    if (resolve_path(np, &new_dir, &new_dir_inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
+    if (resolve_path(op, &old_dir, &old_dir_inum) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (resolve_path(np, &new_dir, &new_dir_inum) != 0) { spinlock_release(&vfs_lock); return -1; }
 
     uint32_t rinum=0; uint8_t rft=0;
-    if (dir_remove_entry(old_dir_inum, &old_dir, on, &rinum, &rft) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
-    if (resolve_path(np, &new_dir, &new_dir_inum) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
-    if (dir_add_entry(new_dir_inum, &new_dir, rinum, nn, rft) != 0) { spinlock_release_irqrestore(&vfs_lock, __vlf10); return -1; }
+    if (dir_remove_entry(old_dir_inum, &old_dir, on, &rinum, &rft) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (resolve_path(np, &new_dir, &new_dir_inum) != 0) { spinlock_release(&vfs_lock); return -1; }
+    if (dir_add_entry(new_dir_inum, &new_dir, rinum, nn, rft) != 0) { spinlock_release(&vfs_lock); return -1; }
 
     if (src_is_dir && old_dir_inum != new_dir_inum) {
         /* update .. in moved directory */
@@ -1128,7 +1149,7 @@ int vfs_rename(const char *oldpath, const char *newpath) {
         new_dir.i_links_count++;
         write_inode(new_dir_inum, &new_dir);
     }
-    spinlock_release_irqrestore(&vfs_lock, __vlf10);
+    spinlock_release(&vfs_lock);
     return 0;
 }
 

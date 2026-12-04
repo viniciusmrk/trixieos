@@ -123,6 +123,17 @@ static inline uint32_t pack(uint32_t rgb) {
 #define GFX2D_MAX_BACKBUF (256u * 1024u * 1024u)
 static uint64_t gfx_back_va_base = 0x0000000100000000ULL; /* 4GB, mapped on demand */
 
+static uint32_t um_rm,um_gm,um_bm;
+static inline void gfx2d_cache_unpack(void){
+    um_rm=(1u<<front.rsz)-1u; um_gm=(1u<<front.gsz)-1u; um_bm=(1u<<front.bsz)-1u;
+}
+static inline uint32_t unpack_to_rgb(uint32_t p) {
+    uint32_t r=((p>>front.rpos)&um_rm)*255u/(um_rm?um_rm:1);
+    uint32_t g=((p>>front.gpos)&um_gm)*255u/(um_gm?um_gm:1);
+    uint32_t b=((p>>front.bpos)&um_bm)*255u/(um_bm?um_bm:1);
+    return (r<<16)|(g<<8)|b;
+}
+
 void gfx2d_init(const gfx_fb_t *fb) {
     front = *fb;
     bppb = front.bpp / 8; if (bppb != 3 && bppb != 4) bppb = 4;
@@ -151,6 +162,7 @@ void gfx2d_init(const gfx_fb_t *fb) {
     spinlock_init(&gfx_lock);
     rt_buf = back; rt_pitch = front.pitch; rt_w = front.width; rt_h = front.height;
     rt_clip_x=clip_x; rt_clip_y=clip_y; rt_clip_w=clip_w; rt_clip_h=clip_h; rt_is_winbuf=0; winbuf_dirty=0;
+    gfx2d_cache_unpack();
 }
 
 void gfx2d_set_clip(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
@@ -182,13 +194,6 @@ void gfx2d_clear(uint32_t rgb) {
     mark_dirty(0,0,rt_w,rt_h);
 }
 
-static inline uint32_t unpack_to_rgb(uint32_t p) {
-    uint32_t rm=(1u<<front.rsz)-1u, gm=(1u<<front.gsz)-1u, bm=(1u<<front.bsz)-1u;
-    uint32_t r=((p>>front.rpos)&rm)*255u/rm;
-    uint32_t g=((p>>front.gpos)&gm)*255u/gm;
-    uint32_t b=((p>>front.bpos)&bm)*255u/bm;
-    return (r<<16)|(g<<8)|b;
-}
 
 void gfx2d_put_pixel(uint32_t x, uint32_t y, uint32_t rgb) {
     if (!rt_buf || x < rt_clip_x || y < rt_clip_y || x >= rt_clip_x+rt_clip_w || y >= rt_clip_y+rt_clip_h) return;
@@ -280,6 +285,29 @@ void gfx2d_fill_circle(int cx, int cy, int r, uint32_t rgb) {
         uint32_t p = pack(rgb);
         uint8_t *row = rt_buf + (uint64_t)(uint32_t)yy * rt_pitch;
         for (int x=x0; x<=x1; ++x) write_px(row + (uint32_t)x*bppb, p);
+    }
+    int dx0=cx-r; if(dx0<0) dx0=0; int dy0=cy-r; if(dy0<0) dy0=0;
+    int dx1=cx+r+1; int dy1=cy+r+1;
+    mark_dirty((uint32_t)dx0,(uint32_t)dy0,(uint32_t)(dx1-dx0),(uint32_t)(dy1-dy0));
+}
+
+void gfx2d_fill_circle_alpha(int cx, int cy, int r, uint32_t rgb, uint8_t alpha) {
+    if (r < 0 || alpha==0) return;
+    if (alpha==255){ gfx2d_fill_circle(cx,cy,r,rgb); return; }
+    uint32_t sr=(rgb>>16)&0xFF, sg=(rgb>>8)&0xFF, sb=rgb&0xFF, a=alpha, ia=255u-a;
+    for (int y = -r; y <= r; ++y) {
+        int yy = cy+y; if (yy < (int)rt_clip_y || yy >= (int)(rt_clip_y+rt_clip_h)) continue;
+        int xxspan = 0; while ((xxspan+1)*(xxspan+1) + y*y <= r*r) xxspan++;
+        int x0 = cx-xxspan, x1 = cx+xxspan;
+        if (x0 < (int)rt_clip_x) x0 = rt_clip_x;
+        if (x1 >= (int)(rt_clip_x+rt_clip_w)) x1 = rt_clip_x+rt_clip_w-1;
+        uint8_t *row = rt_buf + (uint64_t)(uint32_t)yy * rt_pitch;
+        for (int x=x0; x<=x1; ++x){
+            uint8_t *p=row + (uint32_t)x*bppb;
+            uint32_t dst=unpack_to_rgb(read_px(p));
+            uint32_t dr=(dst>>16)&0xFF,dg=(dst>>8)&0xFF,db=dst&0xFF;
+            write_px(p, pack(((sr*a+dr*ia)/255u<<16)|((sg*a+dg*ia)/255u<<8)|((sb*a+db*ia)/255u)));
+        }
     }
     int dx0=cx-r; if(dx0<0) dx0=0; int dy0=cy-r; if(dy0<0) dy0=0;
     int dx1=cx+r+1; int dy1=cy+r+1;
@@ -422,7 +450,7 @@ static bmp_cache_t *bmp_cache_get(const char *path) {
     for (int i=0;i<16;++i) {
         if (bmp_cache[i].rgba) continue;
         vfs_stat_t st;
-        if (vfs_stat(path, &st) != 0 || st.size < 54 || st.size > 512*1024) { serial_write("[KLOG] BMP: stat fail "); serial_write(path); serial_write("\n"); return 0; }
+        if (vfs_stat(path, &st) != 0 || st.size < 54 || st.size > 4*1024*1024) { serial_write("[KLOG] BMP: stat fail "); serial_write(path); serial_write("\n"); return 0; }
         uint8_t *buf = (uint8_t*)kmalloc(st.size);
         if (!buf) return 0;
         int rd = vfs_read(path, buf, st.size);
@@ -468,6 +496,28 @@ int gfx2d_draw_bmp_file_scaled(const char *path, int x, int y, int dw, int dh) {
     bmp_cache_t *c = bmp_cache_get(path);
     if (!c) return -1;
     int outw=(dw>0)?dw:c->w, outh=(dh>0)?dh:c->h;
+    /* Fast path: 1:1 blit */
+    if (outw==(int)c->w && outh==(int)c->h) {
+        for (int syi=0; syi<outh; ++syi) {
+            int dy=y+syi; if (dy<(int)rt_clip_y||dy>=(int)(rt_clip_y+rt_clip_h)) continue;
+            uint8_t *dst=rt_buf+(uint64_t)(uint32_t)dy*rt_pitch;
+            const uint8_t *src=c->rgba+(uint32_t)syi*(uint32_t)c->w*4u;
+            for (int sxi=0; sxi<outw; ++sxi) {
+                int dx=x+sxi; if (dx<(int)rt_clip_x||dx>=(int)(rt_clip_x+rt_clip_w)) continue;
+                uint8_t a=src[sxi*4+3];
+                uint32_t rgb=((uint32_t)src[sxi*4]<<16)|((uint32_t)src[sxi*4+1]<<8)|src[sxi*4+2];
+                uint8_t *p=dst+(uint32_t)dx*bppb;
+                if (a==255) write_px(p,pack(rgb));
+                else if (a) {
+                    uint32_t dstc=unpack_to_rgb(read_px(p));
+                    uint32_t dr=(dstc>>16)&0xFF,dg=(dstc>>8)&0xFF,db=dstc&0xFF,ia=255u-a;
+                    write_px(p,pack(((((rgb>>16)&0xFF)*a+dr*ia)/255u<<16)|((((rgb>>8)&0xFF)*a+dg*ia)/255u<<8)|(((rgb&0xFF)*a+db*ia)/255u)));
+                }
+            }
+        }
+        mark_dirty(x,y,outw,outh);
+        return 0;
+    }
     /* Bilinear interpolation for smoother scaling */
     for (int syi=0; syi<outh; ++syi) {
         int dy = y + syi;

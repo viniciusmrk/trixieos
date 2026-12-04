@@ -39,6 +39,7 @@ static inline long sys_kill(int id){ return _sc(43,id,0,0,0,0,0); }
 static inline long sys_getpid(void){ return _sc(44,0,0,0,0,0,0); }
 static inline long sys_waitpid(int pid,int *status){ return _sc(45,pid,(long)status,0,0,0,0); }
 static inline long sys_exec(const char*path,char *const argv[]){ return _sc(46,(long)path,(long)argv,0,0,0,0); }
+static inline long sys_launch_gui(const char*path,const char*title){ return _sc(47,(long)path,(long)title,0,0,0,0); }
 static inline void* sys_sbrk(long inc){ long r=_sc(48,inc,0,0,0,0,0); if(r==(long)-1) return (void*)0; return (void*)r; }
 #define O_RDONLY 0
 #define O_WRONLY 1

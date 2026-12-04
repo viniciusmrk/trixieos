@@ -190,16 +190,11 @@ uint64_t *vmm_new_user_pml4(void){
     uint64_t *pml4 = (uint64_t*)pmm_alloc_page();
     if (!pml4) return 0;
     memset(pml4,0,PAGE_SIZE);
-    /* share kernel high-half; deep-copy low-half so user mappings don't corrupt kernel */
-    for (int i=256;i<512;++i) pml4[i] = kernel_pml4[i];
-    for (int i=0;i<256;++i) {
-        uint64_t e = kernel_pml4[i];
-        if (!(e & VMM_FLAG_PRESENT)) { pml4[i]=0; continue; }
-        uint64_t *pdpt = (uint64_t*)(e & PTE_ADDR_MASK);
-        uint64_t *copy = deep_copy_table(pdpt, 2); /* pdpt level */
-        if (!copy) { pml4[i]=e; continue; }
-        pml4[i] = ((uint64_t)(uintptr_t)copy & PTE_ADDR_MASK) | (e & 0xFFFull);
-    }
+    /* Share kernel mappings (both halves). Low-half deep copy caused PMM
+     * corruption/triple faults on CR3 switch; sharing keeps kernel code
+     * mapped and avoids massive page-table duplication. User mappings
+     * (0x400000 code, 2GB stack, heap) are added by elf_load_user. */
+    for (int i=0;i<512;++i) pml4[i] = kernel_pml4[i];
     return pml4;
 }
 

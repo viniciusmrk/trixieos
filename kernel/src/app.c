@@ -3,6 +3,7 @@
 #include <kernel/string.h>
 #include <kernel/serial.h>
 #include <kernel/heap.h>
+#include <kernel/usb.h>
 
 static app_info_t apps[APP_MAX];
 static int apps_n;
@@ -12,6 +13,7 @@ static int ends_with(const char *s,const char *suf){ size_t ls=strlen(s), lf=str
 
 static int parse_kv_buf(const char *buf, int len, app_info_t *a){
     a->name[0]=a->exec[0]=a->icon[0]=0; a->present=1;
+    a->version[0]=a->author[0]=a->description[0]=a->deps[0]=0;
     int i=0;
     while(i<len){
         char line[128]; int li=0;
@@ -22,8 +24,12 @@ static int parse_kv_buf(const char *buf, int len, app_info_t *a){
         char *eq=0; for(int j=0;line[j];++j) if(line[j]=='='){ eq=&line[j]; break; }
         if(!eq) continue; *eq=0; char *k=line,*v=eq+1; trim(k); trim(v);
         if(strcmp(k,"name")==0) strncpy(a->name,v,sizeof(a->name)-1);
-        else if(strcmp(k,"exec")==0) strncpy(a->exec,v,sizeof(a->exec)-1);
+        else if(strcmp(k,"exec")==0 || strcmp(k,"entry")==0) strncpy(a->exec,v,sizeof(a->exec)-1);
         else if(strcmp(k,"icon")==0) strncpy(a->icon,v,sizeof(a->icon)-1);
+        else if(strcmp(k,"version")==0) strncpy(a->version,v,sizeof(a->version)-1);
+        else if(strcmp(k,"author")==0) strncpy(a->author,v,sizeof(a->author)-1);
+        else if(strcmp(k,"description")==0) strncpy(a->description,v,sizeof(a->description)-1);
+        else if(strcmp(k,"deps")==0) strncpy(a->deps,v,sizeof(a->deps)-1);
     }
     return a->name[0]?0:-1;
 }
@@ -60,8 +66,8 @@ static uint32_t tar_oct(const char *s, int n){
     return v;
 }
 
-static void txpk_cache_dir(const char *id, char *out, size_t cap){
-    strncpy(out,"/aplicativos/.cache/",cap-1); out[cap-1]=0;
+static void txpk_install_dir(const char *id, char *out, size_t cap){
+    strncpy(out,"/aplicativos/",cap-1); out[cap-1]=0;
     strncat(out,id,cap-strlen(out)-1);
 }
 
@@ -69,7 +75,7 @@ static void txpk_cache_dir(const char *id, char *out, size_t cap){
 static int txpk_read_manifest(const char *pkg_path, const char *id, app_info_t *out){
     vfs_stat_t st;
     if(vfs_stat(pkg_path,&st)!=0 || st.size==0) return -1;
-    char outdir[128]; txpk_cache_dir(id, outdir, sizeof(outdir));
+    char outdir[128]; txpk_install_dir(id, outdir, sizeof(outdir));
     uint8_t hdr[512];
     size_t off = 0, fsz_total = st.size;
     while(off + 512 <= fsz_total){
@@ -93,6 +99,10 @@ static int txpk_read_manifest(const char *pkg_path, const char *id, app_info_t *
                 app_info_t tmp; memset(&tmp,0,sizeof(tmp));
                 if(parse_kv_buf(mbuf, mr, &tmp)==0){
                     strncpy(out->name,tmp.name,sizeof(out->name)-1);
+                    strncpy(out->version,tmp.version,sizeof(out->version)-1);
+                    strncpy(out->author,tmp.author,sizeof(out->author)-1);
+                    strncpy(out->description,tmp.description,sizeof(out->description)-1);
+                    strncpy(out->deps,tmp.deps,sizeof(out->deps)-1);
                     if(tmp.icon[0]=='/'){ strncpy(out->icon,tmp.icon,sizeof(out->icon)-1); }
                     else if(tmp.icon[0]){ strncpy(out->icon,outdir,sizeof(out->icon)-1); strncat(out->icon,"/",sizeof(out->icon)-strlen(out->icon)-1); strncat(out->icon,tmp.icon,sizeof(out->icon)-strlen(out->icon)-1); }
                     if(tmp.exec[0]=='/'){ strncpy(out->exec,tmp.exec,sizeof(out->exec)-1); }
@@ -116,8 +126,8 @@ static int txpk_extract(const char *pkg_path, const char *id){
     int r = vfs_read(pkg_path, buf, st.size);
     if(r <= 0){ kfree(buf); return -1; }
     size_t len = (size_t)r;
-    char outdir[128]; txpk_cache_dir(id, outdir, sizeof(outdir));
-    mkdir_p("/aplicativos"); mkdir_p("/aplicativos/.cache"); mkdir_p(outdir);
+    char outdir[128]; txpk_install_dir(id, outdir, sizeof(outdir));
+    mkdir_p("/aplicativos"); mkdir_p(outdir);
 
     size_t off = 0;
     while(off + 512 <= len){
@@ -140,11 +150,39 @@ static int txpk_extract(const char *pkg_path, const char *id){
         } else if(!bad && type=='0'){
             char fpath[160]; strcpy(fpath,outdir); strcat(fpath,"/"); strncat(fpath,nm,80);
             if(data_off + fsz <= len) (void)write_file(fpath, buf+data_off, fsz);
+            usb_poll(); /* keep mouse/input alive during slow USB extraction */
+        } else if(!bad && type=='5'){
+            /* directory already handled above */
         }
         if(next <= off) break;
         off = next;
+        if((off & 0x7FFF) == 0) usb_poll();
     }
     kfree(buf);
+    /* marker per spec */
+    { char mpath[160]; strncpy(mpath,outdir,sizeof(mpath)-1); mpath[sizeof(mpath)-1]=0; strncat(mpath,"/.txpk-installed",sizeof(mpath)-strlen(mpath)-1); const char *one="1"; write_file(mpath, one, 1); }
+    return 0;
+}
+
+static int dep_is_known(const char *d){
+    return strcmp(d,"libc")==0 || strcmp(d,"libgfx2d")==0 || strcmp(d,"libtrixie")==0 || strcmp(d,"libm")==0;
+}
+static int check_system_deps(const app_info_t *a){
+    if(!a->deps[0]) return 0;
+    char buf[64]; strncpy(buf,a->deps,sizeof(buf)-1); buf[sizeof(buf)-1]=0;
+    for(int i=0; buf[i]; ++i) if(buf[i]==',') buf[i]=' ';
+    char *p=buf;
+    while(*p){
+        while(*p==' '||*p=='\t') p++;
+        if(!*p) break;
+        char tok[32]; int t=0;
+        while(*p && *p!=' ' && *p!='\t' && t<31) tok[t++]=*p++;
+        tok[t]=0;
+        if(tok[0] && !dep_is_known(tok)){
+            serial_write("[KLOG] APP: dependencia ausente: "); serial_write(tok); serial_write("\\n");
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -152,28 +190,17 @@ int app_ensure_installed(const char *id){
     app_info_t *a = (app_info_t*)app_find(id);
     if(!a) return -1;
     if(a->pkg[0] == 0) return 0; /* directory bundle / kernel builtin, already there */
-    /* Fast path: already extracted to .cache AND binary present -> skip slow
-     * pendrive re-extract on every open. (real-HW: slow USB app latency.) */
+    /* Fast path: already installed AND binary present -> skip slow re-extract. */
     vfs_stat_t st;
     if(a->exec[0] && vfs_stat(a->exec, &st)==0) return 0;
-    /* cache dir exists but exec missing -> still re-extract */
-    serial_write("[KLOG] APP: extraindo "); serial_write(a->pkg); serial_write("\n");
+    if(check_system_deps(a)!=0) return -1;
+    serial_write("[KLOG] APP: extraindo "); serial_write(a->pkg); serial_write("\\n");
     if(txpk_extract(a->pkg, a->id)!=0) return -1;
     return 0;
 }
 
 int app_scan(void){
     apps_n=0; memset(apps,0,sizeof(apps));
-    /* Built-in in-kernel app: `log` shows serial_bootlog_data() from RAM,
-     * NOT a .txpk on disk and NOT requiring /aplicativos. */
-    if(apps_n < APP_MAX){
-        app_info_t *lg=&apps[apps_n++];
-        memset(lg,0,sizeof(*lg));
-        strncpy(lg->id,"log",sizeof(lg->id)-1);
-        strncpy(lg->name,"Log do Kernel",sizeof(lg->name)-1);
-        strncpy(lg->exec,"kernel-ram",sizeof(lg->exec)-1); /* not proc_exec .txpk */
-        lg->present=1;
-    }
     vfs_node_t nodes[32]; int n=vfs_list("/aplicativos", nodes, 32);
     if(n<=0){ serial_write("[KLOG] APP: sem /aplicativos\n"); return apps_n; }
     for(int i=0;i<n && apps_n<APP_MAX;++i){
@@ -181,19 +208,27 @@ int app_scan(void){
         char p[128]; strcpy(p,"/aplicativos/"); strncat(p,nodes[i].name,64);
         if(nodes[i].type==2){
             char cfg[160]; strcpy(cfg,p); strcat(cfg,"/app.cfg");
+            char mft[160]; strcpy(mft,p); strcat(mft,"/manifest.txpk");
             app_info_t tmp; memset(&tmp,0,sizeof(tmp));
             strncpy(tmp.id,nodes[i].name,sizeof(tmp.id)-1);
             size_t idl = strlen(tmp.id);
             if(idl > 5 && strcmp(tmp.id + idl - 5, ".txpk") == 0) tmp.id[idl-5] = 0;
-            if(parse_cfg(cfg,&tmp)==0){
-                apps[apps_n++]=tmp;
-                serial_write("[KLOG] APP: "); serial_write(tmp.id); serial_write(" -> "); serial_write(tmp.name); serial_write("\n");
-            }
+            /* Prefer manifest.txpk (new spec), fallback to app.cfg */
+            if(parse_cfg(mft,&tmp)!=0) { memset(&tmp,0,sizeof(tmp)); strncpy(tmp.id,nodes[i].name,sizeof(tmp.id)-1); if(idl>5 && strcmp(tmp.id+idl-5,".txpk")==0) tmp.id[idl-5]=0; if(parse_cfg(cfg,&tmp)!=0) continue; }
+            int dup=0; for(int j=0;j<apps_n;j++) if(strcmp(apps[j].id,tmp.id)==0){ dup=1; break; }
+            if(dup) continue;
+            /* resolve relative exec/icon against app dir */
+            if(tmp.exec[0] && tmp.exec[0]!='/'){ char e[64]; strncpy(e,tmp.exec,63); e[63]=0; strncpy(tmp.exec,p,sizeof(tmp.exec)-1); tmp.exec[sizeof(tmp.exec)-1]=0; strncat(tmp.exec,"/",sizeof(tmp.exec)-strlen(tmp.exec)-1); strncat(tmp.exec,e,sizeof(tmp.exec)-strlen(tmp.exec)-1); }
+            if(tmp.icon[0] && tmp.icon[0]!='/'){ char ic[64]; strncpy(ic,tmp.icon,63); ic[63]=0; strncpy(tmp.icon,p,sizeof(tmp.icon)-1); tmp.icon[sizeof(tmp.icon)-1]=0; strncat(tmp.icon,"/",sizeof(tmp.icon)-strlen(tmp.icon)-1); strncat(tmp.icon,ic,sizeof(tmp.icon)-strlen(tmp.icon)-1); }
+            apps[apps_n++]=tmp;
+            serial_write("[KLOG] APP: "); serial_write(tmp.id); serial_write(" -> "); serial_write(tmp.name); serial_write("\n");
         } else if(nodes[i].type==1 && ends_with(nodes[i].name,".txpk")){
             app_info_t tmp; memset(&tmp,0,sizeof(tmp));
             strncpy(tmp.id,nodes[i].name,sizeof(tmp.id)-1);
             size_t idl = strlen(tmp.id);
             if(idl > 5 && strcmp(tmp.id + idl - 5, ".txpk") == 0) tmp.id[idl-5] = 0;
+            int dup=0; for(int j=0;j<apps_n;j++) if(strcmp(apps[j].id,tmp.id)==0){ dup=1; break; }
+            if(dup) continue;
             strncpy(tmp.pkg,p,sizeof(tmp.pkg)-1);
             if(txpk_read_manifest(p, tmp.id, &tmp)==0){
                 apps[apps_n++]=tmp;
