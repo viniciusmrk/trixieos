@@ -76,8 +76,7 @@ static void draw_fox_mascot(int cx, int cy, int s){
 }
 
 static void wallpaper(uint32_t sw,uint32_t sh){
-    /* Prefer the high-quality fox wallpaper asset when available. */
-    if (gfx2d_draw_bmp_file_scaled("/system/wallpapers/fox.bmp", 0, 0, (int)sw, (int)sh) == 0) return;
+    /* Procedural wallpaper: fast on real HW (no large disk read). */
     /* Rich dark gradient with dithering */
     gfx2d_fill_gradient_linear(0,0,sw,sh,0x0F1830,0x1A2E52,1);
     /* top glow */

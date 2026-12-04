@@ -320,8 +320,9 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     ioapic_init(acpi_ioapic_addr()); boot_step("IOAPIC: OK", 0x007CFC00);
     ioapic_set_irq(1, 33, (uint8_t)lapic_id());
     ioapic_set_irq(12, 44, (uint8_t)lapic_id());
-    ahci_init();            boot_step("AHCI: OK", 0x007CFC00);
     usb_init();             boot_step_ok("USB: OK", 0x007CFC00);
+    if (ahci_init() == 0)   boot_step("AHCI: OK", 0x007CFC00);
+    else                    boot_step("AHCI: falhou (continuando)", 0x00FFAA00);
     pci_probe_all();        /* bind registered PCI drivers (after AHCI/USB) */
     /* USB diagnostics on screen */
     {

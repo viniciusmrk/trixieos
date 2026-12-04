@@ -123,7 +123,8 @@ static void port_stop(struct hba_port *p) {
 }
 
 static void port_start(struct hba_port *p) {
-    while (p->cmd & PORT_CMD_CR) {}
+    for(int t=0; t<500000 && (p->cmd & PORT_CMD_CR); t++) __asm__ volatile("pause");
+    if (p->cmd & PORT_CMD_CR) { serial_write("[KLOG] AHCI: port CR stuck\n"); return; }
     /* clear SATA errors + interrupt status, power on + spin up (Linux) */
     p->serr = 0xFFFFFFFFu;
     p->is   = 0xFFFFFFFFu;
@@ -223,21 +224,25 @@ int ahci_init(void) {
     }
     if (!dev) { serial_write("[KLOG] AHCI: controlador não encontrado\n"); return -1; }
 
-    uint32_t bar5 = pci_read_config32(dev->bus, dev->slot, dev->func, 0x24) & 0xFFFFFFF0u;
-    hba = (struct hba_mem *)(uint64_t)bar5;
+    uint32_t bar5_raw = pci_read_config32(dev->bus, dev->slot, dev->func, 0x24);
+    uint64_t bar5 = (uint64_t)(bar5_raw & 0xFFFFFFF0u);
+    if ((bar5_raw & 0x6u) == 0x4u) /* 64-bit BAR */
+        bar5 |= ((uint64_t)pci_read_config32(dev->bus, dev->slot, dev->func, 0x28) << 32);
+    hba = (struct hba_mem *)(uintptr_t)bar5;
     pci_enable_mmio(dev);   /* Memory Space + Bus Master for DMA (was missing) */
     /* Map MMIO pages (ABAR usually 0x1100 bytes, map 8K to be safe) */
     for (uint64_t off = 0; off < 0x2000; off += 0x1000) {
         vmm_map_page(bar5 + off, bar5 + off, VMM_FLAG_PRESENT | VMM_FLAG_WRITE);
     }
 
-    /* Global host reset first (Linux ahci_reset_controller): AHCI mode,
-     * HOST_RESET, restore, then AHCI again. Must not touch anything before. */
-    hba->ghc |= GHC_AE;
-    hba->ghc |= GHC_HR;                 /* HBA_GHC hard reset */
-    for(volatile int d=0; d<100000; ++d) __asm__ volatile("pause");
-    for(int i=0;i<1000;++i){ if(!(hba->ghc & GHC_HR)) break; __asm__ volatile("pause"); }
-    hba->ghc |= GHC_AE;                 /* re-enable AHCI mode after reset */
+    /* Avoid HBA hard reset if BIOS already left AHCI active (real HW compat). */
+    if (!(hba->ghc & GHC_AE)) {
+        hba->ghc |= GHC_AE;
+        hba->ghc |= GHC_HR;
+        for(volatile int d=0; d<100000; ++d) __asm__ volatile("pause");
+        for(int i=0;i<1000;++i){ if(!(hba->ghc & GHC_HR)) break; __asm__ volatile("pause"); }
+        hba->ghc |= GHC_AE;
+    }
     hba->is = 0xFFFFFFFFu;   /* clear HBA interrupt status */
     uint32_t pi = hba->pi;
     for (int i = 0; i < 32; ++i) {
