@@ -329,11 +329,12 @@ static uint64_t push_user_str(uint64_t *rsp, uint64_t pml4, const char *s){
 
 int proc_exec(const char *path, char *const argv[]) {
     uint64_t entry=0, pml4=0, stack_top=0;
+    serial_write("[KLOG] exec: load begin "); serial_write(path); serial_write("\n");
     if (elf_load_user(path, &entry, &pml4, &stack_top) != 0) {
         serial_write("[KLOG] exec: load fail "); serial_write(path); serial_write("\n");
         return -1;
     }
-    serial_write("[KLOG] exec: entering user "); serial_write(path); serial_write("\n");
+    serial_write("[KLOG] exec: loaded "); serial_write(path); serial_write("\n");
     uint64_t rsp = stack_top - 8;
     int argc=0;
     if(argv){ while(argv[argc] && argc<16) argc++; }
@@ -347,9 +348,13 @@ int proc_exec(const char *path, char *const argv[]) {
     if(argc==0) push_user_qword(&rsp,pml4,prog_ptr);
     uint64_t final_argc = (uint64_t)(argc==0?1:argc);
     push_user_qword(&rsp,pml4,final_argc);
+    serial_write("[KLOG] exec: stack ready\n");
     { uint64_t *p=(uint64_t*)pml4; for(int i=0;i<256;i++){ if(p[i]&1) p[i]|=4; } }
+    serial_write("[KLOG] exec: spawning\n");
     int tid = sched_spawn_user(entry, rsp, pml4, path);
-    if (tid < 0) return -1;
+    if (tid < 0) { serial_write("[KLOG] exec: spawn fail\n"); return -1; }
     proc_last_tid = tid;
+    serial_write("[KLOG] exec: spawned tid="); /* simple decimal */
+    char tb[16]; int ti=0; int tv=tid; if(tv==0) tb[ti++]='0'; else { char tmp[16]; int tj=0; while(tv>0&&tj<15){ tmp[tj++]='0'+(tv%10); tv/=10;} while(tj>0) tb[ti++]=tmp[--tj]; } tb[ti]=0; serial_write(tb); serial_write("\n");
     return 0;
 }

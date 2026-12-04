@@ -186,15 +186,46 @@ static uint64_t *deep_copy_table(uint64_t *src, int level) {
     return dst;
 }
 
+static uint64_t *shallow_clone_table(uint64_t *src, int level){
+    /* Clone page-table structure (not data pages) so user mappings are isolated. */
+    uint64_t *dst = (uint64_t*)pmm_alloc_page();
+    if(!dst) return 0;
+    memset(dst,0,PAGE_SIZE);
+    for(int i=0;i<512;i++){
+        uint64_t e = src[i];
+        if(!(e & VMM_FLAG_PRESENT)) continue;
+        if(level==1 && (e & (1ull<<7))){ /* 2MB huge page: copy leaf */
+            dst[i] = e;
+            continue;
+        }
+        if(level==0){ /* 4K leaf */
+            dst[i] = e;
+            continue;
+        }
+        uint64_t *child = (uint64_t*)(e & PTE_ADDR_MASK);
+        uint64_t *cc = shallow_clone_table(child, level-1);
+        if(!cc){ dst[i]=0; continue; }
+        dst[i] = ((uint64_t)(uintptr_t)cc & PTE_ADDR_MASK) | (e & 0xFFFull);
+    }
+    return dst;
+}
+
 uint64_t *vmm_new_user_pml4(void){
     uint64_t *pml4 = (uint64_t*)pmm_alloc_page();
     if (!pml4) return 0;
     memset(pml4,0,PAGE_SIZE);
-    /* Share kernel mappings (both halves). Low-half deep copy caused PMM
-     * corruption/triple faults on CR3 switch; sharing keeps kernel code
-     * mapped and avoids massive page-table duplication. User mappings
-     * (0x400000 code, 2GB stack, heap) are added by elf_load_user. */
-    for (int i=0;i<512;++i) pml4[i] = kernel_pml4[i];
+    /* Share upper half (kernel). Clone lower half structure so each process
+     * gets isolated user mappings (loading a second ELF must not corrupt
+     * another process' page tables). */
+    for(int i=256;i<512;i++) pml4[i] = kernel_pml4[i];
+    for(int i=0;i<256;i++){
+        uint64_t e = kernel_pml4[i];
+        if(!(e & VMM_FLAG_PRESENT)) { pml4[i]=0; continue; }
+        uint64_t *pdpt = (uint64_t*)(e & PTE_ADDR_MASK);
+        uint64_t *pdpt2 = shallow_clone_table(pdpt, 2); /* pdpt level below pml4 */
+        if(!pdpt2){ pml4[i]=e; continue; } /* fallback share */
+        pml4[i] = ((uint64_t)(uintptr_t)pdpt2 & PTE_ADDR_MASK) | (e & 0xFFFull);
+    }
     return pml4;
 }
 

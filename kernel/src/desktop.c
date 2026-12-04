@@ -356,51 +356,47 @@ static void draw_iw_content(iwin_t *w0){
         gfx2d_fill_rect(cx+16,cy+82,(int)(bw*pct/100),12,0x0A84FF);
         gfx2d_draw_rect(cx+16,cy+82,bw,12,0x4A5565);
 
-        /* cpu per core (real-time via delta) */
-        gfx2d_draw_string(cx+16,cy+108,"Uso por nucleo (tempo real, 1s):",0xFFFFFF,0x1F2125);
+        /* cpu per core (Windows-like: % busy over 1s interval) */
+        gfx2d_draw_string(cx+16,cy+108,"CPU",0xFFFFFF,0x1F2125);
         int cpus = smp_cpu_online(); if(cpus<1) cpus=1; if(cpus>8) cpus=8;
         static uint64_t last_tt[8];
         static uint64_t last_id[8];
         static uint32_t last_usage[8];
-        static uint32_t last_busy[8];
-        static uint32_t last_total[8];
         static uint64_t last_sample_tick=0;
         uint64_t nowt = timer_get_ticks();
-        int do_sample = (last_sample_tick==0 || (nowt - last_sample_tick) >= 100); /* 1s */
+        int do_sample = (last_sample_tick==0 || (nowt - last_sample_tick) >= 100); /* 1s window */
+        uint32_t sum_usage = 0;
         for(int c=0;c<cpus;c++){
             uint64_t tt=0,id=0; sched_cpu_usage(c,&tt,&id);
             if(do_sample){
                 uint64_t dtt = tt - last_tt[c];
                 uint64_t did = id - last_id[c];
                 if(did > dtt) did = dtt;
-                uint64_t dbusy = dtt - did;
-                last_total[c] = (uint32_t)dtt;
-                last_busy[c] = (uint32_t)dbusy;
-                if(dtt > 0) last_usage[c] = (uint32_t)((dbusy*100)/dtt);
+                if(dtt > 0) last_usage[c] = (uint32_t)(((dtt-did)*100)/dtt);
                 else last_usage[c] = 0;
                 last_tt[c]=tt; last_id[c]=id;
             }
             uint32_t usage = last_usage[c]; if(usage>100) usage=100;
-            char line[96]; int lp=0; const char *cp="CPU"; while(*cp) line[lp++]=*cp++;
-            line[lp++]='0'+(c%10); line[lp++]=':'; line[lp++]=' ';
+            sum_usage += usage;
+            char line[32]; int lp=0; const char *cp="CPU "; while(*cp) line[lp++]=*cp++;
+            line[lp++]='0'+(c%10); line[lp++]=' '; line[lp++]=' ';
             char pn[8]; int pi2=0; uint32_t uv=usage; if(uv==0) pn[pi2++]='0'; else { char tmp[8]; int ti=0; while(uv>0&&ti<7){ tmp[ti++]='0'+(uv%10); uv/=10;} while(ti>0) pn[pi2++]=tmp[--ti]; } pn[pi2]=0;
-            for(int k=0;pn[k];k++) line[lp++]=pn[k]; line[lp++]='%';
-            line[lp++]=' '; line[lp++]='(';
-            char bn[12]; int bi=0; uint32_t bv=last_busy[c]; if(bv==0) bn[bi++]='0'; else { char tmp[12]; int ti=0; while(bv>0&&ti<11){ tmp[ti++]='0'+(bv%10); bv/=10;} while(ti>0) bn[bi++]=tmp[--ti]; } bn[bi]=0;
-            for(int k=0;bn[k];k++) line[lp++]=bn[k];
-            line[lp++]='/';
-            char dn[12]; int di2=0; uint32_t dv2=last_total[c]; if(dv2==0) dn[di2++]='0'; else { char tmp[12]; int ti=0; while(dv2>0&&ti<11){ tmp[ti++]='0'+(dv2%10); dv2/=10;} while(ti>0) dn[di2++]=tmp[--ti]; } dn[di2]=0;
-            for(int k=0;dn[k];k++) line[lp++]=dn[k];
-            line[lp++]=' '; line[lp++]='t'; line[lp++]='i'; line[lp++]='c'; line[lp++]='k'; line[lp++]='s'; line[lp++]=')'; line[lp]=0;
-            gfx2d_draw_string(cx+16,cy+130+c*26,line,0xDCE3EC,0x1F2125);
-            gfx2d_fill_rect(cx+280,cy+130+c*26,bw-280,12,0x2A2E36);
-            gfx2d_fill_rect(cx+280,cy+130+c*26,(int)((bw-280)*usage/100),12,0x34C759);
-            gfx2d_draw_rect(cx+280,cy+130+c*26,bw-280,12,0x4A5565);
+            for(int k=0;pn[k];k++) line[lp++]=pn[k]; line[lp++]='%'; line[lp]=0;
+            gfx2d_draw_string(cx+24,cy+132+c*28,line,0xDCE3EC,0x1F2125);
+            gfx2d_fill_rect(cx+120,cy+132+c*28,bw-120,14,0x2A2E36);
+            gfx2d_fill_rect(cx+120,cy+132+c*28,(int)((bw-120)*usage/100),14,(usage>85)?0xFF6B6B:(usage>50)?0xFFB340:0x34C759);
+            gfx2d_draw_rect(cx+120,cy+132+c*28,bw-120,14,0x4A5565);
         }
         if(do_sample) last_sample_tick = nowt;
+        /* overall */
+        uint32_t avg = (cpus>0)?(sum_usage/(uint32_t)cpus):0;
+        char ov[32]; int op=0; const char *ot="Total: "; while(*ot) ov[op++]=*ot++;
+        char an[8]; int ai=0; uint32_t av=avg; if(av==0) an[ai++]='0'; else { char tmp[8]; int ti=0; while(av>0&&ti<7){ tmp[ti++]='0'+(av%10); av/=10;} while(ti>0) an[ai++]=tmp[--ti]; } an[ai]=0;
+        for(int k=0;an[k];k++) ov[op++]=an[k]; ov[op++]='%'; ov[op]=0;
+        gfx2d_draw_string(cx+cw-120,cy+108,ov,0xAEB8C6,0x1F2125);
 
         /* disk */
-        int dy = cy+130+cpus*26+10;
+        int dy = cy+145+cpus*28;
         gfx2d_draw_string(cx+16,dy,"Disco: / (ext2/ext3) - uso detalhado indisponivel",0xAAB4C2,0x1F2125);
         gfx2d_draw_string(cx+16,dy+22,"(statfs nao implementado no VFS)",0x7F8A9A,0x1F2125);
     }
@@ -500,7 +496,7 @@ static void launch_external(const app_info_t *a,uint32_t sw,uint32_t sh){
     /* pump input before any slow disk work so the mouse doesn't freeze */
     usb_poll();
     int ww=clampi((int)sw-200,420,760), wh=clampi((int)sh-220,300,520);
-    if(str_contains(a->name,"Calculadora") || str_contains(a->exec,"calculadora")){ ww=340; wh=480; }
+    if(str_contains(a->name,"Calculadora") || str_contains(a->exec,"calculadora")){ ww=360; wh=520; }
     int wx=((int)sw-ww)/2, wy=52;
     int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
     gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch); if(!wb) return;
@@ -639,7 +635,7 @@ static void launch_path(const char *path, const char *title, uint32_t sw, uint32
     if(syscall_win_count() >= 6) return;
     usb_poll();
     int ww=clampi((int)sw-200,420,760), wh=clampi((int)sh-220,300,520);
-    if(str_contains(title,"Calculadora") || str_contains(path,"calculadora")){ ww=340; wh=480; }
+    if(str_contains(title,"Calculadora") || str_contains(path,"calculadora")){ ww=360; wh=520; }
     int wx=((int)sw-ww)/2, wy=52;
     int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
     gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch); if(!wb) return;

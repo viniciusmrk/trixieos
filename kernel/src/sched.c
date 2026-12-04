@@ -12,7 +12,7 @@
 
 static uint64_t kernel_cr3;
 
-#define MAX_TASKS 64
+#define MAX_TASKS 128
 #define MAX_CPUS  32
 #define STACK_PAGES 1
 
