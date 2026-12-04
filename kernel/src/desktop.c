@@ -967,7 +967,7 @@ void desktop_run(void){
         gfx2d_unlock(); gfx2d_present();
 
         pmx=mx; pmy=my; pbtn=btn;
-        while(timer_get_ticks()==last){ usb_poll(); __asm__ volatile("hlt"); }
+        while(timer_get_ticks()==last){ usb_poll(); sched_yield(); }
         last=timer_get_ticks();
     }
 }
