@@ -247,64 +247,65 @@ static void draw_iw_content(iwin_t *w0){
         if(fm_dirty) fm_refresh();
         int mxw = 0; /* unused marker */ (void)mxw;
         /* toolbar */
-        gfx2d_fill_rect(cx,cy,cw,44,0x20242C);
-        gfx2d_fill_rect(cx,cy+43,cw,1,0x3A404A);
+        gfx2d_fill_rect(cx,cy,cw,46,0x1F232B);
+        gfx2d_fill_rect(cx,cy+45,cw,1,0x353C48);
         /* nav buttons */
-        int bx=cx+10, by=cy+8;
-        gfx2d_fill_rounded_rect(bx,by,30,28,6,0x2D3340); gfx2d_draw_rounded_rect(bx,by,30,28,6,0x4A5565); gfx2d_draw_string(bx+10,by+7,"<",0xE6EBF2,0x2D3340);
-        gfx2d_fill_rounded_rect(bx+36,by,30,28,6,0x2D3340); gfx2d_draw_rounded_rect(bx+36,by,30,28,6,0x4A5565); gfx2d_draw_string(bx+46,by+7,"^",0xE6EBF2,0x2D3340);
-        gfx2d_fill_rounded_rect(bx+72,by,30,28,6,0x2D3340); gfx2d_draw_rounded_rect(bx+72,by,30,28,6,0x4A5565); gfx2d_draw_string(bx+82,by+7,"R",0xE6EBF2,0x2D3340);
+        int bx=cx+12, by=cy+9;
+        gfx2d_fill_rounded_rect(bx,by,32,28,8,0x2B313B); gfx2d_draw_rounded_rect(bx,by,32,28,8,0x465061); gfx2d_draw_string(bx+11,by+7,"<",0xEDF2F8,0x2B313B);
+        gfx2d_fill_rounded_rect(bx+38,by,32,28,8,0x2B313B); gfx2d_draw_rounded_rect(bx+38,by,32,28,8,0x465061); gfx2d_draw_string(bx+49,by+7,"^",0xEDF2F8,0x2B313B);
+        gfx2d_fill_rounded_rect(bx+76,by,32,28,8,0x2B313B); gfx2d_draw_rounded_rect(bx+76,by,32,28,8,0x465061); gfx2d_draw_string(bx+87,by+7,"R",0xEDF2F8,0x2B313B);
         /* address bar */
-        int ax=cx+122, aw=cw-132;
-        gfx2d_fill_rounded_rect(ax,by,aw,28,6,0x171B22); gfx2d_draw_rounded_rect(ax,by,aw,28,6,0x3E4755);
-        gfx2d_draw_string(ax+10,by+7,fm_path,0xD7DFEA,0x171B22);
+        int ax=cx+126, aw=cw-138;
+        gfx2d_fill_rounded_rect(ax,by,aw,28,8,0x151922); gfx2d_draw_rounded_rect(ax,by,aw,28,8,0x3D4655);
+        gfx2d_draw_string(ax+12,by+7,fm_path,0xE6EBF2,0x151922);
 
         /* sidebar */
-        int sideW = 170;
-        int topY = cy+44;
-        int bodyH = ch-44-24;
-        gfx2d_fill_rect(cx,topY,sideW,bodyH,0x1E222A);
-        gfx2d_fill_rect(cx+sideW-1,topY,1,bodyH,0x343B47);
-        gfx2d_draw_string(cx+14,topY+10,"Acesso rapido",0x8B95A5,0x1E222A);
+        int sideW = 190;
+        int topY = cy+46;
+        int bodyH = ch-46-26;
+        gfx2d_fill_rect(cx,topY,sideW,bodyH,0x1A1F27);
+        gfx2d_fill_rect(cx+sideW-1,topY,1,bodyH,0x333B47);
+        gfx2d_draw_string(cx+16,topY+12,"Acesso rapido",0x8F9AAA,0x1A1F27);
         const char *sn[]={"Este PC","Sistema","Usuario","Desktop","Documentos","Downloads","Lixeira"};
         const char *sp[]={"/","/","/usuario","/usuario/Desktop","/usuario/Documentos","/usuario/Downloads","/usuario/trixie/.local/share/Trash"};
         for(int i=0;i<7;i++){
-            int iy=topY+30+i*30;
+            int iy=topY+34+i*32;
             int active = (strcmp(fm_path, sp[i])==0) || (i==0 && fm_path[0]=='/' && fm_path[1]==0);
-            uint32_t sbg = active?0x2B5EA8:0x1E222A;
-            if(active) gfx2d_fill_rounded_rect(cx+8,iy,sideW-16,24,6,sbg);
-            if(i==0) gfx2d_fill_rect(cx+16,iy+5,14,12,active?0xFFFFFF:0x8AB4F8);
-            else gfx2d_fill_rect(cx+16,iy+5,16,12,active?0xFFFFFF:0x7DCFFF);
-            gfx2d_draw_string(cx+40,iy+5,sn[i],active?0xFFFFFF:0xDCE3EC,sbg);
+            uint32_t sbg = active?0x2A5FA8:0x1A1F27;
+            if(active) gfx2d_fill_rounded_rect(cx+10,iy,sideW-20,26,8,sbg);
+            if(i==0) { gfx2d_fill_rect(cx+20,iy+6,14,12,active?0xFFFFFF:0x8AB4F8); gfx2d_fill_rect(cx+20,iy+5,6,3,active?0xFFFFFF:0x8AB4F8); }
+            else { gfx2d_fill_rect(cx+20,iy+7,16,11,active?0xFFFFFF:0x7DCFFF); gfx2d_fill_rect(cx+20,iy+5,8,3,active?0xFFFFFF:0x7DCFFF); }
+            gfx2d_draw_string(cx+44,iy+6,sn[i],active?0xFFFFFF:0xDCE3EC,sbg);
         }
 
         /* content header */
         int listX = cx+sideW;
         int listW = cw-sideW;
-        gfx2d_fill_rect(listX,topY,listW,26,0x1A1D24);
-        gfx2d_fill_rect(listX,topY+25,listW,1,0x343B47);
-        gfx2d_draw_string(listX+14,topY+6,"Nome",0x8B95A5,0x1A1D24);
-        gfx2d_draw_string(listX+listW-90,topY+6,"Tipo",0x8B95A5,0x1A1D24);
+        gfx2d_fill_rect(listX,topY,listW,28,0x171B22);
+        gfx2d_fill_rect(listX,topY+27,listW,1,0x343B47);
+        gfx2d_draw_string(listX+18,topY+7,"Nome",0x9AA6B5,0x171B22);
+        gfx2d_draw_string(listX+listW-100,topY+7,"Tipo",0x9AA6B5,0x171B22);
 
         /* content */
-        int y=topY+32;
-        int rowH=28;
+        int y=topY+36;
+        int rowH=30;
         int shown=0;
         int rowsMax=(bodyH-32)/rowH; if(rowsMax<1) rowsMax=1;
-        for(int i=0;i<fm_n && y < topY+bodyH-4; i++){
+        for(int i=0;i<fm_n && y < topY+bodyH-6; i++){
             if(fm_nodes[i].name[0]=='.' && (fm_nodes[i].name[1]==0 || (fm_nodes[i].name[1]=='.'&&fm_nodes[i].name[2]==0))) continue;
             if(shown < fm_scroll){ shown++; continue; }
-            uint32_t bg2=(fm_sel==i)?0x2C5FA8:((shown%2==0)?0x1B1F27:0x181C23);
-            gfx2d_fill_rect(listX+6,y-2,listW-12,rowH-2,bg2);
+            uint32_t bg2=(fm_sel==i)?0x2A5FA8:((shown%2==0)?0x1C2028:0x191D24);
+            if(fm_sel==i) gfx2d_fill_rounded_rect(listX+8,y-2,listW-16,rowH-2,6,bg2);
+            else gfx2d_fill_rect(listX+8,y-2,listW-16,rowH-2,bg2);
             /* icon */
-            int ix=listX+14, iy=y+2;
+            int ix=listX+18, iy2=y+3;
             if(fm_nodes[i].type==2){
-                gfx2d_fill_rect(ix,iy+4,18,12,0x7DCFFF); gfx2d_fill_rect(ix,iy+2,8,4,0x7DCFFF); gfx2d_draw_rect(ix,iy+2,18,14,0x3A6078);
+                gfx2d_fill_rect(ix,iy2+5,20,13,0x7DCFFF); gfx2d_fill_rect(ix,iy2+2,9,4,0x7DCFFF); gfx2d_draw_rect(ix,iy2+2,20,16,0x4C7692);
             } else {
-                gfx2d_fill_rect(ix+2,iy,12,16,0xE6EBF2); gfx2d_fill_rect(ix+10,iy,4,4,0x20242C); gfx2d_draw_rect(ix+2,iy,12,16,0x6A7280);
+                gfx2d_fill_rect(ix+3,iy2,14,18,0xEDF2F8); gfx2d_fill_rect(ix+12,iy2,5,5,0x20242C); gfx2d_draw_rect(ix+3,iy2,14,18,0x6A7280);
             }
-            gfx2d_draw_string(listX+42,y+4, fm_nodes[i].name, (fm_sel==i)?0xFFFFFF:0xE6EBF2, bg2);
-            gfx2d_draw_string(listX+listW-90,y+4, fm_nodes[i].type==2?"Pasta":"Arquivo", (fm_sel==i)?0xDCE8F5:0x9AA6B5, bg2);
+            gfx2d_draw_string(listX+48,y+5, fm_nodes[i].name, (fm_sel==i)?0xFFFFFF:0xE8EDF3, bg2);
+            gfx2d_draw_string(listX+listW-100,y+5, fm_nodes[i].type==2?"Pasta":"Arquivo", (fm_sel==i)?0xDCE8F5:0x9AA6B5, bg2);
             y+=rowH; shown++;
         }
         if(fm_n==0){
@@ -512,7 +513,12 @@ static void launch_external(const app_info_t *a,uint32_t sw,uint32_t sh){
 
 static void open_internal(int id,const char *title,uint32_t sw,uint32_t sh){
     iwin_t *w0=iw_by_id(id);
-    if(!w0){ int ww=420,wh=260,wx=((int)sw-ww)/2,wy=80; w0=iw_alloc(id,title,wx,wy,ww,wh); }
+    if(!w0){
+        int ww=420,wh=260,wx=((int)sw-ww)/2,wy=80;
+        if(id==IW_FILES){ ww=clampi((int)sw-120,680,980); wh=clampi((int)sh-140,420,620); wx=((int)sw-ww)/2; wy=56; }
+        else if(id==IW_MON){ ww=520; wh=320; wx=((int)sw-ww)/2; wy=70; }
+        w0=iw_alloc(id,title,wx,wy,ww,wh);
+    }
     if(!w0) return; w0->min=0; for(int i=0;i<MAX_IW;i++) if(&iws[i]==w0) iw_bring_top(i);
     syscall_win_set_focus(0);
 }
@@ -727,11 +733,11 @@ void desktop_run(void){
                         /* select row under cursor */
                         if(fm_dirty) fm_refresh();
                         int cx=w0->x+1, cy=w0->y+34, cw2=w0->w-2, ch2=w0->h-35;
-                        int sideW=170, topY=cy+44, bodyH=ch2-44-24;
+                        int sideW=190, topY=cy+46, bodyH=ch2-46-26;
                         int listX=cx+sideW, listW=cw2-sideW;
                         fm_sel = -1;
-                        if(inr(mx,my,listX,topY+26,listW,bodyH-26)){
-                            int row=(my-(topY+32))/28;
+                        if(inr(mx,my,listX,topY+28,listW,bodyH-28)){
+                            int row=(my-(topY+36))/30;
                             int shown=0,vis=0;
                             for(int ni=0;ni<fm_n;ni++){
                                 if(fm_nodes[ni].name[0]=='.' && (fm_nodes[ni].name[1]==0 || (fm_nodes[ni].name[1]=='.'&&fm_nodes[ni].name[2]==0))) continue;
@@ -865,26 +871,26 @@ void desktop_run(void){
                             else if(w0->id==IW_FILES){
                                 if(fm_dirty) fm_refresh();
                                 int cx=w0->x+1, cy=w0->y+34, cw=w0->w-2, ch=w0->h-35;
-                                int bx=cx+10, by=cy+8;
+                                int bx=cx+12, by=cy+9;
                                 /* nav buttons */
-                                if(inr(mx,my,bx,by,30,28)){
+                                if(inr(mx,my,bx,by,32,28)){
                                     if(fm_hist_pos>0){ fm_hist_pos--; int i=0; while(fm_hist[fm_hist_pos][i]&&i<127){ fm_path[i]=fm_hist[fm_hist_pos][i]; i++; } fm_path[i]=0; fm_sel=-1; fm_scroll=0; fm_dirty=1; }
-                                } else if(inr(mx,my,bx+36,by,30,28)){
+                                } else if(inr(mx,my,bx+38,by,32,28)){
                                     char p2[128]; int pi=0; while(fm_path[pi]&&pi<127){ p2[pi]=fm_path[pi]; pi++; } p2[pi]=0; fm_parent(p2); fm_go(p2);
-                                } else if(inr(mx,my,bx+72,by,30,28)){
+                                } else if(inr(mx,my,bx+76,by,32,28)){
                                     fm_dirty=1;
                                 } else {
-                                    int sideW=170, topY=cy+44, bodyH=ch-44-24;
+                                    int sideW=190, topY=cy+46, bodyH=ch-46-26;
                                     /* sidebar */
                                     if(inr(mx,my,cx,topY,sideW,bodyH)){
-                                        int si=(my-(topY+30))/30;
+                                        int si=(my-(topY+34))/32;
                                         const char *sp[]={"/","/","/usuario","/usuario/Desktop","/usuario/Documentos","/usuario/Downloads","/usuario/trixie/.local/share/Trash"};
                                         if(si>=0 && si<7){ fm_go(sp[si]); }
                                     } else {
                                         /* list */
                                         int listX=cx+sideW, listW=cw-sideW;
-                                        if(inr(mx,my,listX,topY+26,listW,bodyH-26)){
-                                            int row=(my-(topY+32))/28;
+                                        if(inr(mx,my,listX,topY+28,listW,bodyH-28)){
+                                            int row=(my-(topY+36))/30;
                                             int shown=0, vis=0, idxn=-1;
                                             for(int ni=0;ni<fm_n;ni++){
                                                 if(fm_nodes[ni].name[0]=='.' && (fm_nodes[ni].name[1]==0 || (fm_nodes[ni].name[1]=='.'&&fm_nodes[ni].name[2]==0))) continue;
