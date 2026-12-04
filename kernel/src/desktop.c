@@ -184,8 +184,6 @@ static void draw_chrome(int x,int y,int w,int h,const char *title,int focused){
     uint32_t bd=focused?0x6B7280:0x454B57;
     uint32_t bg=0x1B1E24;
     int r=12;
-    /* shadow */
-    gfx2d_fill_rounded_rect_alpha(x+8,y+10,w,h,r,0x000000,55);
     /* body */
     gfx2d_fill_rounded_rect(x,y,w,h,r,bg);
     /* title bar (clip to top rounded area) */
@@ -408,17 +406,17 @@ static void draw_iw_content(iwin_t *w0){
 }
 
 static void draw_topbar(uint32_t sw,uint32_t sec,int start_open){
-    /* top menu bar */
-    gfx2d_fill_rounded_rect(0,0,(int)sw,34,12,0x17181B);
-    gfx2d_fill_rect(0,20,(int)sw,14,0x17181B); /* keep bottom edge flush */
-    gfx2d_fill_rect(0,33,(int)sw,1,0x3E4148);
-    uint32_t sbg=start_open?0x0A84FF:0x17181B;
-    if(start_open) gfx2d_fill_rounded_rect(8,5,120,24,8,sbg);
-    gfx2d_draw_string(16,9,"TrixieOS",0xF5F5F5,sbg);
-    /* relogio (HH:MM) */
+    /* top bar (clean) */
+    gfx2d_fill_rect_alpha(0,0,(int)sw,32,0x101216,220);
+    gfx2d_fill_rect(0,31,(int)sw,1,0x2E3440);
+    uint32_t sbg = start_open ? 0x0A84FF : 0;
+    if(start_open) gfx2d_fill_rounded_rect(10,4,92,24,7,0x0A84FF);
+    gfx2d_draw_string(20,8,"TrixieOS",0xF2F5F8,start_open?0x0A84FF:0x101216);
+    /* clock */
     char clk[8]; uint32_t hh=(sec/3600)%24,mm=(sec/60)%60;
     clk[0]='0'+hh/10;clk[1]='0'+hh%10;clk[2]=':';clk[3]='0'+mm/10;clk[4]='0'+mm%10;clk[5]=0;
-    gfx2d_draw_string(sw-56,9,clk,0xECECEC,0x17181B);
+    gfx2d_fill_rounded_rect((int)sw-70,4,60,24,7,0x1A1E26);
+    gfx2d_draw_string(sw-58,8,clk,0xECECEC,0x1A1E26);
 }
 
 static void draw_taskbar(uint32_t sw,uint32_t sh,int mx,int my){
@@ -426,12 +424,11 @@ static void draw_taskbar(uint32_t sw,uint32_t sh,int mx,int my){
     /* dock: fixed "Arquivos" + apps */
     int ac=app_count(); if(ac>7) ac=7; int slots=ac+1; int iw=68, total=slots*iw, x=((int)sw-total)/2;
     int dw=total+28, dx=x-14, dy=y+8, dh=58;
-    gfx2d_fill_rounded_rect_alpha(dx+4,dy+6,dw,dh,12,0x000000,50);
-    gfx2d_fill_rounded_rect_alpha(dx,dy,dw,dh,12,0x1E2128,210);
-    gfx2d_draw_rounded_rect(dx,dy,dw,dh,12,0x4A515D);
+    gfx2d_fill_rounded_rect_alpha(dx,dy,dw,dh,18,0x141821,225);
+    gfx2d_draw_rounded_rect(dx,dy,dw,dh,18,0x3A4352);
     for(int s=0;s<slots;s++){
         int bx=x+s*iw, hov=inr(mx,my,bx,dy+2,iw-4,dh-6);
-        if(hov) gfx2d_fill_rect_alpha(bx,dy+4,iw-4,dh-10,0xFFFFFF,28);
+        if(hov) gfx2d_fill_rounded_rect_alpha(bx+2,dy+4,iw-8,dh-10,10,0xFFFFFF,30);
         int ix=bx+(iw-36)/2, iy=y+16;
         const char *name = (s==0)?"Arquivos":((app_get(s-1)?app_get(s-1)->name:""));
         const char *icon = (s==0)?"/system/icons/files.bmp":((app_get(s-1)?app_get(s-1)->icon:""));
@@ -498,9 +495,10 @@ static void open_internal(int id,const char *title,uint32_t sw,uint32_t sh);
 static void launch_external(const app_info_t *a,uint32_t sw,uint32_t sh){
     if(!a) return;
     if(a->exec[0]!='/') return;
+    if(syscall_win_count() >= 6) return; /* avoid memory pressure/crash with too many apps */
     /* pump input before any slow disk work so the mouse doesn't freeze */
     usb_poll();
-    int ww=clampi((int)sw-160,480,900), wh=clampi((int)sh-180,340,620);
+    int ww=clampi((int)sw-200,420,760), wh=clampi((int)sh-220,300,520);
     if(str_contains(a->name,"Calculadora") || str_contains(a->exec,"calculadora")){ ww=340; wh=480; }
     int wx=((int)sw-ww)/2, wy=52;
     int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
@@ -542,7 +540,6 @@ static void cleanup_dead(void){
 
 static void draw_ctx_menu(int x,int y,const char *items[],int n,int mx,int my){
     int w=180, ih=30, h=n*ih+8;
-    gfx2d_fill_rect_alpha(x+4,y+6,w,h,0x000000,50);
     gfx2d_fill_rect(x,y,w,h,0x2A2E36);
     gfx2d_draw_rect(x,y,w,h,0x555B66);
     for(int i=0;i<n;i++){
@@ -633,8 +630,9 @@ static void draw_desktop_icons(int mx,int my){
 }
 static void launch_path(const char *path, const char *title, uint32_t sw, uint32_t sh){
     if(!path || !path[0]) return;
+    if(syscall_win_count() >= 6) return;
     usb_poll();
-    int ww=clampi((int)sw-160,480,900), wh=clampi((int)sh-180,340,620);
+    int ww=clampi((int)sw-200,420,760), wh=clampi((int)sh-220,300,520);
     if(str_contains(title,"Calculadora") || str_contains(path,"calculadora")){ ww=340; wh=480; }
     int wx=((int)sw-ww)/2, wy=52;
     int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
