@@ -25,6 +25,7 @@ static int next_id = 1;
 static int task_count;
 static volatile int spawn_rr;
 static uint64_t stat_ticks[MAX_CPUS];
+static uint64_t stat_idle[MAX_CPUS];
 static uint64_t stat_switches[MAX_CPUS];
 static uint64_t stat_steals[MAX_CPUS];
 
@@ -123,6 +124,7 @@ uint64_t sched_tick(struct interrupt_frame *f) {
     if (cpu < 0 || cpu >= MAX_CPUS) return (uint64_t)f;
     uint64_t __slf0 = spinlock_acquire_irqsave(&sched_lock);
     stat_ticks[cpu]++;
+    if(current_cpu[cpu] == idle_task[cpu]) stat_idle[cpu]++;
     if (!kernel_cr3) { spinlock_release_irqrestore(&sched_lock, __slf0); return (uint64_t)f; }
     uint64_t now = timer_get_ticks();
     for (int i=0;i<MAX_TASKS;++i) {
@@ -308,6 +310,11 @@ void sched_stats(uint64_t *ticks, uint64_t *switches, uint64_t *steals, int cpu)
     if (ticks) *ticks = stat_ticks[cpu];
     if (switches) *switches = stat_switches[cpu];
     if (steals) *steals = stat_steals[cpu];
+}
+void sched_cpu_usage(int cpu, uint64_t *total_ticks, uint64_t *idle_ticks){
+    if(cpu<0||cpu>=MAX_CPUS) return;
+    if(total_ticks) *total_ticks = stat_ticks[cpu];
+    if(idle_ticks) *idle_ticks = stat_idle[cpu];
 }
 
 uint64_t sched_current_cr3(void) {

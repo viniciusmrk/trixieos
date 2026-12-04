@@ -11,9 +11,12 @@
 #include <kernel/string.h>
 #include <kernel/syscall.h>
 #include <kernel/sched.h>
+#include <kernel/pmm.h>
+#include <kernel/heap.h>
+#include <kernel/smp.h>
 
 #define MAX_IW 4
-enum { IW_ABOUT=1, IW_SETTINGS=2, IW_FILES=3 };
+enum { IW_ABOUT=1, IW_SETTINGS=2, IW_FILES=3, IW_MON=4 };
 static char fm_path[128] = "/";
 static int fm_sel = -1;
 static int fm_scroll = 0;
@@ -320,20 +323,76 @@ static void draw_iw_content(iwin_t *w0){
         int si2=0; const char *pfx="Itens: "; while(pfx[si2]){ st[si2]=pfx[si2]; si2++; } for(int k=0;nb[k]&&si2<60;k++) st[si2++]=nb[k]; st[si2]=0;
         gfx2d_draw_string(cx+12,cy+ch-17,st,0xAAB4C2,0x20242C);
         gfx2d_draw_string(cx+120,cy+ch-17,"Clique direito: copiar/colar/excluir",0x7F8A9A,0x20242C);
+    } else if(w0->id==IW_MON){
+        gfx2d_draw_string(cx+16,cy+14,"Monitor do Sistema",0xFFFFFF,0x1F2125);
+        /* uptime */
+        uint32_t sec=(uint32_t)(timer_get_ticks()/100);
+        uint32_t hh=(sec/3600)%24, mm=(sec/60)%60, ss=sec%60;
+        char up[32]; up[0]='U';up[1]='p';up[2]='t';up[3]='i';up[4]='m';up[5]='e';up[6]=':';up[7]=' ';
+        up[8]='0'+hh/10; up[9]='0'+hh%10; up[10]=':'; up[11]='0'+mm/10; up[12]='0'+mm%10; up[13]=':';
+        up[14]='0'+ss/10; up[15]='0'+ss%10; up[16]=0;
+        gfx2d_draw_string(cx+16,cy+40,up,0xDCE3EC,0x1F2125);
+
+        /* memory */
+        uint64_t total=pmm_total_memory(); uint64_t free=pmm_free_memory(); uint64_t used = total>free?total-free:0;
+        uint32_t total_mb=(uint32_t)(total/(1024*1024));
+        uint32_t used_mb=(uint32_t)(used/(1024*1024));
+        uint32_t free_mb=(uint32_t)(free/(1024*1024));
+        char mbuf[64]; int p=0; const char *ml="Memoria: "; while(*ml) mbuf[p++]=*ml++;
+        /* used */
+        char nb[16]; int ni=0; uint32_t v=used_mb; if(v==0) nb[ni++]='0'; else { char tmp[16]; int ti=0; while(v>0&&ti<15){ tmp[ti++]='0'+(v%10); v/=10;} while(ti>0) nb[ni++]=tmp[--ti]; } nb[ni]=0;
+        for(int k=0;nb[k]&&p<60;k++) mbuf[p++]=nb[k];
+        const char *ms=" MB / "; while(*ms) mbuf[p++]=*ms++;
+        ni=0; v=total_mb; if(v==0) nb[ni++]='0'; else { char tmp[16]; int ti=0; while(v>0&&ti<15){ tmp[ti++]='0'+(v%10); v/=10;} while(ti>0) nb[ni++]=tmp[--ti]; } nb[ni]=0;
+        for(int k=0;nb[k]&&p<60;k++) mbuf[p++]=nb[k];
+        const char *ms2=" MB (livre "; while(*ms2) mbuf[p++]=*ms2++;
+        ni=0; v=free_mb; if(v==0) nb[ni++]='0'; else { char tmp[16]; int ti=0; while(v>0&&ti<15){ tmp[ti++]='0'+(v%10); v/=10;} while(ti>0) nb[ni++]=tmp[--ti]; } nb[ni]=0;
+        for(int k=0;nb[k]&&p<60;k++) mbuf[p++]=nb[k];
+        const char *ms3=" MB)"; while(*ms3 && p<62) mbuf[p++]=*ms3++; mbuf[p]=0;
+        gfx2d_draw_string(cx+16,cy+64,mbuf,0xDCE3EC,0x1F2125);
+        /* bar */
+        int bw=cw-32; if(bw<100) bw=100;
+        gfx2d_fill_rect(cx+16,cy+82,bw,12,0x2A2E36);
+        uint32_t pct = (total_mb>0)?(used_mb*100/total_mb):0;
+        gfx2d_fill_rect(cx+16,cy+82,(int)(bw*pct/100),12,0x0A84FF);
+        gfx2d_draw_rect(cx+16,cy+82,bw,12,0x4A5565);
+
+        /* cpu per core */
+        gfx2d_draw_string(cx+16,cy+108,"Uso por nucleo:",0xFFFFFF,0x1F2125);
+        int cpus = smp_cpu_online(); if(cpus<1) cpus=1; if(cpus>8) cpus=8;
+        for(int c=0;c<cpus;c++){
+            uint64_t tt=0,id=0; sched_cpu_usage(c,&tt,&id);
+            uint32_t usage = 0;
+            if(tt>0){ uint64_t busy = tt - (id>tt?tt:id); usage = (uint32_t)((busy*100)/tt); }
+            char line[64]; int lp=0; const char *cp="CPU"; while(*cp) line[lp++]=*cp++;
+            line[lp++]='0'+(c%10); line[lp++]=':'; line[lp++]=' ';
+            char pn[8]; int pi2=0; uint32_t uv=usage; if(uv==0) pn[pi2++]='0'; else { char tmp[8]; int ti=0; while(uv>0&&ti<7){ tmp[ti++]='0'+(uv%10); uv/=10;} while(ti>0) pn[pi2++]=tmp[--ti]; } pn[pi2]=0;
+            for(int k=0;pn[k];k++) line[lp++]=pn[k]; line[lp++]='%'; line[lp]=0;
+            gfx2d_draw_string(cx+24,cy+130+c*26,line,0xDCE3EC,0x1F2125);
+            gfx2d_fill_rect(cx+120,cy+130+c*26,bw-120,12,0x2A2E36);
+            gfx2d_fill_rect(cx+120,cy+130+c*26,(int)((bw-120)*usage/100),12,0x34C759);
+            gfx2d_draw_rect(cx+120,cy+130+c*26,bw-120,12,0x4A5565);
+        }
+
+        /* disk */
+        int dy = cy+130+cpus*26+10;
+        gfx2d_draw_string(cx+16,dy,"Disco: / (ext2/ext3) - uso detalhado indisponivel",0xAAB4C2,0x1F2125);
+        gfx2d_draw_string(cx+16,dy+22,"(statfs nao implementado no VFS)",0x7F8A9A,0x1F2125);
     }
 }
 
 static void draw_topbar(uint32_t sw,uint32_t sec,int start_open){
-    /* top menu bar (rounded top corners) */
+    /* top menu bar */
     gfx2d_fill_rounded_rect(0,0,(int)sw,34,12,0x17181B);
     gfx2d_fill_rect(0,20,(int)sw,14,0x17181B); /* keep bottom edge flush */
     gfx2d_fill_rect(0,33,(int)sw,1,0x3E4148);
     uint32_t sbg=start_open?0x0A84FF:0x17181B;
     if(start_open) gfx2d_fill_rounded_rect(8,5,120,24,8,sbg);
     gfx2d_draw_string(16,9,"TrixieOS",0xF5F5F5,sbg);
-    char clk[16]; uint32_t hh=(sec/3600)%24,mm=(sec/60)%60,ss=sec%60;
-    clk[0]='0'+hh/10;clk[1]='0'+hh%10;clk[2]=':';clk[3]='0'+mm/10;clk[4]='0'+mm%10;clk[5]=':';clk[6]='0'+ss/10;clk[7]='0'+ss%10;clk[8]=0;
-    gfx2d_draw_string(sw-86,9,clk,0xECECEC,0x17181B);
+    /* relogio (HH:MM) */
+    char clk[8]; uint32_t hh=(sec/3600)%24,mm=(sec/60)%60;
+    clk[0]='0'+hh/10;clk[1]='0'+hh%10;clk[2]=':';clk[3]='0'+mm/10;clk[4]='0'+mm%10;clk[5]=0;
+    gfx2d_draw_string(sw-56,9,clk,0xECECEC,0x17181B);
 }
 
 static void draw_taskbar(uint32_t sw,uint32_t sh,int mx,int my){
@@ -394,10 +453,11 @@ static void draw_start(int mx,int my,int *map,int n,int n_total){
         const char *name = "";
         if(i<n) name = app_get(map[i])?app_get(map[i])->name:"";
         else if(i==n) name="Arquivos (Kernel)";
-        else if(i==n+1) name="Configuracoes";
-        else if(i==n+2) name="Sobre o TrixieOS";
-        else if(i==n+3) name="Reiniciar";
-        else if(i==n+4) name="Desligar";
+        else if(i==n+1) name="Monitor do Sistema";
+        else if(i==n+2) name="Configuracoes";
+        else if(i==n+3) name="Sobre o TrixieOS";
+        else if(i==n+4) name="Reiniciar";
+        else if(i==n+5) name="Desligar";
         int iy=y+46+i*ih; int hov=inr(mx,my,x+8,iy,w-16,ih-4);
         uint32_t bg=hov?0x0A84FF:0x24262B, fg=hov?0xFFFFFF:0xE6E6E6; if(hov) gfx2d_fill_rect(x+8,iy,w-16,ih-4,bg);
         gfx2d_draw_string(x+16,iy+10,name,fg,bg);
@@ -723,14 +783,15 @@ void desktop_run(void){
             else if(inr(mx,my,8,5,120,24)) start_open=!start_open;
             else if(start_open){
                 int map[16], n=0, ac=app_count(); for(int i=0;i<ac&&n<14;i++){ const app_info_t *a=app_get(i); if(a&&a->exec[0]=='/') map[n++]=i; }
-                int extra_base=n; int n_total=n+5; /* Files, Settings, About, Reboot, Shutdown */
+                int extra_base=n; int n_total=n+6; /* Files, Monitor, Settings, About, Reboot, Shutdown */
                 int si=start_hit(mx,my,n_total);
                 if(si>=0 && si<n){ launch_external(app_get(map[si]),sw,sh); start_open=0; }
                 else if(si==extra_base){ open_internal(IW_FILES,"Arquivos",sw,sh); start_open=0; }
-                else if(si==extra_base+1){ open_internal(IW_SETTINGS,"Configuracoes",sw,sh); start_open=0; }
-                else if(si==extra_base+2){ open_internal(IW_ABOUT,"Sobre o TrixieOS",sw,sh); start_open=0; }
-                else if(si==extra_base+3){ outb(0x64,0xFE); for(;;) __asm__ volatile("hlt"); }
-                else if(si==extra_base+4){ outw(0x604,0x2000); outw(0xB004,0x2000); for(;;) __asm__ volatile("hlt"); }
+                else if(si==extra_base+1){ open_internal(IW_MON,"Monitor do Sistema",sw,sh); start_open=0; }
+                else if(si==extra_base+2){ open_internal(IW_SETTINGS,"Configuracoes",sw,sh); start_open=0; }
+                else if(si==extra_base+3){ open_internal(IW_ABOUT,"Sobre o TrixieOS",sw,sh); start_open=0; }
+                else if(si==extra_base+4){ outb(0x64,0xFE); for(;;) __asm__ volatile("hlt"); }
+                else if(si==extra_base+5){ outw(0x604,0x2000); outw(0xB004,0x2000); for(;;) __asm__ volatile("hlt"); }
                 else if(si==-2) start_open=0;
             } else {
                 int ai=taskbar_app_hit(sw,sh,mx,my);
@@ -863,7 +924,7 @@ void desktop_run(void){
         if(syscall_win_focused_tid()==0){ int top=iw_top_index(); if(top>=0){ iwin_t *w0=&iws[top]; draw_chrome(w0->x,w0->y,w0->w,w0->h,w0->title,1); draw_iw_content(w0); } }
         draw_taskbar(sw,sh,mx,my);
         draw_topbar(sw,sec,start_open);
-        if(start_open){ int map[16],n=0,ac=app_count(); for(int i=0;i<ac&&n<14;i++){ const app_info_t *a=app_get(i); if(a&&a->exec[0]=='/') map[n++]=i; } draw_start(mx,my,map,n,n+5); }
+        if(start_open){ int map[16],n=0,ac=app_count(); for(int i=0;i<ac&&n<14;i++){ const app_info_t *a=app_get(i); if(a&&a->exec[0]=='/') map[n++]=i; } draw_start(mx,my,map,n,n+6); }
         if(ctx_open){
             const char *app_items[]={"Abrir","Fechar janela"};
             const char *desk_items[]={"Atualizar desktop","Configuracoes","Sobre o TrixieOS"};

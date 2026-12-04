@@ -42,6 +42,7 @@ void sched_block_current(void);
 void sched_wake(int id);
 void sched_sleep_ms(uint32_t ms);
 void sched_stats(uint64_t *ticks, uint64_t *switches, uint64_t *steals, int cpu);
+void sched_cpu_usage(int cpu, uint64_t *total_ticks, uint64_t *idle_ticks);
 int sched_current_id(void);
 int sched_task_alive(int id);
 
