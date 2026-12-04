@@ -216,6 +216,60 @@ void gfx2d_put_pixel_alpha(uint32_t x, uint32_t y, uint32_t rgb, uint8_t alpha) 
     mark_dirty(x,y,1,1);
 }
 
+static int rr_dx(int r, int dy){
+    /* integer circle edge for rounded corners */
+    /* dy is distance from corner center (0..r-1) */
+    int y = r-1-dy;
+    /* find dx such that dx*dx + y*y <= r*r (approx) */
+    int dx=0;
+    while((dx+1)*(dx+1) + y*y <= r*r) dx++;
+    return r-1-dx;
+}
+void gfx2d_fill_rounded_rect(int x,int y,int w,int h,int r,uint32_t rgb){
+    if(w<=0||h<=0) return;
+    if(r<0) r=0; if(r*2>w) r=w/2; if(r*2>h) r=h/2;
+    if(r==0){ gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h,rgb); return; }
+    /* middle */
+    gfx2d_fill_rect((uint32_t)x,(uint32_t)(y+r),(uint32_t)w,(uint32_t)(h-2*r),rgb);
+    for(int dy=0; dy<r; dy++){
+        int inset = rr_dx(r,dy);
+        int rw = w - inset*2;
+        if(rw<=0) continue;
+        gfx2d_fill_rect((uint32_t)(x+inset),(uint32_t)(y+dy),(uint32_t)rw,1,rgb); /* top */
+        gfx2d_fill_rect((uint32_t)(x+inset),(uint32_t)(y+h-1-dy),(uint32_t)rw,1,rgb); /* bottom */
+    }
+}
+void gfx2d_fill_rounded_rect_alpha(int x,int y,int w,int h,int r,uint32_t rgb,uint8_t alpha){
+    if(w<=0||h<=0) return;
+    if(r<0) r=0; if(r*2>w) r=w/2; if(r*2>h) r=h/2;
+    if(r==0){ gfx2d_fill_rect_alpha(x,y,w,h,rgb,alpha); return; }
+    gfx2d_fill_rect_alpha(x,y+r,w,h-2*r,rgb,alpha);
+    for(int dy=0; dy<r; dy++){
+        int inset = rr_dx(r,dy);
+        int rw = w - inset*2;
+        if(rw<=0) continue;
+        gfx2d_fill_rect_alpha(x+inset,y+dy,rw,1,rgb,alpha);
+        gfx2d_fill_rect_alpha(x+inset,y+h-1-dy,rw,1,rgb,alpha);
+    }
+}
+void gfx2d_draw_rounded_rect(int x,int y,int w,int h,int r,uint32_t rgb){
+    if(w<=0||h<=0) return;
+    if(r<0) r=0; if(r*2>w) r=w/2; if(r*2>h) r=h/2;
+    /* top/bottom */
+    gfx2d_fill_rect((uint32_t)(x+r),(uint32_t)y,(uint32_t)(w-2*r),1,rgb);
+    gfx2d_fill_rect((uint32_t)(x+r),(uint32_t)(y+h-1),(uint32_t)(w-2*r),1,rgb);
+    /* sides */
+    gfx2d_fill_rect((uint32_t)x,(uint32_t)(y+r),1,(uint32_t)(h-2*r),rgb);
+    gfx2d_fill_rect((uint32_t)(x+w-1),(uint32_t)(y+r),1,(uint32_t)(h-2*r),rgb);
+    /* corners */
+    for(int dy=0; dy<r; dy++){
+        int inset = rr_dx(r,dy);
+        gfx2d_put_pixel((uint32_t)(x+inset),(uint32_t)(y+dy),rgb);
+        gfx2d_put_pixel((uint32_t)(x+w-1-inset),(uint32_t)(y+dy),rgb);
+        gfx2d_put_pixel((uint32_t)(x+inset),(uint32_t)(y+h-1-dy),rgb);
+        gfx2d_put_pixel((uint32_t)(x+w-1-inset),(uint32_t)(y+h-1-dy),rgb);
+    }
+}
 void gfx2d_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     if (!rt_buf) return;
     if (!clip_rect(&x,&y,&w,&h)) return;

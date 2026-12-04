@@ -297,29 +297,29 @@ int ahci_init(void) {
 
 int ahci_read(uint8_t port_idx, uint64_t lba, uint32_t count, void *buf) {
     if (!hba || port_idx >= (uint8_t)ready_count || count == 0) return -1;
-    uint64_t fl = spinlock_acquire_irqsave(&ahci_lock);
+    spinlock_acquire(&ahci_lock); /* keep IRQs enabled so timer/uptime keeps running */
     struct hba_port *p = &hba->ports[ready_ports[port_idx]];
     uint8_t *out = (uint8_t *)buf;
     while (count > 0) {
         uint32_t chunk = count > 8 ? 8 : count;
-        if (ahci_cmd(p, ATA_CMD_READ_DMA_EXT, lba, chunk, (uint16_t *)out, 0) != 0) { spinlock_release_irqrestore(&ahci_lock, fl); return -1; }
+        if (ahci_cmd(p, ATA_CMD_READ_DMA_EXT, lba, chunk, (uint16_t *)out, 0) != 0) { spinlock_release(&ahci_lock); return -1; }
         lba += chunk; count -= chunk; out += chunk * 512;
     }
-    spinlock_release_irqrestore(&ahci_lock, fl);
+    spinlock_release(&ahci_lock);
     return 0;
 }
 
 int ahci_write(uint8_t port_idx, uint64_t lba, uint32_t count, const void *buf) {
     if (!hba || port_idx >= (uint8_t)ready_count || count == 0) return -1;
-    uint64_t fl = spinlock_acquire_irqsave(&ahci_lock);
+    spinlock_acquire(&ahci_lock); /* keep IRQs enabled so timer/uptime keeps running */
     struct hba_port *p = &hba->ports[ready_ports[port_idx]];
     const uint8_t *in = (const uint8_t *)buf;
     while (count > 0) {
         uint32_t chunk = count > 8 ? 8 : count;
-        if (ahci_cmd(p, ATA_CMD_WRITE_DMA_EXT, lba, chunk, (uint16_t *)(uintptr_t)in, 1) != 0) { spinlock_release_irqrestore(&ahci_lock, fl); return -1; }
+        if (ahci_cmd(p, ATA_CMD_WRITE_DMA_EXT, lba, chunk, (uint16_t *)(uintptr_t)in, 1) != 0) { spinlock_release(&ahci_lock); return -1; }
         lba += chunk; count -= chunk; in += chunk * 512;
     }
-    spinlock_release_irqrestore(&ahci_lock, fl);
+    spinlock_release(&ahci_lock);
     return 0;
 }
 

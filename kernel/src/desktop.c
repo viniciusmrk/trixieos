@@ -13,7 +13,46 @@
 #include <kernel/sched.h>
 
 #define MAX_IW 4
-enum { IW_ABOUT=1, IW_SETTINGS=2 };
+enum { IW_ABOUT=1, IW_SETTINGS=2, IW_FILES=3 };
+static char fm_path[128] = "/";
+static int fm_sel = -1;
+static int fm_scroll = 0;
+static vfs_node_t fm_nodes[64];
+static int fm_n = 0;
+static int fm_dirty = 1;
+static char fm_clip[192];
+static int fm_clip_mode = 0; /* 0 none, 1 copy */
+static char fm_hist[8][128];
+static int fm_hist_n = 0;
+static int fm_hist_pos = -1;
+static int fm_hover = -1;
+static void fm_push_hist(const char*path){
+    if(fm_hist_pos < fm_hist_n-1) fm_hist_n = fm_hist_pos+1;
+    if(fm_hist_n < 8){ int i=0; while(path[i]&&i<127){ fm_hist[fm_hist_n][i]=path[i]; i++; } fm_hist[fm_hist_n][i]=0; fm_hist_pos=fm_hist_n; fm_hist_n++; }
+    else { for(int i=1;i<8;i++){ int j=0; while(fm_hist[i][j]&&j<127){ fm_hist[i-1][j]=fm_hist[i][j]; j++; } fm_hist[i-1][j]=0; } int i=0; while(path[i]&&i<127){ fm_hist[7][i]=path[i]; i++; } fm_hist[7][i]=0; fm_hist_pos=7; }
+}
+static void fm_go(const char*path){ int i=0; while(path[i]&&i<127){ fm_path[i]=path[i]; i++; } fm_path[i]=0; fm_sel=-1; fm_scroll=0; fm_dirty=1; fm_push_hist(fm_path); }
+static void fm_refresh(void){
+    fm_n = vfs_list(fm_path, fm_nodes, 64);
+    if(fm_n < 0) fm_n = 0;
+    fm_dirty = 0;
+    if(fm_sel >= fm_n) fm_sel = -1;
+}
+static void fm_join(char *out,int outsz,const char*dir,const char*name){
+    int p=0; out[0]=0;
+    for(int i=0;dir[i] && p<outsz-1;i++) out[p++]=dir[i];
+    if(p==0 || out[p-1]!='/') { if(p<outsz-1) out[p++]='/'; }
+    for(int i=0;name[i] && p<outsz-1;i++) out[p++]=name[i];
+    out[p]=0;
+}
+static int fm_copy_file(const char*src,const char*dst){
+    static uint8_t tmp[64*1024];
+    int r = vfs_read(src, tmp, sizeof(tmp));
+    if(r < 0) return -1;
+    if(vfs_create(dst) != 0) { /* may already exist */ }
+    if(vfs_write(dst, tmp, (size_t)r) != 0) return -1;
+    return 0;
+}
 typedef struct { int used,id; int x,y,w,h,rx,ry,rw,rh; int min,max; char title[48]; } iwin_t;
 static iwin_t iws[MAX_IW];
 
@@ -76,23 +115,25 @@ static void draw_fox_mascot(int cx, int cy, int s){
 }
 
 static void wallpaper(uint32_t sw,uint32_t sh){
-    /* Procedural wallpaper: fast on real HW (no large disk read). */
-    /* Rich dark gradient with dithering */
+    /* Procedural wallpaper: fast on real HW (no per-frame disk read).
+     * Wallpaper file support (BMP) can be added with cached surface; PNG not supported by gfx2d. */
     gfx2d_fill_gradient_linear(0,0,sw,sh,0x0F1830,0x1A2E52,1);
-    /* top glow */
-    for(uint32_t y=0;y<sh/4;y++){
-        uint8_t a=(uint8_t)(28 - y*28/(sh/4?sh/4:1));
-        gfx2d_fill_rect_alpha(0,(int)y,(int)sw,1,0x5A8FFF,a);
+    /* top glow (step 2 for perf) */
+    uint32_t glow_h = sh/4;
+    for(uint32_t y=0;y<glow_h;y+=2){
+        uint8_t a=(uint8_t)(28 - y*28/(glow_h?glow_h:1));
+        gfx2d_fill_rect_alpha(0,(int)y,(int)sw,2,0x5A8FFF,a);
     }
-    /* subtle stars */
-    uint32_t seed=0xC0FFEE;
-    for(int i=0;i<80;i++){
-        seed = seed*1664525u + 1013904223u;
-        uint32_t sx = seed % sw;
-        seed = seed*1664525u + 1013904223u;
-        uint32_t sy = seed % (sh*2/3);
-        uint8_t a = (uint8_t)(40 + (seed>>24)%120);
-        gfx2d_fill_rect_alpha((int)sx,(int)sy,2,2,0xFFFFFF,a);
+    /* subtle stars (static positions to avoid per-frame PRNG cost) */
+    static const uint16_t stars[][2] = {
+        {40,30},{120,80},{220,40},{340,120},{520,60},{760,90},{980,50},{1140,130},
+        {180,160},{420,200},{640,150},{860,210},{1020,170},{60,260},{300,300},{500,260},
+        {700,320},{900,280},{1100,340},{150,360},{260,100},{600,30},{800,180},{950,120}
+    };
+    for(int i=0;i<24;i++){
+        uint32_t sx = stars[i][0] % (sw?sw:1);
+        uint32_t sy = stars[i][1] % ((sh*2/3)?(sh*2/3):1);
+        gfx2d_fill_rect_alpha((int)sx,(int)sy,2,2,0xFFFFFF,(uint8_t)(60 + (i*7)%90));
     }
     /* fox mascot */
     draw_fox_mascot((int)sw - 150, (int)sh/2 - 30, 3);
@@ -139,16 +180,35 @@ static void draw_chrome(int x,int y,int w,int h,const char *title,int focused){
     uint32_t tb=focused?0x2F323A:0x272A31;
     uint32_t bd=focused?0x6B7280:0x454B57;
     uint32_t bg=0x1B1E24;
-    gfx2d_fill_rect_alpha(x+10,y+12,w,h,0x000000,60);
-    gfx2d_fill_rect(x,y,w,h,bg);
-    gfx2d_fill_rect(x+1,y+1,w-2,32,tb);
-    gfx2d_draw_rect(x,y,w,h,bd);
+    int r=12;
+    /* shadow */
+    gfx2d_fill_rounded_rect_alpha(x+8,y+10,w,h,r,0x000000,55);
+    /* body */
+    gfx2d_fill_rounded_rect(x,y,w,h,r,bg);
+    /* title bar (clip to top rounded area) */
+    gfx2d_fill_rounded_rect(x+1,y+1,w-2,34,r-1,tb);
+    gfx2d_fill_rect(x+1,y+20,w-2,14,tb); /* flatten bottom of title area */
+    gfx2d_draw_rounded_rect(x,y,w,h,r,bd);
     gfx2d_fill_rect(x+1,y+33,w-2,1,focused?0x4A5260:0x3A404A);
-    /* traffic lights */
-    gfx2d_fill_circle(x+20,y+17,7,0xFF5F57);
-    gfx2d_fill_circle(x+42,y+17,7,0xFEBC2E);
-    gfx2d_fill_circle(x+64,y+17,7,0x28C840);
-    int tx=x+(w-(int)strlen(title)*8)/2; if(tx<x+82) tx=x+82;
+    /* traffic lights (macOS style) with symbols */
+    int by=y+17;
+    gfx2d_fill_circle(x+20,by,7,0xFF5F57); /* close */
+    gfx2d_fill_circle(x+42,by,7,0xFEBC2E); /* minimize */
+    gfx2d_fill_circle(x+64,by,7,0x28C840); /* maximize */
+    /* symbols (small, high contrast) */
+    /* close: x */
+    gfx2d_put_pixel((uint32_t)(x+18),(uint32_t)(by-2),0x7A1A14); gfx2d_put_pixel((uint32_t)(x+22),(uint32_t)(by-2),0x7A1A14);
+    gfx2d_put_pixel((uint32_t)(x+19),(uint32_t)(by-1),0x7A1A14); gfx2d_put_pixel((uint32_t)(x+21),(uint32_t)(by-1),0x7A1A14);
+    gfx2d_put_pixel((uint32_t)(x+20),(uint32_t)(by),  0x7A1A14);
+    gfx2d_put_pixel((uint32_t)(x+19),(uint32_t)(by+1),0x7A1A14); gfx2d_put_pixel((uint32_t)(x+21),(uint32_t)(by+1),0x7A1A14);
+    gfx2d_put_pixel((uint32_t)(x+18),(uint32_t)(by+2),0x7A1A14); gfx2d_put_pixel((uint32_t)(x+22),(uint32_t)(by+2),0x7A1A14);
+    /* minimize: - */
+    for(int i=-3;i<=3;i++) gfx2d_put_pixel((uint32_t)(x+42+i),(uint32_t)by,0x7A4A00);
+    /* maximize: + */
+    for(int i=-3;i<=3;i++) gfx2d_put_pixel((uint32_t)(x+64+i),(uint32_t)by,0x0F5A1A);
+    for(int i=-3;i<=3;i++) gfx2d_put_pixel((uint32_t)(x+64),(uint32_t)(by+i),0x0F5A1A);
+
+    int tx=x+(w-(int)strlen(title)*8)/2; if(tx<x+86) tx=x+86;
     gfx2d_draw_string((uint32_t)tx,(uint32_t)(y+9),title,focused?0xF3F4F6:0xB8BEC8,tb);
     /* resize grip */
     for(int i=0;i<3;i++) gfx2d_fill_rect(x+w-18+i*5,y+h-4,3,1,0x596170);
@@ -166,6 +226,9 @@ static void iw_bring_top(int idx){
 }
 static int iw_top_index(void){ for(int i=MAX_IW-1;i>=0;i--) if(iws[i].used && !iws[i].min) return i; return -1; }
 
+static void fm_parent(char *p){
+    int l=0; while(p[l]) l++; if(l<=1) return; if(p[l-1]=='/') p[--l]=0; while(l>0 && p[l-1]!='/') l--; if(l==0) l=1; p[l]=0;
+}
 static void draw_iw_content(iwin_t *w0){
     int cx=w0->x+1, cy=w0->y+34, cw=w0->w-2, ch=w0->h-35;
     gfx2d_fill_rect(cx,cy,cw,ch,0x1F2125);
@@ -178,14 +241,95 @@ static void draw_iw_content(iwin_t *w0){
         gfx2d_draw_string(cx+20,cy+52,"Tema: Escuro (macOS-like)",0xC8C8C8,0x1F2125);
         gfx2d_draw_string(cx+20,cy+72,"Mouse: PS/2 + USB HID",0xC8C8C8,0x1F2125);
         gfx2d_draw_string(cx+20,cy+92,"Resolucao: framebuffer UEFI",0xC8C8C8,0x1F2125);
+    } else if(w0->id==IW_FILES){
+        if(fm_hist_n==0) fm_push_hist(fm_path);
+        if(fm_dirty) fm_refresh();
+        int mxw = 0; /* unused marker */ (void)mxw;
+        /* toolbar */
+        gfx2d_fill_rect(cx,cy,cw,44,0x20242C);
+        gfx2d_fill_rect(cx,cy+43,cw,1,0x3A404A);
+        /* nav buttons */
+        int bx=cx+10, by=cy+8;
+        gfx2d_fill_rounded_rect(bx,by,30,28,6,0x2D3340); gfx2d_draw_rounded_rect(bx,by,30,28,6,0x4A5565); gfx2d_draw_string(bx+10,by+7,"<",0xE6EBF2,0x2D3340);
+        gfx2d_fill_rounded_rect(bx+36,by,30,28,6,0x2D3340); gfx2d_draw_rounded_rect(bx+36,by,30,28,6,0x4A5565); gfx2d_draw_string(bx+46,by+7,"^",0xE6EBF2,0x2D3340);
+        gfx2d_fill_rounded_rect(bx+72,by,30,28,6,0x2D3340); gfx2d_draw_rounded_rect(bx+72,by,30,28,6,0x4A5565); gfx2d_draw_string(bx+82,by+7,"R",0xE6EBF2,0x2D3340);
+        /* address bar */
+        int ax=cx+122, aw=cw-132;
+        gfx2d_fill_rounded_rect(ax,by,aw,28,6,0x171B22); gfx2d_draw_rounded_rect(ax,by,aw,28,6,0x3E4755);
+        gfx2d_draw_string(ax+10,by+7,fm_path,0xD7DFEA,0x171B22);
+
+        /* sidebar */
+        int sideW = 170;
+        int topY = cy+44;
+        int bodyH = ch-44-24;
+        gfx2d_fill_rect(cx,topY,sideW,bodyH,0x1E222A);
+        gfx2d_fill_rect(cx+sideW-1,topY,1,bodyH,0x343B47);
+        gfx2d_draw_string(cx+14,topY+10,"Acesso rapido",0x8B95A5,0x1E222A);
+        const char *sn[]={"Este PC","Sistema","Usuario","Desktop","Documentos","Downloads","Lixeira"};
+        const char *sp[]={"/","/","/usuario","/usuario/Desktop","/usuario/Documentos","/usuario/Downloads","/usuario/trixie/.local/share/Trash"};
+        for(int i=0;i<7;i++){
+            int iy=topY+30+i*30;
+            int active = (strcmp(fm_path, sp[i])==0) || (i==0 && fm_path[0]=='/' && fm_path[1]==0);
+            uint32_t sbg = active?0x2B5EA8:0x1E222A;
+            if(active) gfx2d_fill_rounded_rect(cx+8,iy,sideW-16,24,6,sbg);
+            if(i==0) gfx2d_fill_rect(cx+16,iy+5,14,12,active?0xFFFFFF:0x8AB4F8);
+            else gfx2d_fill_rect(cx+16,iy+5,16,12,active?0xFFFFFF:0x7DCFFF);
+            gfx2d_draw_string(cx+40,iy+5,sn[i],active?0xFFFFFF:0xDCE3EC,sbg);
+        }
+
+        /* content header */
+        int listX = cx+sideW;
+        int listW = cw-sideW;
+        gfx2d_fill_rect(listX,topY,listW,26,0x1A1D24);
+        gfx2d_fill_rect(listX,topY+25,listW,1,0x343B47);
+        gfx2d_draw_string(listX+14,topY+6,"Nome",0x8B95A5,0x1A1D24);
+        gfx2d_draw_string(listX+listW-90,topY+6,"Tipo",0x8B95A5,0x1A1D24);
+
+        /* content */
+        int y=topY+32;
+        int rowH=28;
+        int shown=0;
+        int rowsMax=(bodyH-32)/rowH; if(rowsMax<1) rowsMax=1;
+        for(int i=0;i<fm_n && y < topY+bodyH-4; i++){
+            if(fm_nodes[i].name[0]=='.' && (fm_nodes[i].name[1]==0 || (fm_nodes[i].name[1]=='.'&&fm_nodes[i].name[2]==0))) continue;
+            if(shown < fm_scroll){ shown++; continue; }
+            uint32_t bg2=(fm_sel==i)?0x2C5FA8:((shown%2==0)?0x1B1F27:0x181C23);
+            gfx2d_fill_rect(listX+6,y-2,listW-12,rowH-2,bg2);
+            /* icon */
+            int ix=listX+14, iy=y+2;
+            if(fm_nodes[i].type==2){
+                gfx2d_fill_rect(ix,iy+4,18,12,0x7DCFFF); gfx2d_fill_rect(ix,iy+2,8,4,0x7DCFFF); gfx2d_draw_rect(ix,iy+2,18,14,0x3A6078);
+            } else {
+                gfx2d_fill_rect(ix+2,iy,12,16,0xE6EBF2); gfx2d_fill_rect(ix+10,iy,4,4,0x20242C); gfx2d_draw_rect(ix+2,iy,12,16,0x6A7280);
+            }
+            gfx2d_draw_string(listX+42,y+4, fm_nodes[i].name, (fm_sel==i)?0xFFFFFF:0xE6EBF2, bg2);
+            gfx2d_draw_string(listX+listW-90,y+4, fm_nodes[i].type==2?"Pasta":"Arquivo", (fm_sel==i)?0xDCE8F5:0x9AA6B5, bg2);
+            y+=rowH; shown++;
+        }
+        if(fm_n==0){
+            gfx2d_draw_string(listX+20,topY+50,"Esta pasta esta vazia",0x7C8796,0x1B1F27);
+        }
+        /* footer */
+        gfx2d_fill_rect(cx,cy+ch-24,cw,24,0x20242C);
+        gfx2d_fill_rect(cx,cy+ch-24,cw,1,0x3A404A);
+        char st[64]; st[0]=0;
+        /* simple count */
+        int count=0; for(int i=0;i<fm_n;i++){ if(fm_nodes[i].name[0]=='.') continue; count++; }
+        /* itoa */
+        char nb[16]; int ni=0; int v=count; if(v==0) nb[ni++]='0'; else { char tmp[16]; int ti=0; while(v>0&&ti<15){ tmp[ti++]='0'+(v%10); v/=10;} while(ti>0) nb[ni++]=tmp[--ti]; } nb[ni]=0;
+        int si2=0; const char *pfx="Itens: "; while(pfx[si2]){ st[si2]=pfx[si2]; si2++; } for(int k=0;nb[k]&&si2<60;k++) st[si2++]=nb[k]; st[si2]=0;
+        gfx2d_draw_string(cx+12,cy+ch-17,st,0xAAB4C2,0x20242C);
+        gfx2d_draw_string(cx+120,cy+ch-17,"Clique direito: copiar/colar/excluir",0x7F8A9A,0x20242C);
     }
 }
 
 static void draw_topbar(uint32_t sw,uint32_t sec,int start_open){
-    gfx2d_fill_rect(0,0,(int)sw,34,0x17181B);
+    /* top menu bar (rounded top corners) */
+    gfx2d_fill_rounded_rect(0,0,(int)sw,34,12,0x17181B);
+    gfx2d_fill_rect(0,20,(int)sw,14,0x17181B); /* keep bottom edge flush */
     gfx2d_fill_rect(0,33,(int)sw,1,0x3E4148);
     uint32_t sbg=start_open?0x0A84FF:0x17181B;
-    if(start_open) gfx2d_fill_rect(8,5,120,24,sbg);
+    if(start_open) gfx2d_fill_rounded_rect(8,5,120,24,8,sbg);
     gfx2d_draw_string(16,9,"TrixieOS",0xF5F5F5,sbg);
     char clk[16]; uint32_t hh=(sec/3600)%24,mm=(sec/60)%60,ss=sec%60;
     clk[0]='0'+hh/10;clk[1]='0'+hh%10;clk[2]=':';clk[3]='0'+mm/10;clk[4]='0'+mm%10;clk[5]=':';clk[6]='0'+ss/10;clk[7]='0'+ss%10;clk[8]=0;
@@ -194,37 +338,47 @@ static void draw_topbar(uint32_t sw,uint32_t sec,int start_open){
 
 static void draw_taskbar(uint32_t sw,uint32_t sh,int mx,int my){
     int tb_h=72, y=(int)sh-tb_h;
-    /* dock only - no full-width bar */
-    int ac=app_count(); if(ac>8) ac=8; int iw=68, total=ac*iw, x=((int)sw-total)/2;
+    /* dock: fixed "Arquivos" + apps */
+    int ac=app_count(); if(ac>7) ac=7; int slots=ac+1; int iw=68, total=slots*iw, x=((int)sw-total)/2;
     int dw=total+28, dx=x-14, dy=y+8, dh=58;
-    gfx2d_fill_rect_alpha(dx+4,dy+6,dw,dh,0x000000,50);
-    gfx2d_fill_rect_alpha(dx,dy,dw,dh,0x1E2128,210);
-    gfx2d_draw_rect(dx,dy,dw,dh,0x4A515D);
-    for(int i=0;i<ac;i++){ const app_info_t *a=app_get(i); if(!a) continue;
-        int bx=x+i*iw, hov=inr(mx,my,bx,dy+2,iw-4,dh-6);
+    gfx2d_fill_rounded_rect_alpha(dx+4,dy+6,dw,dh,12,0x000000,50);
+    gfx2d_fill_rounded_rect_alpha(dx,dy,dw,dh,12,0x1E2128,210);
+    gfx2d_draw_rounded_rect(dx,dy,dw,dh,12,0x4A515D);
+    for(int s=0;s<slots;s++){
+        int bx=x+s*iw, hov=inr(mx,my,bx,dy+2,iw-4,dh-6);
         if(hov) gfx2d_fill_rect_alpha(bx,dy+4,iw-4,dh-10,0xFFFFFF,28);
         int ix=bx+(iw-36)/2, iy=y+16;
-        if(!a->icon[0] || gfx2d_draw_bmp_file_scaled(a->icon,ix,iy,36,36)!=0){
-            /* nicer fallback: rounded colour tile with the app initial */
+        const char *name = (s==0)?"Arquivos":((app_get(s-1)?app_get(s-1)->name:""));
+        const char *icon = (s==0)?"/system/icons/files.bmp":((app_get(s-1)?app_get(s-1)->icon:""));
+        if(!icon[0] || gfx2d_draw_bmp_file_scaled(icon,ix,iy,36,36)!=0){
             static const uint32_t pal[8]={0x3A86FF,0x2ECC71,0xE74C3C,0xF39C12,0x9B59B6,0x1ABC9C,0xE67E22,0x3498DB};
-            uint32_t col = pal[(uint32_t)i & 7];
+            uint32_t col = pal[(uint32_t)s & 7];
             gfx2d_fill_rect(ix,iy,36,36,col);
             gfx2d_fill_rect(ix,iy,36,4,0xFFFFFF);
             gfx2d_draw_rect(ix,iy,36,36,0xFFFFFF);
-            char in[2]; in[0]=a->name[0]?a->name[0]:'?'; in[1]=0;
+            char in[2]; in[0]=name[0]?name[0]:'?'; in[1]=0;
             gfx2d_draw_string((uint32_t)(ix+14),(uint32_t)(iy+10),in,0xFFFFFF,col);
         }
-        int running=0; int wc=syscall_win_count();
-        for(int wi=0;wi<wc;wi++){ app_win_t *wn=syscall_win_at(wi); if(wn && strncmp(wn->title,a->name,47)==0){ running=1; break; } }
+        int running=0;
+        if(s==0){
+            /* Arquivos kernel window open? */
+            for(int i=0;i<MAX_IW;i++) if(iws[i].used && iws[i].id==IW_FILES && !iws[i].min) { running=1; break; }
+            if(!running){ /* also count minimized as running dot */
+                for(int i=0;i<MAX_IW;i++) if(iws[i].used && iws[i].id==IW_FILES) { running=1; break; }
+            }
+        } else {
+            const app_info_t *a=app_get(s-1);
+            if(a){ int wc=syscall_win_count(); for(int wi=0;wi<wc;wi++){ app_win_t *wn=syscall_win_at(wi); if(wn && strncmp(wn->title,a->name,47)==0){ running=1; break; } } }
+        }
         if(running) gfx2d_fill_circle(bx+iw/2-2,dy+dh-6,2,0xE5E9F0);
     }
 }
 
 static int taskbar_app_hit(uint32_t sw,uint32_t sh,int mx,int my){
-    int tb_h=72, y=(int)sh-tb_h; int ac=app_count(); if(ac>8) ac=8; int iw=68,total=ac*iw,x=((int)sw-total)/2;
+    int tb_h=72, y=(int)sh-tb_h; int ac=app_count(); if(ac>7) ac=7; int slots=ac+1; int iw=68,total=slots*iw,x=((int)sw-total)/2;
     int dw=total+28, dx=x-14, dy=y+8, dh=58;
     if(!inr(mx,my,dx,dy,dw,dh)) return -1;
-    for(int i=0;i<ac;i++){ int bx=x+i*iw; if(inr(mx,my,bx,dy+2,iw-4,dh-6)) return i; } return -1;
+    for(int s=0;s<slots;s++){ int bx=x+s*iw; if(inr(mx,my,bx,dy+2,iw-4,dh-6)) return s; } return -1;
 }
 static int taskbar_win_hit(uint32_t sw,uint32_t sh,int mx,int my,int *out_kind,int *out_idx){
     (void)sw;(void)sh;(void)mx;(void)my;(void)out_kind;(void)out_idx;
@@ -239,10 +393,11 @@ static void draw_start(int mx,int my,int *map,int n,int n_total){
     for(int i=0;i<n_total;i++){
         const char *name = "";
         if(i<n) name = app_get(map[i])?app_get(map[i])->name:"";
-        else if(i==n) name="Configuracoes";
-        else if(i==n+1) name="Sobre o TrixieOS";
-        else if(i==n+2) name="Reiniciar";
-        else if(i==n+3) name="Desligar";
+        else if(i==n) name="Arquivos (Kernel)";
+        else if(i==n+1) name="Configuracoes";
+        else if(i==n+2) name="Sobre o TrixieOS";
+        else if(i==n+3) name="Reiniciar";
+        else if(i==n+4) name="Desligar";
         int iy=y+46+i*ih; int hov=inr(mx,my,x+8,iy,w-16,ih-4);
         uint32_t bg=hov?0x0A84FF:0x24262B, fg=hov?0xFFFFFF:0xE6E6E6; if(hov) gfx2d_fill_rect(x+8,iy,w-16,ih-4,bg);
         gfx2d_draw_string(x+16,iy+10,name,fg,bg);
@@ -317,6 +472,127 @@ static int ctx_hit(int x,int y,int n,int mx,int my){
     int idx=(my-(y+4))/ih; if(idx>=0&&idx<n) return idx; return -1;
 }
 
+/* --- Desktop icons (integrado a /usuario/trixie/desktop/) --- */
+typedef struct { char name[64]; uint8_t type; uint32_t size; } dicon_t;
+static dicon_t dicons[64];
+static int dicons_n = 0;
+static int dicon_sel = -1;
+static int dicon_last_click = -1;
+static uint64_t dicon_last_tick = 0;
+
+static const char* desktop_dir_path(void){
+    vfs_stat_t st;
+    if(vfs_stat("/usuario/trixie/desktop", &st)==0 && st.type==2) return "/usuario/trixie/desktop";
+    if(vfs_stat("/usuario/Desktop", &st)==0 && st.type==2) return "/usuario/Desktop";
+    return "/usuario/trixie/desktop";
+}
+static void desktop_icons_refresh(void){
+    dicons_n = 0;
+    const char *p = desktop_dir_path();
+    vfs_node_t nodes[64];
+    int n = vfs_list(p, nodes, 64);
+    if(n < 0) n = 0;
+    for(int i=0;i<n && dicons_n<64;i++){
+        const char *nm = nodes[i].name;
+        if(!nm || !nm[0]) continue;
+        if(nm[0]=='.' && (nm[1]==0 || (nm[1]=='.' && nm[2]==0))) continue;
+        /* skip wallpaper file from icons */
+        /* (still allowed to exist, but it's not an app icon) */
+        int j=0; for(; nm[j] && j<63; j++) dicons[dicons_n].name[j]=nm[j]; dicons[dicons_n].name[j]=0;
+        dicons[dicons_n].type = nodes[i].type;
+        dicons[dicons_n].size = nodes[i].size;
+        dicons_n++;
+    }
+    if(dicon_sel >= dicons_n) dicon_sel = -1;
+}
+static void dicon_rect(int idx, int *x,int *y,int *w,int *h){
+    int col = idx / 6;
+    int row = idx % 6;
+    *x = 18 + col*96;
+    *y = 52 + row*92;
+    *w = 84; *h = 84;
+}
+static int dicon_hit(int mx,int my){
+    for(int i=0;i<dicons_n;i++){ int x,y,w,h; dicon_rect(i,&x,&y,&w,&h); if(inr(mx,my,x,y,w,h)) return i; }
+    return -1;
+}
+static void draw_desktop_icons(int mx,int my){
+    for(int i=0;i<dicons_n;i++){
+        int x,y,w,h; dicon_rect(i,&x,&y,&w,&h);
+        int sel = (i==dicon_sel);
+        int hov = inr(mx,my,x,y,w,h);
+        if(sel) gfx2d_fill_rect_alpha(x, y, w, h, 0x0A84FF, 70);
+        else if(hov) gfx2d_fill_rect_alpha(x, y, w, h, 0xFFFFFF, 18);
+        /* icon */
+        int ix=x + (w-40)/2;
+        int iy=y+8;
+        if(dicons[i].type==2){
+            /* folder */
+            gfx2d_fill_rect(ix+2, iy+10, 36, 24, 0x7DCFFF);
+            gfx2d_fill_rect(ix+2, iy+6, 16, 6, 0x7DCFFF);
+            gfx2d_draw_rect(ix+2, iy+6, 36, 28, 0x3A6078);
+        } else {
+            /* file */
+            gfx2d_fill_rect(ix+6, iy+2, 24, 32, 0xE6EBF2);
+            gfx2d_fill_rect(ix+24, iy+2, 6, 6, 0x20242C);
+            gfx2d_draw_rect(ix+6, iy+2, 24, 32, 0x6A7280);
+        }
+        /* label (centered, trimmed) */
+        char label[16]; int li=0; for(; dicons[i].name[li] && li<12; li++) label[li]=dicons[i].name[li]; label[li]=0;
+        if(dicons[i].name[li]){ label[12]='.'; label[13]='.'; label[14]=0; }
+        int tw = 0; while(label[tw]) tw++; tw*=8;
+        int tx = x + (w-tw)/2; if(tx < x+2) tx=x+2;
+        gfx2d_draw_string((uint32_t)tx,(uint32_t)(y+56),label,0xF2F5F8,0x000000);
+    }
+}
+static void launch_path(const char *path, const char *title, uint32_t sw, uint32_t sh){
+    if(!path || !path[0]) return;
+    usb_poll();
+    int ww=clampi((int)sw-160,480,900), wh=clampi((int)sh-180,340,620);
+    if(str_contains(title,"Calculadora") || str_contains(path,"calculadora")){ ww=340; wh=480; }
+    int wx=((int)sw-ww)/2, wy=52;
+    int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
+    gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch); if(!wb) return;
+    syscall_win_register(-1,cx,cy,cw,ch,wx,wy,ww,wh,title,wb);
+    usb_poll();
+    if(proc_exec(path,0)!=0){ syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb); return; }
+    int tid=proc_last_task_id(); syscall_win_attach_pending(tid); syscall_win_set_focus(tid);
+}
+
+static void desktop_icon_open(int idx, uint32_t sw, uint32_t sh){
+    if(idx<0 || idx>=dicons_n) return;
+    const char *base = desktop_dir_path();
+    char full[192]; full[0]=0;
+    int p=0; for(int i=0;base[i]&&p<180;i++) full[p++]=base[i];
+    if(p==0||full[p-1]!='/') full[p++]='/';
+    for(int i=0;dicons[idx].name[i]&&p<190;i++) full[p++]=dicons[idx].name[i];
+    full[p]=0;
+    if(dicons[idx].type==2){
+        /* abrir pasta no gerenciador integrado ao kernel */
+        int i2=0; while(full[i2] && i2<127){ fm_path[i2]=full[i2]; i2++; } fm_path[i2]=0;
+        fm_sel=-1; fm_scroll=0; fm_dirty=1;
+        open_internal(IW_FILES,"Arquivos",sw,sh);
+    } else {
+        launch_path(full, dicons[idx].name, sw, sh);
+    }
+}
+static void desktop_icon_delete(int idx){
+    if(idx<0 || idx>=dicons_n) return;
+    const char *base = desktop_dir_path();
+    char full[192]; int p=0; for(int i=0;base[i]&&p<180;i++) full[p++]=base[i]; if(p==0||full[p-1]!='/') full[p++]='/';
+    for(int i=0;dicons[idx].name[i]&&p<190;i++) full[p++]=dicons[idx].name[i];
+    full[p]=0;
+    /* move to trash if possible */
+    vfs_mkdir("/usuario"); vfs_mkdir("/usuario/trixie"); vfs_mkdir("/usuario/trixie/.local");
+    vfs_mkdir("/usuario/trixie/.local/share"); vfs_mkdir("/usuario/trixie/.local/share/Trash");
+    char trash[256]; int t=0; const char *tp="/usuario/trixie/.local/share/Trash/"; while(tp[t]){ trash[t]=tp[t]; t++; }
+    for(int i=0;dicons[idx].name[i]&&t<250;i++) trash[t++]=dicons[idx].name[i];
+    trash[t]=0;
+    if(vfs_rename(full, trash)!=0) vfs_unlink(full);
+    desktop_icons_refresh();
+}
+
+
 void desktop_run(void){
     /* Desktop wallpaper: vertical gradient instead of flat colour. */
     uint32_t sw=gfx2d_width(), sh=gfx2d_height();
@@ -326,7 +602,10 @@ void desktop_run(void){
     int start_open=0, drag_ext=0, drag_ix=-1, resize_ext=0, resize_ix=-1, drag_dx=0, drag_dy=0;
     int resize_ow=0, resize_oh=0, resize_smx=0, resize_smy=0;
     int last_dock_click=-1; uint64_t last_dock_tick=0;
-    int ctx_open=0, ctx_x=0, ctx_y=0, ctx_app=-1; /* ctx_app>=0 dock app, -2 desktop */
+    int ctx_open=0, ctx_x=0, ctx_y=0, ctx_app=-1; /* ctx_app>=0 dock app, -2 desktop, -3 desktop icon */
+    int ctx_icon=-1;
+    desktop_icons_refresh();
+    uint64_t next_icon_refresh = timer_get_ticks() + 200;
     uint64_t last=timer_get_ticks();
     for(;;){
 
@@ -345,26 +624,51 @@ void desktop_run(void){
         mx=clampi(nmx,0,(int)sw-1); my=clampi(nmy,0,(int)sh-1); btn=nbtn;
         int click=(btn&1)&&!(pbtn&1), rclick=(btn&2)&&!(pbtn&2), release=!(btn&1)&&(pbtn&1);
 
+        if((uint64_t)timer_get_ticks() >= next_icon_refresh){ desktop_icons_refresh(); next_icon_refresh = timer_get_ticks() + 200; }
+
         if(rclick){
-            ctx_open=0; start_open=0;
+            ctx_open=0; start_open=0; ctx_icon=-1;
             int ai=taskbar_app_hit(sw,sh,mx,my);
-            if(ai>=0){ ctx_open=1; ctx_x=mx; ctx_y=my-90; if(ctx_y<40) ctx_y=40; ctx_app=ai; }
+            if(ai==0){
+                /* Arquivos kernel */
+                ctx_open=1; ctx_x=mx; ctx_y=my-90; if(ctx_y<40) ctx_y=40; ctx_app=-5;
+            } else if(ai>0){ ctx_open=1; ctx_x=mx; ctx_y=my-90; if(ctx_y<40) ctx_y=40; ctx_app=ai-1; /* app index */ }
             else {
-                /* right click on desktop empty area */
                 int on_win=0; int wc=syscall_win_count();
                 for(int wi=wc-1;wi>=0;wi--){ app_win_t *wn=syscall_win_at(wi); if(!wn||wn->minimized) continue; if(inr(mx,my,wn->wx,wn->wy,wn->ww,wn->wh)){ on_win=1; break; } }
-                if(!on_win){ for(int i=0;i<MAX_IW;i++){ iwin_t *w0=&iws[i]; if(w0->used&&!w0->min && inr(mx,my,w0->x,w0->y,w0->w,w0->h)){ on_win=1; break; } } }
-                if(!on_win && !inr(mx,my,0,(int)sh-72,(int)sw,72) && !inr(mx,my,0,0,(int)sw,34)) { ctx_open=1; ctx_x=mx; ctx_y=my; ctx_app=-2; }
+                int on_iw=0;
+                if(!on_win){ for(int i=MAX_IW-1;i>=0;i--){ iwin_t *w0=&iws[i]; if(w0->used&&!w0->min && inr(mx,my,w0->x,w0->y,w0->w,w0->h)){
+                    on_iw=1;
+                    if(w0->id==IW_FILES && inr(mx,my,w0->x+1,w0->y+34,w0->w-2,w0->h-35)){
+                        /* select row under cursor */
+                        if(fm_dirty) fm_refresh();
+                        int cx=w0->x+1, cy=w0->y+34, cw2=w0->w-2, ch2=w0->h-35;
+                        int sideW=170, topY=cy+44, bodyH=ch2-44-24;
+                        int listX=cx+sideW, listW=cw2-sideW;
+                        fm_sel = -1;
+                        if(inr(mx,my,listX,topY+26,listW,bodyH-26)){
+                            int row=(my-(topY+32))/28;
+                            int shown=0,vis=0;
+                            for(int ni=0;ni<fm_n;ni++){
+                                if(fm_nodes[ni].name[0]=='.' && (fm_nodes[ni].name[1]==0 || (fm_nodes[ni].name[1]=='.'&&fm_nodes[ni].name[2]==0))) continue;
+                                if(shown < fm_scroll){ shown++; continue; }
+                                if(vis==row){ fm_sel=ni; break; }
+                                vis++; shown++;
+                            }
+                        }
+                        ctx_open=1; ctx_x=mx; ctx_y=my; ctx_app=-4;
+                    }
+                    break; } } }
+                int di = dicon_hit(mx,my);
+                if(!on_win && !on_iw && di>=0){ dicon_sel=di; ctx_open=1; ctx_x=mx; ctx_y=my; ctx_app=-3; ctx_icon=di; }
+                else if(!on_win && !on_iw && !inr(mx,my,0,(int)sh-72,(int)sw,72) && !inr(mx,my,0,0,(int)sw,34)) { ctx_open=1; ctx_x=mx; ctx_y=my; ctx_app=-2; }
             }
         }
 
         if(click){
             /* context menu click */
             if(ctx_open){
-                const char *app_items[]={"Abrir","Fechar janela"};
-                const char *desk_items[]={"Configuracoes","Sobre o TrixieOS"};
-                const char **items = (ctx_app>=0)?app_items:desk_items;
-                int nitems = (ctx_app>=0)?2:2;
+                int nitems = (ctx_app>=0)?2:((ctx_app==-5)?2:((ctx_app==-4)?5:((ctx_app==-3)?4:3)));
                 int ci = ctx_hit(ctx_x,ctx_y,nitems,mx,my);
                 if(ctx_app>=0){
                     const app_info_t *a=app_get(ctx_app);
@@ -373,29 +677,72 @@ void desktop_run(void){
                         int wc2=syscall_win_count();
                         for(int wi2=0;wi2<wc2;wi2++){ app_win_t *wn2=syscall_win_at(wi2); if(!wn2) continue; if(strncmp(wn2->title,a->name,47)==0){ sched_kill(wn2->tid); break; } }
                     }
+                } else if(ctx_app==-5){
+                    if(ci==0){ fm_go("/"); open_internal(IW_FILES,"Arquivos",sw,sh); }
+                    else if(ci==1){ iwin_t *fw=iw_by_id(IW_FILES); if(fw) fw->used=0; }
+                } else if(ctx_app==-4){
+                    /* menu do Arquivos (kernel) */
+                    if(ci==0 && fm_sel>=0 && fm_sel<fm_n){
+                        if(fm_nodes[fm_sel].type==2){
+                            char np[128]; fm_join(np,sizeof(np),fm_path,fm_nodes[fm_sel].name);
+                            int p3=0; while(np[p3] && p3<127){ fm_path[p3]=np[p3]; p3++; } fm_path[p3]=0;
+                            fm_sel=-1; fm_scroll=0; fm_dirty=1;
+                        } else {
+                            char fp[192]; fm_join(fp,sizeof(fp),fm_path,fm_nodes[fm_sel].name);
+                            launch_path(fp, fm_nodes[fm_sel].name, sw, sh);
+                        }
+                    } else if(ci==1 && fm_sel>=0 && fm_sel<fm_n){
+                        fm_join(fm_clip,sizeof(fm_clip),fm_path,fm_nodes[fm_sel].name); fm_clip_mode=1;
+                    } else if(ci==2){
+                        if(fm_clip_mode==1 && fm_clip[0]){
+                            /* basename */
+                            const char *bn=fm_clip; for(int bi=0;fm_clip[bi];bi++) if(fm_clip[bi]=='/') bn=fm_clip+bi+1;
+                            char dst[192]; fm_join(dst,sizeof(dst),fm_path,bn);
+                            fm_copy_file(fm_clip,dst); fm_dirty=1;
+                        }
+                    } else if(ci==3 && fm_sel>=0 && fm_sel<fm_n){
+                        char fp[192]; fm_join(fp,sizeof(fp),fm_path,fm_nodes[fm_sel].name);
+                        vfs_unlink(fp); fm_dirty=1; fm_sel=-1;
+                    } else if(ci==4){ fm_dirty=1; }
+                } else if(ctx_app==-3){
+                    if(ci==0 && ctx_icon>=0) desktop_icon_open(ctx_icon,sw,sh);
+                    else if(ci==1 && ctx_icon>=0) {
+                        /* copiar arquivo do desktop */
+                        const char *base=desktop_dir_path(); char full[192]; fm_join(full,sizeof(full),base,dicons[ctx_icon].name);
+                        int p3=0; while(full[p3] && p3<191){ fm_clip[p3]=full[p3]; p3++; } fm_clip[p3]=0; fm_clip_mode=1;
+                    }
+                    else if(ci==2 && ctx_icon>=0) { desktop_icon_delete(ctx_icon); dicon_sel=-1; }
+                    else if(ci==3 && ctx_icon>=0) { open_internal(IW_ABOUT,"Sobre o TrixieOS",sw,sh); }
                 } else if(ctx_app==-2){
-                    if(ci==0) open_internal(IW_SETTINGS,"Configuracoes",sw,sh);
-                    else if(ci==1) open_internal(IW_ABOUT,"Sobre o TrixieOS",sw,sh);
+                    if(ci==0) desktop_icons_refresh();
+                    else if(ci==1) open_internal(IW_SETTINGS,"Configuracoes",sw,sh);
+                    else if(ci==2) open_internal(IW_ABOUT,"Sobre o TrixieOS",sw,sh);
                 }
-                ctx_open=0;
+                ctx_open=0; ctx_icon=-1;
             }
             else if(inr(mx,my,8,5,120,24)) start_open=!start_open;
             else if(start_open){
                 int map[16], n=0, ac=app_count(); for(int i=0;i<ac&&n<14;i++){ const app_info_t *a=app_get(i); if(a&&a->exec[0]=='/') map[n++]=i; }
-                int extra_base=n; int n_total=n+4; /* Settings, About, Reboot, Shutdown */
+                int extra_base=n; int n_total=n+5; /* Files, Settings, About, Reboot, Shutdown */
                 int si=start_hit(mx,my,n_total);
                 if(si>=0 && si<n){ launch_external(app_get(map[si]),sw,sh); start_open=0; }
-                else if(si==extra_base){ open_internal(IW_SETTINGS,"Configuracoes",sw,sh); start_open=0; }
-                else if(si==extra_base+1){ open_internal(IW_ABOUT,"Sobre o TrixieOS",sw,sh); start_open=0; }
-                else if(si==extra_base+2){ outb(0x64,0xFE); for(;;) __asm__ volatile("hlt"); }
-                else if(si==extra_base+3){ outw(0x604,0x2000); outw(0xB004,0x2000); for(;;) __asm__ volatile("hlt"); }
+                else if(si==extra_base){ open_internal(IW_FILES,"Arquivos",sw,sh); start_open=0; }
+                else if(si==extra_base+1){ open_internal(IW_SETTINGS,"Configuracoes",sw,sh); start_open=0; }
+                else if(si==extra_base+2){ open_internal(IW_ABOUT,"Sobre o TrixieOS",sw,sh); start_open=0; }
+                else if(si==extra_base+3){ outb(0x64,0xFE); for(;;) __asm__ volatile("hlt"); }
+                else if(si==extra_base+4){ outw(0x604,0x2000); outw(0xB004,0x2000); for(;;) __asm__ volatile("hlt"); }
                 else if(si==-2) start_open=0;
             } else {
                 int ai=taskbar_app_hit(sw,sh,mx,my);
-                if(ai>=0){ const app_info_t *a=app_get(ai); if(a){
+                if(ai==0){
+                    /* Arquivos kernel */
+                    iwin_t *fw=iw_by_id(IW_FILES);
+                    if(fw){ fw->min=0; for(int ii=0;ii<MAX_IW;ii++) if(&iws[ii]==fw) iw_bring_top(ii); syscall_win_set_focus(0); }
+                    else { fm_go("/"); open_internal(IW_FILES,"Arquivos",sw,sh); }
+                } else if(ai>0){ int appi=ai-1; const app_info_t *a=app_get(appi); if(a){
                     uint64_t now=timer_get_ticks();
-                    int dbl = (ai==last_dock_click && (now-last_dock_tick) < 50);
-                    last_dock_click=ai; last_dock_tick=now;
+                    int dbl = (appi==last_dock_click && (now-last_dock_tick) < 50);
+                    last_dock_click=appi; last_dock_tick=now;
                     int found=0; int wc2=syscall_win_count();
                     for(int wi2=0;wi2<wc2;wi2++){ app_win_t *wn2=syscall_win_at(wi2); if(!wn2) continue; if(strncmp(wn2->title,a->name,47)==0){ wn2->minimized=0; syscall_win_set_focus(wn2->tid); syscall_win_bring_to_front(wn2->tid); found=1; break; } }
                     if(!found){ launch_external(a,sw,sh); last_dock_click=-1; }
@@ -430,8 +777,66 @@ void desktop_run(void){
                             else if(inr(mx,my,w0->x+50,w0->y+9,16,16)){ if(!w0->max){ w0->rx=w0->x;w0->ry=w0->y;w0->rw=w0->w;w0->rh=w0->h; w0->x=0;w0->y=34;w0->w=(int)sw;w0->h=(int)sh-34-64; w0->max=1; } else { w0->x=w0->rx;w0->y=w0->ry;w0->w=w0->rw;w0->h=w0->rh; w0->max=0; } }
                             else if(inr(mx,my,w0->x+w0->w-16,w0->y+w0->h-16,16,16)){ resize_ix=i; resize_smx=mx; resize_smy=my; resize_ow=w0->w; resize_oh=w0->h; }
                             else if(inr(mx,my,w0->x,w0->y,w0->w,34)){ drag_ix=i; drag_dx=mx-w0->x; drag_dy=my-w0->y; }
+                            else if(w0->id==IW_FILES){
+                                if(fm_dirty) fm_refresh();
+                                int cx=w0->x+1, cy=w0->y+34, cw=w0->w-2, ch=w0->h-35;
+                                int bx=cx+10, by=cy+8;
+                                /* nav buttons */
+                                if(inr(mx,my,bx,by,30,28)){
+                                    if(fm_hist_pos>0){ fm_hist_pos--; int i=0; while(fm_hist[fm_hist_pos][i]&&i<127){ fm_path[i]=fm_hist[fm_hist_pos][i]; i++; } fm_path[i]=0; fm_sel=-1; fm_scroll=0; fm_dirty=1; }
+                                } else if(inr(mx,my,bx+36,by,30,28)){
+                                    char p2[128]; int pi=0; while(fm_path[pi]&&pi<127){ p2[pi]=fm_path[pi]; pi++; } p2[pi]=0; fm_parent(p2); fm_go(p2);
+                                } else if(inr(mx,my,bx+72,by,30,28)){
+                                    fm_dirty=1;
+                                } else {
+                                    int sideW=170, topY=cy+44, bodyH=ch-44-24;
+                                    /* sidebar */
+                                    if(inr(mx,my,cx,topY,sideW,bodyH)){
+                                        int si=(my-(topY+30))/30;
+                                        const char *sp[]={"/","/","/usuario","/usuario/Desktop","/usuario/Documentos","/usuario/Downloads","/usuario/trixie/.local/share/Trash"};
+                                        if(si>=0 && si<7){ fm_go(sp[si]); }
+                                    } else {
+                                        /* list */
+                                        int listX=cx+sideW, listW=cw-sideW;
+                                        if(inr(mx,my,listX,topY+26,listW,bodyH-26)){
+                                            int row=(my-(topY+32))/28;
+                                            int shown=0, vis=0, idxn=-1;
+                                            for(int ni=0;ni<fm_n;ni++){
+                                                if(fm_nodes[ni].name[0]=='.' && (fm_nodes[ni].name[1]==0 || (fm_nodes[ni].name[1]=='.'&&fm_nodes[ni].name[2]==0))) continue;
+                                                if(shown < fm_scroll){ shown++; continue; }
+                                                if(vis==row){ idxn=ni; break; }
+                                                vis++; shown++;
+                                            }
+                                            if(idxn>=0){
+                                                if(fm_sel==idxn){
+                                                    if(fm_nodes[idxn].type==2){
+                                                        char np[128]; fm_join(np,sizeof(np),fm_path,fm_nodes[idxn].name); fm_go(np);
+                                                    } else {
+                                                        char fp[192]; fm_join(fp,sizeof(fp),fm_path,fm_nodes[idxn].name);
+                                                        launch_path(fp, fm_nodes[idxn].name, sw, sh);
+                                                    }
+                                                } else {
+                                                    fm_sel=idxn;
+                                                }
+                                            } else { fm_sel=-1; }
+                                        }
+                                    }
+                                }
+                            }
                             break; } }
-                        if(!handled) syscall_win_set_focus(0);
+                        if(!handled){
+                            int di = dicon_hit(mx,my);
+                            if(di>=0){
+                                uint64_t now=timer_get_ticks();
+                                int dbl = (di==dicon_last_click && (now-dicon_last_tick) < 50);
+                                dicon_last_click=di; dicon_last_tick=now;
+                                if(dbl || dicon_sel==di){ desktop_icon_open(di,sw,sh); dicon_last_click=-1; }
+                                else { dicon_sel=di; }
+                            } else {
+                                dicon_sel=-1; dicon_last_click=-1;
+                                syscall_win_set_focus(0);
+                            }
+                        }
                     }
                 }
             }
@@ -452,17 +857,24 @@ void desktop_run(void){
         uint32_t sec=(uint32_t)(timer_get_ticks()/100);
         gfx2d_lock();
         wallpaper(sw,sh);
+        draw_desktop_icons(mx,my);
         draw_internal_windows();
         draw_external_windows();
         if(syscall_win_focused_tid()==0){ int top=iw_top_index(); if(top>=0){ iwin_t *w0=&iws[top]; draw_chrome(w0->x,w0->y,w0->w,w0->h,w0->title,1); draw_iw_content(w0); } }
         draw_taskbar(sw,sh,mx,my);
         draw_topbar(sw,sec,start_open);
-        if(start_open){ int map[16],n=0,ac=app_count(); for(int i=0;i<ac&&n<14;i++){ const app_info_t *a=app_get(i); if(a&&a->exec[0]=='/') map[n++]=i; } draw_start(mx,my,map,n,n+4); }
+        if(start_open){ int map[16],n=0,ac=app_count(); for(int i=0;i<ac&&n<14;i++){ const app_info_t *a=app_get(i); if(a&&a->exec[0]=='/') map[n++]=i; } draw_start(mx,my,map,n,n+5); }
         if(ctx_open){
             const char *app_items[]={"Abrir","Fechar janela"};
-            const char *desk_items[]={"Configuracoes","Sobre o TrixieOS"};
+            const char *desk_items[]={"Atualizar desktop","Configuracoes","Sobre o TrixieOS"};
+            const char *icon_items[]={"Abrir","Copiar","Excluir (Lixeira)","Propriedades"};
+            const char *fm_items[]={"Abrir","Copiar","Colar","Excluir","Atualizar"};
+            const char *files_items[]={"Abrir Arquivos","Fechar Arquivos"};
             if(ctx_app>=0) draw_ctx_menu(ctx_x,ctx_y,app_items,2,mx,my);
-            else if(ctx_app==-2) draw_ctx_menu(ctx_x,ctx_y,desk_items,2,mx,my);
+            else if(ctx_app==-5) draw_ctx_menu(ctx_x,ctx_y,files_items,2,mx,my);
+            else if(ctx_app==-4) draw_ctx_menu(ctx_x,ctx_y,fm_items,5,mx,my);
+            else if(ctx_app==-3) draw_ctx_menu(ctx_x,ctx_y,icon_items,4,mx,my);
+            else if(ctx_app==-2) draw_ctx_menu(ctx_x,ctx_y,desk_items,3,mx,my);
         }
         cursor(mx,my);
         gfx2d_unlock(); gfx2d_present();

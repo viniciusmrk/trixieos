@@ -5,7 +5,7 @@
 
 /* Minimal driver core (not a full Linux driver model).
  * Drivers register match criteria + probe; PCI scan binds them. */
-#define DRIVER_MAX 32
+#define DRIVER_MAX 128
 
 typedef int  (*driver_probe_fn)(const pci_device_t *dev); /* 0 = bound */
 typedef void (*driver_remove_fn)(const pci_device_t *dev);
@@ -25,6 +25,7 @@ typedef struct {
 
 int driver_init(void);
 int driver_register(driver_t *d);
+int driver_unregister(const char *name);
 int driver_count(void);
 const driver_t *driver_get(int idx);
 int pci_probe_all(void);          /* match all registered PCI drivers against pci_get_device[] */
