@@ -478,7 +478,7 @@ static void draw_start(int mx,int my,int *map,int n,int n_total){
     for(int i=0;i<n_total;i++){
         const char *name = "";
         if(i<n) name = app_get(map[i])?app_get(map[i])->name:"";
-        else if(i==n) name="Arquivos (Kernel)";
+        else if(i==n) name="Arquivos";
         else if(i==n+1) name="Monitor do Sistema";
         else if(i==n+2) name="Configuracoes";
         else if(i==n+3) name="Sobre o TrixieOS";
