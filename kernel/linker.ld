@@ -36,6 +36,14 @@ SECTIONS
 
     _kernel_end = .;
 
+/* initramfs embutido no kernel */
+.initramfs ALIGN(4K) :
+{
+    __initramfs_start = .;
+    KEEP(*(.initramfs))
+    __initramfs_end = .;
+}
+
     /DISCARD/ :
     {
         *(.comment)

@@ -23,10 +23,14 @@ ASM_OBJS := $(patsubst kernel/arch/x86_64/%.asm,$(BUILD)/arch_%.o,$(ASM_SRCS))
 C_OBJS   := $(patsubst kernel/src/%.c,$(BUILD)/%.o,$(filter kernel/src/%.c,$(C_SRCS))) \
             $(patsubst kernel/initramfs/%.c,$(BUILD)/initramfs_%.o,$(filter kernel/initramfs/%.c,$(C_SRCS)))
 DRV_OBJS := $(foreach s,$(DRV_SRCS),$(BUILD)/drv_$(notdir $(s:.c=.o)))
-OBJS     := $(ASM_OBJS) $(C_OBJS) $(DRV_OBJS) $(BUILD)/trampoline.o
+INITRAMFS_OBJ := $(BUILD)/initramfs.o
+OBJS     := $(ASM_OBJS) $(C_OBJS) $(DRV_OBJS) $(INITRAMFS_OBJ) $(BUILD)/trampoline.o
 DEPS     := $(C_OBJS:.o=.d) $(DRV_OBJS:.o=.d)
 
 vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
+
+INITRAMFS_SRC := initramfs_root
+INITRAMFS_BIN := $(BUILD)/initramfs.bin
 
 .PHONY: all iso run clean dirs
 
@@ -52,6 +56,16 @@ $(BUILD)/trampoline.o: $(BUILD)/trampoline.bin
 	  --redefine-sym _binary_build_trampoline_bin_start=trampoline_start \
 	  --redefine-sym _binary_build_trampoline_bin_end=trampoline_end \
 	  --redefine-sym _binary_build_trampoline_bin_size=trampoline_size \
+	  $< $@
+
+$(INITRAMFS_BIN): $(INITRAMFS_SRC) scripts/gen_initramfs.py | dirs
+	python3 scripts/gen_initramfs.py $(INITRAMFS_SRC) $@
+
+$(INITRAMFS_OBJ): $(INITRAMFS_BIN) | dirs
+	objcopy -I binary -O elf64-x86-64 -B i386:x86-64 \
+	  --redefine-sym _binary_build_initramfs_bin_start=__initramfs_start \
+	  --redefine-sym _binary_build_initramfs_bin_end=__initramfs_end \
+	  --redefine-sym _binary_build_initramfs_bin_size=__initramfs_size \
 	  $< $@
 
 $(BUILD)/%.o: kernel/src/%.c | dirs $(BUILD)/buildnum.h

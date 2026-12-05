@@ -271,8 +271,15 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     vmm_init();
     heap_init();
 
-    /* Initialize initramfs (empty until an image is linked/loaded) */
-    initramfs_init(0, 0);
+    /* Initialize initramfs from embedded binary */
+    extern uint8_t __initramfs_start[];
+    extern uint8_t __initramfs_end[];
+    uint32_t initramfs_size = (uint32_t)((uintptr_t)__initramfs_end - (uintptr_t)__initramfs_start);
+    if (initramfs_size > 0) {
+        initramfs_init(__initramfs_start, initramfs_size);
+    } else {
+        initramfs_init(0, 0);
+    }
 
     /* Early framebuffer for boot progress (helps debug real-hw black screen) */
     if (magic != MULTIBOOT2_BOOTLOADER_MAGIC) {
