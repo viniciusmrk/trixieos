@@ -316,8 +316,6 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     }
 
     timer_init(100);        boot_step("PIT timer: OK", 0x007CFC00);
-    keyboard_init();        boot_step("Teclado PS/2: OK", 0x007CFC00);
-    ps2mouse_init();        boot_step("Mouse PS/2: OK", 0x007CFC00);
     acpi_init(info_addr);   boot_step("ACPI: OK", 0x007CFC00);
     pci_init();             boot_step("PCI: OK", 0x007CFC00);
     driver_init();          /* minimal driver core */
@@ -332,17 +330,21 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         buf[i++]='0'+(ndev%10); buf[i]='\0';
         boot_step(buf, 0x00FFD700);
     }
-    igpu_init();            boot_step("iGPU probe: OK", 0x007CFC00);
-    lapic_init(acpi_lapic_addr()); boot_step("LAPIC: OK", 0x007CFC00);
-    ioapic_init(acpi_ioapic_addr()); boot_step("IOAPIC: OK", 0x007CFC00);
-    ioapic_set_irq(1, 33, (uint8_t)lapic_id());
-    ioapic_set_irq(12, 44, (uint8_t)lapic_id());
     usb_init();             boot_step_ok("USB: OK", 0x007CFC00);
     /* settling time para evitar conflito IRQ entre USB e AHCI em HW real */
     { for (volatile int d=0; d<5000000; ++d) __asm__ volatile("pause"); }
     if (ahci_init() == 0)   boot_step("AHCI: OK", 0x007CFC00);
     else                    boot_step("AHCI: sem disco (continuando)", 0x00FFAA00);
     pci_probe_all();        /* bind registered PCI drivers (after AHCI/USB) */
+
+    keyboard_init();        boot_step("Teclado PS/2: OK", 0x007CFC00);
+    ps2mouse_init();        boot_step("Mouse PS/2: OK", 0x007CFC00);
+
+    igpu_init();            boot_step("iGPU probe: OK", 0x007CFC00);
+    lapic_init(acpi_lapic_addr()); boot_step("LAPIC: OK", 0x007CFC00);
+    ioapic_init(acpi_ioapic_addr()); boot_step("IOAPIC: OK", 0x007CFC00);
+    ioapic_set_irq(1, 33, (uint8_t)lapic_id());
+    ioapic_set_irq(12, 44, (uint8_t)lapic_id());
     /* USB diagnostics on screen */
     {
         char buf[128];
