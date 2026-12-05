@@ -338,8 +338,10 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     ioapic_set_irq(1, 33, (uint8_t)lapic_id());
     ioapic_set_irq(12, 44, (uint8_t)lapic_id());
     usb_init();             boot_step_ok("USB: OK", 0x007CFC00);
+    /* settling time para evitar conflito IRQ entre USB e AHCI em HW real */
+    { for (volatile int d=0; d<5000000; ++d) __asm__ volatile("pause"); }
     if (ahci_init() == 0)   boot_step("AHCI: OK", 0x007CFC00);
-    else                    boot_step("AHCI: falhou (continuando)", 0x00FFAA00);
+    else                    boot_step("AHCI: sem disco (continuando)", 0x00FFAA00);
     pci_probe_all();        /* bind registered PCI drivers (after AHCI/USB) */
     /* USB diagnostics on screen */
     {
