@@ -1,7 +1,7 @@
-#include <kernel/ps2mouse.h>
+#include <kernel/drivers/input/ps2mouse.h>
 #include <kernel/port.h>
 #include <kernel/serial.h>
-#include <kernel/gfx2d.h>
+#include <kernel/drivers/video/gfx2d.h>
 
 static void p2dec(int v){ char t[12]; int j=0; if(v==0){serial_write("0");return;} if(v<0){serial_write("-");v=-v;} while(v>0){t[j++]='0'+(v%10);v/=10;} for(int k=j-1;k>=0;--k){char s[2]={t[k],0}; serial_write(s);} }
 

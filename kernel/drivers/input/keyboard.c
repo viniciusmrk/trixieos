@@ -1,9 +1,9 @@
-#include <kernel/keyboard.h>
+#include <kernel/drivers/input/keyboard.h>
 #include <kernel/port.h>
 #include <kernel/serial.h>
 #include <kernel/spinlock.h>
 #include <kernel/sched.h>
-#include <kernel/usb.h>
+#include <kernel/drivers/usb/usb.h>
 
 #define KBD_BUF_SIZE 256
 

@@ -1,4 +1,4 @@
-#include <kernel/igpu.h>
+#include <kernel/drivers/gpu/igpu.h>
 #include <kernel/pci.h>
 #include <kernel/serial.h>
 #include <kernel/vmm.h>

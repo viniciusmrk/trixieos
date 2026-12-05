@@ -3,8 +3,8 @@
 #include <kernel/serial.h>
 #include <kernel/panic.h>
 #include <kernel/timer.h>
-#include <kernel/keyboard.h>
-#include <kernel/ps2mouse.h>
+#include <kernel/drivers/input/keyboard.h>
+#include <kernel/drivers/input/ps2mouse.h>
 #include <kernel/lapic.h>
 #include <kernel/port.h>
 #include <kernel/sched.h>

@@ -1,12 +1,12 @@
-#include <kernel/usb.h>
+#include <kernel/drivers/usb/usb.h>
 #include <kernel/pci.h>
 #include <kernel/vmm.h>
 #include <kernel/pmm.h>
 #include <kernel/serial.h>
 #include <kernel/string.h>
 #include <kernel/timer.h>
-#include <kernel/keyboard.h>
-#include <kernel/gfx2d.h>
+#include <kernel/drivers/input/keyboard.h>
+#include <kernel/drivers/video/gfx2d.h>
 #include <kernel/blk.h>
 
 /*
@@ -663,10 +663,21 @@ static int xhci_start(void) {
     serial_write("[KLOG] USB: xHCI run "); serial_write(ok?"ok":"fail"); serial_write("\n");
     if (ok) {
         xhci_cmd_nop();
+        /* give ports time to reconnect after controller reset */
+        for(volatile int d=0; d<20000000; ++d) __asm__ volatile("pause");
         xhci_scan_ports();
         for (uint8_t p=1; p<=xhci_ports && p<=32; ++p) {
             uint32_t sc = rd32(xhci_op, 0x400 + (uint32_t)(p-1)*0x10);
             if (sc & 1) (void)xhci_enumerate_port(p);
+        }
+        /* second pass: some devices need longer after reset */
+        if(!usb_mouse_ready() && !usb_hid_ready()) {
+            for(volatile int d=0; d<20000000; ++d) __asm__ volatile("pause");
+            xhci_scan_ports();
+            for (uint8_t p=1; p<=xhci_ports && p<=32; ++p) {
+                uint32_t sc = rd32(xhci_op, 0x400 + (uint32_t)(p-1)*0x10);
+                if (sc & 1) (void)xhci_enumerate_port(p);
+            }
         }
     }
     return ok ? 0 : -1;

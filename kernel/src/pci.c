@@ -173,8 +173,14 @@ static void pci_scan_bus(uint8_t bus) {
     }
 }
 
+static int pci_seen(uint8_t bus, uint8_t slot, uint8_t func){
+    for(int i=0;i<device_count;i++) if(devices[i].bus==bus && devices[i].slot==slot && devices[i].func==func) return 1;
+    return 0;
+}
+
 static void pci_scan_function(uint8_t bus, uint8_t slot, uint8_t func) {
     if (device_count >= PCI_MAX_DEVICES) return;
+    if (pci_seen(bus,slot,func)) return;
     pci_device_t *d = &devices[device_count++];
     d->bus = bus; d->slot = slot; d->func = func;
     d->vendor = pci_read_config16(bus, slot, func, 0x00);
@@ -201,21 +207,19 @@ void pci_init(void) {
     spinlock_init(&pci_lock);
     /* ECAM disabled for now - using I/O ports */
     serial_write("[KLOG] PCI: usando I/O ports (ECAM desabilitado)\n");
-    /* Scan buses with retry (real HW may need settling time) */
+    /* Scan bus 0 with retry (real HW may need settling time) */
     for (int retry = 0; retry < 5; ++retry) {
         device_count = 0;
-        /* Scan bus 0 */
         pci_scan_bus(0);
         if (device_count > 0) break;
-        /* busy-wait 50ms */
         for (volatile int d = 0; d < 50000000; ++d) __asm__ volatile("pause");
     }
-    /* Scan buses 1-7 */
-    for (uint8_t b = 1; b <= 7; ++b) {
-        uint16_t v = pci_read_config16(b, 0, 0, 0x00);
-        if (v != 0xFFFF && v != 0x0000) {
-            pci_scan_bus(b);
-        }
+    /* Scan all remaining buses (some controllers sit behind bridges not fully reported) */
+    for (uint16_t b = 1; b < 256; ++b) {
+        /* quick probe: skip bus if slot0 func0 vendor is FFFF */
+        uint16_t v = pci_read_config16((uint8_t)b, 0, 0, 0x00);
+        if (v == 0xFFFF) continue;
+        pci_scan_bus((uint8_t)b);
     }
     serial_write("[KLOG] PCI enumerado: "); {
         char n[8]; int i=0, v=device_count; if(v==0){n[i++]='0';} else { char t[8]; int j=0; while(v>0){t[j++]='0'+(v%10); v/=10;} while(j>0) n[i++]=t[--j]; } n[i]=0; serial_write(n);

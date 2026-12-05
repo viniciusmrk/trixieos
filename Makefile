@@ -16,10 +16,14 @@ LDFLAGS := -nostdlib -static -n -T kernel/linker.ld
 
 ASM_SRCS := $(filter-out kernel/arch/x86_64/trampoline.asm,$(wildcard kernel/arch/x86_64/*.asm))
 C_SRCS   := $(wildcard kernel/src/*.c)
+DRV_SRCS := $(wildcard kernel/drivers/*.c) $(wildcard kernel/drivers/*/*.c)
 ASM_OBJS := $(patsubst kernel/arch/x86_64/%.asm,$(BUILD)/arch_%.o,$(ASM_SRCS))
 C_OBJS   := $(patsubst kernel/src/%.c,$(BUILD)/%.o,$(C_SRCS))
-OBJS     := $(ASM_OBJS) $(C_OBJS) $(BUILD)/trampoline.o
-DEPS    := $(C_OBJS:.o=.d)
+DRV_OBJS := $(foreach s,$(DRV_SRCS),$(BUILD)/drv_$(notdir $(s:.c=.o)))
+OBJS     := $(ASM_OBJS) $(C_OBJS) $(DRV_OBJS) $(BUILD)/trampoline.o
+DEPS     := $(C_OBJS:.o=.d) $(DRV_OBJS:.o=.d)
+
+vpath %.c kernel/src $(sort $(dir $(DRV_SRCS)))
 
 .PHONY: all iso run clean dirs
 
@@ -42,6 +46,9 @@ $(BUILD)/trampoline.o: $(BUILD)/trampoline.bin
 	  $< $@
 
 $(BUILD)/%.o: kernel/src/%.c | dirs
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/drv_%.o: %.c | dirs
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL): $(OBJS) kernel/linker.ld

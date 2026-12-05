@@ -1,5 +1,5 @@
 #include <kernel/logapp.h>
-#include <kernel/gfx2d.h>
+#include <kernel/drivers/video/gfx2d.h>
 #include <kernel/serial.h>
 #include <kernel/string.h>
 

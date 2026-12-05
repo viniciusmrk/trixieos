@@ -3,10 +3,10 @@
 #include <kernel/elf.h>
 #include <kernel/vmm.h>
 #include <kernel/string.h>
-#include <kernel/gfx2d.h>
-#include <kernel/keyboard.h>
-#include <kernel/ps2mouse.h>
-#include <kernel/usb.h>
+#include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/input/keyboard.h>
+#include <kernel/drivers/input/ps2mouse.h>
+#include <kernel/drivers/usb/usb.h>
 #include <kernel/timer.h>
 #include <kernel/sched.h>
 #include <kernel/port.h>

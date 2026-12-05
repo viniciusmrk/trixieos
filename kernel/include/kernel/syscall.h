@@ -1,7 +1,7 @@
 #ifndef TRIXIEOS_SYSCALL_H
 #define TRIXIEOS_SYSCALL_H
 #include <stdint.h>
-#include <kernel/gfx2d.h>
+#include <kernel/drivers/video/gfx2d.h>
 typedef struct {
     uint64_t rax, rdi, rsi, rdx, r10, r8, r9;
     uint64_t r15, r14, r13, r12, rbp, rbx;

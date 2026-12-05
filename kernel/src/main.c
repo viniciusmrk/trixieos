@@ -8,26 +8,26 @@
 #include <kernel/heap.h>
 #include <kernel/timer.h>
 #include <kernel/vmm.h>
-#include <kernel/keyboard.h>
+#include <kernel/drivers/input/keyboard.h>
 #include <kernel/string.h>
 #include <kernel/port.h>
 #include <kernel/pci.h>
-#include <kernel/ahci.h>
+#include <kernel/drivers/sata/ahci.h>
 #include <kernel/vfs.h>
 #include <kernel/driver.h>
 #include <kernel/module.h>
 #include <kernel/console.h>
-#include <kernel/gfx2d.h>
+#include <kernel/drivers/video/gfx2d.h>
 #include <kernel/acpi.h>
 #include <kernel/lapic.h>
 #include <kernel/ioapic.h>
 #include <kernel/blk.h>
 #include <kernel/smp.h>
 #include <kernel/sched.h>
-#include <kernel/usb.h>
+#include <kernel/drivers/usb/usb.h>
 #include <kernel/blk.h>
-#include <kernel/igpu.h>
-#include <kernel/ps2mouse.h>
+#include <kernel/drivers/gpu/igpu.h>
+#include <kernel/drivers/input/ps2mouse.h>
 #include <kernel/app.h>
 #include <kernel/syscall.h>
 #include <kernel/desktop.h>
@@ -86,7 +86,7 @@ static void fb_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_
     }
 }
 
-#include <kernel/font8x16.h>
+#include <kernel/drivers/video/font8x16.h>
 
 static void fb_draw_char(uint32_t x, uint32_t y, char c, uint32_t fg, uint32_t bg) {
     unsigned char uc = (unsigned char)c;
@@ -405,8 +405,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     else { strcat(appmsg, "NENHUMA app (.txpk) em /aplicativos"); }
     boot_step(appmsg, apps_found > 0 ? 0x007CFC00 : 0x00FFD700);
     boot_step("Pre-STI...", 0x00FFD700);
-    boot_step("bootlog flush: tentando...", 0x00FFD700);
-    serial_bootlog_flush(); /* grava boot.log no /var/log/boot.log */
+    /* bootlog flush desabilitado aqui: escrita ext2/AHCI pode travar em HW real */
     boot_step("pre-sti...", 0x00FFD700);
     outb(0x21, inb(0x21) & ~0x01); /* unmask IRQ0 for calibration */
     __asm__ volatile ("sti"); boot_step("STI: OK", 0x007CFC00);
@@ -637,8 +636,8 @@ void kmain(uint32_t magic, uint32_t info_addr) {
                     } else { fb_draw_string(cx,cy,"GPU Intel: nao encontrada",0x00FF5555,0x00101828); serial_write("gpu none\n"); }
                     cy+=16;
                 } else if (strcmp(line, "desktop") == 0) {
-                    serial_bootlog_flush();
-    desktop_run();
+                    /* serial_bootlog_flush(); -- pode travar em HW real */
+                    desktop_run();
                     fb_fill_rect(0, shell_y, g_fb.width, g_fb.height - shell_y, 0x00101828);
                     cy = shell_y; cx = 16;
                     serial_write("desktop exit\n");

@@ -4,7 +4,7 @@
 #include <kernel/serial.h>
 #include <kernel/heap.h>
 #include <kernel/spinlock.h>
-#include <kernel/usb.h>
+#include <kernel/drivers/usb/usb.h>
 
 #define EXT2_SUPER_MAGIC 0xEF53
 #define EXT2_ROOT_INO 2
@@ -664,12 +664,12 @@ static int try_mount_at(uint32_t lba) {
         serial_write("[KLOG] EXT3 detectado (journal");
         if (needs_recover) serial_write(", recovery pendente");
         serial_write(")\n");
+        /* NÃO replay automático: replay incompleto pode corromper o FS. */
         if (needs_recover) {
-            int rr = ext3_replay_journal();
-            if (rr == 0) { strcpy(mount_info, "ext3(rw,replayed)"); serial_write("[KLOG] EXT3: recovery replay OK\n"); }
-            else { strcpy(mount_info, "ext3(rw,recover-fail)"); serial_write("[KLOG] EXT3: recovery replay falhou, mount RO\n"); }
+            strcpy(mount_info, "ext3(ro,needs-recovery)");
+            serial_write("[KLOG] EXT3: recovery pendente; mount seguro (sem replay)\n");
         } else {
-            strcpy(mount_info, "ext3(rw,clean)");
+            strcpy(mount_info, "ext3(rw,clean-journal)");
         }
     } else {
         strcpy(mount_info, "ext2(rw)");

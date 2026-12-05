@@ -3,7 +3,7 @@
 #include <kernel/string.h>
 #include <kernel/serial.h>
 #include <kernel/heap.h>
-#include <kernel/usb.h>
+#include <kernel/drivers/usb/usb.h>
 
 static app_info_t apps[APP_MAX];
 static int apps_n;

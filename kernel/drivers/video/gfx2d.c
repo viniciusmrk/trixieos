@@ -1,5 +1,5 @@
-#include <kernel/gfx2d.h>
-#include <kernel/font8x16.h>
+#include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/video/font8x16.h>
 #include <kernel/heap.h>
 #include <kernel/string.h>
 #include <kernel/spinlock.h>
