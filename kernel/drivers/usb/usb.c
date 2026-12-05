@@ -1138,45 +1138,54 @@ static void ehci_probe(const pci_device_t *d) {
 
 void usb_init(void) {
     xhci_found=0; ehci_found=0; uhci_found=0; xhci_mmio=0; ehci_mmio=0; xhci_ports=0; ehci_ports=0; xhci_ready=0; xhci_max_slots=0; xhci_connected_ports=0; xhci_ctx_size=32;
-    /* Direct check for USB controllers at known PCI addresses (fallback if PCI scan missed them) */
-    {
-        /* Check 00:14.0 (xHCI) and 00:1d.0 (EHCI) directly */
-        for (int slot = 0; slot < 32; ++slot) {
-            for (int func = 0; func < 8; ++func) {
-                uint16_t vendor = pci_read_config16(0, slot, func, 0x00);
-                if (vendor == 0xFFFF || vendor == 0x0000) continue;
-                uint32_t cd = pci_read_config32(0, slot, func, 0x08);
-                uint8_t progif = (cd >> 8) & 0xFF;
-                uint8_t subclass = (cd >> 16) & 0xFF;
-                uint8_t class_id = (cd >> 24) & 0xFF;
-                uint16_t device = pci_read_config16(0, slot, func, 0x02);
-                if (class_id == 0x0C && subclass == 0x03) {
-                    serial_write("[KLOG] USB: PCI direto slot="); 
-                    char nb[4]; nb[0]='0'+(slot/10); nb[1]='0'+(slot%10); nb[2]=0;
-                    serial_write(nb); serial_write(" func="); nb[0]='0'+func; nb[1]=0; serial_write(nb);
-                    serial_write(" vendor="); puthex32(vendor);
-                    serial_write(" progif="); puthex32(progif);
-                    serial_write("\n");
-                }
-            }
-        }
-    }
     ehci_ready=0; ehci_msc_ready=0; ehci_msc_addr=0; ehci_msc_in_ep=0; ehci_msc_out_ep=0; ehci_msc_in_mps=0; ehci_msc_out_mps=0; ehci_msc_tag=0; ehci_base=0; ehci_op=0; ehci_async_head=0;
     hid_ready=0; hid_slot=0; hid_dci=0; hid_ring=0; hid_buf=0; hid_idx=0; hid_cycle=1; memset(hid_prev,0,sizeof(hid_prev));
     ms_ready=0; ms_slot=0; ms_dci=0; ms_port=0; ms_ring=0; ms_buf=0; ms_idx=0; ms_cycle=1; ms_x=0; ms_y=0; ms_btn=0;
     cmd_ring=0; evt_ring=0; dcbaa=0; erst=0; cmd_idx=0; evt_idx=0; cmd_cycle=1; evt_cycle=1; ep0_ring_cur=0; ep0_idx_cur=0; ep0_cycle_cur=1;
     if (!usb_enabled) { serial_write("[KLOG] USB: desabilitado\n"); return; }
-    /* Debug: check if device_count is accessible */
-    int n = pci_get_device_count();
-    for (int i=0;i<n;++i) {
-        const pci_device_t *d = pci_get_device(i);
-        if (!d) continue;
-        if (d->class_id == 0x0C && d->subclass == 0x03 && d->progif == 0x30) {
-            if (!xhci_found) xhci_probe(d);
-            else serial_write("[KLOG] USB: xHCI extra ignorado (suporte atual: 1 controlador)\n");
+
+    /* Scan ALL PCI buses for USB controllers (class 0x0C, subclass 0x03).
+       Do not depend on pci_init() having found them, because real HW may
+       have bridges or the scan may miss some devices. */
+    int usb_found=0;
+    for (uint8_t bus=0; bus<255 && !xhci_found; ++bus) {
+        for (uint8_t slot=0; slot<32; ++slot) {
+            for (uint8_t func=0; func<8; ++func) {
+                uint16_t vendor = pci_read_config16(bus, slot, func, 0x00);
+                if (vendor == 0xFFFF || vendor == 0x0000) continue;
+                uint32_t cd = pci_read_config32(bus, slot, func, 0x08);
+                uint8_t progif = (cd >> 8) & 0xFF;
+                uint8_t subclass = (cd >> 16) & 0xFF;
+                uint8_t class_id = (cd >> 24) & 0xFF;
+                if (class_id == 0x0C && subclass == 0x03) {
+                    serial_write("[KLOG] USB: ctrl bus="); serial_write((const char*)""); serial_write("\n");
+                    usb_found=1;
+                    if (progif == 0x30 && !xhci_found) {
+                        /* Build a temporary pci_device_t for xhci_probe */
+                        static pci_device_t tmp;
+                        tmp.bus=bus; tmp.slot=slot; tmp.func=func;
+                        tmp.vendor=vendor; tmp.device=pci_read_config16(bus,slot,func,0x02);
+                        tmp.class_id=class_id; tmp.subclass=subclass; tmp.progif=progif;
+                        tmp.header_type = (uint8_t)(pci_read_config16(bus, slot, func, 0x0E) & 0xFF);
+                        uint32_t intr = pci_read_config32(bus, slot, func, 0x3C);
+                        tmp.irq_line = (uint8_t)(intr & 0xFF); tmp.irq_pin = (uint8_t)((intr >> 8) & 0xFF);
+                        xhci_probe(&tmp);
+                    } else if (progif == 0x20 && !ehci_found) {
+                        static pci_device_t tmp2;
+                        tmp2.bus=bus; tmp2.slot=slot; tmp2.func=func;
+                        tmp2.vendor=vendor; tmp2.device=pci_read_config16(bus,slot,func,0x02);
+                        tmp2.class_id=class_id; tmp2.subclass=subclass; tmp2.progif=progif;
+                        tmp2.header_type = (uint8_t)(pci_read_config16(bus, slot, func, 0x0E) & 0xFF);
+                        uint32_t intr = pci_read_config32(bus, slot, func, 0x3C);
+                        tmp2.irq_line = (uint8_t)(intr & 0xFF); tmp2.irq_pin = (uint8_t)((intr >> 8) & 0xFF);
+                        ehci_probe(&tmp2);
+                    } else if (progif == 0x00) {
+                        uhci_found=1;
+                        serial_write("[KLOG] USB: UHCI encontrado (nao suportado)\n");
+                    }
+                }
+            }
         }
-        if (d->class_id == 0x0C && d->subclass == 0x03 && d->progif == 0x20) ehci_probe(d);
-        if (d->class_id == 0x0C && d->subclass == 0x03 && d->progif == 0x00) { uhci_found=1; serial_write("[KLOG] USB: UHCI encontrado (nao suportado)\n"); }
     }
     if (!xhci_found && !ehci_found && !uhci_found) serial_write("[KLOG] USB: nenhum controlador USB\n");
 
