@@ -28,6 +28,7 @@ static uint64_t stat_ticks[MAX_CPUS];
 static uint64_t stat_idle[MAX_CPUS];
 static uint64_t stat_switches[MAX_CPUS];
 static uint64_t stat_steals[MAX_CPUS];
+#define DEFAULT_QUANTUM 100  /* ticks before preemption */
 
 static task_t *alloc_task(void) {
     for (int i=0;i<MAX_TASKS;++i) if (tasks[i].id==0) return &tasks[i];
@@ -85,6 +86,7 @@ static void setup_idle(int cpu, int make_current) {
     f->rip=(uint64_t)(uintptr_t)idle_fn; f->cs=0x08; f->rflags=0x202;
     f->rsp=top+sizeof(struct interrupt_frame); f->ss=0x10;
     t->rsp=top; t->id=next_id++; t->stack_base=stack; t->stack_pages=sp;
+    t->priority = 0; t->quantum = DEFAULT_QUANTUM;
     idle_task[cpu]=t;
     if(make_current){ t->state=TASK_RUNNING; current_cpu[cpu]=t; }
     else { t->state=TASK_READY; rq_push(cpu,t); }
@@ -101,6 +103,7 @@ void sched_init(void) {
     memset(idle_task,0,sizeof(idle_task));
     task_t *bsp = &tasks[0];
     bsp->id = next_id++; bsp->state = TASK_RUNNING; bsp->rsp = 0;
+    bsp->priority = 0; bsp->quantum = DEFAULT_QUANTUM;
     current_cpu[0]=bsp; task_count=1;
     int ncpu = acpi_cpu_count(); if(ncpu<=0) ncpu=1;
     for(int c=0;c<ncpu;c++) setup_idle(c, c!=0);
@@ -110,24 +113,38 @@ void sched_init(void) {
 static int rq_contains(int cpu, task_t *x){ for(task_t *p=runq[cpu]; p; p=p->next) if(p==x) return 1; return 0; }
 static int rq_contains_any(task_t *x){ int n=acpi_cpu_count(); if(n<=0) n=1; for(int c=0;c<n;c++) if(rq_contains(c,x)) return 1; return 0; }
 
+static int rq_count(int cpu){
+    int n=0; for(task_t *p=runq[cpu]; p; p=p->next) n++; return n;
+}
+
 static task_t *pick_next(int cpu) {
     /* render CPU stays mostly free (reserved for gfx/render path) */
     if(is_render_cpu(cpu)) return idle_task[cpu];
+
+    /* If this CPU's queue is empty but another worker CPU has many tasks,
+     * steal one to balance the load. */
+    int n = worker_cpu_count();
+    int my_count = rq_count(cpu);
+    int steal_target = -1, steal_count = 0;
+    for (int k=1;k<n;++k) {
+        int o = (cpu + k) % n;
+        int c = rq_count(o);
+        if (c > steal_count && c > my_count + 1) { steal_count = c; steal_target = o; }
+    }
+    if (steal_target >= 0) {
+        for (int tries=0; tries<MAX_TASKS; ++tries) {
+            task_t *t = rq_pop(steal_target);
+            if (!t) break;
+            if (t->state != TASK_DEAD) { stat_steals[cpu]++; return t; }
+        }
+    }
+
+    /* Run our own queue round-robin */
     for (int tries=0; tries<MAX_TASKS; ++tries) {
         task_t *t = rq_pop(cpu);
         if (!t) break;
         if (t->state != TASK_DEAD) return t;
         /* drop dead task from rq */
-    }
-    /* steal only among worker CPUs */
-    int n = worker_cpu_count();
-    for (int k=1;k<n;++k) {
-        int o = (cpu + k) % n;
-        for (int tries=0; tries<MAX_TASKS; ++tries) {
-            task_t *t = rq_pop(o);
-            if (!t) break;
-            if (t->state != TASK_DEAD) { stat_steals[cpu]++; return t; }
-        }
     }
     return idle_task[cpu];
 }
@@ -163,6 +180,37 @@ uint64_t sched_tick(struct interrupt_frame *f) {
         return (uint64_t)f;
     }
     cur->rsp = (uint64_t)f;
+    /* Decrement quantum and preempt if expired */
+    if (cur != idle_task[cpu]) {
+        if (cur->quantum > 0) cur->quantum--;
+        if (cur->quantum == 0) {
+            cur->state = TASK_READY;
+            rq_push(cpu, cur);
+            cur->quantum = DEFAULT_QUANTUM;
+            task_t *next = pick_next(cpu);
+            if (!next) next = cur;
+            if (next->state == TASK_DEAD) next = idle_task[cpu] ? idle_task[cpu] : cur;
+            next->state = TASK_RUNNING;
+            current_cpu[cpu] = next;
+            if (next != cur) stat_switches[cpu]++;
+            uint64_t target_cr3 = next->cr3 ? next->cr3 : kernel_cr3;
+            uint64_t cur_cr3v; __asm__ volatile("mov %%cr3,%0":"=r"(cur_cr3v));
+            if (target_cr3 && target_cr3 != cur_cr3v) {
+                uint64_t *p=(uint64_t*)target_cr3;
+                for(int i=0;i<256;i++){ if(p[i]&1) p[i]|=4; }
+                __asm__ volatile("mov %0,%%cr3"::"r"(target_cr3):"memory");
+            }
+            {
+                extern void gdt_set_rsp0(int cpu_index, uint64_t rsp0);
+                uint64_t rsp0_val = 0;
+                if (next->stack_base) rsp0_val = (uint64_t)next->stack_base + (uint64_t)next->stack_pages * 4096;
+                else __asm__ volatile("mov %%gs:40, %0" : "=r"(rsp0_val));
+                if (rsp0_val) { gdt_set_rsp0(cpu, rsp0_val); __asm__ volatile("mov %0, %%gs:8" :: "r"(rsp0_val) : "memory"); }
+            }
+            spinlock_release_irqrestore(&sched_lock, __slf0);
+            return next->rsp ? next->rsp : (uint64_t)f;
+        }
+    }
     if (cur->state == TASK_RUNNING) {
         cur->state = TASK_READY;
         if (cur != idle_task[cpu]) rq_push(cpu, cur);
@@ -218,6 +266,8 @@ int sched_spawn(void (*entry)(void), const char *name) {
     f->rsp = top + sizeof(struct interrupt_frame); f->ss = 0x10;
     f->rdi = (uint64_t)(uintptr_t)entry;
     t->rsp = top; t->state = TASK_READY; t->id = next_id++; t->parent_id = sched_current_id(); t->stack_base=stack; t->stack_pages=ksp; task_count++;
+    t->priority = 0;
+    t->quantum = DEFAULT_QUANTUM;
     if(name){ int i=0; for(;i<31 && name[i];i++) t->name[i]=name[i]; t->name[i]=0; }
     int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
     int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
@@ -273,6 +323,8 @@ int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char
     t->rsp = top; t->cr3 = cr3; t->state = TASK_READY; t->id = next_id++;
     t->parent_id = sched_current_id();
     t->heap_brk = 0x40000000ULL;
+    t->priority = 0;
+    t->quantum = DEFAULT_QUANTUM;
     t->stack_base = stack; t->stack_pages = ksp; task_count++;
     if(name){ int i=0; for(;i<31 && name[i];i++) t->name[i]=name[i]; t->name[i]=0; }
     int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;

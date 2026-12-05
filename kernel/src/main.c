@@ -2,6 +2,7 @@
 #include <kernel/multiboot2.h>
 #include <kernel/panic.h>
 #include <kernel/serial.h>
+#include "buildnum.h"
 #include <kernel/gdt.h>
 #include <kernel/idt.h>
 #include <kernel/pmm.h>
@@ -296,7 +297,12 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     fb_draw_string(16, 16, "TrixieOS - boot verbose", 0x00FFFFFF, 0x00204060);
     boot_fb_ready = 1; boot_y = 64;
     boot_step("GDT/IDT/SYSCALL/PMM/VMM/Heap: OK", 0x007CFC00);
-    boot_step("BUILD: 2026-12-02 scratchpad+drivercore+mounterr+nohalt+logapp", 0x00FFD700);
+    {
+        char bmsg[64]; strcpy(bmsg, "BUILD #");
+        char nbuf[16]; u32_to_dec(nbuf, (uint32_t)TRIXIE_BUILD_NUM);
+        strcat(bmsg, nbuf);
+        boot_step(bmsg, 0x00FFD700);
+    }
 
     timer_init(100);        boot_step("PIT timer: OK", 0x007CFC00);
     keyboard_init();        boot_step("Teclado PS/2: OK", 0x007CFC00);

@@ -24,6 +24,8 @@ typedef struct task {
     uint64_t heap_brk;
     void *stack_base;
     uint32_t stack_pages;
+    int priority;
+    uint32_t quantum;
     char name[32];
     fd_ent_t fds[TASK_FD_MAX];
     struct task *next;

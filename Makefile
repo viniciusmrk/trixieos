@@ -11,7 +11,7 @@ ISO     := $(BUILD)/trixieos.iso
 
 CFLAGS  := -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -m64 -mcmodel=small -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
-           -Wall -Wextra -Wpedantic -I kernel/include -MMD -MP
+           -Wall -Wextra -Wpedantic -I kernel/include -I $(BUILD) -MMD -MP
 LDFLAGS := -nostdlib -static -n -T kernel/linker.ld
 
 ASM_SRCS := $(filter-out kernel/arch/x86_64/trampoline.asm,$(wildcard kernel/arch/x86_64/*.asm))
@@ -32,6 +32,12 @@ all: $(KERNEL)
 dirs:
 	@mkdir -p $(BUILD)
 
+$(BUILD)/buildnum.h: FORCE | dirs
+	@N=$$(cat BUILDNUM 2>/dev/null || echo 0); N=$$((N+1)); echo $$N > BUILDNUM; printf '#define TRIXIE_BUILD_NUM %s\n' "$$N" > $@; echo "Build: $$N"
+
+FORCE:
+.PHONY: FORCE
+
 $(BUILD)/arch_%.o: kernel/arch/x86_64/%.asm | dirs
 	$(NASM) -f elf64 $< -o $@
 
@@ -45,13 +51,13 @@ $(BUILD)/trampoline.o: $(BUILD)/trampoline.bin
 	  --redefine-sym _binary_build_trampoline_bin_size=trampoline_size \
 	  $< $@
 
-$(BUILD)/%.o: kernel/src/%.c | dirs
+$(BUILD)/%.o: kernel/src/%.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/drv_%.o: %.c | dirs
+$(BUILD)/drv_%.o: %.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(KERNEL): $(OBJS) kernel/linker.ld
+$(KERNEL): $(BUILD)/buildnum.h $(OBJS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@
 	@echo "Kernel ELF: $(KERNEL)"
 
