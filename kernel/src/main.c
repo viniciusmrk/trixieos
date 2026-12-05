@@ -28,6 +28,7 @@
 #include <kernel/drivers/usb/usb.h>
 #include <kernel/blk.h>
 #include <kernel/drivers/gpu/igpu.h>
+#include "initramfs_core.h"
 #include <kernel/drivers/input/ps2mouse.h>
 #include <kernel/app.h>
 #include <kernel/syscall.h>
@@ -269,6 +270,9 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     pmm_init(info_addr);
     vmm_init();
     heap_init();
+
+    /* Initialize initramfs (empty until an image is linked/loaded) */
+    initramfs_init(0, 0);
 
     /* Early framebuffer for boot progress (helps debug real-hw black screen) */
     if (magic != MULTIBOOT2_BOOTLOADER_MAGIC) {

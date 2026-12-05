@@ -1,8 +1,9 @@
-#include <kernel/ahci.h>
+#include <kernel/drivers/sata/ahci.h>
 #include <kernel/pci.h>
 #include <kernel/serial.h>
 #include <kernel/vmm.h>
 #include <kernel/blk.h>
+#include <kernel/driver.h>
 #include <kernel/string.h>
 #include <kernel/heap.h>
 

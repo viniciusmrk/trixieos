@@ -11,19 +11,22 @@ ISO     := $(BUILD)/trixieos.iso
 
 CFLAGS  := -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
            -m64 -mcmodel=small -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
-           -Wall -Wextra -Wpedantic -I kernel/include -I $(BUILD) -MMD -MP
+           -Wall -Wextra -Wpedantic -I kernel/include -I kernel/initramfs -I $(BUILD) -MMD -MP
 LDFLAGS := -nostdlib -static -n -T kernel/linker.ld
 
 ASM_SRCS := $(filter-out kernel/arch/x86_64/trampoline.asm,$(wildcard kernel/arch/x86_64/*.asm))
-C_SRCS   := $(wildcard kernel/src/*.c)
+C_SRCS   := $(wildcard kernel/src/*.c) kernel/initramfs/initramfs_core.c
 DRV_SRCS := $(wildcard kernel/drivers/*.c) $(wildcard kernel/drivers/*/*.c)
+
+# Object paths (flattened to avoid subdir issues)
 ASM_OBJS := $(patsubst kernel/arch/x86_64/%.asm,$(BUILD)/arch_%.o,$(ASM_SRCS))
-C_OBJS   := $(patsubst kernel/src/%.c,$(BUILD)/%.o,$(C_SRCS))
+C_OBJS   := $(patsubst kernel/src/%.c,$(BUILD)/%.o,$(filter kernel/src/%.c,$(C_SRCS))) \
+            $(patsubst kernel/initramfs/%.c,$(BUILD)/initramfs_%.o,$(filter kernel/initramfs/%.c,$(C_SRCS)))
 DRV_OBJS := $(foreach s,$(DRV_SRCS),$(BUILD)/drv_$(notdir $(s:.c=.o)))
 OBJS     := $(ASM_OBJS) $(C_OBJS) $(DRV_OBJS) $(BUILD)/trampoline.o
 DEPS     := $(C_OBJS:.o=.d) $(DRV_OBJS:.o=.d)
 
-vpath %.c kernel/src $(sort $(dir $(DRV_SRCS)))
+vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
 
 .PHONY: all iso run clean dirs
 
@@ -52,6 +55,9 @@ $(BUILD)/trampoline.o: $(BUILD)/trampoline.bin
 	  $< $@
 
 $(BUILD)/%.o: kernel/src/%.c | dirs $(BUILD)/buildnum.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/initramfs_%.o: kernel/initramfs/%.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/drv_%.o: %.c | dirs $(BUILD)/buildnum.h
