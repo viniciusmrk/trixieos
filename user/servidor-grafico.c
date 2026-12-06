@@ -283,9 +283,16 @@ void _start(void){
                     handled = 1;
                 }
             }
+            /* Teste de clique do topo para baixo (mesma ordem do desenho):
+             * focada primeiro, depois as demais da mais recente p/ mais
+             * antiga. Sem isto, clicar na janela de tras acertava a da
+             * frente e ela nunca vinha para frente. */
+            for (int pass = 0; pass < 2 && !handled; pass++)
             for (int i = nwin-1; i >= 0 && !handled; i--) {
                 win_info_t *wn = &wins[i];
                 if (wn->minimized) continue; /* janela oculta: sem cliques na decoracao */
+                int focwn = (wn->tid == focused_tid);
+                if ((pass == 1) == focwn) continue; /* passe 0: so a focada; passe 1: as demais */
                 /* Botao fechar (vermelho) */
                 if (mx >= wn->wx+10 && mx < wn->wx+24 && my >= wn->wy+8 && my < wn->wy+24) {
                     sys_kill(wn->tid);
