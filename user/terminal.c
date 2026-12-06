@@ -22,6 +22,8 @@ static void u2s(unsigned int v,char*b){char t[16];int i=0;if(v==0){b[0]='0';b[1]
 static char lbuf[MAXL][COLS];
 static uint32_t lfg[MAXL];
 static int lcount=0, view=0;
+static int follow_tail=1; /* viewport grudado no fim (prompt visivel) */
+static int visible_lines_for(int h){ int n=(h-12)/18; return n<1?1:n; }
 static void pushc(const char*s,uint32_t fg){
     if(!s) s="";
     if(lcount<MAXL){ scpy(lbuf[lcount],s); lfg[lcount]=fg; lcount++; }
@@ -124,7 +126,7 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
         push("  rmdir head tail wc grep env export unset history");
         push("  uname whoami uptime ticks ps kill reboot poweroff");
     } else if(seqs(cmd,"clear")){
-        lcount=0; view=0;
+        lcount=0; view=0; follow_tail=1;
     } else if(seqs(cmd,"exit")){
         hist_save();
         sys_exit();
@@ -307,48 +309,52 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
 static void draw(fb_info_t *fb, char*inp,int ip,int cur,const char*cwd){
     (void)ip;
     int W=(int)fb->w, H=(int)fb->h;
-    uint32_t bg=0x1A1D24, hdr=0x232733, panel=0x1E2230, border=0x333B4A;
+    uint32_t bg=0x1A1D24;
     sys_fill(0,0,W,H,bg);
-    sys_fill(0,0,W,28,hdr);
-    sys_text(10,6,"Terminal",0x7DCFFF,hdr);
-    sys_text(W- (slen(cwd)*8+20),6,cwd,0x8892A0,hdr);
-    sys_fill(0,28,W,1,border);
 
+    /* Estilo terminal Linux: sem painel de entrada embaixo nem cabecalho
+     * interno. O prompt corrente e a ultima linha do fluxo de saida e a
+     * digitacao aparece nela, logo apos o prompt. */
     int lineH=18;
-    int promptH=42;
-    int outTop=34;
-    int outBot=H-promptH;
-    int maxv=(outBot-outTop)/lineH; if(maxv<1) maxv=1;
+    int outTop=6;
+    int outBot=H-6; if(outBot<outTop+lineH) outBot=outTop+lineH;
+    int maxv=visible_lines_for(H);
+    int total=lcount+1; /* +1: linha do prompt corrente (virtual) */
+    int maxView=total>maxv?total-maxv:0;
+    if(follow_tail) view=maxView;
     if(view<0) view=0;
-    int maxView=lcount-maxv; if(maxView<0) maxView=0;
     if(view>maxView) view=maxView;
     int start=view;
-    for(int i=0;i<maxv && start+i<lcount;i++){
-        sys_text(10,outTop+i*lineH,lbuf[start+i],lfg[start+i],bg);
-    }
-    /* scrollbar */
-    if(lcount>maxv){
-        int sbH=outBot-outTop; int thumbH=sbH*maxv/lcount; if(thumbH<20) thumbH=20;
-        int thumbY=outTop + (sbH-thumbH)*start/(maxView?maxView:1);
-        sys_fill(W-6,outTop,4,sbH,0x2A3140);
-        sys_fill(W-6,thumbY,4,thumbH,0x55607A);
-    }
 
-    int py=H-promptH+10;
-    sys_fill(0,H-promptH,W,promptH,panel);
-    sys_fill(0,H-promptH,W,1,border);
     char prompt[192]; prompt[0]=0; scat(prompt,cwd); scat(prompt," $ ");
     int pfx=slen(prompt);
     char line[256]; line[0]=0; scat(line,prompt); scat(line,inp);
-    /* clamp display to width */
+    /* clamp horizontal da linha do prompt para caber na janela */
     int maxChars=(W-20)/8; if(maxChars<10) maxChars=10;
     int startCol=0;
     int cursorCol=pfx+cur;
     if(cursorCol>maxChars-1) startCol=cursorCol-(maxChars-1);
     char shown[300]; int si=0; for(int i=startCol; line[i] && si<maxChars; i++) shown[si++]=line[i]; shown[si]=0;
-    sys_text(10,py,shown,0x9ECE6A,panel);
-    int cx=10 + (cursorCol-startCol)*8;
-    if(((sys_ticks()/40)%2)==0) sys_fill(cx,py-1,8,18,0xC3E88D);
+
+    for(int i=0;i<maxv;i++){
+        int idx=start+i;
+        if(idx>=total) break;
+        int y=outTop+i*lineH;
+        if(idx<lcount){
+            sys_text(10,y,lbuf[idx],lfg[idx],bg);
+        } else {
+            sys_text(10,y,shown,0x9ECE6A,bg);
+            int cx=10 + (cursorCol-startCol)*8;
+            if(((sys_ticks()/40)%2)==0) sys_fill(cx,y-1,8,18,0xC3E88D);
+        }
+    }
+    /* scrollbar */
+    if(total>maxv){
+        int sbH=outBot-outTop; int thumbH=sbH*maxv/total; if(thumbH<20) thumbH=20;
+        int thumbY=outTop + (sbH-thumbH)*start/(maxView?maxView:1);
+        sys_fill(W-6,outTop,4,sbH,0x2A3140);
+        sys_fill(W-6,thumbY,4,thumbH,0x55607A);
+    }
 }
 
 void _start(void){
@@ -369,6 +375,7 @@ void _start(void){
         while(sys_get_event(&ev)){
             if(ev.type==1){
                 int key=ev.key;
+                if(key!=K_PGUP && key!=K_PGDN) follow_tail=1; /* digitar volta ao prompt (fim) */
                 if(key==27){ /* keep running; ESC does nothing */ }
                 else if(key=='\n'||key=='\r'){
                     char pl[180]; pl[0]=0; scat(pl,cwd); scat(pl," $ "); scat(pl,inp); pushc(pl,0x9ECE6A);
@@ -379,7 +386,8 @@ void _start(void){
                     exec_cmd(inp,cwd,(int)fb.w,(int)fb.h);
                     hist_save();
                     inp[0]=0; ip=0; cur=0;
-                    int maxv=((int)fb.h-76)/18; if(maxv<1) maxv=1; int mv=lcount-maxv; if(mv<0) mv=0; view=mv;
+                    follow_tail=1;
+                    { int maxv=visible_lines_for((int)fb.h); int mv=(lcount+1)-maxv; if(mv<0) mv=0; view=mv; }
                 } else if(key=='\b'||key==127){
                     if(cur>0){ for(int i=cur-1;i<ip;i++) inp[i]=inp[i+1]; ip--; cur--; inp[ip]=0; }
                 } else if(key==K_DEL){
@@ -392,8 +400,8 @@ void _start(void){
                     if(hcount>0 && hpos>0){ hpos--; scpy(inp,hist[hpos]); ip=slen(inp); cur=ip; }
                 } else if(key==K_DOWN){
                     if(hpos<hcount){ hpos++; if(hpos==hcount){ inp[0]=0; ip=0; cur=0; } else { scpy(inp,hist[hpos]); ip=slen(inp); cur=ip; } }
-                } else if(key==K_PGUP){ view -= 5; if(view<0) view=0; }
-                else if(key==K_PGDN){ int maxv=((int)fb.h-76)/18; int mv=lcount-maxv; if(mv<0) mv=0; view+=5; if(view>mv) view=mv; }
+                } else if(key==K_PGUP){ view -= 5; if(view<0) view=0; follow_tail=0; }
+                else if(key==K_PGDN){ int maxv=visible_lines_for((int)fb.h); int mv=(lcount+1)-maxv; if(mv<0) mv=0; view+=5; if(view>mv) view=mv; follow_tail=(view>=mv); }
                 else if(key=='\t'){
                     /* tab completion on last token */
                     char tok[128]; int ti=0; int ts=cur; while(ts>0 && inp[ts-1]!=' ') ts--;
