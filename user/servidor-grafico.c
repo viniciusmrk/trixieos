@@ -33,68 +33,33 @@ static void fill_rounded(int x,int y,int w,int h,int r,uint32_t col){
     }
 }
 
-/* Cursor Win11 redesenhado direito: poligono da seta rasterizado com
- * supersampling 2x2 por pixel (bordas suaves em cinza, sem blocos).
- * - Exterior: sombra suave deslocada (+2,+3)
- * - Contorno: preto, afinando com a cobertura da amostra
- * - Interior: branco, com cobertura nas bordas internas
- * Coordenadas fixas x8 para precisao subpixel. */
-typedef struct { int x, y; } pt_t;
-static const pt_t CUR_POLY[] = { /* escala normal (px), cursor ~13x23, cauda fina */
-    {0,0}, {0,17}, {5,13}, {8,23}, {11,22}, {7,14}, {13,14}
-};
-#define CUR_POLY_N 7
-#define CUR_CX 6
-#define CUR_CY 12
-
-static int cur_in_poly(int px8, int py8, int shrink){
-    int inside = 0;
-    for (int e = 0; e < CUR_POLY_N; e++) {
-        pt_t a = CUR_POLY[e], b = CUR_POLY[(e+1)%CUR_POLY_N];
-        int ax = a.x*8, ay = a.y*8, bx = b.x*8, by = b.y*8;
-        if (shrink) { /* encolhe em direcao ao centroide (~12%) */
-            ax = CUR_CX*8 + (ax - CUR_CX*8) * 7 / 8;
-            ay = CUR_CY*8 + (ay - CUR_CY*8) * 7 / 8;
-            bx = CUR_CX*8 + (bx - CUR_CX*8) * 7 / 8;
-            by = CUR_CY*8 + (by - CUR_CY*8) * 7 / 8;
-        }
-        if ((ay > py8) != (by > py8)) {
-            int xin8 = ax + (py8 - ay) * (bx - ax) / (by - ay);
-            if (px8 < xin8) inside = !inside;
-        }
-    }
-    return inside;
-}
+/* Cursor desenhado a partir da referencia enviada pelo usuario
+ * (Downloads/cursor.png): seta com contorno preto grosso e cantos
+ * arredondados, preenchimento branco. Bitmap 18x28 com cobertura (AA)
+ * e mascara de contorno gerados do alpha da imagem. */
+#include "cursor_bitmap.h"
 
 static void draw_cursor(int mx,int my){
-    /* Sombra + seta: duas passadas (sombra deslocada, seta por cima) */
-    for (int pass = 0; pass < 2; pass++) {
-        int dx = pass ? 0 : 1, dy = pass ? 0 : 2;
-        for (int y = 0; y < 24; y++) {
-            for (int x = 0; x < 15; x++) {
-                int cov_o = 0, cov_i = 0;
-                for (int sy = 0; sy < 2; sy++)
-                    for (int sx = 0; sx < 2; sx++) {
-                        int px8 = x*8 + (sx ? 6 : 2);
-                        int py8 = y*8 + (sy ? 6 : 2);
-                        if (cur_in_poly(px8, py8, 0)) cov_o++;
-                        if (cur_in_poly(px8, py8, 1)) cov_i++;
-                    }
-                uint32_t col = 0;
-                if (pass == 0) { /* sombra: escurece conforme cobertura */
-                    static const uint32_t sh[5] = {0, 0x1B2534, 0x141D29, 0x0C121C, 0x05070A};
-                    if (cov_o) col = sh[cov_o];
-                } else if (cov_i > 0) { /* interior branco */
-                    static const uint32_t wh[5] = {0, 0x707070, 0xB8B8B8, 0xE8E8E8, 0xFFFFFF};
-                    col = wh[cov_i];
-                } else if (cov_o > 0) { /* contorno preto com AA */
-                    static const uint32_t bl[5] = {0, 0x808080, 0x555555, 0x2A2A2A, 0x000000};
-                    col = bl[cov_o];
-                }
-                if (col) sys_put_pixel(mx+dx+x, my+dy+y, col);
-            }
+    /* Sombra suave deslocada (+2,+2) */
+    for (int y = 0; y < 28; y++)
+        for (int x = 0; x < 18; x++) {
+            unsigned char c = CURSOR_COV[y][x];
+            if (!c) continue;
+            uint32_t col = c > 200 ? 0x05070A : c > 100 ? 0x141C28 : 0x1C2736;
+            sys_put_pixel(mx+2+x, my+2+y, col);
         }
-    }
+    /* Seta: contorno preto / interior branco, AA pela cobertura */
+    for (int y = 0; y < 28; y++)
+        for (int x = 0; x < 18; x++) {
+            unsigned char c = CURSOR_COV[y][x];
+            if (!c) continue;
+            uint32_t col;
+            if (CURSOR_OUTLINE[y][x])
+                col = c > 200 ? 0x000000 : c > 100 ? 0x3A3A3A : 0x707070;
+            else
+                col = c > 200 ? 0xFFFFFF : c > 100 ? 0xC8C8C8 : 0x909090;
+            sys_put_pixel(mx+x, my+y, col);
+        }
 }
 
 typedef struct { const char *path; const char *title; } dock_app_t;
