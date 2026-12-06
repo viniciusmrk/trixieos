@@ -34,6 +34,7 @@ typedef struct task {
     char name[32];
     fd_ent_t fds[TASK_FD_MAX];
     struct task *next;
+    uint64_t cpu_ticks; /* ticks como tarefa atual (nao-idle) */
 } task_t;
 
 void sched_init(void);
@@ -56,7 +57,7 @@ int sched_task_alive(int id);
 int sched_task_state(int id);
 void sched_reap_task(int id);
 
-typedef struct { int id; int state; char name[32]; } sched_task_info_t;
+typedef struct { int id; int state; char name[32]; uint64_t cpu_ticks; uint64_t mem_bytes; } sched_task_info_t;
 int sched_list(sched_task_info_t *out, int max);
 int sched_waitpid(int pid, int *status);
 uint64_t sched_sbrk(int64_t inc);

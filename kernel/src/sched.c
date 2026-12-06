@@ -271,6 +271,7 @@ uint64_t sched_tick(struct interrupt_frame *f) {
         return (uint64_t)f;
     }
     cur->rsp = (uint64_t)f;
+    if (cur != idle_task[cpu]) cur->cpu_ticks++;
     /* Frame salvo deve estar na stack do kernel da propria tarefa;
      * se estiver fora, log detalhado + reconstruir frame limpo. */
     if (cur->stack_base) {
@@ -379,7 +380,7 @@ int sched_spawn(void (*entry)(void), const char *name) {
     t->priority = 0;
     t->quantum = DEFAULT_QUANTUM;
     t->entry_rip=(uint64_t)(uintptr_t)task_trampoline; t->entry_rsp=top+sizeof(struct interrupt_frame); t->entry_arg=(uint64_t)(uintptr_t)entry; t->entry_cs=0x08; t->entry_ss=0x10;
-    if(name){ int i=0; for(;i<31 && name[i];i++) t->name[i]=name[i]; t->name[i]=0; }
+    if(name){ const char *bn=name; for(const char *q=name;*q;q++) if(*q=='/') bn=q+1; int i=0; for(;i<31 && bn[i];i++) t->name[i]=bn[i]; t->name[i]=0; }
     int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
     int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
     rq_push(target, t);
@@ -438,7 +439,7 @@ int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char
     t->quantum = DEFAULT_QUANTUM;
     t->stack_base = stack; t->stack_pages = ksp; task_count++;
     t->entry_rip=entry; t->entry_rsp=user_rsp; t->entry_arg=0; t->entry_cs=0x23; t->entry_ss=0x1b;
-    if(name){ int i=0; for(;i<31 && name[i];i++) t->name[i]=name[i]; t->name[i]=0; }
+    if(name){ const char *bn=name; for(const char *q=name;*q;q++) if(*q=='/') bn=q+1; int i=0; for(;i<31 && bn[i];i++) t->name[i]=bn[i]; t->name[i]=0; }
     int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
     int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
     rq_push(target, t);
@@ -545,6 +546,37 @@ void sched_reap_task(int id) {
     if(cr3) vmm_release_user_pml4((uint64_t *)(uintptr_t)cr3);
 }
 
+/* Bytes de RAM privada do processo (folhas em tabelas PRIV, fisico != virtual) */
+static uint64_t task_mem_bytes(task_t *t){
+    if(!t || !t->cr3) return 0;
+    const uint64_t AMASK = 0x000FFFFFFFFFF000ull;
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)t->cr3;
+    uint64_t e0 = pml4[0];
+    if(!(e0 & 1ull)) return 0;
+    uint64_t *pdpt = (uint64_t *)(e0 & AMASK);
+    uint64_t bytes = 0;
+    for(int pdpti=0; pdpti<512; pdpti++){
+        uint64_t pe = pdpt[pdpti];
+        if(!(pe & 1ull)) continue;
+        if(!(pe & (1ull<<52))) continue;
+        uint64_t *pd = (uint64_t *)(pe & AMASK);
+        for(int pdi=0; pdi<512; pdi++){
+            uint64_t pde = pd[pdi];
+            if(!(pde & 1ull)) continue;
+            if(pde & (1ull<<7)) continue;
+            if(!(pde & (1ull<<52))) continue;
+            uint64_t *pt = (uint64_t *)(pde & AMASK);
+            for(int pti=0; pti<512; pti++){
+                uint64_t le = pt[pti];
+                if(!(le & 1ull)) continue;
+                uint64_t va = ((uint64_t)pdpti<<30) | ((uint64_t)pdi<<21) | ((uint64_t)pti<<12);
+                if((le & AMASK) != va) bytes += 4096;
+            }
+        }
+    }
+    return bytes;
+}
+
 int sched_list(sched_task_info_t *out, int max) {
     if(!out || max<=0) return 0;
     uint64_t __slf11 = sched_lock_acquire();
@@ -555,6 +587,8 @@ int sched_list(sched_task_info_t *out, int max) {
         out[n].state = tasks[i].state;
         for(int j=0;j<31;j++){ out[n].name[j]=tasks[i].name[j]; if(!tasks[i].name[j]) break; }
         out[n].name[31]=0;
+        out[n].cpu_ticks = tasks[i].cpu_ticks;
+        out[n].mem_bytes = task_mem_bytes(&tasks[i]);
         n++;
     }
     sched_lock_release(__slf11);

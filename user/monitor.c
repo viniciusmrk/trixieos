@@ -1,11 +1,25 @@
-/* Monitor do Sistema: uso de memoria (PMM) e de CPU por nucleo em
- * tempo real. CPU% = fracao dos ticks em que o nucleo NAO estava
- * ocioso (idle) no intervalo entre amostras (~0,5s), como no Windows. */
+/* Monitor do Sistema (estilo top/GNOME System Monitor):
+ * - graficos de historico de CPU total e de memoria (ultimos ~30s)
+ * - barras de CPU por nucleo: % = fracao dos ticks fora do idle
+ *   no intervalo da amostra (como o %CPU do Windows/Linux)
+ * - tabela de processos ordenada por CPU: PID, nome, %CPU, memoria
+ *   (paginas privadas), estado e tempo acumulado de CPU */
 #include "sys.h"
 
 static int slen(const char*s){int n=0;while(s&&s[n])n++;return n;}
 static void scat(char*d,const char*s){if(!d||!s)return;while(*d)d++;while(*s)*d++=*s++;*d=0;}
+static void scpy(char*d,const char*s){if(!d)return;if(!s){d[0]=0;return;}while(*s)*d++=*s++;*d=0;}
 static void u2s(unsigned int v,char*b){char t[16];int i=0;if(v==0){b[0]='0';b[1]=0;return;}while(v>0){t[i++]='0'+(v%10);v/=10;}int j=0;while(i>0)b[j++]=t[--i];b[j]=0;}
+static void pad2(unsigned int v,char*b){ /* dois digitos com zero a esquerda */
+    b[0]=(char)('0'+(v/10)%10); b[1]=(char)('0'+v%10); b[2]=0;
+}
+
+#define HIST_N 60
+static int hist_cpu[HIST_N], hist_mem[HIST_N], hist_n=0;
+static void hist_push(int cpu,int mem){
+    if(hist_n<HIST_N){ hist_cpu[hist_n]=cpu; hist_mem[hist_n]=mem; hist_n++; }
+    else { for(int i=1;i<HIST_N;i++){ hist_cpu[i-1]=hist_cpu[i]; hist_mem[i-1]=hist_mem[i]; } hist_cpu[HIST_N-1]=cpu; hist_mem[HIST_N-1]=mem; }
+}
 
 static uint32_t pct_color(int pct){
     if(pct < 50) return 0x34C759;
@@ -21,10 +35,53 @@ static void bar(int x,int y,int w,int pct){
 }
 static void text_pct(int x,int y,int pct,uint32_t bg){
     char nb[24]; nb[0]=0; u2s((unsigned int)pct,nb); scat(nb,"%");
-    /* fundo opaco atras do texto p/ apagar resto de digitos anteriores */
     sys_fill(x,y-2,slen(nb)*8+4,16,bg);
     sys_text(x,y,nb,0xE8EDF3,bg);
 }
+static void graph(int x,int y,int w,int h,int *hist,int n,uint32_t color){
+    sys_fill(x,y,w,h,0x10131A);
+    for(int g=1;g<4;g++){
+        int gy=y+h-(h*g)/4;
+        sys_fill(x,gy,w,1,0x1E242E);
+    }
+    if(n>1){
+        for(int i=1;i<n;i++){
+            int px=x+((i*(w-1))/(HIST_N-1));
+            if(px<x)px=x; if(px>=x+w)px=x+w-1;
+            int v0=hist[i-1], v1=hist[i];
+            if(v0<0)v0=0; if(v0>100)v0=100;
+            if(v1<0)v1=0; if(v1>100)v1=100;
+            int y0=y+h-1-(v0*(h-1))/100;
+            int y1=y+h-1-(v1*(h-1))/100;
+            int lo=y1<y0?y1:y0, hi=y1>y0?y1:y0;
+            sys_fill(px,lo,1,hi-lo+1,color);
+        }
+    }
+    sys_rect(x,y,w,h,0x3A4352);
+}
+static void fmt_mem(uint64_t bytes,char*out){
+    out[0]=0;
+    if(bytes>=1024*1024){
+        unsigned long mb=bytes/(1024*1024);
+        unsigned long dec=((bytes%(1024*1024))*10)/(1024*1024);
+        char nb[24]; u2s((unsigned int)mb,nb); scat(out,nb); scat(out,".");
+        nb[0]=(char)('0'+dec); nb[1]=0; scat(out,nb); scat(out," MiB");
+    } else {
+        char nb[24]; u2s((unsigned int)(bytes/1024),nb); scat(out,nb); scat(out," KiB");
+    }
+}
+static void fmt_time(uint64_t ticks,char*out){ /* ~100 ticks/s -> mm:ss */
+    unsigned int sec=(unsigned int)(ticks/100);
+    char a[4],b[4];
+    if(sec/60>99){ u2s(sec/60,a); } else { a[0]='0'; a[1]=(char)('0'+(sec/60)/10); a[2]=(char)('0'+(sec/60)%10); a[3]=0; }
+    pad2(sec%60,b);
+    out[0]=0; scat(out,a); scat(out,":"); scat(out,b);
+}
+static const char* state_str(int s){
+    switch(s){ case 0: return "Pronto"; case 1: return "Exec"; case 3: return "Bloq"; case 4: return "Zumbi"; default: return "?"; }
+}
+
+typedef struct { int id; int state; char name[32]; int pct; uint64_t mem; uint64_t ticks; } proc_t;
 
 void _start(void){
     fb_info_t fb; sys_fb_info(&fb);
@@ -34,6 +91,8 @@ void _start(void){
     long last_sample=0;
     int ncpus=0, total_pct=0;
     unsigned long mem_total_p=0, mem_free_p=0;
+    uint64_t prev_task_ticks[128];
+    proc_t procs[32]; int nproc=0;
 
     for(;;){
         sys_fb_info(&fb);
@@ -50,9 +109,9 @@ void _start(void){
         long now = sys_ticks();
         if(!have_prev || now-last_sample >= 50){
             cpu_stats_t cs;
+            uint64_t dtot=0, didle=0;
             if(sys_cpu_stats(&cs)==0){
                 int n=cs.ncpus; if(n<0)n=0; if(n>16)n=16;
-                uint64_t dtot=0, didle=0;
                 for(int i=0;i<n;i++){
                     if(have_prev){
                         uint64_t dt=cs.ticks[i]-prev_ticks[i];
@@ -68,48 +127,106 @@ void _start(void){
                 ncpus=n;
             }
             { unsigned long mi=sys_meminfo(); mem_total_p=mi&0xffffffffUL; mem_free_p=(mi>>32)&0xffffffffUL; }
+            /* processos */
+            {
+                task_info_t ti[32];
+                int tn=sys_ps(ti,32);
+                uint64_t avg_core = (have_prev && ncpus>0 && dtot) ? (dtot/(uint64_t)ncpus) : 0;
+                nproc=0;
+                for(int i=0;i<tn && nproc<32;i++){
+                    if(!ti[i].name[0]) continue; /* idle/kernel sem nome */
+                    proc_t *pr=&procs[nproc];
+                    pr->id=ti[i].id; pr->state=ti[i].state;
+                    scpy(pr->name,ti[i].name);
+                    pr->mem=ti[i].mem_bytes; pr->ticks=ti[i].cpu_ticks;
+                    int p=0;
+                    if(have_prev && avg_core && ti[i].id>=0 && ti[i].id<128){
+                        uint64_t dt = ti[i].cpu_ticks>=prev_task_ticks[ti[i].id] ? ti[i].cpu_ticks-prev_task_ticks[ti[i].id] : 0;
+                        p=(int)(dt*100/avg_core);
+                        if(p>100)p=100;
+                    }
+                    pr->pct=p;
+                    nproc++;
+                }
+                /* ordena por %CPU desc (bubble) */
+                for(int a=0;a<nproc;a++) for(int b=a+1;b<nproc;b++)
+                    if(procs[b].pct>procs[a].pct){ proc_t tmp=procs[a]; procs[a]=procs[b]; procs[b]=tmp; }
+                for(int i=0;i<tn;i++) if(ti[i].id>=0&&ti[i].id<128) prev_task_ticks[ti[i].id]=ti[i].cpu_ticks;
+            }
+            { unsigned long tot_mb=(mem_total_p*4096UL)/(1024*1024);
+              unsigned long fre_mb=(mem_free_p*4096UL)/(1024*1024);
+              int mpct=tot_mb? (int)((tot_mb-fre_mb)*100/tot_mb):0;
+              hist_push(total_pct, mpct); }
             have_prev=1; last_sample=now;
         }
 
         uint32_t bg=0x141821;
         sys_fill(0,0,W,H,bg);
-        sys_text(12,10,"Monitor do Sistema",0x7DCFFF,bg);
-        sys_text(12,28,"Vals em tempo real (amostra 0,5s)",0x8892A0,bg);
+        sys_text(12,8,"Monitor do Sistema",0x7DCFFF,bg);
 
-        /* Memoria */
         unsigned long tot_mb=(mem_total_p*4096UL)/(1024*1024);
         unsigned long fre_mb=(mem_free_p*4096UL)/(1024*1024);
         unsigned long used_mb=tot_mb>fre_mb?tot_mb-fre_mb:0;
         int mem_pct=tot_mb? (int)(used_mb*100/tot_mb):0;
-        sys_text(12,52,"Memoria RAM",0xE8EDF3,bg);
+
+        /* graficos lado a lado */
+        int gw=(W-36)/2;
+        { char lb[48]; lb[0]=0; scat(lb,"CPU total "); { char nb[16]; u2s((unsigned int)total_pct,nb); scat(lb,nb); scat(lb,"%"); }
+          sys_text(12,28,lb,0xE8EDF3,bg); }
+        graph(12,46,gw,52,hist_cpu,hist_n,0x7EE787);
+        { char lb[48]; lb[0]=0; scat(lb,"Memoria "); { char nb[16]; u2s((unsigned int)mem_pct,nb); scat(lb,nb); scat(lb,"%"); }
+          sys_text(24+gw,28,lb,0xE8EDF3,bg); }
+        graph(24+gw,46,gw,52,hist_mem,hist_n,0x6CB6FF);
+
+        /* memoria (numeros) */
         { char ln[128], nb[24]; ln[0]=0;
           scat(ln,"usado "); u2s((unsigned int)used_mb,nb); scat(ln,nb); scat(ln," MiB  livre ");
           u2s((unsigned int)fre_mb,nb); scat(ln,nb); scat(ln," MiB  total ");
           u2s((unsigned int)tot_mb,nb); scat(ln,nb); scat(ln," MiB");
-          sys_text(12,70,ln,0x8892A0,bg); }
-        bar(12,92,W-130,mem_pct);
-        text_pct(W-108,90,mem_pct,bg);
+          sys_text(12,104,ln,0x8892A0,bg); }
 
-        /* CPU por nucleo */
-        int y=118;
-        sys_text(12,y,"CPU por nucleo",0xE8EDF3,bg); y+=22;
-        if(ncpus==0){
-            sys_text(12,y,"(sem dados)",0x8892A0,bg); y+=18;
-        }
-        for(int i=0;i<ncpus;i++){
+        /* CPU por nucleo (barras compactas) */
+        int y=126;
+        sys_text(12,y,"CPU por nucleo",0xE8EDF3,bg); y+=20;
+        int show_cores = ncpus<6?ncpus:6;
+        for(int i=0;i<show_cores;i++){
             char lb[32]; lb[0]=0; scat(lb,"Nucleo "); { char nb[12]; u2s((unsigned int)i,nb); scat(lb,nb); }
             sys_text(12,y+1,lb,0xC8D3E0,bg);
-            bar(110,y,W-240,(pcts[i]<0?0:pcts[i]));
+            bar(110,y,W-240,pcts[i]);
             text_pct(W-118,y-1,pcts[i],bg);
-            y+=24;
+            y+=20;
         }
-        /* CPU total */
-        sys_text(12,y+1,"CPU total",0x7DCFFF,bg);
-        bar(110,y,W-240,total_pct);
-        text_pct(W-118,y-1,total_pct,bg);
-        y+=24;
+        if(ncpus>6){ char lb[32]; lb[0]=0; scat(lb,"+"); { char nb[12]; u2s((unsigned int)(ncpus-6),nb); scat(lb,nb); scat(lb," nucleos"); } sys_text(12,y+1,lb,0x8892A0,bg); y+=20; }
 
-        sys_text(12,H-24,"ESC fecha",0x6F7A8A,bg);
+        /* tabela de processos */
+        y+=4;
+        sys_text(12,y,"Processos (por CPU)",0xE8EDF3,bg); y+=18;
+        sys_text(12,y,"PID",0x7DCFFF,bg);
+        sys_text(64,y,"Processo",0x7DCFFF,bg);
+        sys_text(330,y,"CPU%",0x7DCFFF,bg);
+        sys_text(410,y,"Memoria",0x7DCFFF,bg);
+        sys_text(520,y,"Estado",0x7DCFFF,bg);
+        sys_text(580,y,"Tempo",0x7DCFFF,bg);
+        y+=16;
+        sys_fill(12,y,W-24,1,0x3A4352); y+=4;
+        int maxrows=(H-28-y)/16; if(maxrows<0)maxrows=0;
+        int rows=nproc<maxrows?nproc:maxrows;
+        for(int i=0;i<rows;i++){
+            proc_t *pr=&procs[i];
+            char nb[24], mb[24], tb[16];
+            u2s((unsigned int)pr->id,nb); sys_text(12,y,nb,0xC8D3E0,bg);
+            { const char *nm=pr->name; for(const char *p=pr->name;*p;p++) if(*p=='/') nm=p+1; sys_text(64,y,nm,0xE8EDF3,bg); }
+            u2s((unsigned int)pr->pct,nb); scat(nb,"%"); sys_text(330,y,nb,0xE8EDF3,bg);
+            fmt_mem(pr->mem,mb); sys_text(410,y,mb,0xC8D3E0,bg);
+            sys_text(520,y,state_str(pr->state),0x8892A0,bg);
+            fmt_time(pr->ticks,tb); sys_text(580,y,tb,0x8892A0,bg);
+            y+=16;
+        }
+        if(nproc>rows){
+            char ln[48]; ln[0]=0; scat(ln,"+"); { char nb[12]; u2s((unsigned int)(nproc-rows),nb); scat(ln,nb); scat(ln," processos"); }
+            sys_text(12,y,ln,0x8892A0,bg);
+        }
+
         sys_present();
         sys_sleep(16);
     }
