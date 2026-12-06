@@ -267,7 +267,9 @@ static int launch_graphics_server(void){
     char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)srv);
     serial_write("[KLOG] servidor grafico iniciado do disco tid=");
     serial_write(nb); serial_write("\n");
-    while (sched_task_alive(srv)) { __asm__ volatile("sti; hlt"); }
+    /* Dormir de verdade (nao polling): o idle roda no BSP e o CPU%
+     * do nucleo 0 reflete carga real, nao o loop de espera. */
+    while (sched_task_alive(srv)) { sched_sleep_ms(50); }
     serial_write("[KLOG] servidor grafico saiu\n");
     return 0;
 }

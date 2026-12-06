@@ -174,7 +174,7 @@ void _start(void){
         { char lb[48]; lb[0]=0; scat(lb,"CPU total "); { char nb[16]; u2s((unsigned int)total_pct,nb); scat(lb,nb); scat(lb,"%"); }
           sys_text(12,28,lb,0xE8EDF3,bg); }
         graph(12,46,gw,52,hist_cpu,hist_n,0x7EE787);
-        { char lb[48]; lb[0]=0; scat(lb,"Memoria "); { char nb[16]; u2s((unsigned int)mem_pct,nb); scat(lb,nb); scat(lb,"%"); }
+        { char lb[48]; lb[0]=0; scat(lb,"Memoria "); { unsigned long pt10=tot_mb?(used_mb*1000)/tot_mb:0; char nb[16]; u2s((unsigned int)(pt10/10),nb); scat(lb,nb); scat(lb,"."); nb[0]=(char)('0'+(pt10%10)); nb[1]=0; scat(lb,nb); scat(lb,"%"); }
           sys_text(24+gw,28,lb,0xE8EDF3,bg); }
         graph(24+gw,46,gw,52,hist_mem,hist_n,0x6CB6FF);
 

@@ -133,4 +133,16 @@ void pmm_free_page(void *page) {
 }
 
 uint64_t pmm_total_memory(void) { return total_mem; }
-uint64_t pmm_free_memory(void)  { return free_pages_count * PAGE_SIZE; }
+/* Varredura do bitmap: fonte autoritativa de paginas livres
+ * (o contador incremental pode divergir em maquinas reais). */
+uint64_t pmm_free_memory(void)  {
+    if (!bitmap) return free_pages_count * PAGE_SIZE;
+    uint64_t free_pages = 0;
+    for (uint64_t i = 0; i < bitmap_size; i++) {
+        uint8_t b = bitmap[i];
+        int used_bits = 0;
+        while (b) { used_bits += b & 1u; b >>= 1; }
+        free_pages += (uint64_t)(8 - used_bits);
+    }
+    return free_pages * PAGE_SIZE;
+}
