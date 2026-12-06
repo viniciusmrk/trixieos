@@ -526,8 +526,25 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     if (boot_fb_ready) {
         fb_fill_rect(0, 0, g_fb.width, g_fb.height, 0x00101828);
     }
-    serial_write("[KLOG] Kernel base inicializado. Desktop no disco.\n");
-    for(;;) __asm__ volatile("hlt");
+    serial_write("[KLOG] Kernel base inicializado.\n");
+    /* Servidor grafico fica no disco (HD/USB): kernel so fornece
+     * drivers + syscalls de framebuffer/input. Se nao existir no
+     * disco, usa o desktop interno como fallback. */
+    if (vfs_is_mounted()) {
+        serial_write("[KLOG] Iniciando servidor grafico (disco)...\n");
+        boot_step("Servidor grafico (disco)...", 0x00FFD700);
+        if (proc_exec("/sistema/servidor-grafico/bin/servidor-grafico", 0) == 0) {
+            int srv = proc_last_task_id();
+            char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)srv);
+            serial_write("[KLOG] servidor grafico iniciado do disco tid=");
+            serial_write(nb); serial_write("\n");
+            while (sched_task_alive(srv)) sched_yield();
+            serial_write("[KLOG] servidor grafico saiu, usando fallback\n");
+        } else {
+            serial_write("[KLOG] servidor grafico nao encontrado no disco, fallback interno\n");
+        }
+    }
+    desktop_run();
 
     /* Simple early shell (Fase 0 debug) */
     const uint32_t shell_y = 328;
