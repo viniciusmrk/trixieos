@@ -45,10 +45,29 @@ static const dock_app_t DOCK[] = {
     {"/aplicativos/Terminal/bin/terminal",       "Terminal",       "/system/icons/terminal.bmp"},
 };
 #define DOCK_N 4
-#define ICON_W 64
-#define ICON_H 64
-#define SLOT_W 84
-#define DOCK_H 92
+#define ICON_W 48
+#define ICON_H 48
+#define SLOT_W 60
+#define DOCK_H 64
+#define TOPBAR_H 24
+
+/* Retangulo de cantos arredondados (raio r) desenhado linha a linha */
+static int isqrt_int(int v){ int r=0; while((r+1)*(r+1)<=v) r++; return r; }
+static void fill_rounded(int x,int y,int w,int h,int r,uint32_t col){
+    if (r > w/2) r = w/2;
+    if (r > h/2) r = h/2;
+    for (int row = 0; row < h; row++) {
+        int inset = 0;
+        if (row < r) {
+            int dy = r - row;
+            inset = r - isqrt_int(r*r - dy*dy);
+        } else if (row >= h - r) {
+            int dy = row - (h - r - 1);
+            inset = r - isqrt_int(r*r - dy*dy);
+        }
+        if (w - 2*inset > 0) sys_fill(x+inset, y+row, w-2*inset, 1, col);
+    }
+}
 
 static void fmt_clock(char out[6], uint32_t sec){
     uint32_t hh = (sec/3600)%24, mm = (sec/60)%60;
@@ -62,9 +81,9 @@ void _start(void){
     if (W <= 0 || H <= 0) { W = 800; H = 600; }
 
     int mx = W/2, my = H/2, mb = 0, prev_mb = 0;
-    int dock_w = DOCK_N * SLOT_W + 16;
+    int dock_w = DOCK_N * SLOT_W + 12;
     int dock_x = (W - dock_w) / 2;
-    int dock_y = H - DOCK_H - 12;
+    int dock_y = H - DOCK_H - 10;
 
     for (;;){
         /* Eventos: mouse absoluto + teclado */
@@ -82,7 +101,7 @@ void _start(void){
         prev_mb = mb;
         if (click) {
             for (int i = 0; i < DOCK_N; i++) {
-                int sx = dock_x + 8 + i*SLOT_W;
+                int sx = dock_x + 6 + i*SLOT_W;
                 if (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H) {
                     long pid = sys_exec(DOCK[i].path, 0);
                     if (pid > 0) {
@@ -106,25 +125,24 @@ void _start(void){
             sys_fill(0, y, W, bh, col);
         }
 
-        /* Barra superior */
-        sys_fill(0, 0, W, 32, 0x101216);
-        sys_rect(0, 31, W, 1, 0x2E3440);
-        put_str(16, 9, "TrixieOS", 0xF2F5F8, 0x101216);
+        /* Barra superior (fina) */
+        sys_fill(0, 0, W, TOPBAR_H, 0x101216);
+        sys_fill(0, TOPBAR_H-1, W, 1, 0x2E3440);
+        put_str(14, 4, "TrixieOS", 0xF2F5F8, 0x101216);
         /* Relogio HH:MM (caixa a direita) */
         char clk[6]; fmt_clock(clk, (uint32_t)(sys_ticks()/100));
-        sys_fill(W-70, 4, 60, 24, 0x1A1E26);
-        sys_rect(W-70, 4, 60, 24, 0x2A2E36);
-        put_str((int)W-58, 9, clk, 0xECECEC, 0x1A1E26);
+        fill_rounded(W-62, 3, 54, TOPBAR_H-6, 6, 0x1A1E26);
+        put_str((int)W-52, 4, clk, 0xECECEC, 0x1A1E26);
 
-        /* Dock */
-        sys_fill(dock_x, dock_y, dock_w, DOCK_H, 0x141821);
-        sys_rect(dock_x, dock_y, dock_w, DOCK_H, 0x3A4352);
+        /* Dock menor com cantos arredondados + borda */
+        fill_rounded(dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 15, 0x3A4352);
+        fill_rounded(dock_x, dock_y, dock_w, DOCK_H, 14, 0x141821);
         for (int i = 0; i < DOCK_N; i++) {
             int sx = dock_x + 8 + i*SLOT_W;
             int ix = sx + (SLOT_W - ICON_W)/2;
-            int iy = dock_y + 6;
+            int iy = dock_y + (DOCK_H - ICON_H)/2;
             int hov = (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H);
-            if (hov) sys_fill(sx+2, dock_y+4, SLOT_W-4, DOCK_H-8, 0x232936);
+            if (hov) fill_rounded(sx+2, dock_y+4, SLOT_W-4, DOCK_H-8, 10, 0x232936);
             if (sys_draw_bmp(DOCK[i].icon, ix, iy) != 0) {
                 /* Fallback: quadrado colorido com inicial */
                 static const uint32_t pal[4] = {0x3A86FF,0x2ECC71,0xE74C3C,0x9B59B6};
