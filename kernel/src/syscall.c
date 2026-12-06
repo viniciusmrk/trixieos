@@ -260,26 +260,83 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             const char *p=(const char*)(uintptr_t)f->rdi;
             const char *title=(const char*)(uintptr_t)f->rsi;
             if(!p) return (uint64_t)-1;
+            /* Copiar path/titulo ANTES de trocar o CR3: strings do usuario
+             * vivem no clone dele e ficam ilegiveis sob o CR3 do kernel. */
+            char pbuf[128];
+            { int pi2=0; for(; pi2<127 && p[pi2]; pi2++) pbuf[pi2]=p[pi2]; pbuf[pi2]=0; }
+            char tbuf[48];
+            if(title && title[0]){ strncpy(tbuf,title,47); tbuf[47]=0; }
+            else { const char *bn2=pbuf; for(const char *q=pbuf; *q; q++) if(*q=='/') bn2=q+1; strncpy(tbuf,bn2,47); tbuf[47]=0; }
+            /* winbuf_create mapeia VA so no CR3 do kernel: trocar CR3 aqui,
+             * senao o memset no winbuf faulta sob o CR3 do processo chamador. */
+            uint64_t saved_cr3 = sched_current_cr3();
+            if (saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
+            /* Sem preempcao aqui: senao o scheduler volta com o CR3 de
+             * usuario no meio do winbuf_create e o memset faulta. */
+            __asm__ volatile("cli");
             uint32_t sw=gfx2d_width(), sh=gfx2d_height();
             int ww=(int)sw-160, wh=(int)sh-180;
             if(ww<480) ww=480; if(ww>900) ww=900;
             if(wh<340) wh=340; if(wh>620) wh=620;
-            const char *bn=p; for(const char *q=p; *q; q++) if(*q=='/') bn=q+1;
-            char tbuf[48]; if(title && title[0]){ strncpy(tbuf,title,47); tbuf[47]=0; }
-            else { strncpy(tbuf,bn,47); tbuf[47]=0; }
             int is_calc=0;
-            for(int i=0;tbuf[i];i++){ const char *x=tbuf+i; if(x[0]=='c'&&x[1]=='a'&&x[2]=='l'&&x[3]=='c'){ is_calc=1; break; } }
+            for(int i=0;tbuf[i];i++){ const char *x=tbuf+i; if((x[0]=='c'||x[0]=='C')&&x[1]=='a'&&x[2]=='l'&&x[3]=='c'){ is_calc=1; break; } }
             if(is_calc){ ww=340; wh=480; }
             int wx=((int)sw-ww)/2, wy=52;
             int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
             gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch);
-            if(!wb) return (uint64_t)-1;
+            if(!wb){ if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3); __asm__ volatile("sti"); return (uint64_t)-1; }
             syscall_win_register(-1,cx,cy,cw,ch,wx,wy,ww,wh,tbuf,wb);
-            if(proc_exec(p,0)!=0){ syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb); return (uint64_t)-1; }
+            if(proc_exec(pbuf,0)!=0){ syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb); if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3); __asm__ volatile("sti"); return (uint64_t)-1; }
             syscall_win_attach_pending(proc_last_task_id());
+            if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
+            __asm__ volatile("sti");
             return 0;
         }
         case 48: { /* sbrk(inc) */ int64_t inc=(int64_t)f->rdi; return sched_sbrk(inc); }
+        case 60: { /* win_list(buf,max): compositor do servidor grafico */
+            typedef struct { int tid,x,y,w,h,wx,wy,ww,wh; char title[48]; } win_info_t;
+            win_info_t *out=(win_info_t*)(uintptr_t)f->rdi; int max=(int)f->rsi;
+            if(!out||max<=0) return 0;
+            int n=0;
+            for(int i=0;i<MAX_APP_WINS && n<max;i++){
+                app_win_t *wn=&app_wins[i];
+                if(!wn->used) continue;
+                /* Limpa janelas de apps mortos (senao o servidor compoe
+                 * winbuf liberado e trava o sistema) */
+                if(wn->tid>0 && !sched_task_alive(wn->tid)){
+                    gfx2d_winbuf_t *wb=wn->wb;
+                    int dead_tid=wn->tid;
+                    syscall_win_unregister(dead_tid);
+                    if(wb) gfx2d_winbuf_destroy(wb);
+                    if(focused_app_tid==dead_tid) focused_app_tid=0;
+                    continue;
+                }
+                out[n].tid=wn->tid; out[n].x=wn->x; out[n].y=wn->y; out[n].w=wn->w; out[n].h=wn->h;
+                out[n].wx=wn->wx; out[n].wy=wn->wy; out[n].ww=wn->ww; out[n].wh=wn->wh;
+                for(int k=0;k<47;k++) out[n].title[k]=wn->title[k];
+                out[n].title[47]=0;
+                n++;
+            }
+            return (uint64_t)n;
+        }
+        case 61: { /* win_blit(tid): copia winbuf da janela p/ framebuffer (sem present) */
+            int tid=(int)f->rdi; app_win_t *wn=win_by_tid(tid);
+            if(!wn||!wn->wb) return (uint64_t)-1;
+            /* winbuf/backbuffer podem nao estar mapeados no CR3 do chamador */
+            uint64_t saved_cr3 = sched_current_cr3();
+            if (saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
+            __asm__ volatile("cli");
+            gfx2d_lock();
+            gfx2d_winbuf_blit(wn->wb, wn->x, wn->y);
+            gfx2d_unlock();
+            __asm__ volatile("sti");
+            if (saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
+            return 0;
+        }
+        case 62: { /* win_focus(tid) */
+            syscall_win_set_focus((int)f->rdi);
+            return 0;
+        }
         case 50: { /* open(path,flags) */ if(!f->rdi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_open((const char*)(uintptr_t)f->rdi,(uint32_t)f->rsi); }
         case 51: { /* close(fd) */ return (uint64_t)(int64_t)sched_fd_close((int)f->rdi); }
         case 52: { /* read(fd,buf,len) */ if(!f->rsi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_read((int)f->rdi,(void*)(uintptr_t)f->rsi,(int)f->rdx); }

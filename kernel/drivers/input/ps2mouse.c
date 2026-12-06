@@ -19,7 +19,7 @@ static void ps2_send_mouse(uint8_t cmd){
 }
 
 void ps2mouse_init(void){
-    ready=0; mx=0; my=0; mbtn=0; cycle=0; pkt_count=0;
+    ready=0; mx=400; my=300; mbtn=0; cycle=0; pkt_count=0; /* centro inicial */
     /* enable aux device */
     ps2_send_cmd(0xA8);
     /* enable IRQ12 in controller config byte */

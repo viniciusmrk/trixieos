@@ -267,7 +267,7 @@ static int launch_graphics_server(void){
     char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)srv);
     serial_write("[KLOG] servidor grafico iniciado do disco tid=");
     serial_write(nb); serial_write("\n");
-    while (sched_task_alive(srv)) sched_yield();
+    while (sched_task_alive(srv)) { __asm__ volatile("sti; hlt"); }
     serial_write("[KLOG] servidor grafico saiu\n");
     return 0;
 }
@@ -534,7 +534,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     klog("TrixieOS: Fase 0 concluída (base validada)");
 
     /* Auto-start desktop */
-    boot_step("Iniciando desktop...", 0x00FFD700);
+    boot_step("Iniciando servidor grafico...", 0x00FFD700);
     /* serial_bootlog_flush(); -- desabilitado (pode travar em HW real) */
     if (boot_fb_ready) {
         fb_fill_rect(0, 0, g_fb.width, g_fb.height, 0x00101828);

@@ -1140,7 +1140,7 @@ void usb_init(void) {
     xhci_found=0; ehci_found=0; uhci_found=0; xhci_mmio=0; ehci_mmio=0; xhci_ports=0; ehci_ports=0; xhci_ready=0; xhci_max_slots=0; xhci_connected_ports=0; xhci_ctx_size=32;
     ehci_ready=0; ehci_msc_ready=0; ehci_msc_addr=0; ehci_msc_in_ep=0; ehci_msc_out_ep=0; ehci_msc_in_mps=0; ehci_msc_out_mps=0; ehci_msc_tag=0; ehci_base=0; ehci_op=0; ehci_async_head=0;
     hid_ready=0; hid_slot=0; hid_dci=0; hid_ring=0; hid_buf=0; hid_idx=0; hid_cycle=1; memset(hid_prev,0,sizeof(hid_prev));
-    ms_ready=0; ms_slot=0; ms_dci=0; ms_port=0; ms_ring=0; ms_buf=0; ms_idx=0; ms_cycle=1; ms_x=0; ms_y=0; ms_btn=0;
+    ms_ready=0; ms_slot=0; ms_dci=0; ms_port=0; ms_ring=0; ms_buf=0; ms_idx=0; ms_cycle=1; ms_x=400; ms_y=300; ms_btn=0; /* centro inicial */
     cmd_ring=0; evt_ring=0; dcbaa=0; erst=0; cmd_idx=0; evt_idx=0; cmd_cycle=1; evt_cycle=1; ep0_ring_cur=0; ep0_idx_cur=0; ep0_cycle_cur=1;
     if (!usb_enabled) { serial_write("[KLOG] USB: desabilitado\n"); return; }
 
