@@ -41,16 +41,16 @@ static void fill_rounded(int x,int y,int w,int h,int r,uint32_t col){
 
 static void draw_cursor(int mx,int my){
     /* Sombra suave deslocada (+2,+2) */
-    for (int y = 0; y < 28; y++)
-        for (int x = 0; x < 18; x++) {
+    for (int y = 0; y < 22; y++)
+        for (int x = 0; x < 14; x++) {
             unsigned char c = CURSOR_COV[y][x];
             if (!c) continue;
             uint32_t col = c > 200 ? 0x05070A : c > 100 ? 0x141C28 : 0x1C2736;
             sys_put_pixel(mx+2+x, my+2+y, col);
         }
     /* Seta: contorno preto / interior branco, AA pela cobertura */
-    for (int y = 0; y < 28; y++)
-        for (int x = 0; x < 18; x++) {
+    for (int y = 0; y < 22; y++)
+        for (int x = 0; x < 14; x++) {
             unsigned char c = CURSOR_COV[y][x];
             if (!c) continue;
             uint32_t col;
