@@ -17,6 +17,14 @@ typedef struct vfs_stat {
     uint32_t size;
 } vfs_stat_t;
 
+typedef struct {
+    uint64_t total_bytes;
+    uint64_t free_bytes;
+    uint32_t block_size;
+    uint32_t pad;
+} vfs_statfs_t;
+
+int vfs_statfs(const char *path, vfs_statfs_t *st);
 int vfs_mount_first_ext2(const char *root_spec);
 int vfs_is_mounted(void);
 int vfs_auto_retry(void);

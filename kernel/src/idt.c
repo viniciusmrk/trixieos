@@ -64,6 +64,15 @@ static void serial_hex64(uint64_t v) {
 
 uint64_t isr_handler(struct interrupt_frame *f) {
     if (f->int_no < 32) {
+        /* Falha em contexto de usuario: encerra so a tarefa (como um
+         * SIGSEGV), nao o sistema inteiro. Falha no kernel continua panic. */
+        int user_ctx = ((f->cs & 3) == 3) || (f->int_no == 14 && sched_current_cr3() != 0);
+        if (user_ctx && f->int_no != 8) {
+            serial_write_nolock("[KLOG] tarefa morta por excecao int="); serial_hex64(f->int_no);
+            serial_write_nolock(" rip="); serial_hex64(f->rip); serial_write_nolock("\n");
+            sched_kill_current(128 + (int)f->int_no);
+            return (uint64_t)f;
+        }
 
         serial_write_nolock("[PANIC] Excecao: ");
         serial_write_nolock(exception_names[f->int_no]);

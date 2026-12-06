@@ -44,6 +44,8 @@ struct ext2_dirent {
 
 static block_device_t *dev;
 static uint32_t block_size;
+static uint64_t statfs_total_bytes;
+static uint64_t statfs_free_bytes;
 static uint32_t inodes_per_group;
 static uint32_t blocks_per_group;
 static uint32_t first_data_block;
@@ -646,6 +648,8 @@ static int try_mount_at(uint32_t lba) {
         serial_write("[KLOG] EXT2: UUID match\n");
     }
     block_size = 1024u << sb->s_log_block_size;
+    statfs_total_bytes = (uint64_t)sb->s_blocks_count * block_size;
+    statfs_free_bytes = (uint64_t)sb->s_free_blocks_count * block_size;
     inodes_per_group = sb->s_inodes_per_group;
     blocks_per_group = sb->s_blocks_per_group;
     first_data_block = sb->s_first_data_block;
@@ -872,6 +876,24 @@ int vfs_read_at(const char *path, void *buf, size_t max, size_t off) {
 }
 
 int vfs_read(const char *path, void *buf, size_t max) { return vfs_read_at(path, buf, max, 0); }
+
+int vfs_statfs(const char *path, vfs_statfs_t *st) {
+    (void)path; /* montagem unica: raiz */
+    if (!st || !dev || block_size == 0) return -1;
+    spinlock_acquire(&vfs_lock);
+    struct ext2_superblock sb;
+    if (read_sb(&sb) == 0) {
+        st->total_bytes = (uint64_t)sb.s_blocks_count * block_size;
+        st->free_bytes = (uint64_t)sb.s_free_blocks_count * block_size;
+    } else {
+        st->total_bytes = statfs_total_bytes;
+        st->free_bytes = statfs_free_bytes;
+    }
+    st->block_size = block_size;
+    st->pad = 0;
+    spinlock_release(&vfs_lock);
+    return 0;
+}
 
 static int split_path(const char *path, char *parent, size_t pcap, char *name, size_t ncap) {
     if (!path || path[0] != '/') return -1;

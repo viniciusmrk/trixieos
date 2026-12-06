@@ -299,6 +299,30 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
         else if(sys_kill(id)==0) pushok("ok"); else pusherr("kill: falha");
     } else if(seqs(cmd,"reboot")){
         pushc("Reiniciando...",0xF7768E); sys_reboot();
+    } else if(seqs(cmd,"df")){
+        vfs_statfs_t sf;
+        if(sys_statfs(&sf)==0 && sf.total_bytes){
+            unsigned int tot=(unsigned int)(sf.total_bytes/(1024*1024));
+            unsigned int fre=(unsigned int)(sf.free_bytes/(1024*1024));
+            unsigned int used=tot-fre;
+            unsigned int pct=tot?(used*100)/tot:0;
+            char ln[160], nb[24]; ln[0]=0;
+            pushc("Sist        Tam     Usado   Disponivel  Uso%",0x7DCFFF);
+            scat(ln,"/dev/sata0 "); u2s(tot,nb); scat(ln,nb); scat(ln,"MiB  ");
+            u2s(used,nb); scat(ln,nb); scat(ln,"MiB  ");
+            u2s(fre,nb); scat(ln,nb); scat(ln,"MiB  ");
+            u2s(pct,nb); scat(ln,nb); scat(ln,"%");
+            push(ln);
+        } else pusherr("df: sem sistema de arquivos");
+    } else if(seqs(cmd,"free")){
+        unsigned long mi=sys_meminfo();
+        unsigned int tot=(unsigned int)(((mi&0xffffffffUL)*4096UL)/(1024*1024));
+        unsigned int fre=(unsigned int)(((mi>>32)&0xffffffffUL)*4096UL/(1024*1024));
+        char ln[160], nb[24]; ln[0]=0;
+        scat(ln,"Memoria: total "); u2s(tot,nb); scat(ln,nb);
+        scat(ln," MiB  usado "); u2s(tot-fre,nb); scat(ln,nb);
+        scat(ln," MiB  livre "); u2s(fre,nb); scat(ln,nb); scat(ln," MiB");
+        push(ln);
     } else if(seqs(cmd,"poweroff") || seqs(cmd,"shutdown")){
         pushc("Desligando...",0xF7768E); sys_shutdown();
     } else {

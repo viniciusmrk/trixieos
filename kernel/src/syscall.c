@@ -10,6 +10,7 @@
 #include <kernel/timer.h>
 #include <kernel/sched.h>
 #include <kernel/port.h>
+#include <kernel/vfs.h>
 
 extern void syscall_entry(void);
 
@@ -221,24 +222,19 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             return (uint64_t)(int64_t)r;
         }
         case 30: /* vfs_read(path,buf,max) */ {
-            extern int vfs_read(const char*,void*,unsigned long);
             if(!f->rdi||!f->rsi) return (uint64_t)-1;
-            return (uint64_t)(int64_t)vfs_read((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(unsigned long)f->rdx);
+            return (uint64_t)(int64_t)vfs_read((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(size_t)f->rdx);
         }
         case 31: /* vfs_write(path,buf,len) */ {
-            extern int vfs_write(const char*,const void*,unsigned long);
             if(!f->rdi||!f->rsi) return (uint64_t)-1;
-            return (uint64_t)(int64_t)vfs_write((const char*)(uintptr_t)f->rdi,(const void*)(uintptr_t)f->rsi,(unsigned long)f->rdx);
+            return (uint64_t)(int64_t)vfs_write((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(size_t)f->rdx);
         }
         case 32: /* vfs_list(path,buf,max_entries) - buf is vfs_node_t-like */ {
-            extern int vfs_list(const char*,void*,int);
             if(!f->rdi||!f->rsi) return (uint64_t)-1;
-            return (uint64_t)(int64_t)vfs_list((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(int)f->rdx);
+            return (uint64_t)(int64_t)vfs_list((const char*)(uintptr_t)f->rdi,(vfs_node_t*)(uintptr_t)f->rsi,(int)f->rdx);
         }
         case 33: { /* vfs_stat(path, &size, &type) */
-            extern int vfs_stat(const char*,void*);
-            typedef struct { uint32_t inode; uint8_t type; uint32_t size; } stat_t;
-            stat_t st;
+            vfs_stat_t st;
             if(!f->rdi) return (uint64_t)-1;
             if(vfs_stat((const char*)(uintptr_t)f->rdi,&st)!=0) return (uint64_t)-1;
             if(f->rsi) *(uint32_t*)(uintptr_t)f->rsi = st.size;
@@ -392,6 +388,21 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             wn->x=nwx+1; wn->y=nwy+34;
             wn->maximized=maxim; wn->minimized=0;
             return 0;
+        }
+        case 68: { /* statfs(out*) */
+            vfs_statfs_t *o=(vfs_statfs_t*)(uintptr_t)f->rdi;
+            if(!o) return (uint64_t)-1;
+            vfs_statfs_t st;
+            if(vfs_statfs("/", &st)!=0) return (uint64_t)-1;
+            o->total_bytes=st.total_bytes; o->free_bytes=st.free_bytes; o->block_size=st.block_size; o->pad=0;
+            return 0;
+        }
+        case 69: { /* meminfo: (free_paginas<<32) | total_paginas */
+            extern uint64_t pmm_total_memory(void);
+            extern uint64_t pmm_free_memory(void);
+            uint64_t tot=pmm_total_memory()/4096ull;
+            uint64_t fre=pmm_free_memory()/4096ull;
+            return (fre<<32)|tot;
         }
         case 67: { /* draw_bmp_scaled(path,x,y,w,h,radius) */
             if(!f->rdi) return (uint64_t)-1;

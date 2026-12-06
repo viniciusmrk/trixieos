@@ -515,6 +515,16 @@ render:
         sys_fill(0,H-22,W,22,0x20242C); sys_rect(0,H-22,W,1,0x343B47);
         if(status[0]) sys_text(10,H-15,status,0xAAB4C2,0x20242C);
         else sys_text(10,H-15,"Clique direito: menu de contexto",0x6F7A8A,0x20242C);
+        { /* uso do disco (statfs) no canto direito da barra de status */
+            vfs_statfs_t sf;
+            if(sys_statfs(&sf)==0 && sf.total_bytes){
+                unsigned long pct=(unsigned long)((sf.total_bytes-sf.free_bytes)*100/sf.total_bytes);
+                char db[32]; db[0]=0; scat(db,"Disco ");
+                { char t[16]; int ti=0; unsigned long v=pct; if(!v)t[ti++]='0'; while(v>0){t[ti++]='0'+(v%10);v/=10;} int di=slen(db); while(ti>0)db[di++]=t[--ti]; db[di]=0; }
+                scat(db,"% usado");
+                sys_text(W-10-slen(db)*8,H-15,db,0x8893A2,0x20242C);
+            }
+        }
 
         /* context menu */
         if(ctx_open){
