@@ -379,20 +379,44 @@ void _start(void){
         }
 
         /* So redesenha se algo mudou: mouse, relogio, nº de janelas ou
-         * alguma janela com conteudo sujo (dirty via winbuf) */
+         * alguma janela com conteudo sujo (dirty via winbuf).
+         * Se so o mouse/relogio mudou, redesenha SO os retangulos
+         * danificados (cursor velho+novo, relogio) com clip na fila:
+         * o nucleo de render nao recompoe a tela inteira por frame. */
+        int dmg_rects[2][4]; int ndmg = 1; int damage_only = 0;
         {
             static int drawn_nwin = -1;
             int cur_sec = (int)(sys_ticks()/100);
             int any_dirty = 0;
             for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) any_dirty = 1;
+            int mouse_changed = (mx != last_mx || my != last_my || mb != last_mb);
+            int sec_changed = (cur_sec != last_sec);
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
-                mx == last_mx && my == last_my && mb == last_mb && cur_sec == last_sec) {
+                !mouse_changed && !sec_changed) {
                 sys_sleep(33); /* polling a ~30fps: mouse/relogio nao pedem mais */
                 continue;
+            }
+            if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin && mb == last_mb && last_mx != -999) {
+                damage_only = 1;
+                ndmg = 0;
+                if (mx != last_mx || my != last_my) {
+                    int x0 = mx < last_mx ? mx : last_mx; if (x0 < 0) x0 = 0;
+                    int y0 = my < last_my ? my : last_my; if (y0 < 0) y0 = 0;
+                    int x1 = (mx > last_mx ? mx : last_mx) + CUR_W + 4; if (x1 > W) x1 = W;
+                    int y1 = (my > last_my ? my : last_my) + CUR_H + 4; if (y1 > H) y1 = H;
+                    dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++;
+                }
+                if (sec_changed) {
+                    dmg_rects[ndmg][0]=W-62; dmg_rects[ndmg][1]=0; dmg_rects[ndmg][2]=62; dmg_rects[ndmg][3]=TOPBAR_H+2; ndmg++;
+                }
+                if (!ndmg) damage_only = 0;
             }
             drawn_nwin = nwin;
             last_mx = mx; last_my = my; last_mb = mb; last_sec = cur_sec;
         }
+
+        for (int dmg_i = 0; dmg_i < (damage_only ? ndmg : 1); dmg_i++) {
+        if (damage_only) sys_fb_set_clip(dmg_rects[dmg_i][0], dmg_rects[dmg_i][1], dmg_rects[dmg_i][2], dmg_rects[dmg_i][3]);
 
         /* Papel de parede: gradiente vertical suave (bandas de 8px) */
         for (int y = 0; y < H; y += 8) {
@@ -478,8 +502,11 @@ void _start(void){
               } }
         }
 
+        if (damage_only) sys_fb_reset_clip();
+        } /* fim dos passes de damage */
+
         draw_cursor(mx, my);
         sys_present();
-        sys_sleep(33); /* teto ~30fps tambem no compositor */
+        sys_sleep(damage_only ? 8 : 33); /* damage: cursor fluido; full: teto ~30fps */
     }
 }

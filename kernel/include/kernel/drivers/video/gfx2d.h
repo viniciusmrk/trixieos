@@ -57,6 +57,10 @@ int  gfx2d_render_enqueue_bmp(const char *path,int x,int y,int w,int h,int radiu
 int  gfx2d_render_enqueue_putpx(int x,int y,uint32_t rgb);
 void gfx2d_render_flush_wait(void);
 void gfx2d_render_drain(void);
+void gfx2d_render_set_clip(int x,int y,int w,int h);
+void gfx2d_render_reset_clip(void);
+int  gfx2d_render_clip_state(int *x0,int *y0,int *x1,int *y1);
+void gfx2d_winbuf_blit_clip(gfx2d_winbuf_t *wb,int x,int y,int cx0,int cy0,int cx1,int cy1);
 void gfx2d_sync_from_front(void);
 uint32_t gfx2d_width(void);
 uint32_t gfx2d_height(void);

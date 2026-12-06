@@ -571,13 +571,17 @@ void gfx2d_present(void) {
 #define RQ_OP_PUTPX 8
 typedef struct {
     uint8_t op;
+    uint8_t has_clip;
     int32_t x, y, w, h;
+    int32_t cx0, cy0, cx1, cy1; /* clip do produtor (damage) */
     uint32_t rgb;   /* cor (fill/rect/clear) ou fundo (texto) */
     uint32_t fg;    /* frente (texto) ou radius (BMP) */
     uint64_t seq;   /* sequencia do FLUSH */
     void *wb;       /* winbuf (BLIT) */
     char text[RQ_TEXT];
 } rq_cmd_t;
+static int rq_clip_on;
+static int32_t rq_cx0, rq_cy0, rq_cx1, rq_cy1;
 static rq_cmd_t rq[RQ_MAX];
 static volatile uint32_t rq_head, rq_tail;
 static spinlock_t rq_lock;
@@ -618,6 +622,8 @@ static int rq_push(uint8_t op,int32_t x,int32_t y,int32_t w,int32_t h,uint32_t r
     }
     rq_cmd_t *c = &rq[head & (RQ_MAX - 1)];
     c->op = op; c->x = x; c->y = y; c->w = w; c->h = h;
+    c->has_clip = rq_clip_on ? 1 : 0;
+    c->cx0 = rq_cx0; c->cy0 = rq_cy0; c->cx1 = rq_cx1; c->cy1 = rq_cy1;
     c->rgb = rgb; c->fg = fg; c->wb = wb; c->seq = seq;
     c->text[0] = 0;
     if (text) { int i = 0; for (; i < RQ_TEXT - 1 && text[i]; i++) c->text[i] = text[i]; c->text[i] = 0; }
@@ -671,6 +677,18 @@ int gfx2d_render_enqueue_bmp(const char *path,int x,int y,int w,int h,int radius
     return rq_push(RQ_OP_BMP,x,y,w,h,0,(uint32_t)radius,0,buf,0);
 }
 
+/* Clip do produtor (damage tracking do compositor): copiado para
+ * cada comando enfileirado a partir daqui. */
+void gfx2d_render_set_clip(int x,int y,int w,int h){
+    rq_clip_on = 1; rq_cx0 = x; rq_cy0 = y; rq_cx1 = x + w; rq_cy1 = y + h;
+}
+void gfx2d_render_reset_clip(void){ rq_clip_on = 0; }
+int gfx2d_render_clip_state(int *x0,int *y0,int *x1,int *y1){
+    if (!rq_clip_on) return 0;
+    *x0 = rq_cx0; *y0 = rq_cy0; *x1 = rq_cx1; *y1 = rq_cy1;
+    return 1;
+}
+
 void gfx2d_render_flush_wait(void){
     rq_ensure_init();
     if (!rq_active || smp_cpu_index() == rq_render_cpu) { gfx2d_present(); return; }
@@ -701,6 +719,8 @@ void gfx2d_render_drain(void){
         uint32_t rgb = c->rgb, fg = c->fg;
         void *wb = c->wb;
         uint64_t seq = c->seq;
+        int32_t ccx0 = c->cx0, ccy0 = c->cy0, ccx1 = c->cx1, ccy1 = c->cy1;
+        uint8_t has_clip = c->has_clip;
         char text[RQ_TEXT];
         for (int i = 0; i < RQ_TEXT; i++) text[i] = c->text[i];
         __atomic_store_n(&rq_tail, tail + 1, __ATOMIC_RELEASE);
@@ -711,15 +731,20 @@ void gfx2d_render_drain(void){
         }
         spinlock_acquire(&gfx_lock);
         gfx2d_winbuf_unbind();
+        if (has_clip) gfx2d_set_clip((uint32_t)ccx0,(uint32_t)ccy0,(uint32_t)(ccx1-ccx0),(uint32_t)(ccy1-ccy0));
         switch (op) {
             case RQ_OP_FILL: gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h,rgb); break;
             case RQ_OP_RECT: gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h,rgb); break;
-            case RQ_OP_CLEAR: gfx2d_clear(rgb); break;
+            case RQ_OP_CLEAR:
+                if (has_clip) gfx2d_fill_rect((uint32_t)ccx0,(uint32_t)ccy0,(uint32_t)(ccx1-ccx0),(uint32_t)(ccy1-ccy0),rgb);
+                else gfx2d_clear(rgb);
+                break;
             case RQ_OP_TEXT: gfx2d_draw_string((uint32_t)x,(uint32_t)y,text,fg,rgb); break;
             case RQ_OP_BMP: gfx2d_draw_bmp_file_scaled_r(text,x,y,w,h,(int)fg); break;
             case RQ_OP_PUTPX: gfx2d_put_pixel((uint32_t)x,(uint32_t)y,rgb); break;
             case RQ_OP_BLIT:
-                gfx2d_winbuf_blit((gfx2d_winbuf_t*)wb,x,y);
+                if (has_clip) gfx2d_winbuf_blit_clip((gfx2d_winbuf_t*)wb,x,y,ccx0,ccy0,ccx1,ccy1);
+                else gfx2d_winbuf_blit((gfx2d_winbuf_t*)wb,x,y);
                 gfx2d_winbuf_clear_dirty((gfx2d_winbuf_t*)wb);
                 break;
         }
@@ -1075,6 +1100,23 @@ void gfx2d_winbuf_blit(gfx2d_winbuf_t *wb, int x, int y) {
         gfx_copy_row(dst, src, bytes);
     }
     mark_dirty((uint32_t)(x<0?0:x),(uint32_t)(y<0?0:y), wb->w, wb->h);
+}
+/* Blit so da interseccao janela x clip x tela (damage tracking). */
+void gfx2d_winbuf_blit_clip(gfx2d_winbuf_t *wb, int x, int y, int cx0, int cy0, int cx1, int cy1) {
+    if (!wb || !wb->buf || !back) return;
+    uint8_t *sbuf = wb->display_buf ? wb->display_buf : wb->buf;
+    int ix0 = x; if (ix0 < 0) ix0 = 0; if (ix0 < cx0) ix0 = cx0;
+    int iy0 = y; if (iy0 < 0) iy0 = 0; if (iy0 < cy0) iy0 = cy0;
+    int ix1 = x + (int)wb->w; if (ix1 > (int)front.width) ix1 = (int)front.width; if (ix1 > cx1) ix1 = cx1;
+    int iy1 = y + (int)wb->h; if (iy1 > (int)front.height) iy1 = (int)front.height; if (iy1 > cy1) iy1 = cy1;
+    if (ix1 <= ix0 || iy1 <= iy0) return;
+    for (int dy = iy0; dy < iy1; ++dy) {
+        uint32_t row = (uint32_t)(dy - y);
+        uint8_t *src = sbuf + (uint64_t)row*wb->pitch + (uint64_t)(ix0 - x)*bppb;
+        uint8_t *dst = back + (uint64_t)dy*front.pitch + (uint64_t)ix0*bppb;
+        gfx_copy_row(dst, src, (uint32_t)(ix1 - ix0)*bppb);
+    }
+    mark_dirty((uint32_t)ix0, (uint32_t)iy0, (uint32_t)(ix1 - ix0), (uint32_t)(iy1 - iy0));
 }
 void gfx2d_winbuf_blit_scaled(gfx2d_winbuf_t *wb, int x, int y, int dw, int dh) {
     if (!wb || !wb->buf || !back || dw <= 0 || dh <= 0) return;
