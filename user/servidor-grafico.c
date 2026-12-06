@@ -185,10 +185,14 @@ static void scan_dock(int W){
     }
 }
 
+static int focus_newest;
+
 static int launch_app(int i){
     /* Abre em JANELA (winbuf). Retorna tid via win_list (ultima janela). */
     if (i < 0 || i >= dyn_n) return -1;
-    return sys_launch_gui(dyn[i].path, dyn[i].title) == 0 ? 0 : -1;
+    int r = sys_launch_gui(dyn[i].path, dyn[i].title) == 0 ? 0 : -1;
+    if (r == 0) focus_newest = 1; /* auto-focus pega a janela nova */
+    return r;
 }
 
 void _start(void){
@@ -205,7 +209,7 @@ void _start(void){
     int drag_tid = 0, drag_dx = 0, drag_dy = 0; /* arrastar janela pela barra de titulo */
     int menu_open = 0; /* menu do botao TrixieOS na barra superior */
     int last_mx = -999, last_my = -999, last_mb = -999, last_sec = -999, last_nwin = -1;
-    win_info_t wins[8];
+    win_info_t wins[16];
 
     for (;;){
         /* Eventos: mouse absoluto + teclado.
@@ -229,7 +233,7 @@ void _start(void){
         static int last_nwin = 0;
         int nwin;
         if (last_nwin > 0 || (win_poll_cnt++ & 15) == 0) {
-            nwin = (int)sys_win_list(wins, 8);
+            nwin = (int)sys_win_list(wins, 16);
             if (nwin < 0) nwin = 0;
             last_nwin = nwin;
         } else {
@@ -238,12 +242,19 @@ void _start(void){
 
         /* Foca automaticamente a janela recem-aberta (e limpa foco morto/minimizado) */
         {
-            int foc_ok = 0;
-            for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == focused_tid && !wins[wi].minimized) foc_ok = 1;
-            if (!foc_ok) {
+            if (focus_newest) {
+                focus_newest = 0;
                 focused_tid = 0;
                 for (int wi = nwin-1; wi >= 0; wi--) if (!wins[wi].minimized) { focused_tid = wins[wi].tid; break; }
                 if (focused_tid) sys_win_focus(focused_tid);
+            } else {
+                int foc_ok = 0;
+                for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == focused_tid && !wins[wi].minimized) foc_ok = 1;
+                if (!foc_ok) {
+                    focused_tid = 0;
+                    for (int wi = nwin-1; wi >= 0; wi--) if (!wins[wi].minimized) { focused_tid = wins[wi].tid; break; }
+                    if (focused_tid) sys_win_focus(focused_tid);
+                }
             }
         }
 

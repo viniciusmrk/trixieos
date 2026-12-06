@@ -18,7 +18,7 @@ typedef struct { uint32_t p_type; uint32_t p_flags; uint64_t p_offset; uint64_t 
 int elf_load_user(const char *path, uint64_t *entry_out, uint64_t *pml4_out, uint64_t *stack_top_out) {
     vfs_stat_t st;
     if (vfs_stat(path, &st) != 0) return -1;
-    if (st.size < sizeof(Elf64_Ehdr) || st.size > 2*1024*1024) return -1;
+    if (st.size < sizeof(Elf64_Ehdr) || st.size > 32*1024*1024) return -1; /* 64-bit: binario grande ok */
     uint8_t *buf = (uint8_t*)kmalloc(st.size);
     if (!buf) return -1;
     int rd = vfs_read(path, buf, st.size);
@@ -52,9 +52,9 @@ int elf_load_user(const char *path, uint64_t *entry_out, uint64_t *pml4_out, uin
         }
     }
 
-    /* allocate user stack */
+    /* allocate user stack (4MB: apps com buffers grandes em stack) */
     uint64_t stack_top = 0x0000000080000000ULL; /* 2GB */
-    for (uint64_t va=stack_top - 128*0x1000; va<stack_top; va+=0x1000) {
+    for (uint64_t va=stack_top - 1024*0x1000; va<stack_top; va+=0x1000) {
         void *pg = pmm_alloc_page();
         if (!pg) { kfree(buf); return -1; }
         memset(pg,0,4096);

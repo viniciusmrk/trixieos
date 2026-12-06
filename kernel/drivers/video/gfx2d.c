@@ -32,6 +32,7 @@ static uint32_t rt_pitch, rt_w, rt_h;
 static uint32_t rt_clip_x, rt_clip_y, rt_clip_w, rt_clip_h;
 static int rt_is_winbuf;
 static volatile int winbuf_dirty;
+
 static gfx2d_winbuf_t *cur_wb;
 
 /* PSF2 font */
@@ -331,6 +332,7 @@ static void gfx_fill_row_avx2(uint32_t *row, uint32_t n, uint32_t p) {
     __asm__ volatile("vzeroupper");
 }
 
+/* Diagnostico: rt_buf nao deveria apontar para VA baixa de usuario */
 void gfx2d_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     if (!rt_buf) return;
     if (!clip_rect(&x,&y,&w,&h)) return;
@@ -611,27 +613,38 @@ static void rq_ensure_init(void){
     serial_write(")\n");
 }
 
+static void rq_kick(void);
+
+/* Fila cheia: espera o dreno liberar espaco (backpressure).
+ * NUNCA cai para execucao local com offload ativo: op local fura
+ * a ordem da fila e embaralha o backbuffer (slab artefato). */
 static int rq_push(uint8_t op,int32_t x,int32_t y,int32_t w,int32_t h,uint32_t rgb,uint32_t fg,void *wb,const char *text,uint64_t seq){
-    uint64_t fl; __asm__ volatile("pushfq; pop %0; cli":"=r"(fl)::"memory");
-    spinlock_acquire(&rq_lock);
-    uint32_t head = __atomic_load_n((uint32_t*)&rq_head, __ATOMIC_RELAXED);
-    uint32_t tail = __atomic_load_n((uint32_t*)&rq_tail, __ATOMIC_RELAXED);
-    if (head - tail >= RQ_MAX - 1) {
+    int spins = 0;
+    for (;;) {
+        uint64_t fl; __asm__ volatile("pushfq; pop %0; cli":"=r"(fl)::"memory");
+        spinlock_acquire(&rq_lock);
+        uint32_t head = __atomic_load_n((uint32_t*)&rq_head, __ATOMIC_RELAXED);
+        uint32_t tail = __atomic_load_n((uint32_t*)&rq_tail, __ATOMIC_RELAXED);
+        if (head - tail < RQ_MAX - 1) {
+            rq_cmd_t *c = &rq[head & (RQ_MAX - 1)];
+            c->op = op; c->x = x; c->y = y; c->w = w; c->h = h;
+            c->has_clip = rq_clip_on ? 1 : 0;
+            c->cx0 = rq_cx0; c->cy0 = rq_cy0; c->cx1 = rq_cx1; c->cy1 = rq_cy1;
+            c->rgb = rgb; c->fg = fg; c->wb = wb; c->seq = seq;
+            c->text[0] = 0;
+            if (text) { int i = 0; for (; i < RQ_TEXT - 1 && text[i]; i++) c->text[i] = text[i]; c->text[i] = 0; }
+            __atomic_store_n(&rq_head, head + 1, __ATOMIC_RELEASE);
+            spinlock_release(&rq_lock);
+            __asm__ volatile("push %0; popfq"::"r"(fl):"memory","cc");
+            return 1;
+        }
         spinlock_release(&rq_lock);
         __asm__ volatile("push %0; popfq"::"r"(fl):"memory","cc");
-        return 0;
+        if (spins++ < 200) { __asm__ volatile("pause"); continue; }
+        spins = 0;
+        rq_kick();
+        sched_sleep_ms(1);
     }
-    rq_cmd_t *c = &rq[head & (RQ_MAX - 1)];
-    c->op = op; c->x = x; c->y = y; c->w = w; c->h = h;
-    c->has_clip = rq_clip_on ? 1 : 0;
-    c->cx0 = rq_cx0; c->cy0 = rq_cy0; c->cx1 = rq_cx1; c->cy1 = rq_cy1;
-    c->rgb = rgb; c->fg = fg; c->wb = wb; c->seq = seq;
-    c->text[0] = 0;
-    if (text) { int i = 0; for (; i < RQ_TEXT - 1 && text[i]; i++) c->text[i] = text[i]; c->text[i] = 0; }
-    __atomic_store_n(&rq_head, head + 1, __ATOMIC_RELEASE);
-    spinlock_release(&rq_lock);
-    __asm__ volatile("push %0; popfq"::"r"(fl):"memory","cc");
-    return 1;
 }
 
 static void rq_kick(void){

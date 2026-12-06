@@ -791,7 +791,7 @@ uint64_t sched_sbrk(int64_t inc) {
     if (inc == 0) { sched_lock_release(__slf22); return old; }
     uint64_t new_brk = old + (uint64_t)inc;
     uint64_t heap_base = 0x40000000ULL;
-    uint64_t heap_limit = 0x70000000ULL; /* below stack area */
+    uint64_t heap_limit = 0x7F800000ULL; /* ~1GB por app; pilha comeca em 0x7FC00000 */
     if (new_brk < heap_base || new_brk > heap_limit) { sched_lock_release(__slf22); return (uint64_t)-1; }
     uint64_t old_page = (old + 0xFFFULL) & ~0xFFFULL;
     uint64_t new_page = (new_brk + 0xFFFULL) & ~0xFFFULL;

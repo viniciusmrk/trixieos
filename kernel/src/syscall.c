@@ -18,7 +18,7 @@ typedef struct { uint32_t w,h,pitch,bpp; } fb_info_t;
 
 static char pending_app[32];
 
-#define MAX_APP_WINS 8
+#define MAX_APP_WINS 16
 static app_win_t app_wins[MAX_APP_WINS];
 static int focused_app_tid = 0;
 
