@@ -6,6 +6,7 @@
 #include <kernel/driver.h>
 #include <kernel/string.h>
 #include <kernel/heap.h>
+#include <kernel/pmm.h>
 
 #define HBA_GHC_AE   (1u<<31)
 #define HBA_GHC_IE   (1u<<1)
@@ -175,12 +176,26 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     return 0;
 }
 
+/* Bounce buffer de DMA: o PRDT usa uma unica entrada, entao o buffer
+ * precisa ser fisicamente contiguo. Buffers do chamador (heap/pilha)
+ * nao sao: sem bounce o DMA transbordava para a pagina fisica seguinte
+ * (corrompendo dados, ex.: o PML4 do servidor grafico). Alocar uma
+ * sequencia contigua do PMM (16 paginas = 64KB = 128 setores/chunk). */
+static uint8_t *dma_bounce;
+static int dma_bounce_ensure(void){
+    if (dma_bounce) return 0;
+    dma_bounce = (uint8_t*)pmm_alloc_pages(16);
+    return dma_bounce ? 0 : -1;
+}
+
 static int ahci_blk_read_fn(block_device_t *dev, uint64_t lba, uint32_t count, void *buf){
     uint8_t port=(uint8_t)(uintptr_t)dev->priv;
     uint8_t *out=(uint8_t*)buf;
+    if (dma_bounce_ensure()!=0) return -1;
     while(count>0){
-        uint16_t ch = count>255?255:(uint16_t)count;
-        if(ahci_cmd_exec(port,ATA_CMD_READ_DMA_EXT,lba,ch,out,0)!=0) return -1;
+        uint16_t ch = count>128?128:(uint16_t)count;
+        if(ahci_cmd_exec(port,ATA_CMD_READ_DMA_EXT,lba,ch,dma_bounce,0)!=0) return -1;
+        memcpy(out, dma_bounce, (size_t)ch*512u);
         lba+=ch;
         out += (uint32_t)ch*512u;
         count-=ch;
@@ -191,9 +206,11 @@ static int ahci_blk_read_fn(block_device_t *dev, uint64_t lba, uint32_t count, v
 static int ahci_blk_write_fn(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf){
     uint8_t port=(uint8_t)(uintptr_t)dev->priv;
     const uint8_t *in=(const uint8_t*)buf;
+    if (dma_bounce_ensure()!=0) return -1;
     while(count>0){
-        uint16_t ch = count>255?255:(uint16_t)count;
-        if(ahci_cmd_exec(port,ATA_CMD_WRITE_DMA_EXT,lba,ch,(void*)(uintptr_t)in,1)!=0) return -1;
+        uint16_t ch = count>128?128:(uint16_t)count;
+        memcpy(dma_bounce, in, (size_t)ch*512u);
+        if(ahci_cmd_exec(port,ATA_CMD_WRITE_DMA_EXT,lba,ch,dma_bounce,1)!=0) return -1;
         lba+=ch;
         in += (uint32_t)ch*512u;
         count-=ch;

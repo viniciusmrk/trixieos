@@ -514,6 +514,15 @@ int sched_task_alive(int id) {
     return alive;
 }
 
+int sched_task_state(int id) {
+    if(id<=0) return -1;
+    uint64_t __slf = sched_lock_acquire();
+    int st=-1;
+    for(int i=0;i<MAX_TASKS;++i){ if(tasks[i].id==id){ st=tasks[i].state; break; } }
+    sched_lock_release(__slf);
+    return st;
+}
+
 int sched_list(sched_task_info_t *out, int max) {
     if(!out || max<=0) return 0;
     uint64_t __slf11 = sched_lock_acquire();

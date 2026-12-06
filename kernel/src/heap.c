@@ -112,7 +112,13 @@ void kfree(void *ptr) {
     while (cur && cur->next) {
         if (cur->magic != HEAP_MAGIC) { serial_write("[KLOG] HEAP CORRUPT coalesce\n"); break; }
         if (cur->next->magic != HEAP_MAGIC) { serial_write("[KLOG] HEAP CORRUPT next\n"); break; }
-        if (cur->free && cur->next->free) {
+        /* So funde se o proximo bloco for fisicamente adjacente: segmentos
+         * de crescimento nao-contiguos entram na lista na ordem de criacao,
+         * e fundir nao-adjacentes criava um bloco que ultrapassava o fim
+         * do segmento, invadindo paginas de terceiros (ex.: PML4 de um
+         * processo) */
+        if (cur->free && cur->next->free &&
+            (uint8_t *)cur->next == (uint8_t *)cur + sizeof(struct heap_block) + cur->size) {
             cur->size += sizeof(struct heap_block) + cur->next->size;
             cur->next = cur->next->next;
         } else {

@@ -168,6 +168,8 @@ void _start(void){
             if (!foc_ok && nwin > 0) {
                 focused_tid = wins[nwin-1].tid;
                 sys_win_focus(focused_tid);
+            } else if (!foc_ok) {
+                focused_tid = 0; /* app focado saiu (ex.: ESC): limpa o foco */
             }
         }
 

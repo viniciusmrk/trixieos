@@ -301,9 +301,11 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             for(int i=0;i<MAX_APP_WINS && n<max;i++){
                 app_win_t *wn=&app_wins[i];
                 if(!wn->used) continue;
-                /* Limpa janelas de apps mortos (senao o servidor compoe
-                 * winbuf liberado e trava o sistema) */
-                if(wn->tid>0 && !sched_task_alive(wn->tid)){
+                /* Limpa janelas de apps mortos/zumbis (zumbi nunca e
+                 * reapado pelo servidor: sem isto a janela morta fica
+                 * focada para sempre e engole o teclado) */
+                int tst = sched_task_state(wn->tid);
+                if(wn->tid>0 && (tst<0 || tst==TASK_DEAD || tst==TASK_ZOMBIE)){
                     gfx2d_winbuf_t *wb=wn->wb;
                     int dead_tid=wn->tid;
                     syscall_win_unregister(dead_tid);

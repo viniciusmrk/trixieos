@@ -455,8 +455,8 @@ void _start(void){
             else { char fp[128]; scpy(fp,path); if(fp[slen(fp)-1]!='/') scat(fp,"/"); scat(fp,nodes[sel].name); open_file(fp, nodes[sel].name, status); }
         }
         if((key=='\b'||key==127) && !ctx_open){ if(!in_computer){ char p2[128]; scpy(p2,path); parent(p2); scpy(path,p2); push_hist(hist,&hcount,&hpos,path); sel=-1; scroll=0; } }
-        if((key=='j'||key==2) && sel<n-1) sel++;
-        if(key=='k' && sel>0) sel--;
+        if((key=='j'||key==2||key==0x81) && sel<n-1) sel++; /* j / Ctrl+B / seta baixo */
+        if((key=='k'||key==0x80) && sel>0) sel--;             /* k / seta cima */
 render:
         /* render */
         sys_fill(0,0,W,H,0x1B1E24);
