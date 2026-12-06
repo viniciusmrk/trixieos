@@ -39,19 +39,21 @@ static void fill_rounded(int x,int y,int w,int h,int r,uint32_t col){
  * arredondados, preenchimento branco. Bitmap 18x28 com cobertura (AA)
  * e mascara de contorno gerados do alpha da imagem. */
 #include "cursor_bitmap.h"
+#define CUR_H ((int)(sizeof(CURSOR_COV) / sizeof(CURSOR_COV[0])))
+#define CUR_W ((int)(sizeof(CURSOR_COV[0]) / sizeof(CURSOR_COV[0][0])))
 
 static void draw_cursor(int mx,int my){
     /* Sombra suave deslocada (+2,+2) */
-    for (int y = 0; y < 22; y++)
-        for (int x = 0; x < 14; x++) {
+    for (int y = 0; y < CUR_H; y++)
+        for (int x = 0; x < CUR_W; x++) {
             unsigned char c = CURSOR_COV[y][x];
             if (!c) continue;
             uint32_t col = c > 200 ? 0x05070A : c > 100 ? 0x141C28 : 0x1C2736;
             sys_put_pixel(mx+2+x, my+2+y, col);
         }
     /* Seta: contorno preto / interior branco, AA pela cobertura */
-    for (int y = 0; y < 22; y++)
-        for (int x = 0; x < 14; x++) {
+    for (int y = 0; y < CUR_H; y++)
+        for (int x = 0; x < CUR_W; x++) {
             unsigned char c = CURSOR_COV[y][x];
             if (!c) continue;
             uint32_t col;
