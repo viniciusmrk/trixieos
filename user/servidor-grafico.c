@@ -387,7 +387,7 @@ void _start(void){
             for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) any_dirty = 1;
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
                 mx == last_mx && my == last_my && mb == last_mb && cur_sec == last_sec) {
-                sys_sleep(16);
+                sys_sleep(33); /* polling a ~30fps: mouse/relogio nao pedem mais */
                 continue;
             }
             drawn_nwin = nwin;
@@ -480,6 +480,6 @@ void _start(void){
 
         draw_cursor(mx, my);
         sys_present();
-        sys_sleep(8);
+        sys_sleep(33); /* teto ~30fps tambem no compositor */
     }
 }

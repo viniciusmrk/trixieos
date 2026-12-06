@@ -201,7 +201,9 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             }
             return 0;
         }
-        case 17: /* sleep_ms */ sleep_ms((uint32_t)f->rdi); return 0;
+        case 17: /* sleep_ms: bloqueia a tarefa de verdade (nao hlt-spin,
+                  * que era cobrado como CPU ocupada pelo scheduler) */
+            sched_sleep_ms((uint32_t)f->rdi); return 0;
         case 18: /* get_ticks */ return timer_get_ticks();
         case 19: /* fb_put_pixel(x,y,rgb) */ {
             int x=(int)f->rdi,y=(int)f->rsi; app_win_t *wn=win_current();

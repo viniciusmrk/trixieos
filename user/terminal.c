@@ -381,9 +381,13 @@ static void draw(fb_info_t *fb, char*inp,int ip,int cur,const char*cwd){
     }
 }
 
+static unsigned term_hash_mix(unsigned h, unsigned v){ h ^= v; h *= 16777619u; return h; }
+static unsigned term_hash_str(unsigned h, const char*s){ if(s) for(int i=0;s[i];i++) h=term_hash_mix(h,(unsigned char)s[i]); return term_hash_mix(h,0xffu); }
+
 void _start(void){
     fb_info_t fb; sys_fb_info(&fb);
     char inp[128]; inp[0]=0; int ip=0, cur=0;
+    unsigned last_draw_hash=0; int have_draw_hash=0; /* pular redesenho ocioso */
     char cwd[128]; scpy(cwd,"/");
     env_set("HOME","/usuario"); env_set("USER","root"); env_set("PATH","/aplicativos"); env_set("SHELL","/aplicativos/terminal.txpk/bin/terminal");
     prev_cwd[0]=0;
@@ -451,8 +455,25 @@ void _start(void){
                 }
             }
         }
+        { /* hash do estado visivel: se nada mudou (nem a fase do cursor),
+           * pula o desenho (sem dirty, o servidor nao recompõe a tela) */
+            unsigned hh=2166136261u;
+            hh=term_hash_mix(hh,(unsigned)lcount);
+            hh=term_hash_mix(hh,(unsigned)view);
+            hh=term_hash_mix(hh,follow_tail?111u:222u);
+            hh=term_hash_mix(hh,(unsigned)cur);
+            hh=term_hash_mix(hh,(unsigned)ip);
+            hh=term_hash_mix(hh,(unsigned)fb.w);
+            hh=term_hash_mix(hh,(unsigned)fb.h);
+            hh=term_hash_mix(hh,(unsigned)((sys_ticks()/40)%2));
+            hh=term_hash_str(hh,inp);
+            hh=term_hash_str(hh,cwd);
+            for(int li=0;li<lcount;li++){ hh=term_hash_mix(hh,lfg[li]); hh=term_hash_str(hh,lbuf[li]); }
+            if(have_draw_hash && hh==last_draw_hash){ sys_sleep(33); continue; }
+            last_draw_hash=hh; have_draw_hash=1;
+        }
         draw(&fb,inp,ip,cur,cwd);
         sys_present();
-        sys_sleep(16);
+        sys_sleep(33);
     }
 }

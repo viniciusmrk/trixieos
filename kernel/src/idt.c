@@ -93,7 +93,8 @@ uint64_t isr_handler(struct interrupt_frame *f) {
 
     /* IRQs 32-47 */
     if (f->int_no >= 32 && f->int_no < 48) {
-        if (f->int_no == 32) timer_tick();
+        /* IRQ32 (PIT): incrementa ticks ate o LAPIC assumir a fonte */
+        if (!g_lapic_tick_source) timer_tick();
         if (f->int_no == 33) keyboard_handle_irq();
         if (f->int_no == 44) ps2mouse_handle_irq();
         lapic_eoi();
@@ -102,15 +103,20 @@ uint64_t isr_handler(struct interrupt_frame *f) {
     }
     /* LAPIC timer (vector 48) */
     if (f->int_no == 48) {
-        /* only BSP increments global ticks; all CPUs may schedule */
+        /* Fonte oficial de ticks (100Hz): so o BSP incrementa. O PIT
+         * (IRQ32) nao entrega de verdade apos o IOAPIC/LAPIC entrar. */
         if (smp_cpu_index() == 0) timer_tick();
         lapic_eoi();
         return sched_tick(f);
     }
+    /* Yield cooperativo (int $0x49): troca sem cobrar estatistica */
+    if (f->int_no == 0x49) {
+        return sched_tick_nocount(f);
+    }
     /* Reschedule IPI */
     if (f->int_no == 0xFC) {
         lapic_eoi();
-        return sched_tick(f);
+        return sched_tick_nocount(f);
     }
     /* TLB shootdown */
     if (f->int_no == 0xFD) {

@@ -9,6 +9,7 @@
 static int slen(const char*s){int n=0;while(s&&s[n])n++;return n;}
 static void scat(char*d,const char*s){if(!d||!s)return;while(*d)d++;while(*s)*d++=*s++;*d=0;}
 static void scpy(char*d,const char*s){if(!d)return;if(!s){d[0]=0;return;}while(*s)*d++=*s++;*d=0;}
+static int seqs(const char*a,const char*b){if(!a||!b)return 0;while(*a&&*b){if(*a!=*b)return 0;a++;b++;}return *a==*b;}
 static void u2s(unsigned int v,char*b){char t[16];int i=0;if(v==0){b[0]='0';b[1]=0;return;}while(v>0){t[i++]='0'+(v%10);v/=10;}int j=0;while(i>0)b[j++]=t[--i];b[j]=0;}
 static void pad2(unsigned int v,char*b){ /* dois digitos com zero a esquerda */
     b[0]=(char)('0'+(v/10)%10); b[1]=(char)('0'+v%10); b[2]=0;
@@ -93,6 +94,11 @@ void _start(void){
     unsigned long mem_total_p=0, mem_free_p=0;
     uint64_t prev_task_ticks[128];
     proc_t procs[32]; int nproc=0;
+    /* snapshot do ultimo frame desenhado (pular redesenho ocioso) */
+    int drawn_valid=0, drawn_ncpus=-1, drawn_total=-99, drawn_nproc=-1;
+    unsigned long drawn_totp=0, drawn_frep=0;
+    int drawn_pcts[16];
+    proc_t drawn_procs[32];
 
     for(;;){
         sys_fb_info(&fb);
@@ -158,6 +164,20 @@ void _start(void){
               int mpct=tot_mb? (int)((tot_mb-fre_mb)*100/tot_mb):0;
               hist_push(total_pct, mpct); }
             have_prev=1; last_sample=now;
+        }
+
+        /* Nada mudou desde o ultimo desenho? Pula o frame: sem redesenho
+         * o winbuf nao fica dirty e o servidor tambem pula o repaint. */
+        {
+            int changed = !drawn_valid || mem_total_p!=drawn_totp || mem_free_p!=drawn_frep ||
+                          ncpus!=drawn_ncpus || total_pct!=drawn_total || nproc!=drawn_nproc;
+            if(!changed) for(int i=0;i<ncpus;i++) if(pcts[i]!=drawn_pcts[i]) changed=1;
+            if(!changed) for(int i=0;i<nproc;i++)
+                if(procs[i].id!=drawn_procs[i].id || procs[i].pct!=drawn_procs[i].pct ||
+                   procs[i].mem!=drawn_procs[i].mem || procs[i].state!=drawn_procs[i].state ||
+                   procs[i].ticks/100 != drawn_procs[i].ticks/100 ||
+                   !seqs(procs[i].name,drawn_procs[i].name)) changed=1;
+            if(!changed){ sys_sleep(33); continue; }
         }
 
         uint32_t bg=0x141821;
@@ -227,7 +247,13 @@ void _start(void){
             sys_text(12,y,ln,0x8892A0,bg);
         }
 
+        /* salva snapshot do que foi desenhado */
+        drawn_valid=1; drawn_ncpus=ncpus; drawn_total=total_pct; drawn_nproc=nproc;
+        drawn_totp=mem_total_p; drawn_frep=mem_free_p;
+        for(int i=0;i<16;i++) drawn_pcts[i]=i<ncpus?pcts[i]:0;
+        for(int i=0;i<nproc;i++) drawn_procs[i]=procs[i];
+
         sys_present();
-        sys_sleep(16);
+        sys_sleep(33);
     }
 }

@@ -198,12 +198,16 @@ static void modal_confirm(void){
     }
 }
 
+static unsigned ed_hash_mix(unsigned h, unsigned v){ h ^= v; h *= 16777619u; return h; }
+static unsigned ed_hash_str(unsigned h, const char*s){ if(s) for(int i=0;s[i];i++) h=ed_hash_mix(h,(unsigned char)s[i]); return ed_hash_mix(h,0xffu); }
+
 void _start(void){
     fb_info_t fb; sys_fb_info(&fb);
     clear_buf();
     set_status("Novo arquivo - Ctrl+S salva, Ctrl+O abre");
 
     int last_mb=0;
+    unsigned last_draw_hash=0; int have_draw_hash=0; /* pular redesenho ocioso */
     for(;;){
         sys_fb_info(&fb);
         int W=(int)fb.w, H=(int)fb.h;
@@ -274,6 +278,26 @@ void _start(void){
                 else if(inr(mx,my,86,6,70,24)){ if(fpath[0]) save_file(fpath); else modal_open(M_SAVE); }
                 else if(inr(mx,my,162,6,100,24)) modal_open(M_SAVE);
             }
+        }
+
+        { /* hash do estado visivel (+ fase do cursor): sem mudanca, pula
+           * o desenho e o servidor nao recompõe a tela */
+            unsigned hh=2166136261u;
+            hh=ed_hash_mix(hh,(unsigned)W); hh=ed_hash_mix(hh,(unsigned)H);
+            hh=ed_hash_mix(hh,(unsigned)mx); hh=ed_hash_mix(hh,(unsigned)my);
+            hh=ed_hash_mix(hh,(unsigned)modal); hh=ed_hash_mix(hh,(unsigned)dirty?7u:3u);
+            hh=ed_hash_mix(hh,(unsigned)nlines); hh=ed_hash_mix(hh,(unsigned)curL);
+            hh=ed_hash_mix(hh,(unsigned)curC); hh=ed_hash_mix(hh,(unsigned)scrollY);
+            hh=ed_hash_mix(hh,(unsigned)((sys_ticks()/30)%2));
+            hh=ed_hash_str(hh,fpath); hh=ed_hash_str(hh,status);
+            for(int li=0;li<nlines;li++) hh=ed_hash_str(hh,lines[li]);
+            hh=ed_hash_mix(hh,(unsigned)sel); hh=ed_hash_mix(hh,(unsigned)bscroll);
+            hh=ed_hash_mix(hh,(unsigned)bhpos); hh=ed_hash_mix(hh,(unsigned)bhcount);
+            hh=ed_hash_mix(hh,(unsigned)fcur); hh=ed_hash_mix(hh,(unsigned)entc);
+            hh=ed_hash_str(hh,browse_dir); hh=ed_hash_str(hh,fname);
+            for(int ei=0;ei<entc;ei++){ hh=ed_hash_mix(hh,(unsigned)ents[ei].type); hh=ed_hash_str(hh,ents[ei].name); }
+            if(have_draw_hash && hh==last_draw_hash){ sys_sleep(33); continue; }
+            last_draw_hash=hh; have_draw_hash=1;
         }
 
         uint32_t bg=0x1A1C21, bar=0x232730, border=0x353B47;
@@ -372,6 +396,6 @@ void _start(void){
         }
 
         sys_present();
-        sys_sleep(16);
+        sys_sleep(33);
     }
 }

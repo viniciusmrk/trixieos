@@ -79,13 +79,14 @@ static void idle_fn(void) { for(;;) __asm__ volatile("hlt"); }
 
 static int worker_cpu_count(void){
     int n = acpi_cpu_count(); if(n<=0) n=1;
-    /* reserve last CPU for gfx/render only when there are 3+ CPUs */
-    if(n > 2) n = n - 1;
+    /* O ultimo nucleo e SEMPRE reservado para renderizacao (gfx2d):
+     * com 2+ nucleos ele nao roda tarefas, so a idle de repouso. */
+    if(n > 1) n = n - 1;
     return n;
 }
 static int is_render_cpu(int cpu){
     int n = acpi_cpu_count(); if(n<=0) n=1;
-    return (n>2 && cpu == n-1);
+    return (n>1 && cpu == n-1);
 }
 
 
@@ -157,7 +158,10 @@ static task_t *pick_next(int cpu) {
         for (int tries=0; tries<MAX_TASKS; ++tries) {
             task_t *t = rq_pop(steal_target);
             if (!t) break;
-            if (t->state != TASK_DEAD) { stat_steals[cpu]++; return t; }
+            /* So READY/RUNNING podem rodar. BLOCKED sai da fila aqui e e
+             * re-enfileirada pelo wakeup (tick/sched_wake) quando acordar;
+             * rodar BLOCKED corrompia o contexto (urgia voltar ao sleep). */
+            if (t->state == TASK_READY || t->state == TASK_RUNNING) { stat_steals[cpu]++; return t; }
         }
     }
 
@@ -165,8 +169,8 @@ static task_t *pick_next(int cpu) {
     for (int tries=0; tries<MAX_TASKS; ++tries) {
         task_t *t = rq_pop(cpu);
         if (!t) break;
-        if (t->state != TASK_DEAD) return t;
-        /* drop dead task from rq */
+        if (t->state == TASK_READY || t->state == TASK_RUNNING) return t;
+        /* drop dead/blocked/zombie da fila */
     }
     return idle_task[cpu];
 }
@@ -221,7 +225,7 @@ int sched_check_gs8(uint64_t *out){
     return (g8 >= lo && g8 <= hi) ? 1 : 0;
 }
 
-uint64_t sched_tick(struct interrupt_frame *f) {
+static uint64_t sched_tick_common(struct interrupt_frame *f, int charge_stats) {
     int cpu = smp_cpu_index();
     if (cpu < 0 || cpu >= MAX_CPUS) return (uint64_t)f;
     uint64_t __slf0;
@@ -243,8 +247,12 @@ uint64_t sched_tick(struct interrupt_frame *f) {
     }
     sched_lock_owner_rip = (uint64_t)__builtin_return_address(0);
     sched_lock_owner_cpu = cpu;
-    stat_ticks[cpu]++;
-    if(current_cpu[cpu] == idle_task[cpu]) stat_idle[cpu]++;
+    /* Estatistica so em entrada de timer periodico: yields/IPIs eram
+     * cobrados como tempo de CPU e inflavam tudo no Monitor. */
+    if (charge_stats) {
+        stat_ticks[cpu]++;
+        if(current_cpu[cpu] == idle_task[cpu]) stat_idle[cpu]++;
+    }
     if (!kernel_cr3) { sched_lock_release(__slf0); return (uint64_t)f; }
     uint64_t now = timer_get_ticks();
     for (int i=0;i<MAX_TASKS;++i) {
@@ -271,7 +279,7 @@ uint64_t sched_tick(struct interrupt_frame *f) {
         return (uint64_t)f;
     }
     cur->rsp = (uint64_t)f;
-    if (cur != idle_task[cpu]) cur->cpu_ticks++;
+    if (charge_stats && cur != idle_task[cpu]) cur->cpu_ticks++;
     /* Frame salvo deve estar na stack do kernel da propria tarefa;
      * se estiver fora, log detalhado + reconstruir frame limpo. */
     if (cur->stack_base) {
@@ -289,12 +297,17 @@ uint64_t sched_tick(struct interrupt_frame *f) {
         }
     }
     fix_frame(cur);
-    /* Decrement quantum and preempt if expired */
-    if (cur != idle_task[cpu]) {
+    /* Decrement quantum and preempt if expired (so em tick de timer) */
+    if (charge_stats && cur != idle_task[cpu]) {
         if (cur->quantum > 0) cur->quantum--;
         if (cur->quantum == 0) {
-            cur->state = TASK_READY;
-            rq_push(cpu, cur);
+            /* Nao acordar quem dormiu: se a tarefa acabou de bloquear
+             * (sched_sleep_ms via int $48), forcar READY+fila aqui fazia
+             * ela rodar/fiar cedendo ate reb-quear, queimando CPU. */
+            if (cur->state == TASK_RUNNING) {
+                cur->state = TASK_READY;
+                rq_push(cpu, cur);
+            }
             cur->quantum = DEFAULT_QUANTUM;
             task_t *next = pick_next(cpu);
             if (!next) next = cur;
@@ -351,6 +364,9 @@ uint64_t sched_tick(struct interrupt_frame *f) {
     return next->rsp ? next->rsp : (uint64_t)f;
 }
 
+uint64_t sched_tick(struct interrupt_frame *f) { return sched_tick_common(f, 1); }
+uint64_t sched_tick_nocount(struct interrupt_frame *f) { return sched_tick_common(f, 0); }
+
 static void task_trampoline(void (*entry)(void)) {
     entry();
     uint64_t __slf1 = sched_lock_acquire();
@@ -389,7 +405,7 @@ int sched_spawn(void (*entry)(void), const char *name) {
     return t->id;
 }
 
-void sched_yield(void) { __asm__ volatile("int $48"); }
+void sched_yield(void) { __asm__ volatile("int $0x49"); }
 int sched_task_count(void) { return task_count; }
 
 void sched_block_current(void) {
@@ -471,18 +487,25 @@ void sched_kill(int id) {
     sched_lock_release(__slf7);
 }
 
+/* Dorme bloqueando a tarefa ate o alvo (1 tick PIT = 10ms).
+ * Nao usa hlt-spin nem pushfq: apos o yield a tarefa so volta quando o
+ * tick a marca READY (wake_tick vencido); se voltar cedo (roubo de fila,
+ * IPI), re-bloqueia no loop. Seguro em contexto de syscall de usuario. */
 void sched_sleep_ms(uint32_t ms) {
-    uint64_t wait_ticks = (ms + 9) / 10;
-    uint64_t target = timer_get_ticks() + wait_ticks;
-    uint64_t saved; __asm__ volatile("pushfq; pop %0":"=r"(saved)::"memory");
-    uint64_t __slf8 = sched_lock_acquire();
-    int cpu = smp_cpu_index();
-    task_t *cur = current_cpu[cpu];
-    if (cur && cur != idle_task[cpu]) { cur->wake_tick = target; cur->state = TASK_BLOCKED; }
-    sched_lock_release(__slf8);
-    sched_yield();
-    while (timer_get_ticks() < target) __asm__ volatile("sti; hlt; cli");
-    __asm__ volatile("push %0; popfq"::"r"(saved):"memory","cc");
+    uint64_t target = timer_get_ticks() + (ms + 9) / 10;
+    for (;;) {
+        uint64_t __slf8 = sched_lock_acquire();
+        int cpu = smp_cpu_index();
+        task_t *cur = current_cpu[cpu];
+        if (!cur || cur == idle_task[cpu] || timer_get_ticks() >= target) {
+            sched_lock_release(__slf8);
+            break;
+        }
+        cur->wake_tick = target;
+        cur->state = TASK_BLOCKED;
+        sched_lock_release(__slf8);
+        sched_yield(); /* int $48: troca para a proxima READY/idle */
+    }
 }
 
 void sched_stats(uint64_t *ticks, uint64_t *switches, uint64_t *steals, int cpu) {

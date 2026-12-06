@@ -1358,6 +1358,12 @@ void usb_auto_detect(void) {
 }
 
 void usb_poll(void) {
+    /* get_event e chamado a todo instante pelos apps: limitar o poll
+     * do xHCI a 1x por tick PIT (10ms) reduz o custo em idle. */
+    static uint64_t last_poll_tick = 0;
+    uint64_t now_tick = timer_get_ticks();
+    if (now_tick - last_poll_tick < 1) return;
+    last_poll_tick = now_tick;
     if (!usb_enabled || !xhci_found || !evt_ring || !xhci_rt) return;
     int got_kbd=0, got_ms=0;
     for (int n=0;n<64;++n) {

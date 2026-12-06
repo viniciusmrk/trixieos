@@ -218,6 +218,9 @@ static void draw_modal(int W,int H,const char*title,const char*body,const char*i
         sys_text(x+14,y+122,"Clique/Enter/Esc para fechar",0x8B95A5,0x232831);
     }
 }
+static unsigned arq_hash_mix(unsigned h, unsigned v){ h ^= v; h *= 16777619u; return h; }
+static unsigned arq_hash_str(unsigned h, const char*s){ if(s) for(int i=0;s[i];i++) h=arq_hash_mix(h,(unsigned char)s[i]); return arq_hash_mix(h,0xffu); }
+
 void _start(void){
     fb_info_t fb; sys_fb_info(&fb);
     int W=(int)fb.w, H=(int)fb.h;
@@ -232,9 +235,18 @@ void _start(void){
     int modal=0; char modal_input[96]; modal_input[0]=0; char modal_target[160]; modal_target[0]=0; char modal_title[48]; modal_title[0]=0; char modal_body[160]; modal_body[0]=0;
     char status[96]; status[0]=0;
     char clip[160]; clip[0]=0; int clip_mode=0; /* 1=copy 2=move */
+    /* redesenho ocioso: hash da ultima tela + cache da listagem */
+    unsigned last_draw_hash=0; int have_draw_hash=0;
+    char last_list_path[128]; last_list_path[0]=0;
+    int last_list_comp=-1, have_list=0, prev_input=0; long last_list_tick=0;
 
     for(;;){
         sys_fb_info(&fb); W=(int)fb.w; H=(int)fb.h;
+        /* Listar o disco a cada frame era o maior gasto de CPU do app:
+         * relista so apos entrada do usuario, troca de pasta ou 1s. */
+        int want_list = !have_list || prev_input || in_computer!=last_list_comp ||
+                        !seqs(path,last_list_path) || (sys_ticks()-last_list_tick>=100);
+        if(want_list){
         n=0;
         if(in_computer){
             scpy(nodes[n].name,"Sistema (/)"); nodes[n].type=2; nodes[n].size=0; n++;
@@ -262,6 +274,8 @@ void _start(void){
                 nodes[n]=raw[i]; n++;
             }
         }
+        scpy(last_list_path,path); last_list_comp=in_computer; last_list_tick=sys_ticks(); have_list=1; prev_input=0;
+        } /* fim want_list */
 
         app_event_t ev; int key=0,mx=0,my=0,mb=0;
         /* do-while: get_event preenche mx/my/mb mesmo retornando 0
@@ -273,6 +287,7 @@ void _start(void){
               mx=ev.mx; my=ev.my; mb=ev.mb;
           } while (eret == 1);
         }
+        if(key!=0) prev_input=1; /* relista na proxima iteracao */
 
         int topH=46, sideW=190;
         int listX=sideW+12, listY=topH+10;
@@ -309,6 +324,7 @@ void _start(void){
 
         int lclick = (mb&1)&&!(last_mb&1);
         int rclick = (mb&2)&&!(last_mb&2);
+        if(lclick||rclick) prev_input=1;
 
         if(rclick){
             ctx_open=0;
@@ -467,6 +483,23 @@ void _start(void){
         if((key=='j'||key==2||key==0x81) && sel<n-1) sel++; /* j / Ctrl+B / seta baixo */
         if((key=='k'||key==0x80) && sel>0) sel--;             /* k / seta cima */
 render:
+        { /* hash da tela: sem mudanca, pula desenho/present (30fps max) */
+            unsigned hh=2166136261u;
+            hh=arq_hash_mix(hh,(unsigned)W); hh=arq_hash_mix(hh,(unsigned)H);
+            hh=arq_hash_mix(hh,(unsigned)mx); hh=arq_hash_mix(hh,(unsigned)my);
+            hh=arq_hash_mix(hh,(unsigned)in_computer); hh=arq_hash_mix(hh,(unsigned)sel);
+            hh=arq_hash_mix(hh,(unsigned)scroll); hh=arq_hash_mix(hh,(unsigned)n);
+            hh=arq_hash_mix(hh,(unsigned)(last_list_tick/100));
+            hh=arq_hash_mix(hh,(unsigned)ctx_open); hh=arq_hash_mix(hh,(unsigned)ctx_x);
+            hh=arq_hash_mix(hh,(unsigned)ctx_y); hh=arq_hash_mix(hh,(unsigned)ctx_kind);
+            hh=arq_hash_mix(hh,(unsigned)ctx_idx); hh=arq_hash_mix(hh,(unsigned)modal);
+            hh=arq_hash_mix(hh,(unsigned)hpos); hh=arq_hash_mix(hh,(unsigned)hcount);
+            hh=arq_hash_str(hh,path); hh=arq_hash_str(hh,status);
+            hh=arq_hash_str(hh,modal_input); hh=arq_hash_str(hh,modal_title); hh=arq_hash_str(hh,modal_body);
+            for(int ni=0;ni<n;ni++){ hh=arq_hash_mix(hh,(unsigned)nodes[ni].type); hh=arq_hash_mix(hh,(unsigned)nodes[ni].size); hh=arq_hash_str(hh,nodes[ni].name); }
+            if(have_draw_hash && hh==last_draw_hash){ last_mb=mb; sys_sleep(33); continue; }
+            last_draw_hash=hh; have_draw_hash=1;
+        }
         /* render */
         sys_fill(0,0,W,H,0x1B1E24);
         sys_fill(0,0,W,topH,0x232730);
@@ -551,6 +584,6 @@ render:
 
         last_mb=mb;
         sys_present();
-        sys_sleep(16);
+        sys_sleep(33); /* teto ~30fps */
     }
 }

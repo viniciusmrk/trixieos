@@ -43,8 +43,11 @@ uint32_t lapic_timer_calibrate(void) {
     return elapsed; /* ticks per 10ms at div 16 */
 }
 
+volatile int g_lapic_tick_source = 0;
+
 void lapic_timer_start(uint32_t hz, uint8_t vector) {
     if (!lapic || lapic_ticks_per_10ms == 0 || hz == 0) return;
+    g_lapic_tick_source = 1; /* a partir daqui so o LAPIC incrementa ticks */
     uint32_t ticks_per_sec = lapic_ticks_per_10ms * 100;
     uint32_t init = ticks_per_sec / hz;
     if (init == 0) init = 1;
