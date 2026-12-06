@@ -208,7 +208,14 @@ void _start(void){
         sys_fb_info(&fb);
         int W=(int)fb.w, H=(int)fb.h;
         app_event_t ev; int key=0,mx=0,my=0,mb=0;
-        while(sys_get_event(&ev)){ if(ev.type==1) key=ev.key; mx=ev.mx; my=ev.my; mb=ev.mb; }
+        /* do-while: idem Arquivos (estado do mouse vem mesmo com retorno 0) */
+        { long eret;
+          do {
+              eret = sys_get_event(&ev);
+              if(ev.type==1) key=ev.key;
+              mx=ev.mx; my=ev.my; mb=ev.mb;
+          } while (eret == 1);
+        }
         int click=(mb&1)&&!(last_mb&1); last_mb=mb;
 
         if(modal!=M_NONE){

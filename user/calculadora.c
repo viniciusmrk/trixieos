@@ -26,6 +26,7 @@ void _start(void){
     /* fix layout: 5x4 standard */
     const char *G[5][4]={{"C","<-","%","/"},{"7","8","9","*"},{ "4","5","6","-"},{"1","2","3","+"},{"+/-","0",".","="}};
     for(;;){
+        sys_fb_info(&fb); W=(int)fb.w; H=(int)fb.h; /* refresh: 1a chamada pode vir antes do bind da janela */
         sys_fill(0,0,W,H,0x1C1E22);
         int pad=8;
         int cx=pad, cy=pad, cw=W-pad*2, ch=H-pad*2;

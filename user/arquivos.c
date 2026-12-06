@@ -234,6 +234,7 @@ void _start(void){
     char clip[160]; clip[0]=0; int clip_mode=0; /* 1=copy 2=move */
 
     for(;;){
+        sys_fb_info(&fb); W=(int)fb.w; H=(int)fb.h;
         n=0;
         if(in_computer){
             scpy(nodes[n].name,"Sistema (/)"); nodes[n].type=2; nodes[n].size=0; n++;
@@ -263,7 +264,15 @@ void _start(void){
         }
 
         app_event_t ev; int key=0,mx=0,my=0,mb=0;
-        while(sys_get_event(&ev)){ if(ev.type==1) key=ev.key; mx=ev.mx; my=ev.my; mb=ev.mb; }
+        /* do-while: get_event preenche mx/my/mb mesmo retornando 0
+         * (fila vazia); while() puro nunca leria o estado do mouse */
+        { long eret;
+          do {
+              eret = sys_get_event(&ev);
+              if (ev.type==1) key=ev.key;
+              mx=ev.mx; my=ev.my; mb=ev.mb;
+          } while (eret == 1);
+        }
 
         int topH=46, sideW=190;
         int listX=sideW+12, listY=topH+10;
