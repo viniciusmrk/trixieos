@@ -9,3 +9,6 @@ full*.png
 full*-view.html
 OVMF_VARS.fd
 *.png
+rootfs/aplicativos/*/bin/*
+rootfs/sistema/servidor-grafico/bin/*
+rootfs/system/kernel/*

@@ -1455,7 +1455,7 @@ void usb_poll(void) {
     if (now_tick - last_poll_tick < 1) return;
     last_poll_tick = now_tick;
     if (!usb_enabled) return;
-    if (ehci_ms_ready) ehci_ms_poll();
+    if (ehci_ms_ready && !ms_ready) ehci_ms_poll(); /* xHCI tem preferencia */
     if (!xhci_found || !evt_ring || !xhci_rt) return;
     int got_kbd=0, got_ms=0;
     for (int n=0;n<64;++n) {

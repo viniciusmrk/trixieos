@@ -121,7 +121,10 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     memset(hdr,0,sizeof(*hdr));
     hdr->cfl_awp_c_r_p = sizeof(struct fis_reg_h2d)/4;
     hdr->prdtl=1;
-    if(write) hdr->flags=(1<<6);
+    /* W (bit 6) fica no PRIMEIRO byte (cfl_awp_c_r_p); o byte flags e
+     * reservado. Com W=0 o controlador real aborta a escrita (TFES/
+     * timeout); o QEMU tolerava e escrevia pelo opcode do FIS. */
+    if(write) hdr->cfl_awp_c_r_p |= (1<<6);
     uint64_t ctpa=v2p(g_cmd_tbl_buf); hdr->ctba=(uint32_t)ctpa; hdr->ctbau=(uint32_t)(ctpa>>32);
 
     struct hba_cmd_tbl *tbl=(struct hba_cmd_tbl*)g_cmd_tbl_buf;
