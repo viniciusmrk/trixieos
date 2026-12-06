@@ -537,7 +537,8 @@ void kmain(uint32_t magic, uint32_t info_addr) {
 
     /* Auto-start desktop */
     boot_step("Iniciando servidor grafico...", 0x00FFD700);
-    /* serial_bootlog_flush(); -- desabilitado (pode travar em HW real) */
+    /* Grava o log do boot em /var/log/boot.log (AHCI tem timeouts) */
+    serial_bootlog_flush();
     if (boot_fb_ready) {
         fb_fill_rect(0, 0, g_fb.width, g_fb.height, 0x00101828);
     }

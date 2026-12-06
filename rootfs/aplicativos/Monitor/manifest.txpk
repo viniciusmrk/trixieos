@@ -1,0 +1,5 @@
+name=Monitor
+version=1.0
+exec=bin/monitor
+icon=/system/icons/monitor.bmp
+author=TrixieOS

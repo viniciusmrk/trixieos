@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Constroi a imagem full-now.img a partir do projeto (nada em /tmp):
+#  rootfs/      esqueleto versionado (manifests, icones, fontes, pastas)
+#  build/stage/ arvore montada + binarios compilados (gitignored via build/)
+# Saida: full-now.img (ESP em 1MiB + raiz ext3 em seek=133120, UUID fixo)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+STAGE=build/stage
+ROOT_UUID="a7114745-3a18-48fc-9a6a-6bd696d7027b"
+ROOT_SECTOR=133120
+ROOT_SIZE=560968704
+
+mkdir -p "$STAGE" build/qemu
+cp -a rootfs/. "$STAGE/"
+mkdir -p "$STAGE/var/log"
+rm -f "$STAGE/var/log/boot.log"   # imagem sempre limpa: log so apos boot
+
+make -j4
+objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
+objcopy -O binary build/kernel.stripped.elf build/kernel.bin
+
+USER_CFLAGS="-std=c11 -ffreestanding -nostdlib -static -m64 -mcmodel=small -mno-red-zone -Os -Iuser -Wl,-e,_start -Wl,-Ttext-segment=0x400000"
+build_app() { # src dst
+  mkdir -p "$(dirname "$2")"
+  gcc $USER_CFLAGS -o "$2" "$1"
+}
+build_app user/arquivos.c    "$STAGE/aplicativos/Arquivos/bin/arquivos"
+build_app user/calculadora.c "$STAGE/aplicativos/Calculadora/bin/calculadora"
+build_app user/editor.c      "$STAGE/aplicativos/Bloco de Notas/bin/editor"
+build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
+build_app user/monitor.c     "$STAGE/aplicativos/Monitor/bin/monitor"
+build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
+
+mkdir -p "$STAGE/system/kernel"
+cp build/kernel.stripped.elf "$STAGE/system/kernel/kernel.elf"
+
+rm -f build/newroot.img
+truncate -s $ROOT_SIZE build/newroot.img
+/sbin/mkfs.ext3 -q -U "$ROOT_UUID" -d "$STAGE" build/newroot.img
+[ -f full-now.img ] || { echo "full-now.img nao encontrado (crie com o layout GPT primeiro)" >&2; exit 1; }
+dd if=build/newroot.img of=full-now.img bs=512 seek=$ROOT_SECTOR conv=notrunc status=none
+MTOOLS_SKIP_CHECK=1 mcopy -o -i full-now.img@@1048576 build/kernel.stripped.elf ::/boot/kernel.elf
+MTOOLS_SKIP_CHECK=1 mcopy -o -i full-now.img@@1048576 build/kernel.bin ::/boot/kernel.bin
+echo "OK: full-now.img atualizada ($(md5sum full-now.img | cut -d' ' -f1))"

@@ -1,0 +1,5 @@
+name=Terminal
+version=1.0
+exec=bin/terminal
+icon=/system/icons/terminal.bmp
+author=TrixieOS

@@ -1,0 +1,5 @@
+name=Arquivos
+version=1.0
+exec=bin/arquivos
+icon=/system/icons/files.bmp
+author=TrixieOS

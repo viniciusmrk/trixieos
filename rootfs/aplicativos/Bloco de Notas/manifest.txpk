@@ -1,0 +1,5 @@
+name=Bloco de Notas
+version=1.0
+exec=bin/editor
+icon=/system/icons/editor.bmp
+author=TrixieOS

@@ -201,6 +201,12 @@ static uint16_t ehci_msc_in_mps, ehci_msc_out_mps;
 static uint32_t ehci_msc_tag;
 static int ehci_msc_ready;
 static block_device_t ehci_msc_blk;
+/* EHCI HID mouse (polling): porta USB2-only/EHCI nao tem xHCI */
+static uint8_t ehci_ms_ready, ehci_ms_addr, ehci_ms_ep, ehci_ms_iface, ehci_ms_tog;
+static uint16_t ehci_ms_mps;
+static uint8_t ehci_ms_buf[16];
+static volatile int ehci_ms_polling;
+static void ms_handle_report(const uint8_t *r);
 
 /* EHCI Appendix B: when HCCPARAMS bit0 (64-bit addressing) is set the
  * controller ALWAYS reads the LONG qTD/QH layout. We always allocate the
@@ -502,7 +508,8 @@ static int xhci_enumerate_port(uint8_t p) {
             uint8_t len=buf[off], type=buf[off+1]; if(len==0) break;
             if (type==4 && len>=9) {
                 uint8_t ic=buf[off+5], is=buf[off+6], ip=buf[off+7]; cur_iface=buf[off+2];
-                cur_prot = (ic==3&&is==1&&(ip==1||ip==2)) ? ip : -1;
+                /* subclass 0 (sem boot) tambem serve: so o protocol interessa */
+                cur_prot = (ic==3&&(is==0||is==1)&&(ip==1||ip==2)) ? ip : -1;
                 cur_msc = (ic==0x08 && is==0x06 && ip==0x50) ? 1 : 0;
                 if (cur_msc) { msc_iface = cur_iface; msc_ep_in=0; msc_ep_out=0; }
             }
@@ -1020,6 +1027,87 @@ static int ehci_enumerate_msc(uint8_t addr){
     return 0;
 }
 
+/* Enumeracao HID mouse em EHCI (boot protocol, interrupt IN polling) */
+static int ehci_enumerate_hid_mouse(uint8_t addr){
+    uint8_t *buf = (uint8_t*)pmm_alloc_page(); if(!buf) return -1; memset(buf,0,4096);
+    if(ehci_control_xfer(addr,64,0x80,6,0x0100,0,18,buf)!=0){ pmm_free_page(buf); return -1; }
+    uint16_t mps0 = buf[7]; if(!mps0) mps0=64;
+    if(ehci_control_xfer(addr,mps0,0x80,6,0x0200,0,9,buf)!=0){ pmm_free_page(buf); return -1; }
+    uint16_t tot = (uint16_t)(buf[2]|((uint16_t)buf[3]<<8)); if(tot>4096) tot=4096;
+    uint8_t cfgv = buf[5]?buf[5]:1;
+    memset(buf,0,4096);
+    if(ehci_control_xfer(addr,mps0,0x80,6,0x0200,0,tot,buf)!=0){ pmm_free_page(buf); return -1; }
+    int cur_ms=0; uint8_t ep=0, iface=0; uint16_t mps=0;
+    for(uint16_t off=0; off+2<=tot;){
+        uint8_t l=buf[off], t=buf[off+1]; if(!l) break;
+        if(t==4 && l>=9){
+            uint8_t ic=buf[off+5], is=buf[off+6], ip=buf[off+7];
+            cur_ms = (ic==3 && (is==0||is==1) && ip==2) ? 1 : 0;
+            if(cur_ms) iface=buf[off+2];
+        }
+        if(t==5 && l>=7 && cur_ms && (buf[off+2]&0x80) && (buf[off+3]&3)==3){
+            ep=buf[off+2]&0x0F; mps=(uint16_t)(buf[off+4]|((uint16_t)buf[off+5]<<8));
+            break;
+        }
+        off+=l;
+    }
+    pmm_free_page(buf);
+    if(!ep){ serial_write("[KLOG] USB: EHCI HID mouse nao encontrado\n"); return -1; }
+    if(ehci_control_xfer(addr,mps0,0x00,9,cfgv,0,0,0)!=0){ serial_write("[KLOG] USB: EHCI HID SET_CONFIG falhou\n"); return -1; }
+    (void)ehci_control_xfer(addr,mps0,0x21,0x0B,0,iface,0,0); /* SET_PROTOCOL boot */
+    ehci_ms_addr=addr; ehci_ms_ep=ep; ehci_ms_mps=mps?mps:8; ehci_ms_iface=iface; ehci_ms_tog=0; ehci_ms_ready=1;
+    serial_write("[KLOG] USB: EHCI HID mouse pronto ep="); putdec(ep); serial_write(" mps="); putdec(mps); serial_write("\n");
+    return 0;
+}
+
+/* Poll do interrupt IN do mouse EHCI: submete 1 qTD, espera curto e
+ * silencioso (sem dados = NAK, normal em idle), deslinka e desliga. */
+static ehci_qh_t ehci_ms_qh;
+static ehci_qtd_t ehci_ms_qtd;
+static void ehci_ms_poll(void){
+    if(!ehci_ms_ready || !ehci_ready || !ehci_async_head) return;
+    if(ehci_ms_polling) return;
+    ehci_ms_polling = 1;
+    memset(ehci_ms_buf,0,sizeof(ehci_ms_buf));
+    ehci_qtd_fill(&ehci_ms_qtd, 1, 1, 8, ehci_ms_tog, ehci_ms_buf);
+    uint32_t ep_char = (uint32_t)ehci_ms_addr | ((uint32_t)ehci_ms_ep<<8) | ((uint32_t)ehci_ms_mps<<16) | (1u<<14) | (2u<<12);
+    ehci_qh_t *qh = &ehci_ms_qh;
+    memset(qh,0,sizeof(*qh));
+    qh->ep_char = ep_char;
+    qh->ep_cap = (1u<<30);
+    qh->qh_link = ehci_async_head->qh_link;
+    qh->next_qtd = (uint32_t)(uintptr_t)&ehci_ms_qtd;
+    qh->alt_qtd = 1;
+    __asm__ volatile("" ::: "memory");
+    ehci_async_head->qh_link = ((uint32_t)(uintptr_t)qh) | 0x2u;
+    uint32_t cmd = ehci_rd32(0x00);
+    if(!(cmd & (1u<<5))) { ehci_wr32(0x00, cmd | (1u<<5) | 1u); for(int i=0;i<1000000;++i){ if(ehci_rd32(0x04)&(1u<<15)) break; __asm__ volatile("pause"); } }
+    /* Espera ate ~3ms (FRINDEX: 8 microframes/ms) pelo qTD completar */
+    int done = 0;
+    {
+        uint32_t fr0 = ehci_rd32(0x0C) & 0x3FFFu;
+        for(int i=0;i<400000;i++){
+            uint32_t tok = ehci_ms_qtd.token;
+            if(!(tok & (1u<<7))){ done = (tok & 0x7C) ? 0 : 1; break; }
+            uint32_t elapsed = (ehci_rd32(0x0C) & 0x3FFFu) - fr0;
+            if(elapsed >= 96) break;
+            __asm__ volatile("pause");
+        }
+    }
+    ehci_async_head->qh_link = qh->qh_link;
+    __asm__ volatile("" ::: "memory");
+    ehci_wr32(0x04, (1u<<5));
+    ehci_wr32(0x00, ehci_rd32(0x00) | (1u<<6));
+    for(int i=0;i<20000;++i){ if(ehci_rd32(0x04)&(1u<<5)) break; __asm__ volatile("pause"); }
+    ehci_wr32(0x04, (1u<<5));
+    __asm__ volatile("" ::: "memory");
+    ehci_ms_polling = 0;
+    if(!done) return;
+    ehci_ms_tog ^= 1;
+    uint32_t rem = (ehci_ms_qtd.token >> 16) & 0x7FFFu;
+    if(8 - (int)rem >= 3) ms_handle_report(ehci_ms_buf);
+}
+
 /* Busy-wait using EHCI FRINDEX (microframes, 8/ms, 14-bit) so reset
  * timing does not depend on CPU speed or a (removed) sleep_ms in USB.
  * Falls back to a bounded spin if the controller is not advancing. */
@@ -1130,6 +1218,7 @@ static void ehci_probe(const pci_device_t *d) {
         if(ehci_control_xfer(0,64,0x00,5,addr,0,0,0)==0){
             for(volatile int dly=0; dly<500000; ++dly) __asm__ volatile("pause");
             if(ehci_enumerate_msc(addr)==0) { serial_write("[KLOG] USB: EHCI MSC pronto\n"); break; }
+            if(ehci_enumerate_hid_mouse(addr)==0) { serial_write("[KLOG] USB: EHCI HID mouse pronto\n"); break; }
         } else {
             serial_write("[KLOG] USB: EHCI SET_ADDRESS falhou\n");
         }
@@ -1141,6 +1230,7 @@ void usb_init(void) {
     ehci_ready=0; ehci_msc_ready=0; ehci_msc_addr=0; ehci_msc_in_ep=0; ehci_msc_out_ep=0; ehci_msc_in_mps=0; ehci_msc_out_mps=0; ehci_msc_tag=0; ehci_base=0; ehci_op=0; ehci_async_head=0;
     hid_ready=0; hid_slot=0; hid_dci=0; hid_ring=0; hid_buf=0; hid_idx=0; hid_cycle=1; memset(hid_prev,0,sizeof(hid_prev));
     ms_ready=0; ms_slot=0; ms_dci=0; ms_port=0; ms_ring=0; ms_buf=0; ms_idx=0; ms_cycle=1; ms_x=400; ms_y=300; ms_btn=0; /* centro inicial */
+    ehci_ms_ready=0; ehci_ms_tog=0; ehci_ms_polling=0;
     cmd_ring=0; evt_ring=0; dcbaa=0; erst=0; cmd_idx=0; evt_idx=0; cmd_cycle=1; evt_cycle=1; ep0_ring_cur=0; ep0_idx_cur=0; ep0_cycle_cur=1;
     if (!usb_enabled) { serial_write("[KLOG] USB: desabilitado\n"); return; }
 
@@ -1364,7 +1454,9 @@ void usb_poll(void) {
     uint64_t now_tick = timer_get_ticks();
     if (now_tick - last_poll_tick < 1) return;
     last_poll_tick = now_tick;
-    if (!usb_enabled || !xhci_found || !evt_ring || !xhci_rt) return;
+    if (!usb_enabled) return;
+    if (ehci_ms_ready) ehci_ms_poll();
+    if (!xhci_found || !evt_ring || !xhci_rt) return;
     int got_kbd=0, got_ms=0;
     for (int n=0;n<64;++n) {
         trb_t *ev = &evt_ring[evt_idx];
@@ -1451,7 +1543,7 @@ int usb_ehci_ports(void){ return ehci_ports; }
 int usb_xhci_ready(void){ return xhci_ready; }
 int usb_xhci_connected(void){ return xhci_connected_ports; }
 int usb_hid_ready(void){ return hid_ready; }
-int usb_mouse_ready(void){ return ms_ready; }
+int usb_mouse_ready(void){ return ms_ready || ehci_ms_ready; }
 int usb_mouse_x(void){ return ms_x; }
 int usb_mouse_y(void){ return ms_y; }
 int usb_mouse_btn(void){ return ms_btn; }

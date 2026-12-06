@@ -70,6 +70,10 @@ void serial_bootlog_flush(void) {
     memcpy(out + mlen, bootlog, bootlog_len);
     uint32_t total = mlen + bootlog_len;
     int r = vfs_write("/var/log/boot.log", out, total);
+    if (r <= 0) { /* imagem sem /var/log: cria e tenta de novo */
+        vfs_mkdir("/var"); vfs_mkdir("/var/log");
+        r = vfs_write("/var/log/boot.log", out, total);
+    }
     if (r <= 0) r = vfs_write("/boot.log", out, total); /* fallback legacy */
     if (r > 0) { bootlog_flushed = 1; serial_write("[KLOG] bootlog gravado em /var/log/boot.log\n"); }
     else { serial_write("[KLOG] bootlog: falha ao gravar /var/log/boot.log\n"); }

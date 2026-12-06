@@ -1,0 +1,5 @@
+name=Calculadora
+version=1.0
+exec=bin/calculadora
+icon=/system/icons/calculator.bmp
+author=TrixieOS
