@@ -707,23 +707,6 @@ static void xhci_intel_port_route(const pci_device_t *d) {
     }
 }
 
-static void xhci_route_ports_to_ehci(const pci_device_t *d) {
-    if (!d || d->vendor != 0x8086) return;
-    /* Route switchable USB2/USB3 ports back to EHCI */
-    uint32_t usb2_prm = pci_read_config32(d->bus, d->slot, d->func, 0xD4);
-    uint32_t usb3_prm = pci_read_config32(d->bus, d->slot, d->func, 0xDC);
-    if (usb2_prm) {
-        uint32_t old = pci_read_config32(d->bus, d->slot, d->func, 0xD0);
-        pci_write_config32(d->bus, d->slot, d->func, 0xD0, old & ~usb2_prm);
-        serial_write("[KLOG] USB: Intel XUSB2PR routed to EHCI\n");
-    }
-    if (usb3_prm) {
-        uint32_t old = pci_read_config32(d->bus, d->slot, d->func, 0xD8);
-        pci_write_config32(d->bus, d->slot, d->func, 0xD8, old & ~usb3_prm);
-        serial_write("[KLOG] USB: Intel USB3PSSEN routed to EHCI\n");
-    }
-}
-
 static void xhci_probe(const pci_device_t *d) {
     if(!d) return;
     uint32_t bar0 = pci_read_config32(d->bus,d->slot,d->func,0x10);
@@ -1319,33 +1302,10 @@ void usb_init(void) {
             if (pass < 2) { for (volatile int d=0; d<20000000; ++d) __asm__ volatile("pause"); } /* busy-wait settle */
         }
     }
-    /* EHCI fallback if xHCI failed to enumerate MSC */
-    if (xhci_found && !msc_ready) {
-        serial_write("[KLOG] USB: xHCI falhou (msc_ready=0), tentando EHCI fallback\n");
-        /* Route ports back to EHCI */
-        int n = pci_get_device_count();
-        for (int i=0;i<n;++i) {
-            const pci_device_t *d = pci_get_device(i);
-            if (d && d->class_id == 0x0C && d->subclass == 0x03 && d->progif == 0x30) {
-                xhci_route_ports_to_ehci(d);
-                break;
-            }
-        }
-        for(volatile int d=0; d<20000000; ++d) __asm__ volatile("pause"); /* let ports settle */
-        /* Initialize EHCI if not already */
-        if (!ehci_found) {
-            for (int i=0;i<n;++i) {
-                const pci_device_t *d = pci_get_device(i);
-                if (d && d->class_id == 0x0C && d->subclass == 0x03 && d->progif == 0x20) {
-                    ehci_probe(d);
-                    break;
-                }
-            }
-        }
-        if (ehci_found && ehci_ready && !ehci_msc_ready) {
-            serial_write("[KLOG] USB: EHCI pronto, MSC ainda nao registrado\n");
-        }
-    }
+    /* NAO rotear portas para o EHCI quando o xHCI enumerou qualquer
+     * coisa: rotear rouba dispositivos ja enumerados no xHCI (mouse
+     * perdia a porta no boot: LED apagava). EHCI sonda/enumera de
+     * forma independente no scan PCI acima, como no Linux. */
     serial_write("[KLOG] USB core inicializado\n");
 }
 

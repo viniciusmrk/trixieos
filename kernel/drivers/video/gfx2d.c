@@ -597,7 +597,9 @@ static void rq_ensure_init(void){
     uint64_t t0 = rq_rdtsc();
     sleep_ms(20);
     uint64_t dt = rq_rdtsc() - t0;
-    if (dt) tsc_hz = dt * 50;
+    /* Sanidade: TSC real fica entre 100MHz e 10GHz; fora disso a
+     * calibracao falhou e cobrar por ela infla o % do nucleo. */
+    if (dt) { uint64_t hz = dt * 50; if (hz >= 100000000ull && hz <= 10000000000ull) tsc_hz = hz; }
     rq_active = 1;
     serial_write("[KLOG] render: fila ativa no ultimo nucleo (cpu ");
     { char nb[16]; int i=0,t=rq_render_cpu; if(!t) nb[i++]='0'; else { char tmp[12]; int j=0; while(t>0){tmp[j++]='0'+t%10;t/=10;} while(j>0) nb[i++]=tmp[--j]; } nb[i]=0; serial_write(nb); }
@@ -724,7 +726,12 @@ void gfx2d_render_drain(void){
         spinlock_release(&gfx_lock);
     }
     if (tsc_hz) {
-        uint64_t entries = ((rq_rdtsc() - t0) * 200ull) / tsc_hz;
+        /* Acumula fracoes entre drenos (dreno curto nao pode cobrar 0
+         * nem arredondar para cima): entradas = tempo * 200/s. */
+        static uint64_t work_rem;
+        uint64_t total = work_rem + (rq_rdtsc() - t0) * 200ull;
+        uint64_t entries = total / tsc_hz;
+        work_rem = total % tsc_hz;
         if (entries) sched_charge_work(rq_render_cpu, entries);
     }
 }
