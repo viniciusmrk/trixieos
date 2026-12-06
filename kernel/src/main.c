@@ -32,7 +32,6 @@
 #include <kernel/drivers/input/ps2mouse.h>
 #include <kernel/app.h>
 #include <kernel/syscall.h>
-#include <kernel/desktop.h>
 
 struct fb_info {
     uint32_t *addr;
@@ -258,6 +257,20 @@ static volatile int sptest_counter = 0;
 static void sptest_task(void) { for(int i=0;i<50;++i){ __atomic_fetch_add(&sptest_counter,1,__ATOMIC_RELAXED); for(volatile int d=0;d<100000;++d){} } }
 static volatile int stress_counter = 0;
 static void stress_task(void) { for(int i=0;i<100;++i){ __atomic_fetch_add(&stress_counter,1,__ATOMIC_RELAXED); for(volatile int d=0;d<50000;++d){} } }
+
+/* Servidor grafico mora no disco (HD/USB), como no Linux:
+ * o kernel so fornece drivers + syscalls. Retorna quando ele sai. */
+static int launch_graphics_server(void){
+    if (!vfs_is_mounted()) return -1;
+    if (proc_exec("/sistema/servidor-grafico/bin/servidor-grafico", 0) != 0) return -1;
+    int srv = proc_last_task_id();
+    char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)srv);
+    serial_write("[KLOG] servidor grafico iniciado do disco tid=");
+    serial_write(nb); serial_write("\n");
+    while (sched_task_alive(srv)) sched_yield();
+    serial_write("[KLOG] servidor grafico saiu\n");
+    return 0;
+}
 
 void kmain(uint32_t magic, uint32_t info_addr) {
     g_mb_info = info_addr;
@@ -527,24 +540,14 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         fb_fill_rect(0, 0, g_fb.width, g_fb.height, 0x00101828);
     }
     serial_write("[KLOG] Kernel base inicializado.\n");
-    /* Servidor grafico fica no disco (HD/USB): kernel so fornece
-     * drivers + syscalls de framebuffer/input. Se nao existir no
-     * disco, usa o desktop interno como fallback. */
+    /* Sem desktop no kernel: servidor grafico vem do disco (HD/USB),
+     * como no Linux. Se nao existir, cai para o shell de texto. */
     if (vfs_is_mounted()) {
         serial_write("[KLOG] Iniciando servidor grafico (disco)...\n");
         boot_step("Servidor grafico (disco)...", 0x00FFD700);
-        if (proc_exec("/sistema/servidor-grafico/bin/servidor-grafico", 0) == 0) {
-            int srv = proc_last_task_id();
-            char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)srv);
-            serial_write("[KLOG] servidor grafico iniciado do disco tid=");
-            serial_write(nb); serial_write("\n");
-            while (sched_task_alive(srv)) sched_yield();
-            serial_write("[KLOG] servidor grafico saiu, usando fallback\n");
-        } else {
-            serial_write("[KLOG] servidor grafico nao encontrado no disco, fallback interno\n");
-        }
+        if (launch_graphics_server() != 0)
+            serial_write("[KLOG] servidor grafico nao encontrado no disco\n");
     }
-    desktop_run();
 
     /* Simple early shell (Fase 0 debug) */
     const uint32_t shell_y = 328;
@@ -717,8 +720,9 @@ void kmain(uint32_t magic, uint32_t info_addr) {
                     } else { fb_draw_string(cx,cy,"GPU Intel: nao encontrada",0x00FF5555,0x00101828); serial_write("gpu none\n"); }
                     cy+=16;
                 } else if (strcmp(line, "desktop") == 0) {
-                    /* serial_bootlog_flush(); -- pode travar em HW real */
-                    desktop_run();
+                    /* Relanca o servidor grafico do disco */
+                    if (launch_graphics_server() != 0)
+                        serial_write("servidor grafico nao encontrado no disco\n");
                     fb_fill_rect(0, shell_y, g_fb.width, g_fb.height - shell_y, 0x00101828);
                     cy = shell_y; cx = 16;
                     serial_write("desktop exit\n");
