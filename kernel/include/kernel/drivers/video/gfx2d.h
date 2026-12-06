@@ -46,6 +46,17 @@ void gfx2d_draw_string(uint32_t x, uint32_t y, const char *s, uint32_t fg, uint3
 void gfx2d_set_clip(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void gfx2d_reset_clip(void);
 void gfx2d_present(void);
+/* Fila de renderizacao: composicao (backbuffer) roda no ultimo nucleo */
+int  gfx2d_render_offload_active(void);
+int  gfx2d_render_enqueue_fill(int x,int y,int w,int h,uint32_t rgb);
+int  gfx2d_render_enqueue_rect(int x,int y,int w,int h,uint32_t rgb);
+int  gfx2d_render_enqueue_clear(uint32_t rgb);
+int  gfx2d_render_enqueue_text(int x,int y,const char *s,uint32_t fg,uint32_t bg);
+int  gfx2d_render_enqueue_blit(void *wb,int x,int y);
+int  gfx2d_render_enqueue_bmp(const char *path,int x,int y,int w,int h,int radius);
+int  gfx2d_render_enqueue_putpx(int x,int y,uint32_t rgb);
+void gfx2d_render_flush_wait(void);
+void gfx2d_render_drain(void);
 void gfx2d_sync_from_front(void);
 uint32_t gfx2d_width(void);
 uint32_t gfx2d_height(void);

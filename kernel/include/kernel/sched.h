@@ -40,6 +40,7 @@ typedef struct task {
 void sched_init(void);
 uint64_t sched_tick(struct interrupt_frame *f);
 uint64_t sched_tick_nocount(struct interrupt_frame *f); /* yield/IPI: troca sem cobrar estatistica */
+void sched_charge_work(int cpu, uint64_t entries); /* soma ticks de trabalho (render offload) */
 int sched_spawn(void (*entry)(void), const char *name);
 int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name);
 void sched_kill_current(int code);

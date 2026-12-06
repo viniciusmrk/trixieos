@@ -134,6 +134,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         }
         case 11: /* fb_clear(rgb) */ {
             app_win_t *wn=win_current();
+            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_clear((uint32_t)f->rdi)) return 0;
             gfx2d_lock();
             if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_clear((uint32_t)f->rdi); gfx2d_winbuf_unbind(); }
             else if(wn){ gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); gfx2d_fill_rect(wn->x,wn->y,wn->w,wn->h,(uint32_t)f->rdi); gfx2d_reset_clip(); }
@@ -143,25 +144,28 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         }
         case 12: /* fb_fill_rect(x,y,w,h,rgb) */ {
             int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
+            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_fill(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
             gfx2d_lock();
             if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); gfx2d_winbuf_unbind(); }
-            else { if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn) gfx2d_reset_clip(); }
+            else { if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } else gfx2d_winbuf_unbind(); gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn) gfx2d_reset_clip(); }
             gfx2d_unlock();
             return 0;
         }
         case 13: /* fb_draw_rect(x,y,w,h,rgb) */ {
             int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
+            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_rect(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
             gfx2d_lock();
             if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); gfx2d_winbuf_unbind(); }
-            else { if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn) gfx2d_reset_clip(); }
+            else { if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } else gfx2d_winbuf_unbind(); gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn) gfx2d_reset_clip(); }
             gfx2d_unlock();
             return 0;
         }
         case 14: /* fb_text(x,y,str,fg,bg) */ if (f->rdx) {
             int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
+            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_text(x,y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8)) return 0;
             gfx2d_lock();
             if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); gfx2d_winbuf_unbind(); }
-            else { if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } gfx2d_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn) gfx2d_reset_clip(); }
+            else { if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } else gfx2d_winbuf_unbind(); gfx2d_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn) gfx2d_reset_clip(); }
             gfx2d_unlock();
         } return 0;
         case 15: /* fb_present */ { 
@@ -175,8 +179,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 }
                 wb->dirty=1;
                 gfx2d_unlock();
-            } else gfx2d_present(); 
-            return 0; 
+            } else if (gfx2d_render_offload_active()) {
+                gfx2d_render_flush_wait(); /* composicao + flush no ultimo nucleo */
+            } else gfx2d_present();
+            return 0;
         }
         case 16: { /* get_event(out*) -> 1 if event */
             usb_poll();
@@ -207,9 +213,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 18: /* get_ticks */ return timer_get_ticks();
         case 19: /* fb_put_pixel(x,y,rgb) */ {
             int x=(int)f->rdi,y=(int)f->rsi; app_win_t *wn=win_current();
+            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_putpx(x,y,(uint32_t)f->rdx)) return 0;
             gfx2d_lock();
             if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); gfx2d_winbuf_unbind(); }
-            else { if(wn){x+=wn->x;y+=wn->y;} gfx2d_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); }
+            else { if(wn){x+=wn->x;y+=wn->y;} else gfx2d_winbuf_unbind(); gfx2d_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); }
             gfx2d_unlock();
             return 0;
         }
@@ -327,6 +334,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 61: { /* win_blit(tid): copia winbuf da janela p/ framebuffer (sem present) */
             int tid=(int)f->rdi; app_win_t *wn=win_by_tid(tid);
             if(!wn||!wn->wb) return (uint64_t)-1;
+            if (gfx2d_render_offload_active() && gfx2d_render_enqueue_blit(wn->wb, wn->x, wn->y)) return 0; /* blit no nucleo de render */
             /* winbuf/backbuffer podem nao estar mapeados no CR3 do chamador */
             uint64_t saved_cr3 = sched_current_cr3();
             if (saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
@@ -418,6 +426,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         }
         case 67: { /* draw_bmp_scaled(path,x,y,w,h,radius) */
             if(!f->rdi) return (uint64_t)-1;
+            if(!win_current() && gfx2d_render_offload_active() && gfx2d_render_enqueue_bmp((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9)) return 0;
             gfx2d_lock();
             int r=gfx2d_draw_bmp_file_scaled_r((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9);
             gfx2d_unlock();

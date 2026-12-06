@@ -364,6 +364,11 @@ static uint64_t sched_tick_common(struct interrupt_frame *f, int charge_stats) {
     return next->rsp ? next->rsp : (uint64_t)f;
 }
 
+void sched_charge_work(int cpu, uint64_t entries) {
+    if (cpu < 0 || cpu >= MAX_CPUS || !entries) return;
+    __atomic_fetch_add(&stat_ticks[cpu], entries, __ATOMIC_RELAXED);
+}
+
 uint64_t sched_tick(struct interrupt_frame *f) { return sched_tick_common(f, 1); }
 uint64_t sched_tick_nocount(struct interrupt_frame *f) { return sched_tick_common(f, 0); }
 

@@ -8,6 +8,10 @@
 #include <kernel/vfs.h>
 #include <kernel/serial.h>
 #include <kernel/smp.h>
+#include <kernel/acpi.h>
+#include <kernel/lapic.h>
+#include <kernel/sched.h>
+#include <kernel/timer.h>
 
 static gfx_fb_t front;
 static uint8_t *back;
@@ -196,7 +200,7 @@ void gfx2d_clear(uint32_t rgb) {
 
 
 void gfx2d_put_pixel(uint32_t x, uint32_t y, uint32_t rgb) {
-    if (!rt_buf || x < rt_clip_x || y < rt_clip_y || x >= rt_clip_x+rt_clip_w || y >= rt_clip_y+rt_clip_h) return;
+    if (!rt_buf || x >= rt_w || y >= rt_h || x < rt_clip_x || y < rt_clip_y || x >= rt_clip_x+rt_clip_w || y >= rt_clip_y+rt_clip_h) return;
     uint8_t *p = rt_buf + (uint64_t)y * rt_pitch + x * bppb;
     write_px(p, pack(rgb));
     mark_dirty(x,y,1,1);
@@ -270,15 +274,74 @@ void gfx2d_draw_rounded_rect(int x,int y,int w,int h,int r,uint32_t rgb){
         gfx2d_put_pixel((uint32_t)(x+w-1-inset),(uint32_t)(y+h-1-dy),rgb);
     }
 }
+/* ===== AVX2 opcional (runtime): copia de linhas e fills 32bpp =====
+ * Detecta CPUID AVX+OSXSAVE+AVX2 e liga XCR0 (bits XMM+YMM) por nucleo.
+ * Sem suporte (ex.: -cpu qemu64) volta para SSE2/escalar. */
+static volatile int avx2_state[32]; /* 0=desconhecido 1=sem 2=sim */
+static int gfx_avx2_ready(void){
+    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
+    int st = __atomic_load_n(&avx2_state[cpu], __ATOMIC_RELAXED);
+    if (st) return st == 2;
+    int ok = 0;
+    uint32_t eax, ebx, ecx, edx, maxleaf;
+    __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
+    if (maxleaf >= 7) {
+        uint32_t ecx1;
+        __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx1),"=d"(edx):"a"(1));
+        int has_avx = (ecx1 >> 28) & 1, has_osx = (ecx1 >> 27) & 1;
+        uint32_t ebx7;
+        __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx7),"=c"(ecx1),"=d"(edx):"a"(7),"c"(0));
+        int has_avx2 = (ebx7 >> 5) & 1;
+        if (has_avx && has_osx && has_avx2) {
+            uint64_t cr4; __asm__ volatile("mov %%cr4,%0":"=r"(cr4));
+            __asm__ volatile("mov %0,%%cr4"::"r"(cr4 | (1ull << 18)):"memory"); /* OSXSAVE */
+            uint32_t lo, hi;
+            __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+            uint64_t xcr0 = ((uint64_t)hi << 32) | lo;
+            if ((xcr0 & 0x6ull) != 0x6ull) {
+                uint64_t nv = xcr0 | 0x6ull;
+                __asm__ volatile("xsetbv" : : "c"(0), "a"((uint32_t)nv), "d"((uint32_t)(nv >> 32)));
+            }
+            ok = 1;
+        }
+    }
+    __atomic_store_n(&avx2_state[cpu], ok ? 2 : 1, __ATOMIC_RELAXED);
+    return ok;
+}
+__attribute__((target("avx2")))
+static inline void gfx_copy_row_avx2(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+    uint32_t i = 0;
+    for (; i + 32 <= bytes; i += 32) {
+        __asm__ volatile("vmovdqu (%1), %%ymm0; vmovdqu %%ymm0, (%0)"::"r"(dst+i),"r"(src+i):"memory","ymm0");
+    }
+    for (; i + 16 <= bytes; i += 16) {
+        __asm__ volatile("vmovdqu (%1), %%xmm0; vmovdqu %%xmm0, (%0)"::"r"(dst+i),"r"(src+i):"memory","xmm0");
+    }
+    for (; i < bytes; i++) dst[i] = src[i];
+    __asm__ volatile("vzeroupper");
+}
+__attribute__((target("avx2")))
+static void gfx_fill_row_avx2(uint32_t *row, uint32_t n, uint32_t p) {
+    __asm__ volatile("vmovd %0, %%xmm0; vpbroadcastd %%xmm0, %%ymm0"::"r"(p):"xmm0","ymm0");
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __asm__ volatile("vmovdqu %%ymm0, (%0)"::"r"(row+i):"memory");
+    }
+    for (; i < n; i++) row[i] = p;
+    __asm__ volatile("vzeroupper");
+}
+
 void gfx2d_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     if (!rt_buf) return;
     if (!clip_rect(&x,&y,&w,&h)) return;
     uint32_t p = pack(rgb);
+    int use_avx = (bppb == 4 && w >= 8 && gfx_avx2_ready());
     for (uint32_t yy = 0; yy < h; ++yy) {
         uint8_t *row = rt_buf + (uint64_t)(y + yy) * rt_pitch + x*bppb;
         if (bppb == 4) {
             uint32_t *r32 = (uint32_t*)row;
-            for (uint32_t xx = 0; xx < w; ++xx) r32[xx] = p;
+            if (use_avx) gfx_fill_row_avx2(r32, w, p);
+            else for (uint32_t xx = 0; xx < w; ++xx) r32[xx] = p;
         } else {
             uint8_t b0=p&0xFF,b1=(p>>8)&0xFF,b2=(p>>16)&0xFF;
             for (uint32_t xx=0; xx<w; ++xx){ uint8_t *pp=row+xx*3; pp[0]=b0; pp[1]=b1; pp[2]=b2; }
@@ -452,11 +515,15 @@ void gfx2d_draw_string(uint32_t x, uint32_t y, const char *s, uint32_t fg, uint3
     }
 }
 
-__attribute__((target("sse2"))) static inline void gfx_copy_row(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+__attribute__((target("sse2"))) static inline void gfx_copy_row_sse2(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
     uint32_t i=0;
     /* 16-byte copies when aligned; fallback to memcpy for simplicity/safety */
     for (; i+16 <= bytes; i+=16) { __asm__ volatile("movdqu (%1), %%xmm0; movdqu %%xmm0, (%0)"::"r"(dst+i),"r"(src+i):"memory","xmm0"); }
     for (; i < bytes; i++) dst[i]=src[i];
+}
+static inline void gfx_copy_row(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+    if (bytes >= 32 && gfx_avx2_ready()) gfx_copy_row_avx2(dst, src, bytes);
+    else gfx_copy_row_sse2(dst, src, bytes);
 }
 __attribute__((target("sse2")))
 static void gfx_present_rect(uint32_t x0,uint32_t y0,uint32_t x1,uint32_t y1){
@@ -485,6 +552,181 @@ void gfx2d_present(void) {
     dirty_count=0; dirty_full=0;
     spinlock_release(&gfx_lock);
     __asm__ volatile("push %0; popfq"::"r"(f):"memory","cc");
+}
+
+/* ===== Fila de renderizacao: a composicao roda no ultimo nucleo =====
+ * O servidor grafico (sem janela) so enfileira comandos de backbuffer
+ * (fill/texto/blit/BMP); o FLUSH (present) via IPI 0xFA e drenado no
+ * nucleo de render, em contexto de IRQ, e o produtor espera o fim.
+ * Desenho em winbuf de app continua local, na CPU de quem desenhou. */
+#define RQ_MAX 4096
+#define RQ_TEXT 160
+#define RQ_OP_FILL 1
+#define RQ_OP_RECT 2
+#define RQ_OP_CLEAR 3
+#define RQ_OP_TEXT 4
+#define RQ_OP_BLIT 5
+#define RQ_OP_BMP 6
+#define RQ_OP_FLUSH 7
+#define RQ_OP_PUTPX 8
+typedef struct {
+    uint8_t op;
+    int32_t x, y, w, h;
+    uint32_t rgb;   /* cor (fill/rect/clear) ou fundo (texto) */
+    uint32_t fg;    /* frente (texto) ou radius (BMP) */
+    uint64_t seq;   /* sequencia do FLUSH */
+    void *wb;       /* winbuf (BLIT) */
+    char text[RQ_TEXT];
+} rq_cmd_t;
+static rq_cmd_t rq[RQ_MAX];
+static volatile uint32_t rq_head, rq_tail;
+static spinlock_t rq_lock;
+static volatile uint64_t rq_done_seq, rq_flush_seq;
+static int rq_active, rq_init_done, rq_render_cpu;
+static uint64_t tsc_hz;
+
+static uint64_t rq_rdtsc(void){ uint32_t lo, hi; __asm__ volatile("rdtsc":"=a"(lo),"=d"(hi)); return ((uint64_t)hi << 32) | lo; }
+
+static void rq_ensure_init(void){
+    if (rq_init_done) return;
+    rq_init_done = 1;
+    int n = acpi_cpu_count();
+    if (n < 2) return;
+    rq_render_cpu = n - 1;
+    spinlock_init(&rq_lock);
+    uint64_t t0 = rq_rdtsc();
+    sleep_ms(20);
+    uint64_t dt = rq_rdtsc() - t0;
+    if (dt) tsc_hz = dt * 50;
+    rq_active = 1;
+    serial_write("[KLOG] render: fila ativa no ultimo nucleo (cpu ");
+    { char nb[16]; int i=0,t=rq_render_cpu; if(!t) nb[i++]='0'; else { char tmp[12]; int j=0; while(t>0){tmp[j++]='0'+t%10;t/=10;} while(j>0) nb[i++]=tmp[--j]; } nb[i]=0; serial_write(nb); }
+    serial_write(")\n");
+}
+
+static int rq_push(uint8_t op,int32_t x,int32_t y,int32_t w,int32_t h,uint32_t rgb,uint32_t fg,void *wb,const char *text,uint64_t seq){
+    uint64_t fl; __asm__ volatile("pushfq; pop %0; cli":"=r"(fl)::"memory");
+    spinlock_acquire(&rq_lock);
+    uint32_t head = __atomic_load_n((uint32_t*)&rq_head, __ATOMIC_RELAXED);
+    uint32_t tail = __atomic_load_n((uint32_t*)&rq_tail, __ATOMIC_RELAXED);
+    if (head - tail >= RQ_MAX - 1) {
+        spinlock_release(&rq_lock);
+        __asm__ volatile("push %0; popfq"::"r"(fl):"memory","cc");
+        return 0;
+    }
+    rq_cmd_t *c = &rq[head & (RQ_MAX - 1)];
+    c->op = op; c->x = x; c->y = y; c->w = w; c->h = h;
+    c->rgb = rgb; c->fg = fg; c->wb = wb; c->seq = seq;
+    c->text[0] = 0;
+    if (text) { int i = 0; for (; i < RQ_TEXT - 1 && text[i]; i++) c->text[i] = text[i]; c->text[i] = 0; }
+    __atomic_store_n(&rq_head, head + 1, __ATOMIC_RELEASE);
+    spinlock_release(&rq_lock);
+    __asm__ volatile("push %0; popfq"::"r"(fl):"memory","cc");
+    return 1;
+}
+
+static void rq_kick(void){
+    const uint8_t *ids = acpi_lapic_ids();
+    int n = acpi_cpu_count();
+    if (!ids || n < 2) return;
+    lapic_send_ipi(ids[n - 1], 0xFA);
+}
+
+int gfx2d_render_offload_active(void){ rq_ensure_init(); return rq_active; }
+
+int gfx2d_render_enqueue_fill(int x,int y,int w,int h,uint32_t rgb){
+    rq_ensure_init(); if (!rq_active) return 0;
+    return rq_push(RQ_OP_FILL,x,y,w,h,rgb,0,0,0,0);
+}
+int gfx2d_render_enqueue_rect(int x,int y,int w,int h,uint32_t rgb){
+    rq_ensure_init(); if (!rq_active) return 0;
+    return rq_push(RQ_OP_RECT,x,y,w,h,rgb,0,0,0,0);
+}
+int gfx2d_render_enqueue_clear(uint32_t rgb){
+    rq_ensure_init(); if (!rq_active) return 0;
+    return rq_push(RQ_OP_CLEAR,0,0,0,0,rgb,0,0,0,0);
+}
+int gfx2d_render_enqueue_text(int x,int y,const char *s,uint32_t fg,uint32_t bg){
+    rq_ensure_init(); if (!rq_active) return 0;
+    char buf[RQ_TEXT]; int i = 0;
+    if (s) for (; i < RQ_TEXT - 1 && s[i]; i++) buf[i] = s[i];
+    buf[i] = 0;
+    return rq_push(RQ_OP_TEXT,x,y,0,0,bg,fg,0,buf,0);
+}
+int gfx2d_render_enqueue_blit(void *wb,int x,int y){
+    rq_ensure_init(); if (!rq_active) return 0;
+    return rq_push(RQ_OP_BLIT,x,y,0,0,0,0,wb,0,0);
+}
+int gfx2d_render_enqueue_putpx(int x,int y,uint32_t rgb){
+    rq_ensure_init(); if (!rq_active) return 0;
+    return rq_push(RQ_OP_PUTPX,x,y,0,0,rgb,0,0,0,0);
+}
+int gfx2d_render_enqueue_bmp(const char *path,int x,int y,int w,int h,int radius){
+    rq_ensure_init(); if (!rq_active) return 0;
+    char buf[RQ_TEXT]; int i = 0;
+    if (path) for (; i < RQ_TEXT - 1 && path[i]; i++) buf[i] = path[i];
+    buf[i] = 0;
+    return rq_push(RQ_OP_BMP,x,y,w,h,0,(uint32_t)radius,0,buf,0);
+}
+
+void gfx2d_render_flush_wait(void){
+    rq_ensure_init();
+    if (!rq_active || smp_cpu_index() == rq_render_cpu) { gfx2d_present(); return; }
+    uint64_t seq = __atomic_add_fetch(&rq_flush_seq, 1, __ATOMIC_RELAXED);
+    for (;;) {
+        if (rq_push(RQ_OP_FLUSH,0,0,0,0,0,0,0,0,seq)) break;
+        rq_kick();
+        sched_sleep_ms(1);
+    }
+    rq_kick();
+    for (int i = 0; i < 200; i++) {
+        if (__atomic_load_n(&rq_done_seq, __ATOMIC_ACQUIRE) >= seq) return;
+        sched_sleep_ms(1);
+    }
+    gfx2d_present(); /* nucleo de render nao respondeu: fallback local */
+}
+
+void gfx2d_render_drain(void){
+    if (!rq_active) return;
+    uint64_t t0 = rq_rdtsc();
+    for (;;) {
+        uint32_t tail = __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE);
+        uint32_t head = __atomic_load_n(&rq_head, __ATOMIC_ACQUIRE);
+        if (tail == head) break;
+        rq_cmd_t *c = &rq[tail & (RQ_MAX - 1)];
+        uint8_t op = c->op;
+        int32_t x = c->x, y = c->y, w = c->w, h = c->h;
+        uint32_t rgb = c->rgb, fg = c->fg;
+        void *wb = c->wb;
+        uint64_t seq = c->seq;
+        char text[RQ_TEXT];
+        for (int i = 0; i < RQ_TEXT; i++) text[i] = c->text[i];
+        __atomic_store_n(&rq_tail, tail + 1, __ATOMIC_RELEASE);
+        if (op == RQ_OP_FLUSH) {
+            gfx2d_present();
+            __atomic_store_n(&rq_done_seq, seq, __ATOMIC_RELEASE);
+            continue;
+        }
+        spinlock_acquire(&gfx_lock);
+        gfx2d_winbuf_unbind();
+        switch (op) {
+            case RQ_OP_FILL: gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h,rgb); break;
+            case RQ_OP_RECT: gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h,rgb); break;
+            case RQ_OP_CLEAR: gfx2d_clear(rgb); break;
+            case RQ_OP_TEXT: gfx2d_draw_string((uint32_t)x,(uint32_t)y,text,fg,rgb); break;
+            case RQ_OP_BMP: gfx2d_draw_bmp_file_scaled_r(text,x,y,w,h,(int)fg); break;
+            case RQ_OP_PUTPX: gfx2d_put_pixel((uint32_t)x,(uint32_t)y,rgb); break;
+            case RQ_OP_BLIT:
+                gfx2d_winbuf_blit((gfx2d_winbuf_t*)wb,x,y);
+                gfx2d_winbuf_clear_dirty((gfx2d_winbuf_t*)wb);
+                break;
+        }
+        spinlock_release(&gfx_lock);
+    }
+    if (tsc_hz) {
+        uint64_t entries = ((rq_rdtsc() - t0) * 200ull) / tsc_hz;
+        if (entries) sched_charge_work(rq_render_cpu, entries);
+    }
 }
 
 void gfx2d_sync_from_front(void) {
@@ -823,7 +1065,7 @@ void gfx2d_winbuf_blit(gfx2d_winbuf_t *wb, int x, int y) {
         uint32_t bytes = (sw-sx)*bppb;
         uint8_t *src = sbuf + (uint64_t)row*wb->pitch + sx*bppb;
         uint8_t *dst = back + (uint64_t)(uint32_t)dy*front.pitch + (uint32_t)dx*bppb;
-        memcpy(dst, src, bytes);
+        gfx_copy_row(dst, src, bytes);
     }
     mark_dirty((uint32_t)(x<0?0:x),(uint32_t)(y<0?0:y), wb->w, wb->h);
 }

@@ -8,6 +8,7 @@
 #include <kernel/lapic.h>
 #include <kernel/port.h>
 #include <kernel/sched.h>
+#include <kernel/drivers/video/gfx2d.h>
 #include <kernel/smp.h>
 #include <stdint.h>
 
@@ -69,7 +70,9 @@ uint64_t isr_handler(struct interrupt_frame *f) {
         int user_ctx = ((f->cs & 3) == 3) || (f->int_no == 14 && sched_current_cr3() != 0);
         if (user_ctx && f->int_no != 8) {
             serial_write_nolock("[KLOG] tarefa morta por excecao int="); serial_hex64(f->int_no);
-            serial_write_nolock(" rip="); serial_hex64(f->rip); serial_write_nolock("\n");
+            serial_write_nolock(" rip="); serial_hex64(f->rip);
+            { uint64_t cr2v; __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2v)); serial_write_nolock(" cr2="); serial_hex64(cr2v); }
+            serial_write_nolock("\n");
             sched_kill_current(128 + (int)f->int_no);
             return (uint64_t)f;
         }
@@ -112,6 +115,12 @@ uint64_t isr_handler(struct interrupt_frame *f) {
     /* Yield cooperativo (int $0x49): troca sem cobrar estatistica */
     if (f->int_no == 0x49) {
         return sched_tick_nocount(f);
+    }
+    /* Renderizacao: drena a fila de composicao (ultimo nucleo) */
+    if (f->int_no == 0xFA) {
+        gfx2d_render_drain();
+        lapic_eoi();
+        return (uint64_t)f;
     }
     /* Reschedule IPI */
     if (f->int_no == 0xFC) {
