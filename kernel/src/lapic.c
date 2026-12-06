@@ -35,10 +35,13 @@ uint32_t lapic_timer_calibrate(void) {
     lapic_write(LAPIC_TIMER_DIV, 0x3); /* divide by 16 */
     lapic_write(LAPIC_LVT_TIMER, 1u << 16); /* masked */
     lapic_write(LAPIC_TIMER_INIT, 0xFFFFFFFFu);
-    sleep_ms(10);
+    /* Medir sobre 20 ticks do PIT (~200ms): esperar so 1 tick erra feio,
+     * pois o primeiro tick apos programar o PIT chega em fase arbitraria
+     * (calibracoes variavam 10k-85k -> timer de 100Hz a 3900Hz!). */
+    sleep_ms(200);
     uint32_t elapsed = 0xFFFFFFFFu - lapic_read(LAPIC_TIMER_CUR);
     lapic_write(LAPIC_LVT_TIMER, 1u << 16); /* keep masked */
-    lapic_ticks_per_10ms = elapsed;
+    lapic_ticks_per_10ms = elapsed / 20; /* counts por tick PIT nominal (10ms) */
     serial_write("[KLOG] LAPIC timer calibrado\n");
     return elapsed; /* ticks per 10ms at div 16 */
 }

@@ -71,8 +71,8 @@ static void fmt_mem(uint64_t bytes,char*out){
         char nb[24]; u2s((unsigned int)(bytes/1024),nb); scat(out,nb); scat(out," KiB");
     }
 }
-static void fmt_time(uint64_t ticks,char*out){ /* ~100 ticks/s -> mm:ss */
-    unsigned int sec=(unsigned int)(ticks/100);
+static void fmt_time(uint64_t ticks,char*out){ /* cpu_ticks ~200/s (PIT+LAPIC) -> mm:ss */
+    unsigned int sec=(unsigned int)(ticks/200);
     char a[4],b[4];
     if(sec/60>99){ u2s(sec/60,a); } else { a[0]='0'; a[1]=(char)('0'+(sec/60)/10); a[2]=(char)('0'+(sec/60)%10); a[3]=0; }
     pad2(sec%60,b);
