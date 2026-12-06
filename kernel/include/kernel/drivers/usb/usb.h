@@ -30,5 +30,6 @@ int usb_mouse_ready(void);
 int usb_mouse_x(void);
 int usb_mouse_y(void);
 int usb_mouse_btn(void);
+void usb_mouse_get_delta(int *dx,int *dy);
 
 #endif

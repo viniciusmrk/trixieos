@@ -189,9 +189,20 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             app_event_t *e = (app_event_t*)(uintptr_t)f->rdi;
             if (!e) return 0;
             app_win_t *wn = win_current();
-            int mx = usb_mouse_ready()?usb_mouse_x():ps2mouse_x();
-            int my = usb_mouse_ready()?usb_mouse_y():ps2mouse_y();
-            int mb = usb_mouse_ready()?usb_mouse_btn():ps2mouse_btn();
+            /* Cursor unificado: soma os deltas de TODOS os mouses
+             * (USB xHCI/EHCI + PS/2/touchpad) num so cursor. Antes o
+             * PS/2 era ignorado enquanto houvesse mouse USB "ready". */
+            static int cur_mx = -1, cur_my = -1;
+            if (cur_mx < 0) { uint32_t fw=gfx2d_width(), fh=gfx2d_height(); cur_mx = fw?(int)fw/2:400; cur_my = fh?(int)fh/2:300; }
+            { int udx=0, udy=0, pdx=0, pdy=0;
+              usb_mouse_get_delta(&udx,&udy); ps2mouse_get_delta(&pdx,&pdy);
+              cur_mx += udx + pdx; cur_my += udy + pdy;
+              uint32_t fw=gfx2d_width(), fh=gfx2d_height();
+              if (fw && cur_mx >= (int)fw) cur_mx=(int)fw-1; if (cur_mx<0) cur_mx=0;
+              if (fh && cur_my >= (int)fh) cur_my=(int)fh-1; if (cur_my<0) cur_my=0; }
+            int mx = cur_mx;
+            int my = cur_my;
+            int mb = usb_mouse_btn() | ps2mouse_btn();
             if(wn){ mx-=wn->x; my-=wn->y; }
             e->type=0; e->key=0; e->mx=mx; e->my=my; e->mb=mb;
             if(wn && wn->qc>0){

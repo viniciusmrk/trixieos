@@ -180,6 +180,7 @@ static uint8_t *ms_buf;
 static uint32_t ms_idx;
 static uint8_t ms_cycle;
 static int ms_x, ms_y, ms_btn;
+static int ms_pdx, ms_pdy; /* deltas pendentes (cursor unificado USB+PS/2) */
 
 /* USB Mass Storage (BOT/SCSI) */
 static uint8_t msc_slot, msc_dci_in, msc_dci_out, msc_ready, msc_port;
@@ -1390,6 +1391,7 @@ static void ms_handle_report(const uint8_t *r) {
         ++ms_reports_logged;
     }
     ms_x += dx; ms_y += dy;
+    ms_pdx += dx; ms_pdy += dy;
     gfx_fb_t fb; gfx2d_get_fb(&fb);
     int maxx = fb.width ? (int)fb.width-1 : 32767;
     int maxy = fb.height ? (int)fb.height-1 : 32767;
@@ -1541,3 +1543,4 @@ int usb_mouse_ready(void){ return ms_ready || ehci_ms_ready; }
 int usb_mouse_x(void){ return ms_x; }
 int usb_mouse_y(void){ return ms_y; }
 int usb_mouse_btn(void){ return ms_btn; }
+void usb_mouse_get_delta(int *dx,int *dy){ *dx=ms_pdx; *dy=ms_pdy; ms_pdx=0; ms_pdy=0; }

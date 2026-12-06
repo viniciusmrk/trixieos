@@ -7,4 +7,5 @@ int ps2mouse_ready(void);
 int ps2mouse_x(void);
 int ps2mouse_y(void);
 int ps2mouse_btn(void);
+int ps2mouse_get_delta(int *dx,int *dy);
 #endif
