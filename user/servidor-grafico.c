@@ -65,20 +65,22 @@ static void draw_cursor(int mx,int my){
         }
 }
 
-typedef struct { const char *path; const char *title; } dock_app_t;
+typedef struct { const char *path; const char *title; const char *icon; } dock_app_t;
 static const dock_app_t DOCK[] = {
-    {"/aplicativos/Arquivos/bin/arquivos",       "Arquivos"},
-    {"/aplicativos/Calculadora/bin/calculadora", "Calculadora"},
-    {"/aplicativos/Bloco de Notas/bin/editor",   "Bloco de Notas"},
-    {"/aplicativos/Terminal/bin/terminal",       "Terminal"},
+    {"/aplicativos/Arquivos/bin/arquivos",       "Arquivos",       "/aplicativos/Arquivos/resources/icon.bmp"},
+    {"/aplicativos/Calculadora/bin/calculadora", "Calculadora",    "/aplicativos/Calculadora/resources/icon.bmp"},
+    {"/aplicativos/Bloco de Notas/bin/editor",   "Bloco de Notas", "/aplicativos/Bloco de Notas/resources/icon.bmp"},
+    {"/aplicativos/Terminal/bin/terminal",       "Terminal",       "/aplicativos/Terminal/resources/icon.bmp"},
 };
 #define DOCK_N 4
 #define SLOT_W 60
 #define DOCK_H 64
 #define TOPBAR_H 24
 
-/* Icone procedural: tile arredondado colorido + glifo branco grande do app */
+/* Icone: BMP do pacote (resources/icon.bmp) reduzido p/ 44x44;
+ * se faltar/corromper, cai para o desenho procedural */
 static void draw_app_icon(int idx, int x, int y, int hov){
+    if (idx >= 0 && idx < DOCK_N && sys_draw_bmp_scaled(DOCK[idx].icon, x, y, 44, 44) == 0) return;
     static const uint32_t tile[4] = {0x2B7FFF, 0x34C759, 0xFF6B4A, 0x1E1E24};
     uint32_t base = hov ? 0x3A3F4A : tile[idx&3];
     fill_rounded(x, y, 44, 44, 11, base);
@@ -388,9 +390,11 @@ void _start(void){
                 if (mx >= 8 && mx < 228 && my >= iy && my < iy+34)
                     fill_rounded(12, iy+2, 212, 30, 8, 0x232936);
                 if (i < 4) {
-                    fill_rounded(16, iy+3, 28, 28, 8, mtile[i]);
-                    char ini[2]; ini[0]=menu_items[i][0]; ini[1]=0;
-                    put_str(26, iy+9, ini, 0xFFFFFF, mtile[i]);
+                    if (sys_draw_bmp_scaled(DOCK[i].icon, 16, iy+3, 28, 28) != 0) {
+                        fill_rounded(16, iy+3, 28, 28, 8, mtile[i]);
+                        char ini[2]; ini[0]=menu_items[i][0]; ini[1]=0;
+                        put_str(26, iy+9, ini, 0xFFFFFF, mtile[i]);
+                    }
                 }
                 put_str(56, iy+9, menu_items[i], 0xE8EDF3, 0x141821);
               } }

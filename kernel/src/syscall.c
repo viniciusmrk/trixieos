@@ -392,6 +392,13 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             wn->maximized=maxim; wn->minimized=0;
             return 0;
         }
+        case 67: { /* draw_bmp_scaled(path,x,y,w,h) */
+            if(!f->rdi) return (uint64_t)-1;
+            gfx2d_lock();
+            int r=gfx2d_draw_bmp_file_scaled((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8);
+            gfx2d_unlock();
+            return (uint64_t)(int64_t)r;
+        }
         case 50: { /* open(path,flags) */ if(!f->rdi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_open((const char*)(uintptr_t)f->rdi,(uint32_t)f->rsi); }
         case 51: { /* close(fd) */ return (uint64_t)(int64_t)sched_fd_close((int)f->rdi); }
         case 52: { /* read(fd,buf,len) */ if(!f->rsi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_read((int)f->rdi,(void*)(uintptr_t)f->rsi,(int)f->rdx); }
