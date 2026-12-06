@@ -294,7 +294,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         }
         case 48: { /* sbrk(inc) */ int64_t inc=(int64_t)f->rdi; return sched_sbrk(inc); }
         case 60: { /* win_list(buf,max): compositor do servidor grafico */
-            typedef struct { int tid,x,y,w,h,wx,wy,ww,wh; char title[48]; } win_info_t;
+            typedef struct { int tid,x,y,w,h,wx,wy,ww,wh; char title[48]; int minimized; int dirty; } win_info_t;
             win_info_t *out=(win_info_t*)(uintptr_t)f->rdi; int max=(int)f->rsi;
             if(!out||max<=0) return 0;
             int n=0;
@@ -315,6 +315,8 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 }
                 out[n].tid=wn->tid; out[n].x=wn->x; out[n].y=wn->y; out[n].w=wn->w; out[n].h=wn->h;
                 out[n].wx=wn->wx; out[n].wy=wn->wy; out[n].ww=wn->ww; out[n].wh=wn->wh;
+                out[n].minimized=wn->minimized;
+                out[n].dirty=(wn->wb && wn->wb->dirty)?1:0;
                 for(int k=0;k<47;k++) out[n].title[k]=wn->title[k];
                 out[n].title[47]=0;
                 n++;
@@ -330,6 +332,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             __asm__ volatile("cli");
             gfx2d_lock();
             gfx2d_winbuf_blit(wn->wb, wn->x, wn->y);
+            gfx2d_winbuf_clear_dirty(wn->wb);
             gfx2d_unlock();
             __asm__ volatile("sti");
             if (saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
@@ -341,6 +344,16 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         }
         case 63: { /* win_push_event(tid,type,key,mx,my,mb): servidor -> fila da janela */
             syscall_win_push_event((int)f->rdi, (int)f->rsi, (int)f->rdx, (int)f->r10, (int)f->r8, (int)f->r9);
+            return 0;
+        }
+        case 64: { /* win_move(tid,x,y): servidor move a janela (chrome + conteudo) */
+            app_win_t *wn=win_by_tid((int)f->rdi);
+            if(wn){ wn->wx=(int)f->rsi; wn->wy=(int)f->rdx; wn->x=wn->wx+1; wn->y=wn->wy+34; }
+            return 0;
+        }
+        case 65: { /* win_minimize(tid,val) */
+            app_win_t *wn=win_by_tid((int)f->rdi);
+            if(wn) wn->minimized = ((int)f->rsi!=0);
             return 0;
         }
         case 50: { /* open(path,flags) */ if(!f->rdi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_open((const char*)(uintptr_t)f->rdi,(uint32_t)f->rsi); }

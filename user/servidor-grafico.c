@@ -131,6 +131,7 @@ void _start(void){
     int dock_x = (W - dock_w) / 2;
     int dock_y = H - DOCK_H - 10;
     int focused_tid = 0;
+    int drag_tid = 0, drag_dx = 0, drag_dy = 0; /* arrastar janela pela barra de titulo */
     int menu_open = 0; /* menu do botao TrixieOS na barra superior */
     int last_mx = -999, last_my = -999, last_mb = -999, last_sec = -999, last_nwin = -1;
     win_info_t wins[8];
@@ -164,15 +165,14 @@ void _start(void){
             nwin = last_nwin;
         }
 
-        /* Foca automaticamente a janela recem-aberta (e limpa foco morto) */
+        /* Foca automaticamente a janela recem-aberta (e limpa foco morto/minimizado) */
         {
             int foc_ok = 0;
-            for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == focused_tid) foc_ok = 1;
-            if (!foc_ok && nwin > 0) {
-                focused_tid = wins[nwin-1].tid;
-                sys_win_focus(focused_tid);
-            } else if (!foc_ok) {
-                focused_tid = 0; /* app focado saiu (ex.: ESC): limpa o foco */
+            for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == focused_tid && !wins[wi].minimized) foc_ok = 1;
+            if (!foc_ok) {
+                focused_tid = 0;
+                for (int wi = nwin-1; wi >= 0; wi--) if (!wins[wi].minimized) { focused_tid = wins[wi].tid; break; }
+                if (focused_tid) sys_win_focus(focused_tid);
             }
         }
 
@@ -199,7 +199,17 @@ void _start(void){
             for (int i = 0; i < DOCK_N && !handled; i++) {
                 int sx = dock_x + 6 + i*SLOT_W;
                 if (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H) {
-                    launch_app(i); handled = 1;
+                    /* App ja aberto: restaura (se minimizado) e foca; senao abre */
+                    int found_tid = 0, was_min = 0;
+                    for (int wi = 0; wi < nwin; wi++) if (seqs2(wins[wi].title, DOCK[i].title)) { found_tid = wins[wi].tid; was_min = wins[wi].minimized; break; }
+                    if (found_tid) {
+                        if (was_min) sys_win_minimize(found_tid, 0);
+                        focused_tid = found_tid;
+                        sys_win_focus(found_tid);
+                    } else {
+                        launch_app(i);
+                    }
+                    handled = 1;
                 }
             }
             for (int i = nwin-1; i >= 0 && !handled; i--) {
@@ -211,13 +221,42 @@ void _start(void){
                     if (focused_tid == wn->tid) focused_tid = 0;
                     handled = 1; break;
                 }
+                /* Botao minimizar (amarelo) */
+                if (mx >= wn->wx+28 && mx < wn->wx+42 && my >= wn->wy+8 && my < wn->wy+24) {
+                    sys_win_minimize(wn->tid, 1);
+                    if (focused_tid == wn->tid) focused_tid = 0;
+                    handled = 1; break;
+                }
                 if (mx >= wn->wx && mx < wn->wx+wn->ww && my >= wn->wy && my < wn->wy+wn->wh) {
                     focused_tid = wn->tid;
                     sys_win_focus(wn->tid);
+                    /* Arrastar pela barra de titulo (longe dos botoes) */
+                    if (my >= wn->wy && my < wn->wy+34 && mx >= wn->wx+64) {
+                        drag_tid = wn->tid; drag_dx = mx - wn->wx; drag_dy = my - wn->wy;
+                    }
                     handled = 1;
                 }
             }
             if (handled) { last_mx = -999; }
+        }
+        /* Arrastar janela: enquanto o botao esquerdo estiver pressionado */
+        if (drag_tid > 0) {
+            if (!(mb & 1)) {
+                drag_tid = 0;
+            } else {
+                for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == drag_tid) {
+                    win_info_t *wn = &wins[wi];
+                    int nwx = mx - drag_dx, nwy = my - drag_dy;
+                    if (nwx < 0) nwx = 0; if (nwy < TOPBAR_H) nwy = TOPBAR_H;
+                    if (nwx > W - wn->ww) nwx = W - wn->ww;
+                    if (nwy > H - wn->wh) nwy = H - wn->wh;
+                    if (nwx != wn->wx || nwy != wn->wy) {
+                        wn->wx = nwx; wn->wy = nwy; wn->x = nwx + 1; wn->y = nwy + 34;
+                        sys_win_move(drag_tid, nwx, nwy);
+                    }
+                    break;
+                }
+            }
         }
         /* Teclado: encaminha TODAS as teclas do frame para a janela focada;
          * sem foco: ESC sai do servidor, 1-4 abrem apps da dock */
@@ -235,13 +274,19 @@ void _start(void){
             }
         }
 
-        /* So redesenha se algo mudou (janelas sempre redesenham: conteudo vivo) */
+        /* So redesenha se algo mudou: mouse, relogio, nº de janelas ou
+         * alguma janela com conteudo sujo (dirty via winbuf) */
         {
+            static int drawn_nwin = -1;
             int cur_sec = (int)(sys_ticks()/100);
-            if (nwin == 0 && mx == last_mx && my == last_my && mb == last_mb && cur_sec == last_sec) {
+            int any_dirty = 0;
+            for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) any_dirty = 1;
+            if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
+                mx == last_mx && my == last_my && mb == last_mb && cur_sec == last_sec) {
                 sys_sleep(16);
                 continue;
             }
+            drawn_nwin = nwin;
             last_mx = mx; last_my = my; last_mb = mb; last_sec = cur_sec;
         }
 
@@ -266,10 +311,14 @@ void _start(void){
 
         /* Area de trabalho limpa: sem icones de programas (so na dock) */
 
-        /* Janelas dos apps: decoracao (server-side) + conteudo via win_blit */
+        /* Janelas dos apps: decoracao (server-side) + conteudo via win_blit.
+         * Janela focada desenhada por ultimo (fica por cima das outras). */
+        for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < nwin; i++) {
             win_info_t *wn = &wins[i];
+            if (wn->minimized) continue; /* minimizada: nao desenha (ponto na dock fica) */
             int foc = (wn->tid == focused_tid);
+            if ((pass == 0) == foc) continue; /* passe 0: nao-focadas; passe 1: focada */
             /* Moldura completa atras do conteudo */
             fill_rounded(wn->wx-1, wn->wy-1, wn->ww+2, wn->wh+2, 10, foc ? 0x4A5565 : 0x2E3440);
             sys_fill(wn->wx, wn->wy, wn->ww, wn->wh, foc ? 0x1F2125 : 0x1A1D24);
