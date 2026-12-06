@@ -27,8 +27,10 @@ static int serial_tx_ready(void) {
 }
 
 void serial_write_char(char c) {
-    while (!serial_tx_ready()) { }
-    outb(COM1, (uint8_t)c);
+    /* Timeout: nunca travar para sempre esperando a UART */
+    int spins = 200000;
+    while (!serial_tx_ready() && spins-- > 0) { }
+    if (spins > 0) outb(COM1, (uint8_t)c);
 }
 
 static void bootlog_put(char c) {
@@ -36,13 +38,14 @@ static void bootlog_put(char c) {
 }
 
 void serial_write(const char *s) {
-    spinlock_acquire(&serial_lock);
+    /* irqsave: se uma IRQ logar no meio (nolock), nao ha deadlock de lock */
+    uint64_t fl = spinlock_acquire_irqsave(&serial_lock);
     for (const char *p = s; *p; ++p) {
         if (*p == '\n') { serial_write_char('\r'); bootlog_put('\r'); }
         serial_write_char(*p);
         bootlog_put(*p);
     }
-    spinlock_release(&serial_lock);
+    spinlock_release_irqrestore(&serial_lock, fl);
 }
 
 void serial_write_nolock(const char *s) {

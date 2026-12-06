@@ -128,6 +128,7 @@ void _start(void){
     int dock_x = (W - dock_w) / 2;
     int dock_y = H - DOCK_H - 10;
     int focused_tid = 0;
+    int menu_open = 0; /* menu do botao TrixieOS na barra superior */
     int last_mx = -999, last_my = -999, last_mb = -999, last_sec = -999, last_nwin = -1;
     win_info_t wins[8];
 
@@ -166,11 +167,20 @@ void _start(void){
         prev_mb = mb;
         if (click) {
             int handled = 0;
-            for (int i = 0; i < DOCK_N && !handled; i++) {
-                int ix = 16, iy = TOPBAR_H + 16 + i*76;
-                if (mx >= ix && mx < ix+52 && my >= iy && my < iy+66) {
-                    launch_app(i); handled = 1;
+            /* Botao/menu na barra superior */
+            if (my < TOPBAR_H) {
+                if (mx < 130) { menu_open = !menu_open; handled = 1; last_mx = -999; }
+                else if (menu_open) { menu_open = 0; handled = 1; last_mx = -999; }
+            } else if (menu_open) {
+                /* Itens do menu: apps (0..3), Reiniciar (4), Desligar (5) */
+                int mi = (my - (TOPBAR_H + 10)) / 34;
+                if (mx >= 8 && mx < 228 && mi >= 0 && mi < 6) {
+                    if (mi < 4) launch_app(mi);
+                    else if (mi == 4) sys_reboot();
+                    else sys_shutdown();
+                    handled = 1;
                 }
+                menu_open = 0; last_mx = -999;
             }
             for (int i = 0; i < DOCK_N && !handled; i++) {
                 int sx = dock_x + 6 + i*SLOT_W;
@@ -227,17 +237,7 @@ void _start(void){
         fill_rounded(W-62, 3, 54, TOPBAR_H-6, 6, 0x1A1E26);
         put_str((int)W-52, 4, clk, 0xECECEC, 0x1A1E26);
 
-        /* Icones na area de trabalho */
-        for (int i = 0; i < DOCK_N; i++) {
-            int ix = 16, iy = TOPBAR_H + 16 + i*76;
-            int hovd = (mx >= ix && mx < ix+52 && my >= iy && my < iy+66);
-            draw_app_icon(i, ix+4, iy, hovd);
-            int lw = slen2(DOCK[i].title) * 8;
-            int lx = ix + 26 - lw/2;
-            if (lx < 6) lx = 6;
-            fill_rounded(lx-4, iy+47, lw+8, 18, 8, 0x101216);
-            put_str(lx, iy+48, DOCK[i].title, 0xFFFFFF, 0x101216);
-        }
+        /* Area de trabalho limpa: sem icones de programas (so na dock) */
 
         /* Janelas dos apps: decoracao (server-side) + conteudo via win_blit */
         for (int i = 0; i < nwin; i++) {
@@ -267,6 +267,25 @@ void _start(void){
             int hov = (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H);
             if (hov) fill_rounded(sx+2, dock_y+4, SLOT_W-4, DOCK_H-8, 10, 0x232936);
             draw_app_icon(i, ix, iy, hov);
+        }
+
+        /* Menu do botao TrixieOS (por cima de tudo, menos o cursor) */
+        if (menu_open) {
+            static const char *menu_items[6] = {"Arquivos","Calculadora","Bloco de Notas","Terminal","Reiniciar","Desligar"};
+            fill_rounded(7, TOPBAR_H+3, 222, 216, 12, 0x3A4352);
+            fill_rounded(8, TOPBAR_H+4, 220, 214, 11, 0x141821);
+            { static const uint32_t mtile[4] = {0x2B7FFF,0x34C759,0xFF6B4A,0x1E1E24};
+              for (int i = 0; i < 6; i++) {
+                int iy = TOPBAR_H + 10 + i*34;
+                if (mx >= 8 && mx < 228 && my >= iy && my < iy+34)
+                    fill_rounded(12, iy+2, 212, 30, 8, 0x232936);
+                if (i < 4) {
+                    fill_rounded(16, iy+3, 28, 28, 8, mtile[i]);
+                    char ini[2]; ini[0]=menu_items[i][0]; ini[1]=0;
+                    put_str(26, iy+9, ini, 0xFFFFFF, mtile[i]);
+                }
+                put_str(56, iy+9, menu_items[i], 0xE8EDF3, 0x141821);
+              } }
         }
 
         draw_cursor(mx, my);
