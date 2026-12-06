@@ -404,6 +404,16 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             uint64_t fre=pmm_free_memory()/4096ull;
             return (fre<<32)|tot;
         }
+        case 70: { /* cpu_stats(out*): ncpus + ticks/idle por nucleo */
+            typedef struct { int ncpus; uint32_t pad; uint64_t ticks[16]; uint64_t idle[16]; } cpu_stats_t;
+            cpu_stats_t *o=(cpu_stats_t*)(uintptr_t)f->rdi;
+            if(!o) return (uint64_t)-1;
+            int n=sched_cpu_count();
+            o->ncpus=n; o->pad=0;
+            for(int i=0;i<16;i++) o->ticks[i]=0, o->idle[i]=0;
+            for(int i=0;i<n;i++) sched_cpu_usage(i, &o->ticks[i], &o->idle[i]);
+            return 0;
+        }
         case 67: { /* draw_bmp_scaled(path,x,y,w,h,radius) */
             if(!f->rdi) return (uint64_t)-1;
             gfx2d_lock();

@@ -490,6 +490,9 @@ void sched_stats(uint64_t *ticks, uint64_t *switches, uint64_t *steals, int cpu)
     if (switches) *switches = stat_switches[cpu];
     if (steals) *steals = stat_steals[cpu];
 }
+int sched_cpu_count(void){
+    int n = acpi_cpu_count(); if(n<1) n=1; if(n>16) n=16; return n;
+}
 void sched_cpu_usage(int cpu, uint64_t *total_ticks, uint64_t *idle_ticks){
     if(cpu<0||cpu>=MAX_CPUS) return;
     if(total_ticks) *total_ticks = stat_ticks[cpu];

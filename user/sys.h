@@ -52,6 +52,8 @@ static inline long sys_draw_bmp_scaled(const char*path,int x,int y,int w,int h,i
 typedef struct { uint64_t total_bytes; uint64_t free_bytes; uint32_t block_size; uint32_t pad; } vfs_statfs_t;
 static inline long sys_statfs(vfs_statfs_t*st){ return _sc(68,(long)st,0,0,0,0,0); }
 static inline unsigned long sys_meminfo(void){ return (unsigned long)_sc(69,0,0,0,0,0,0); }
+typedef struct { int ncpus; uint32_t pad; uint64_t ticks[16]; uint64_t idle[16]; } cpu_stats_t;
+static inline long sys_cpu_stats(cpu_stats_t*st){ return _sc(70,(long)st,0,0,0,0,0); }
 static inline void* sys_sbrk(long inc){ long r=_sc(48,inc,0,0,0,0,0); if(r==(long)-1) return (void*)0; return (void*)r; }
 #define O_RDONLY 0
 #define O_WRONLY 1
