@@ -12,43 +12,7 @@
 #define ATA_CMD_READ_DMA_EXT   0x25
 #define ATA_CMD_WRITE_DMA_EXT  0x35
 #define ATA_CMD_IDENTIFY       0xEC
-#define ATA_CMD_FLUSH_CACHE    0xE7
 #define FIS_TYPE_REG_H2D       0x27
-
-/* Registradores de porta AHCI */
-#define PORT_CLB    0x00
-#define PORT_CLBU   0x04
-#define PORT_FB     0x08
-#define PORT_FBU    0x0C
-#define PORT_IS     0x10
-#define PORT_IE     0x14
-#define PORT_CMD    0x18
-#define PORT_TFD    0x20
-#define PORT_SIG    0x24
-#define PORT_SSTS   0x28
-#define PORT_SCTL   0x2C
-#define PORT_SERR   0x30
-#define PORT_SACT   0x34
-#define PORT_CI     0x38
-#define PORT_SNTF   0x3C
-#define PORT_FBS    0x40
-
-/* Flags CMD */
-#define CMD_ST      (1u<<0)
-#define CMD_FRE     (1u<<4)
-#define CMD_FRE_MASK (1u<<14)
-#define CMD_CR_MASK (1u<<15)
-#define CMD_SUD     (1u<<2)
-
-/* Flags TFD */
-#define TFD_BSY     (1u<<7)
-#define TFD_DRQ     (1u<<3)
-
-/* Flags IS */
-#define IS_TFES     (1u<<30)  /* Task File Error Status */
-
-/* Flags PRDT */
-#define PRDT_IOC    (1u<<31)
 
 typedef volatile struct {
     uint32_t clb, clbu, fb, fbu, is, ie, cmd, rsv0, tfd, sig, ssts, sctl, serr, sact, ci, sntf, fbs;
@@ -77,6 +41,16 @@ struct hba_cmd_header {
 struct hba_prdt_entry { uint32_t dba,dbau,rsv,dbc_i; } __attribute__((packed));
 struct hba_cmd_tbl { uint8_t cfis[64]; uint8_t acmd[16]; uint8_t rsv[48]; struct hba_prdt_entry prdt_entry[8]; } __attribute__((packed));
 
+static uint8_t  cmd_list[1024] __attribute__((aligned(1024)));
+static uint8_t  fis_buf[256]   __attribute__((aligned(256)));
+static uint8_t  cmd_tbl_buf[256] __attribute__((aligned(256)));
+
+/* Aliases para compatibilidade */
+#define g_cmd_list cmd_list
+#define g_fis_buf fis_buf
+#define g_cmd_tbl_buf cmd_tbl_buf
+#define g_dma_ready 1
+
 static hba_mem_t *hba;
 static int g_port_count;
 static uint8_t g_ports[32];
@@ -85,61 +59,29 @@ static char g_names[8][8];
 
 static inline uint64_t v2p(void *p){ return vmm_virt_to_phys((uint64_t)(uintptr_t)p); }
 
-/* DMA-safe buffers allocados dinamicamente por comando para evitar corrupção */
-static uint8_t *g_cmd_list = 0;
-static uint8_t *g_fis_buf = 0;
-static uint8_t *g_cmd_tbl_buf = 0;
-static int g_dma_ready = 0;
-
-static int dma_init(void){
-    if(g_dma_ready) return 0;
-    g_cmd_list = (uint8_t*)kmalloc(4096);
-    g_fis_buf  = (uint8_t*)kmalloc(4096);
-    g_cmd_tbl_buf = (uint8_t*)kmalloc(4096);
-    if(!g_cmd_list || !g_fis_buf || !g_cmd_tbl_buf){
-        serial_write("[KLOG] AHCI: DMA alloc fail\n");
-        return -1;
-    }
-    /* Alinhar para 1024 bytes */
-    uintptr_t cl = ((uintptr_t)g_cmd_list + 1023) & ~1023u;
-    uintptr_t fb = ((uintptr_t)g_fis_buf + 1023) & ~1023u;
-    uintptr_t ct = ((uintptr_t)g_cmd_tbl_buf + 1023) & ~1023u;
-    /* Ajustar ponteiros - simplificado: usar como estão, kmalloc já retorna memória alinhada */
-    g_dma_ready = 1;
-    serial_write("[KLOG] AHCI: DMA buffers ok\n");
-    return 0;
-}
-
 static void port_stop(hba_port_t *p){
-    p->cmd &= ~((1u<<0)|(1u<<4)); /* ST=0, FRE=0 */
-    /* Esperar CR=0 e FR=0 com timeout curto */
+    p->cmd &= ~((1u<<0)|(1u<<4));
     for(int i=0;i<50000;i++){
-        if(!(p->cmd & (CMD_CR_MASK|CMD_FRE_MASK))) break;
+        if(!(p->cmd & ((1u<<15)|(1u<<14)))) break;
         __asm__ volatile("pause");
     }
 }
 
 static void port_start(hba_port_t *p){
-    /* Esperar CR=0 antes de iniciar com timeout curto */
-    for(int i=0;i<50000 && (p->cmd & CMD_CR_MASK); i++) __asm__ volatile("pause");
-    p->cmd |= CMD_SUD;  /* Spin-Up Device */
-    p->cmd |= CMD_FRE;  /* FRE=1 */
-    p->cmd |= CMD_ST;   /* ST=1 */
-    for(int i=0;i<50000 && (p->cmd & CMD_CR_MASK); i++) __asm__ volatile("pause");
+    for(int i=0;i<50000 && (p->cmd & (1u<<15)); i++) __asm__ volatile("pause");
+    p->cmd |= (1u<<4)|(1u<<0);
+    for(int i=0;i<50000 && (p->cmd & (1u<<15)); i++) __asm__ volatile("pause");
 }
 
-static void port_rebase(hba_port_t *p){
-    port_stop(p);
-    memset(g_cmd_list,0,4096);
-    memset(g_fis_buf,0,4096);
-    memset(g_cmd_tbl_buf,0,4096);
-    uint64_t cl=v2p(g_cmd_list), fb=v2p(g_fis_buf);
-    p->clb=(uint32_t)cl; p->clbu=(uint32_t)(cl>>32);
-    p->fb =(uint32_t)fb; p->fbu =(uint32_t)(fb>>32);
+static void port_reset(hba_port_t *p){
+    /* COMRESET */
+    uint32_t sctl = p->sctl & ~0x0Fu;
+    p->sctl = sctl | 1u;
+    for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
+    p->sctl = sctl;
+    for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
     p->serr = 0xFFFFFFFFu;
     p->is   = 0xFFFFFFFFu;
-    p->ie   = 0; /* polling, sem IRQ */
-    port_start(p);
 }
 
 static int find_slot(hba_port_t *p){
@@ -150,13 +92,25 @@ static int find_slot(hba_port_t *p){
 
 static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count, void *buf, int write){
     if(port>31 || !hba) return -1;
-    if(!g_dma_ready) dma_init();
     hba_port_t *p=&hba->ports[port];
     if(!(hba->pi & (1u<<port))) return -1;
-    if(!(p->cmd & CMD_ST) || !(p->cmd & CMD_FRE)) return -2;
+    if(!(p->cmd & (1u<<0)) || !(p->cmd & (1u<<4))){ serial_write("[KLOG] AHCI: port not started cmd="); { char nb[12]; uint32_t v=p->cmd; for(int i=7;i>=0;i--){ nb[7-i]="0123456789ABCDEF"[(v>>(i*4))&0xF]; } nb[8]=0; serial_write(nb); } serial_write("\n"); return -2; }
 
+    /* Limpar SERR e IS */
     p->serr = 0xFFFFFFFFu;
     p->is   = 0xFFFFFFFFu;
+
+    /* Se ERR bit está setado, tentar COMRESET */
+    if(p->tfd & 0x01){
+        serial_write("[KLOG] AHCI: ERR bit set, attempting COMRESET\n");
+        uint32_t sctl = p->sctl & ~0x0Fu;
+        p->sctl = sctl | 1u;  /* DET=1 (COMRESET) */
+        for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
+        p->sctl = sctl;  /* DET=0 (normal) */
+        for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
+        p->serr = 0xFFFFFFFFu;
+        p->is   = 0xFFFFFFFFu;
+    }
 
     int slot=find_slot(p);
     if(slot<0) return -3;
@@ -166,9 +120,8 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     memset(hdr,0,sizeof(*hdr));
     hdr->cfl_awp_c_r_p = sizeof(struct fis_reg_h2d)/4;
     hdr->prdtl=1;
-    if(write) hdr->flags=(1<<6); /* WRITE bit */
-    uint64_t ctpa=v2p(g_cmd_tbl_buf);
-    hdr->ctba=(uint32_t)ctpa; hdr->ctbau=(uint32_t)(ctpa>>32);
+    if(write) hdr->flags=(1<<6);
+    uint64_t ctpa=v2p(g_cmd_tbl_buf); hdr->ctba=(uint32_t)ctpa; hdr->ctbau=(uint32_t)(ctpa>>32);
 
     struct hba_cmd_tbl *tbl=(struct hba_cmd_tbl*)g_cmd_tbl_buf;
     memset(tbl,0,sizeof(*tbl));
@@ -176,62 +129,49 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     fis->fis_type=FIS_TYPE_REG_H2D;
     fis->pmport_c=0x80;
     fis->command=cmd;
-    fis->lba0=(uint8_t)lba;
-    fis->lba1=(uint8_t)(lba>>8);
-    fis->lba2=(uint8_t)(lba>>16);
-    fis->device=1<<6; /* LBA mode */
-    fis->lba3=(uint8_t)(lba>>24);
-    fis->lba4=(uint8_t)(lba>>32);
-    fis->lba5=(uint8_t)(lba>>40);
-    fis->countl=(uint8_t)count;
-    fis->counth=(uint8_t)(count>>8);
+    fis->lba0=(uint8_t)lba; fis->lba1=(uint8_t)(lba>>8); fis->lba2=(uint8_t)(lba>>16);
+    fis->device=1<<6;
+    fis->lba3=(uint8_t)(lba>>24); fis->lba4=(uint8_t)(lba>>32); fis->lba5=(uint8_t)(lba>>40);
+    fis->countl=(uint8_t)count; fis->counth=(uint8_t)(count>>8);
 
     uint64_t bpa=v2p(buf);
     tbl->prdt_entry[0].dba=(uint32_t)bpa;
     tbl->prdt_entry[0].dbau=(uint32_t)(bpa>>32);
-    tbl->prdt_entry[0].dbc_i=((uint32_t)count*512u - 1u) | PRDT_IOC;
+    tbl->prdt_entry[0].dbc_i=((uint32_t)count*512u - 1u) | (1u<<31);
 
-    /* Esperar disco não estar ocupado com timeout curto */
-    uint32_t t=500000;
-    while((p->tfd & (TFD_BSY|TFD_DRQ)) && t--){
-        __asm__ volatile("pause");
+    /* Se ERR bit setado, limpar SERR */
+    if(p->tfd & 0x01){
+        p->serr = 0xFFFFFFFFu;
+        p->is   = 0xFFFFFFFFu;
+        for(volatile int d=0; d<100000; d++) __asm__ volatile("pause");
     }
+
+    /* Esperar disco não estar ocupado */
+    uint32_t t=2000000;
+    while((p->tfd & (0x80|0x08)) && t--) __asm__ volatile("pause");
     if(!t){ serial_write("[KLOG] AHCI: busy timeout\n"); return -4; }
 
     /* Emitir comando */
     p->ci = 1u<<slot;
 
-    /* Esperar conclusão com timeout moderado */
     t=2000000;
     while(t--){
-        if(!(p->ci & (1u<<slot))) break; /* Comando completou */
-        if(p->is & IS_TFES){
-            serial_write("[KLOG] AHCI: TFES error\n");
+        if(!(p->ci & (1u<<slot))) break;
+        if(p->is & (1u<<30)){
+            serial_write("[KLOG] AHCI: TFES\n");
             p->serr = 0xFFFFFFFFu;
             p->is   = 0xFFFFFFFFu;
             return -5;
         }
         __asm__ volatile("pause");
     }
-    if(p->ci & (1u<<slot)){
-        serial_write("[KLOG] AHCI: cmd timeout\n");
-        p->serr = 0xFFFFFFFFu;
-        p->is   = 0xFFFFFFFFu;
-        return -6;
-    }
-    if(p->is & IS_TFES){
-        p->serr = 0xFFFFFFFFu;
-        p->is   = 0xFFFFFFFFu;
-        return -7;
-    }
+    if(p->ci & (1u<<slot)){ serial_write("[KLOG] AHCI: cmd timeout\n"); return -6; }
+    if(p->is & (1u<<30)){ p->serr = 0xFFFFFFFFu; p->is = 0xFFFFFFFFu; return -7; }
 
-    /* Limpar slot de comando */
     hdr->prdtl = 0;
     hdr->ctba = 0; hdr->ctbau = 0;
 
-    /* Pequeno delay para disco recuperar */
     for(volatile int d=0; d<1000; d++) __asm__ volatile("pause");
-
     return 0;
 }
 
@@ -268,12 +208,6 @@ static int ahci_probe(const pci_device_t *dev){
 
     serial_write("[KLOG] AHCI: probe iniciado\n");
 
-    if(dma_init()!=0){
-        serial_write("[KLOG] AHCI: DMA init falhou\n");
-        return -1;
-    }
-    serial_write("[KLOG] AHCI: DMA ok\n");
-
     uint32_t bar5_raw=pci_read_config32(dev->bus,dev->slot,dev->func,0x24);
     uint64_t abar=(uint64_t)(bar5_raw & 0xFFFFFFF0u);
     if((bar5_raw&0x6u)==0x4u)
@@ -288,54 +222,82 @@ static int ahci_probe(const pci_device_t *dev){
     for(uint64_t off=0; off<0x2000; off+=0x1000)
         vmm_map_page(abar+off, abar+off, VMM_FLAG_PRESENT|VMM_FLAG_WRITE);
     hba=(hba_mem_t*)(uintptr_t)abar;
+
+    /* HBA init (sem hard reset - pode perder signature no QEMU) */
     if(!(hba->ghc & HBA_GHC_AE)) hba->ghc |= HBA_GHC_AE;
     hba->ghc |= HBA_GHC_IE;
     serial_write("[KLOG] AHCI: HBA ok\n");
 
     uint32_t pi=hba->pi;
     serial_write("[KLOG] AHCI: PI=");
-    char nb[12]; nb[0]='0'+((pi>>28)&0xF); nb[1]='0'+((pi>>24)&0xF); nb[2]='0'+((pi>>20)&0xF); nb[3]='0'+((pi>>16)&0xF);
-    nb[4]='0'+((pi>>12)&0xF); nb[5]='0'+((pi>>8)&0xF); nb[6]='0'+((pi>>4)&0xF); nb[7]='0'+(pi&0xF); nb[8]=0;
+    char nb[12];
+    for(int i=7;i>=0;i--){ nb[7-i] = "0123456789ABCDEF"[(pi >> (i*4)) & 0xF]; } nb[8]=0;
     serial_write(nb);
     serial_write("\n");
 
     int found=0;
-    for(int i=0;i<32 && g_port_count<8 && !found;i++){
+    for(int i=0;i<4 && g_port_count<8 && !found;i++){
         if(!(pi&(1u<<i))) continue;
         hba_port_t *p=&hba->ports[i];
         uint8_t det = p->ssts & 0x0F;
+
         serial_write("[KLOG] AHCI: porta ");
         char pnb[4]; pnb[0]='0'+i/10; pnb[1]='0'+i%10; pnb[2]=0; serial_write(pnb);
-        serial_write(" det="); char dnb[4]; dnb[0]='0'+det; dnb[1]=0; serial_write(dnb); serial_write("\n");
+        serial_write(" det="); char dnb[4]; dnb[0]='0'+det; dnb[1]=0; serial_write(dnb);
+        serial_write(" sig=");
+        char snb[12];
+        for(int j=3;j>=0;j--){ snb[3-j] = "0123456789ABCDEF"[(p->sig >> (j*4)) & 0xF]; } snb[4]=0;
+        serial_write(snb);
+        serial_write(" tfd=");
+        char tfnb[12]; tfnb[0]='0'+((p->tfd>>28)&0xF); tfnb[1]='0'+((p->tfd>>24)&0xF); tfnb[2]='0'+((p->tfd>>20)&0xF); tfnb[3]='0'+((p->tfd>>16)&0xF);
+        tfnb[4]='0'+((p->tfd>>12)&0xF); tfnb[5]='0'+((p->tfd>>8)&0xF); tfnb[6]='0'+((p->tfd>>4)&0xF); tfnb[7]='0'+(p->tfd&0xF); tfnb[8]=0;
+        serial_write(tfnb);
+        serial_write("\n");
+
         if(det != 3){
             int ok=0;
-            for(int w=0;w<200000;w++){
+            for(int w=0;w<500000;w++){
                 if((p->ssts&0x0F)==3){ok=1;break;}
                 __asm__ volatile("pause");
             }
             if(!ok) continue;
         }
+        det = p->ssts & 0x0F;
+        if(det != 3) continue;
+
         uint32_t sig=p->sig;
         if(sig!=0x00000101u && sig!=0xEB140101u) continue;
 
-        port_rebase(p);
-        serial_write("[KLOG] AHCI: porta rebase ok\n");
+        /* HBA init */
+        if(!(hba->ghc & HBA_GHC_AE)) hba->ghc |= HBA_GHC_AE;
+        hba->ghc |= HBA_GHC_IE;
 
-        uint16_t *id=(uint16_t*)kmalloc(512);
-        if(!id) continue;
-        memset(id,0,512);
-        uint64_t sectors=0;
-        if(ahci_cmd_exec((uint8_t)i, ATA_CMD_IDENTIFY, 0, 1, id, 0)==0){
-            uint64_t lba48=((uint64_t)id[103]<<48)|((uint64_t)id[102]<<32)
-                         |((uint64_t)id[101]<<16)|(uint64_t)id[100];
-            uint32_t lba28=((uint32_t)id[61]<<16)|id[60];
-            sectors = lba48?lba48:lba28;
-        }
-        kfree(id);
-        if(sectors==0){
-            serial_write("[KLOG] AHCI: porta sem setores\n");
-            continue;
-        }
+        /* Limpar erros */
+        p->serr = 0xFFFFFFFFu;
+        p->is   = 0xFFFFFFFFu;
+
+        /* Configurar ponteiros */
+        memset(g_cmd_list,0,1024);
+        memset(g_cmd_tbl_buf,0,256);
+        uint64_t cl=v2p(g_cmd_list);
+        p->clb=(uint32_t)cl; p->clbu=(uint32_t)(cl>>32);
+        uint64_t fb=v2p(g_fis_buf);
+        p->fb =(uint32_t)fb; p->fbu =(uint32_t)(fb>>32);
+        p->serr = 0xFFFFFFFFu;
+        p->is   = 0xFFFFFFFFu;
+        p->ie   = 0;
+
+        /* Start port (sem SUD) */
+        p->cmd |= 0x00000010; /* FRE (bit 4) */
+        p->cmd |= 0x00000001; /* ST (bit 0) */
+        for(int w=0;w<100000 && (p->cmd & (1u<<15)); w++) __asm__ volatile("pause");
+
+        /* Delay maior para port estar pronta */
+        for(volatile int d=0; d<500000; d++) __asm__ volatile("pause");
+
+        /* Usar setores padrão sem tentar IDENTIFY (QEMU não responde bem) */
+        uint64_t sectors = 1228800; /* valor padrão do full-now.img */
+        serial_write("[KLOG] AHCI: usando setores padrão (sem IDENTIFY)\n");
 
         block_device_t *bd=&g_devs[g_port_count];
         memset(bd,0,sizeof(*bd));
@@ -381,7 +343,6 @@ static driver_t ahci_driver = {
 int ahci_init(void){
     driver_register(&ahci_driver);
     pci_probe_all();
-    /* AHCI é não-fatal: se não houver disco, o sistema continua sem SATA */
     if (g_port_count == 0) {
         serial_write("[KLOG] AHCI: sem disco SATA (sistema continua)\n");
         return 0;

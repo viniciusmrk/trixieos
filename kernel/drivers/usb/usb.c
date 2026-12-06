@@ -1158,10 +1158,32 @@ void usb_init(void) {
                 uint8_t subclass = (cd >> 16) & 0xFF;
                 uint8_t class_id = (cd >> 24) & 0xFF;
                 if (class_id == 0x0C && subclass == 0x03) {
-                    serial_write("[KLOG] USB: ctrl bus="); serial_write((const char*)""); serial_write("\n");
+                    serial_write("[KLOG] USB: ctrl bus=");
+                    char bnb[4]; bnb[0]='0'+bus/10; bnb[1]='0'+bus%10; bnb[2]=0; serial_write(bnb);
+                    serial_write(" slot=");
+                    char snb[4]; snb[0]='0'+slot/10; snb[1]='0'+slot%10; snb[2]=0; serial_write(snb);
+                    serial_write(" prog=");
+                    char pnb[3]; pnb[0]='0'+(progif/10); pnb[1]='0'+(progif%10); pnb[2]=0; serial_write(pnb);
+                    serial_write("\n");
                     usb_found=1;
+
+                    /* Intel chipsets: route USB2/USB3 ports to xHCI via XUSB2PR/USB3PSSEN */
+                    if (vendor == 0x8086) {
+                        uint32_t usb2_prm = pci_read_config32(bus, slot, func, 0xD4);
+                        uint32_t usb3_prm = pci_read_config32(bus, slot, func, 0xDC);
+                        if (usb2_prm) {
+                            uint32_t old = pci_read_config32(bus, slot, func, 0xD0);
+                            pci_write_config32(bus, slot, func, 0xD0, old | usb2_prm);
+                            serial_write("[KLOG] USB: Intel XUSB2PR route to xHCI\n");
+                        }
+                        if (usb3_prm) {
+                            uint32_t old = pci_read_config32(bus, slot, func, 0xD8);
+                            pci_write_config32(bus, slot, func, 0xD8, old | usb3_prm);
+                            serial_write("[KLOG] USB: Intel USB3PSSEN route to xHCI\n");
+                        }
+                    }
+
                     if (progif == 0x30 && !xhci_found) {
-                        /* Build a temporary pci_device_t for xhci_probe */
                         static pci_device_t tmp;
                         tmp.bus=bus; tmp.slot=slot; tmp.func=func;
                         tmp.vendor=vendor; tmp.device=pci_read_config16(bus,slot,func,0x02);

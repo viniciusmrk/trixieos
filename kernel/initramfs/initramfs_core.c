@@ -5,6 +5,7 @@
 #define MAX_FILES 64
 
 static initramfs_file_t g_files[MAX_FILES];
+static char g_names[MAX_FILES][128]; /* nomes copiados (nao apontar p/ stack!) */
 static int g_file_count = 0;
 static int g_available = 0;
 
@@ -42,9 +43,9 @@ void initramfs_init(const uint8_t *buf, uint32_t size) {
         if (off + fsize > size) break;
 
         if (g_file_count < MAX_FILES) {
-            /* Store pointer - data remains in the initramfs buffer */
-            /* We need to copy name since it points into buffer */
-            g_files[g_file_count].name = name;  /* TODO: copy to static */
+            for (uint32_t j = 0; j < name_len && j < 127; j++) g_names[g_file_count][j] = name[j];
+            g_names[g_file_count][name_len < 127 ? name_len : 127] = 0;
+            g_files[g_file_count].name = g_names[g_file_count];
             g_files[g_file_count].size = fsize;
             g_files[g_file_count].data = buf + off;
             g_file_count++;

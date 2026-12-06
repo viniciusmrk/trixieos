@@ -62,6 +62,16 @@ struct multiboot_mmap_entry {
     uint32_t zero;
 } __attribute__((packed));
 
+/* Multiboot2 module tag (type 3): arquivo carregado na RAM pelo bootloader.
+   Usado para o ramdisk kernel.bin (kernel + drivers). */
+struct multiboot_tag_module {
+    uint32_t type;
+    uint32_t size;
+    uint32_t mod_start;
+    uint32_t mod_end;
+    char cmdline[];
+};
+
 struct multiboot_tag_mmap {
     uint32_t type;
     uint32_t size;

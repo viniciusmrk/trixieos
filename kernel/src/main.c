@@ -271,14 +271,32 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     vmm_init();
     heap_init();
 
-    /* Initialize initramfs from embedded binary */
-    extern uint8_t __initramfs_start[];
-    extern uint8_t __initramfs_end[];
-    uint32_t initramfs_size = (uint32_t)((uintptr_t)__initramfs_end - (uintptr_t)__initramfs_start);
+    /* Ramdisk kernel.bin: arquivo TRIXIEFS embutido no kernel contendo
+     * a imagem plana do kernel (kernel.bin, com drivers). Fica na RAM;
+     * desktop/apps ficam no disco (HD/USB). */
+    extern uint8_t _binary_build_kernel_bin_start[];
+    extern uint8_t _binary_build_kernel_bin_end[];
+    uint32_t initramfs_size = (uint32_t)((uintptr_t)_binary_build_kernel_bin_end - (uintptr_t)_binary_build_kernel_bin_start);
     if (initramfs_size > 0) {
-        initramfs_init(__initramfs_start, initramfs_size);
+        initramfs_init(_binary_build_kernel_bin_start, initramfs_size);
     } else {
         initramfs_init(0, 0);
+    }
+    {
+        const initramfs_file_t *kf = initramfs_find("kernel.bin");
+        if (kf) {
+            char nb[16]; nb[0]=0; u32_to_dec(nb, kf->size);
+            serial_write("[KLOG] ramdisk: kernel.bin na RAM (");
+            serial_write(nb); serial_write(" bytes, kernel+drivers)\n");
+            if (kf->size >= 4) {
+                uint32_t kmagic = *(const volatile uint32_t *)kf->data;
+                serial_write("[KLOG] ramdisk: kernel.bin magic=");
+                serial_write(kmagic == 0xE85250D6u ? "MB2 ok" : "??");
+                serial_write("\n");
+            }
+        } else {
+            serial_write("[KLOG] ramdisk: kernel.bin nao encontrado no initramfs\n");
+        }
     }
 
     /* Early framebuffer for boot progress (helps debug real-hw black screen) */
@@ -368,6 +386,30 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         else { const char *s="EHCI: nao"; while (*s) buf[i++]=*s++; }
         buf[i]='\0';
         boot_step(buf, usb_xhci_present() ? 0x007CFC00 : 0x00FF4444);
+    }
+    /* Boot verbose: dispositivos enumerados por categoria */
+    {
+        int shown_hd = 0, shown_usb = 0;
+        for (int i = 0; i < blk_count(); i++) {
+            block_device_t *d = blk_get(i);
+            if (!d || !d->name) continue;
+            char line[64]; int li = 0;
+            const char *pfx = (d->name[0]=='u' && d->name[1]=='s' && d->name[2]=='b') ? "Pendrive: " : "HD: ";
+            for (const char *s = pfx; *s; s++) line[li++] = *s;
+            for (const char *s = d->name; *s && li < 40; s++) line[li++] = *s;
+            const char *sp = " "; line[li++] = *sp;
+            char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)d->sector_count);
+            for (int k = 0; nb[k] && li < 55; k++) line[li++] = nb[k];
+            const char *suf = " setores"; for (const char *s = suf; *s && li < 63; s++) line[li++] = *s;
+            line[li] = 0;
+            boot_step(line, 0x00FFD700);
+            if (pfx[0]=='P') shown_usb = 1; else shown_hd = 1;
+        }
+        if (!shown_hd) boot_step("HD: nenhum", 0x00FF4444);
+        if (!shown_usb) boot_step("Pendrive: nenhum", 0x00FF4444);
+        if (usb_mouse_ready()) boot_step("Mouse: USB", 0x007CFC00);
+        else if (ps2mouse_ready()) boot_step("Mouse: PS/2", 0x007CFC00);
+        else boot_step("Mouse: nenhum", 0x00FF4444);
     }
     /* Check if any USB MSC block device was registered */
     {
@@ -484,7 +526,8 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     if (boot_fb_ready) {
         fb_fill_rect(0, 0, g_fb.width, g_fb.height, 0x00101828);
     }
-    desktop_run();
+    serial_write("[KLOG] Kernel base inicializado. Desktop no disco.\n");
+    for(;;) __asm__ volatile("hlt");
 
     /* Simple early shell (Fase 0 debug) */
     const uint32_t shell_y = 328;

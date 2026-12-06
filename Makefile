@@ -7,6 +7,10 @@ NASM    := nasm
 BUILD   := build
 ISO_DIR := $(BUILD)/isodir
 KERNEL  := $(BUILD)/kernel.elf
+# kernel.bin = ramdisk (TRIXIEFS) com a imagem plana do kernel (com drivers)
+KERNEL_BIN := $(BUILD)/kernel.bin
+KERNEL_STAGE1 := $(BUILD)/kernel-stage1.elf
+KERNEL_FLAT := $(BUILD)/kernel-flat.bin
 ISO     := $(BUILD)/trixieos.iso
 
 CFLAGS  := -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
@@ -24,17 +28,36 @@ C_OBJS   := $(patsubst kernel/src/%.c,$(BUILD)/%.o,$(filter kernel/src/%.c,$(C_S
             $(patsubst kernel/initramfs/%.c,$(BUILD)/initramfs_%.o,$(filter kernel/initramfs/%.c,$(C_SRCS)))
 DRV_OBJS := $(foreach s,$(DRV_SRCS),$(BUILD)/drv_$(notdir $(s:.c=.o)))
 INITRAMFS_OBJ := $(BUILD)/initramfs.o
-OBJS     := $(ASM_OBJS) $(C_OBJS) $(DRV_OBJS) $(INITRAMFS_OBJ) $(BUILD)/trampoline.o
+OBJS_NORAM := $(ASM_OBJS) $(C_OBJS) $(DRV_OBJS) $(BUILD)/trampoline.o
+OBJS     := $(OBJS_NORAM) $(INITRAMFS_OBJ)
 DEPS     := $(C_OBJS:.o=.d) $(DRV_OBJS:.o=.d)
 
 vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
 
 INITRAMFS_SRC := initramfs_root
 INITRAMFS_BIN := $(BUILD)/initramfs.bin
+RAMDISK_ROOT := $(BUILD)/ramdisk-root
 
 .PHONY: all iso run clean dirs
 
-all: $(KERNEL)
+all: $(KERNEL) $(KERNEL_BIN)
+
+# Passada 1: kernel sem ramdisk -> imagem plana (kernel+drivers)
+# Simbolos do ramdisk vazios aqui (passada 2 embute o kernel.bin real)
+$(KERNEL_STAGE1): $(OBJS_NORAM) kernel/linker.ld
+	$(LD) $(LDFLAGS) --defsym _binary_build_kernel_bin_start=_kernel_start --defsym _binary_build_kernel_bin_end=_kernel_start $(OBJS_NORAM) -o $@
+
+$(KERNEL_FLAT): $(KERNEL_STAGE1)
+	objcopy -O binary $(KERNEL_STAGE1) $@
+
+# Ramdisk kernel.bin (TRIXIEFS): contem kernel.bin (imagem plana) + drivers.txt
+# Desktop/apps NAO entram aqui - ficam no disco (HD/USB).
+$(KERNEL_BIN): $(KERNEL_FLAT) scripts/gen_initramfs.py | dirs
+	@mkdir -p $(RAMDISK_ROOT)
+	cp $(KERNEL_FLAT) $(RAMDISK_ROOT)/kernel.bin
+	@printf 'sata/ahci\nusb/xhci-ehci\ngpu/igpu\nvideo/gfx2d\ninput/keyboard\ninput/ps2mouse\n' > $(RAMDISK_ROOT)/drivers.txt
+	python3 scripts/gen_initramfs.py $(RAMDISK_ROOT) $@
+	@echo "Kernel BIN (ramdisk): $(KERNEL_BIN)"
 
 dirs:
 	@mkdir -p $(BUILD)
@@ -61,11 +84,9 @@ $(BUILD)/trampoline.o: $(BUILD)/trampoline.bin
 $(INITRAMFS_BIN): $(INITRAMFS_SRC) scripts/gen_initramfs.py | dirs
 	python3 scripts/gen_initramfs.py $(INITRAMFS_SRC) $@
 
-$(INITRAMFS_OBJ): $(INITRAMFS_BIN) | dirs
+$(INITRAMFS_OBJ): $(KERNEL_BIN) | dirs
 	objcopy -I binary -O elf64-x86-64 -B i386:x86-64 \
-	  --redefine-sym _binary_build_initramfs_bin_start=__initramfs_start \
-	  --redefine-sym _binary_build_initramfs_bin_end=__initramfs_end \
-	  --redefine-sym _binary_build_initramfs_bin_size=__initramfs_size \
+	  --rename-section .data=.rodata \
 	  $< $@
 
 $(BUILD)/%.o: kernel/src/%.c | dirs $(BUILD)/buildnum.h
@@ -81,9 +102,10 @@ $(KERNEL): $(BUILD)/buildnum.h $(OBJS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@
 	@echo "Kernel ELF: $(KERNEL)"
 
-iso: $(KERNEL)
+iso: $(KERNEL) $(KERNEL_BIN)
 	@mkdir -p $(ISO_DIR)/boot/grub
 	cp $(KERNEL) $(ISO_DIR)/boot/kernel.elf
+	cp $(KERNEL_BIN) $(ISO_DIR)/boot/kernel.bin
 	cp boot/grub/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $(ISO) $(ISO_DIR)
 	@echo "ISO: $(ISO)"
