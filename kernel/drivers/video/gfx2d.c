@@ -545,6 +545,73 @@ static bmp_cache_t *bmp_cache_get(const char *path) {
     return 0;
 }
 
+/* Cache do escalonamento: renderiza 1x para um buffer RGBA e depois
+ * so faz blit com alpha (rapido o suficiente para icones por frame). */
+typedef struct { char path[64]; int tw,th; uint8_t *rgba; } bmp_scaled_cache_t;
+static bmp_scaled_cache_t bmp_scaled_cache[16];
+static int bmp_scaled_slot_next;
+static int bmp_in_round(int x,int y,int w,int h,int r){
+    if(r<=0) return 1;
+    int cx=0, cy=0;
+    if(x<r) cx=(r-1)-x; else if(x>=w-r) cx=x-(w-r);
+    if(y<r) cy=(r-1)-y; else if(y>=h-r) cy=y-(h-r);
+    if(cx&&cy) return (cx*cx+cy*cy) < r*r;
+    return 1;
+}
+static uint8_t *bmp_render_scaled(bmp_cache_t *c,int outw,int outh){
+    uint8_t *buf=(uint8_t*)kmalloc((size_t)outw*(size_t)outh*4u);
+    if(!buf) return 0;
+    for(int syi=0; syi<outh; ++syi){
+        uint32_t fy = ((uint32_t)syi * (uint32_t)c->h * 256u) / (uint32_t)outh;
+        uint32_t y0 = fy >> 8, y1 = y0 + 1;
+        if (y1 >= (uint32_t)c->h) y1 = (uint32_t)c->h - 1;
+        uint32_t wy = fy & 0xFF;
+        for(int sxi=0; sxi<outw; ++sxi){
+            uint32_t fx = ((uint32_t)sxi * (uint32_t)c->w * 256u) / (uint32_t)outw;
+            uint32_t x0 = fx >> 8, x1 = x0 + 1;
+            if (x1 >= (uint32_t)c->w) x1 = (uint32_t)c->w - 1;
+            uint32_t wx = fx & 0xFF;
+            uint32_t o00=((uint32_t)y0*(uint32_t)c->w + x0)*4u;
+            uint32_t o10=((uint32_t)y0*(uint32_t)c->w + x1)*4u;
+            uint32_t o01=((uint32_t)y1*(uint32_t)c->w + x0)*4u;
+            uint32_t o11=((uint32_t)y1*(uint32_t)c->w + x1)*4u;
+            uint32_t w00 = (256-wx)*(256-wy);
+            uint32_t w10 = wx*(256-wy);
+            uint32_t w01 = (256-wx)*wy;
+            uint32_t w11 = wx*wy;
+            uint8_t *d = buf + ((uint32_t)syi*(uint32_t)outw + (uint32_t)sxi)*4u;
+            d[0]=(uint8_t)((c->rgba[o00]*w00 + c->rgba[o10]*w10 + c->rgba[o01]*w01 + c->rgba[o11]*w11) >> 16);
+            d[1]=(uint8_t)((c->rgba[o00+1]*w00 + c->rgba[o10+1]*w10 + c->rgba[o01+1]*w01 + c->rgba[o11+1]*w11) >> 16);
+            d[2]=(uint8_t)((c->rgba[o00+2]*w00 + c->rgba[o10+2]*w10 + c->rgba[o01+2]*w01 + c->rgba[o11+2]*w11) >> 16);
+            d[3]=(uint8_t)((c->rgba[o00+3]*w00 + c->rgba[o10+3]*w10 + c->rgba[o01+3]*w01 + c->rgba[o11+3]*w11) >> 16);
+        }
+    }
+    return buf;
+}
+static void bmp_blit_cached(bmp_scaled_cache_t *e,int x,int y,int radius){
+    for(int syi=0; syi<e->th; ++syi){
+        int dy=y+syi; if(dy<(int)rt_clip_y||dy>=(int)(rt_clip_y+rt_clip_h)) continue;
+        uint8_t *dst=rt_buf+(uint64_t)(uint32_t)dy*rt_pitch;
+        const uint8_t *src=e->rgba+(uint32_t)syi*(uint32_t)e->tw*4u;
+        for(int sxi=0; sxi<e->tw; ++sxi){
+            int dx=x+sxi; if(dx<(int)rt_clip_x||dx>=(int)(rt_clip_x+rt_clip_w)) continue;
+            if(!bmp_in_round(sxi,syi,e->tw,e->th,radius)) continue;
+            uint8_t a=src[sxi*4+3];
+            if(!a) continue;
+            uint32_t rgb=((uint32_t)src[sxi*4]<<16)|((uint32_t)src[sxi*4+1]<<8)|src[sxi*4+2];
+            uint8_t *p=dst+(uint32_t)dx*bppb;
+            if(a==255) write_px(p,pack(rgb));
+            else {
+                uint32_t dstc=unpack_to_rgb(read_px(p));
+                uint32_t dr=(dstc>>16)&0xFF,dg=(dstc>>8)&0xFF,db=dstc&0xFF,ia=255u-a;
+                write_px(p,pack(((((rgb>>16)&0xFF)*a+dr*ia)/255u<<16)|((((rgb>>8)&0xFF)*a+dg*ia)/255u<<8)|(((rgb&0xFF)*a+db*ia)/255u)));
+            }
+        }
+    }
+    mark_dirty(x,y,e->tw,e->th);
+}
+int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh, int radius);
+
 int gfx2d_draw_bmp_file_scaled(const char *path, int x, int y, int dw, int dh) {
     if (!rt_buf || !path) return -1;
     bmp_cache_t *c = bmp_cache_get(path);
@@ -626,6 +693,32 @@ int gfx2d_draw_bmp_file_scaled(const char *path, int x, int y, int dw, int dh) {
 
 int gfx2d_draw_bmp_file(const char *path, int x, int y) {
     return gfx2d_draw_bmp_file_scaled(path, x, y, 0, 0);
+}
+
+/* Desenho escalado com cache em RAM + mascara de cantos arredondados.
+ * O escalonamento bilinear e calculado uma vez por (path,w,h) e o
+ * resultado fica em RAM; por frame so o blit com alpha (rapido). */
+int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh, int radius){
+    if(!rt_buf || !path) return -1;
+    bmp_cache_t *c = bmp_cache_get(path);
+    if(!c) return -1;
+    int outw=(dw>0)?dw:c->w, outh=(dh>0)?dh:c->h;
+    if(outw==(int)c->w && outh==(int)c->h) return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
+    if(outw>256 || outh>256) return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
+    for(int i=0;i<16;++i){
+        bmp_scaled_cache_t *e=&bmp_scaled_cache[i];
+        if(e->rgba && e->tw==outw && e->th==outh && strcmp(e->path,path)==0){
+            bmp_blit_cached(e,x,y,radius);
+            return 0;
+        }
+    }
+    bmp_scaled_cache_t *e=&bmp_scaled_cache[bmp_scaled_slot_next++ & 15];
+    if(e->rgba){ kfree(e->rgba); e->rgba=0; }
+    e->rgba=bmp_render_scaled(c,outw,outh);
+    if(!e->rgba) return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
+    strncpy(e->path,path,63); e->path[63]=0; e->tw=outw; e->th=outh;
+    bmp_blit_cached(e,x,y,radius);
+    return 0;
 }
 
 static uint64_t winbuf_va_next = 0x0000000180000000ULL; /* 6GB, kernel VA for winbufs */

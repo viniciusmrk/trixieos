@@ -39,6 +39,7 @@ void gfx2d_draw_rounded_rect(int x,int y,int w,int h,int r,uint32_t rgb);
 void gfx2d_fill_gradient_linear(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c0, uint32_t c1, int vertical);
 int  gfx2d_draw_bmp_file(const char *path, int x, int y);
 int  gfx2d_draw_bmp_file_scaled(const char *path, int x, int y, int dw, int dh);
+int  gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh, int radius);
 int gfx2d_load_psf2(const char *path);
 void gfx2d_draw_char(uint32_t x, uint32_t y, uint32_t cp, uint32_t fg, uint32_t bg);
 void gfx2d_draw_string(uint32_t x, uint32_t y, const char *s, uint32_t fg, uint32_t bg);

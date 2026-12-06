@@ -65,7 +65,9 @@ static void draw_cursor(int mx,int my){
         }
 }
 
-typedef struct { const char *path; const char *title; const char *icon; } dock_app_t;
+typedef struct { char path[128]; char title[48]; char icon[128]; } dock_app_t;
+static dock_app_t dyn[10];
+static int dyn_n = 0; /* apps instalados em /aplicativos (montados no _start) */
 static const dock_app_t DOCK[] = {
     {"/aplicativos/Arquivos/bin/arquivos",       "Arquivos",       "/aplicativos/Arquivos/resources/icon.bmp"},
     {"/aplicativos/Calculadora/bin/calculadora", "Calculadora",    "/aplicativos/Calculadora/resources/icon.bmp"},
@@ -77,9 +79,12 @@ static const dock_app_t DOCK[] = {
 #define DOCK_H 64
 #define TOPBAR_H 24
 
-/* Icone procedural: tile arredondado colorido + glifo branco grande do app
- * (os BMPs dos pacotes ficaram escuros e lentos na dock; revertido) */
+/* Icone permanente do pacote (resources/icon.bmp na pasta do app,
+ * escalado com cache na RAM do kernel e cantos arredondados);
+ * fallback: tile procedural colorido com glifo */
 static void draw_app_icon(int idx, int x, int y, int hov){
+    if (idx >= 0 && idx < dyn_n && dyn[idx].icon[0] &&
+        sys_draw_bmp_scaled(dyn[idx].icon, x, y, 44, 44, 10) == 0) return;
     static const uint32_t tile[4] = {0x2B7FFF, 0x34C759, 0xFF6B4A, 0x1E1E24};
     uint32_t base = hov ? 0x3A3F4A : tile[idx&3];
     fill_rounded(x, y, 44, 44, 11, base);
@@ -117,9 +122,73 @@ static void fmt_clock(char out[6], uint32_t sec){
     out[3]='0'+mm/10; out[4]='0'+mm%10; out[5]=0;
 }
 
+static void scpy2(char *d, const char *s, int n){ int i=0; if(n<=0) return; for(;i<n-1&&s&&s[i];i++) d[i]=s[i]; d[i]=0; }
+static void scat2(char *d, const char *s, int n){ int l=slen2(d); int i=0; while(s&&s[i]&&l<n-1) d[l++]=s[i++]; d[l]=0; }
+static void manifest_get(const char *buf, const char *key, char *out, int outsz){
+    out[0]=0; int klen=slen2(key); const char *p=buf;
+    while(*p){
+        int ok=1;
+        for(int i=0;i<klen;i++) if(p[i]!=key[i]){ ok=0; break; }
+        if(ok && p[klen]=='='){
+            const char *v=p+klen+1; int i=0;
+            while(v[i]&&v[i]!='\n'&&v[i]!='\r'&&i<outsz-1){ out[i]=v[i]; i++; }
+            out[i]=0; return;
+        }
+        while(*p&&*p!='\n') p++;
+        if(*p=='\n') p++;
+    }
+}
+/* Monta a dock a partir dos apps instalados em /aplicativos:
+ * le o manifest.txpk de cada pasta (name/exec/icon) e o icone
+ * permanente resources/icon.bmp da pasta do app. */
+static void scan_dock(int W){
+    dyn_n = 0;
+    int maxn = (W - 40) / SLOT_W; if(maxn > 10) maxn = 10; if(maxn < 1) maxn = 1;
+    static vfs_node_t nodes[16];
+    int nn = sys_vfs_list("/aplicativos", nodes, 16);
+    if (nn > 0) {
+        for (int i = 0; i < nn && dyn_n < maxn; i++) {
+            if (nodes[i].type != 2) continue;
+            const char *dir = nodes[i].name;
+            if (!dir[0] || (dir[0]=='.' && (dir[1]==0 || (dir[1]=='.'&&dir[2]==0)))) continue;
+            char mpath[160]; mpath[0]=0;
+            scat2(mpath, "/aplicativos/", sizeof(mpath)); scat2(mpath, dir, sizeof(mpath)); scat2(mpath, "/manifest.txpk", sizeof(mpath));
+            static char mbuf[2048];
+            long r = sys_vfs_read(mpath, mbuf, sizeof(mbuf)-1);
+            if (r <= 0) continue;
+            mbuf[r] = 0;
+            char nm[48], ex[96], ic[128];
+            manifest_get(mbuf, "name", nm, sizeof(nm));
+            manifest_get(mbuf, "exec", ex, sizeof(ex));
+            manifest_get(mbuf, "icon", ic, sizeof(ic));
+            if (!ex[0]) continue;
+            dock_app_t *d = &dyn[dyn_n];
+            d->path[0]=0; d->title[0]=0; d->icon[0]=0;
+            scat2(d->path, "/aplicativos/", sizeof(d->path)); scat2(d->path, dir, sizeof(d->path));
+            if (slen2(d->path) && d->path[slen2(d->path)-1] != '/') scat2(d->path, "/", sizeof(d->path));
+            scat2(d->path, ex, sizeof(d->path));
+            scpy2(d->title, nm[0] ? nm : dir, sizeof(d->title));
+            { char ip[160]; ip[0]=0;
+              scat2(ip, "/aplicativos/", sizeof(ip)); scat2(ip, dir, sizeof(ip)); scat2(ip, "/resources/icon.bmp", sizeof(ip));
+              vfs_stat_t st;
+              if (sys_vfs_stat(ip, &st) == 0) scpy2(d->icon, ip, sizeof(d->icon));
+              else if (ic[0]) scpy2(d->icon, ic, sizeof(d->icon));
+              else scpy2(d->icon, ip, sizeof(d->icon));
+            }
+            dyn_n++;
+        }
+    }
+    if (dyn_n == 0) {
+        int m = DOCK_N; if (m > maxn) m = maxn;
+        for (int i = 0; i < m; i++) dyn[i] = DOCK[i];
+        dyn_n = m;
+    }
+}
+
 static int launch_app(int i){
     /* Abre em JANELA (winbuf). Retorna tid via win_list (ultima janela). */
-    return sys_launch_gui(DOCK[i].path, DOCK[i].title) == 0 ? 0 : -1;
+    if (i < 0 || i >= dyn_n) return -1;
+    return sys_launch_gui(dyn[i].path, dyn[i].title) == 0 ? 0 : -1;
 }
 
 void _start(void){
@@ -127,8 +196,9 @@ void _start(void){
     int W = (int)fb.w, H = (int)fb.h;
     if (W <= 0 || H <= 0) { W = 800; H = 600; }
 
+    scan_dock(W);
     int mx = W/2, my = H/2, mb = 0, prev_mb = 0;
-    int dock_w = DOCK_N * SLOT_W + 12;
+    int dock_w = dyn_n * SLOT_W + 12;
     int dock_x = (W - dock_w) / 2;
     int dock_y = H - DOCK_H - 10;
     int focused_tid = 0;
@@ -187,22 +257,22 @@ void _start(void){
                 if (mx < 130) { menu_open = !menu_open; handled = 1; last_mx = -999; }
                 else if (menu_open) { menu_open = 0; handled = 1; last_mx = -999; }
             } else if (menu_open) {
-                /* Itens do menu: apps (0..3), Reiniciar (4), Desligar (5) */
+                /* Itens do menu: apps instalados, Reiniciar, Desligar */
                 int mi = (my - (TOPBAR_H + 10)) / 34;
-                if (mx >= 8 && mx < 228 && mi >= 0 && mi < 6) {
-                    if (mi < 4) launch_app(mi);
-                    else if (mi == 4) sys_reboot();
+                if (mx >= 8 && mx < 228 && mi >= 0 && mi < dyn_n + 2) {
+                    if (mi < dyn_n) launch_app(mi);
+                    else if (mi == dyn_n) sys_reboot();
                     else sys_shutdown();
                     handled = 1;
                 }
                 menu_open = 0; last_mx = -999;
             }
-            for (int i = 0; i < DOCK_N && !handled; i++) {
+            for (int i = 0; i < dyn_n && !handled; i++) {
                 int sx = dock_x + 6 + i*SLOT_W;
                 if (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H) {
                     /* App ja aberto: restaura (se minimizado) e foca; senao abre */
                     int found_tid = 0, was_min = 0;
-                    for (int wi = 0; wi < nwin; wi++) if (seqs2(wins[wi].title, DOCK[i].title)) { found_tid = wins[wi].tid; was_min = wins[wi].minimized; break; }
+                    for (int wi = 0; wi < nwin; wi++) if (seqs2(wins[wi].title, dyn[i].title)) { found_tid = wins[wi].tid; was_min = wins[wi].minimized; break; }
                     if (found_tid) {
                         if (was_min) sys_win_minimize(found_tid, 0);
                         focused_tid = found_tid;
@@ -296,8 +366,8 @@ void _start(void){
                 sys_win_push_event(focused_tid, 1, key, relx, rely, mb);
             } else if (key == 27) {
                 sys_exit(); /* ESC sem foco: sai do servidor */
-            } else if (key >= '1' && key <= '4') {
-                launch_app(key - '1');
+            } else if (key >= '1' && key <= '9') {
+                int ai = key - '1'; if (ai < dyn_n) launch_app(ai);
             }
         }
 
@@ -365,7 +435,7 @@ void _start(void){
         /* Dock menor com cantos arredondados + borda */
         fill_rounded(dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 15, 0x3A4352);
         fill_rounded(dock_x, dock_y, dock_w, DOCK_H, 14, 0x141821);
-        for (int i = 0; i < DOCK_N; i++) {
+        for (int i = 0; i < dyn_n; i++) {
             int sx = dock_x + 6 + i*SLOT_W;
             int ix = sx + (SLOT_W - 44)/2;
             int iy = dock_y + (DOCK_H - 44)/2;
@@ -374,26 +444,30 @@ void _start(void){
             draw_app_icon(i, ix, iy, hov);
             /* Pontinho embaixo do ícone quando o app está aberto */
             int rodando = 0;
-            for (int wi = 0; wi < nwin; wi++) if (seqs2(wins[wi].title, DOCK[i].title)) rodando = 1;
+            for (int wi = 0; wi < nwin; wi++) if (seqs2(wins[wi].title, dyn[i].title)) rodando = 1;
             if (rodando) fill_rounded(sx + SLOT_W/2 - 3, dock_y + DOCK_H - 9, 6, 6, 3, 0xE8EDF3);
         }
 
         /* Menu do botao TrixieOS (por cima de tudo, menos o cursor) */
         if (menu_open) {
-            static const char *menu_items[6] = {"Arquivos","Calculadora","Bloco de Notas","Terminal","Reiniciar","Desligar"};
-            fill_rounded(7, TOPBAR_H+3, 222, 216, 12, 0x3A4352);
-            fill_rounded(8, TOPBAR_H+4, 220, 214, 11, 0x141821);
-            { static const uint32_t mtile[4] = {0x2B7FFF,0x34C759,0xFF6B4A,0x1E1E24};
-              for (int i = 0; i < 6; i++) {
+            int mn = dyn_n + 2;
+            int menu_h = mn * 34 + 14;
+            fill_rounded(7, TOPBAR_H+3, 222, menu_h, 12, 0x3A4352);
+            fill_rounded(8, TOPBAR_H+4, 220, menu_h-2, 11, 0x141821);
+            { static const uint32_t mtile[4] = {0x2B7FFF, 0x34C759, 0xFF6B4A, 0x1E1E24};
+              for (int i = 0; i < mn; i++) {
                 int iy = TOPBAR_H + 10 + i*34;
+                const char *label = (i < dyn_n) ? dyn[i].title : (i == dyn_n ? "Reiniciar" : "Desligar");
                 if (mx >= 8 && mx < 228 && my >= iy && my < iy+34)
                     fill_rounded(12, iy+2, 212, 30, 8, 0x232936);
-                if (i < 4) {
-                    fill_rounded(16, iy+3, 28, 28, 8, mtile[i]);
-                    char ini[2]; ini[0]=menu_items[i][0]; ini[1]=0;
-                    put_str(26, iy+9, ini, 0xFFFFFF, mtile[i]);
+                if (i < dyn_n) {
+                    if (!(dyn[i].icon[0] && sys_draw_bmp_scaled(dyn[i].icon, 16, iy+3, 28, 28, 7) == 0)) {
+                        fill_rounded(16, iy+3, 28, 28, 8, mtile[i&3]);
+                        char ini[2]; ini[0]=label[0]; ini[1]=0;
+                        put_str(26, iy+9, ini, 0xFFFFFF, mtile[i&3]);
+                    }
                 }
-                put_str(56, iy+9, menu_items[i], 0xE8EDF3, 0x141821);
+                put_str(56, iy+9, label, 0xE8EDF3, 0x141821);
               } }
         }
 

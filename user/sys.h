@@ -48,7 +48,7 @@ static inline long sys_win_push_event(int tid,int type,int key,int mx,int my,int
 static inline long sys_win_move(int tid,int x,int y){ return _sc(64,tid,x,y,0,0,0); }
 static inline long sys_win_minimize(int tid,int min){ return _sc(65,tid,min,0,0,0,0); }
 static inline long sys_win_resize(int tid,int x,int y,int w,int h,int maxim){ return _sc(66,tid,x,y,w,h,maxim); }
-static inline long sys_draw_bmp_scaled(const char*path,int x,int y,int w,int h){ return _sc(67,(long)path,x,y,w,h,0); }
+static inline long sys_draw_bmp_scaled(const char*path,int x,int y,int w,int h,int r){ return _sc(67,(long)path,x,y,w,h,r); }
 static inline void* sys_sbrk(long inc){ long r=_sc(48,inc,0,0,0,0,0); if(r==(long)-1) return (void*)0; return (void*)r; }
 #define O_RDONLY 0
 #define O_WRONLY 1
