@@ -26,15 +26,18 @@ static inline void invlpg(uint64_t addr) {
     __asm__ volatile ("invlpg (%0)" : : "r"(addr) : "memory");
 }
 
+/* Bit 52 (disponivel p/ software): tabela ja privada deste processo.
+ * Sem isso, cada map copiava as tabelas de novo (vazando ~3 paginas/mapa). */
+#define VMM_PRIV_BIT (1ull << 52)
 static uint64_t *ensure_table(uint64_t *table, uint16_t idx, uint64_t flags, int cow) {
     uint64_t entry = table[idx];
     if (entry & VMM_FLAG_PRESENT) {
         uint64_t *child = (uint64_t *)(entry & PTE_ADDR_MASK);
-        if (cow) {
+        if (cow && !(entry & VMM_PRIV_BIT)) {
             uint64_t *dst = (uint64_t *)pmm_alloc_page();
             if (dst) {
                 memcpy(dst, child, PAGE_SIZE);
-                uint64_t ne = ((uint64_t)dst & PTE_ADDR_MASK) | (entry & 0xFFFull);
+                uint64_t ne = ((uint64_t)dst & PTE_ADDR_MASK) | (entry & 0xFFFull) | VMM_PRIV_BIT;
                 if ((flags & VMM_FLAG_USER) && !(ne & VMM_FLAG_USER)) ne |= VMM_FLAG_USER;
                 ne |= VMM_FLAG_WRITE;
                 table[idx] = ne;
@@ -48,7 +51,7 @@ static uint64_t *ensure_table(uint64_t *table, uint16_t idx, uint64_t flags, int
     uint64_t *new_table = (uint64_t *)pmm_alloc_page();
     if (!new_table) return 0;
     memset(new_table, 0, PAGE_SIZE);
-    table[idx] = ((uint64_t)new_table & PTE_ADDR_MASK) | VMM_FLAG_PRESENT | VMM_FLAG_WRITE | (flags & VMM_FLAG_USER);
+    table[idx] = ((uint64_t)new_table & PTE_ADDR_MASK) | VMM_FLAG_PRESENT | VMM_FLAG_WRITE | (flags & VMM_FLAG_USER) | (cow ? VMM_PRIV_BIT : 0);
     return new_table;
 }
 
@@ -57,6 +60,30 @@ static int pat_wc_enabled;
 void vmm_init(void) {
     /* Reuse current CR3 (set up by boot.asm) as kernel PML4 */
     kernel_pml4 = (uint64_t *)(read_cr3() & PTE_ADDR_MASK);
+    /* Boot mapeia 0..4 GiB (PDPT[0..3]). Estender a identidade para a
+     * RAM acima de 4 GiB (PDPT[4..]) com paginas enormes de 2 MiB. */
+    {
+        uint64_t total = pmm_total_memory();
+        uint64_t *pdpt = (uint64_t *)(kernel_pml4[0] & PTE_ADDR_MASK);
+        if (pdpt) {
+            for (uint64_t base = 4ULL<<30; base < total; base += 1ULL<<30) {
+                int chunk = (int)(base >> 30);
+                if (chunk > 511) break;
+                if (!(pdpt[chunk] & VMM_FLAG_PRESENT)) {
+                    uint64_t *pd = (uint64_t *)pmm_alloc_page();
+                    if (!pd) break;
+                    memset(pd, 0, PAGE_SIZE);
+                    pdpt[chunk] = ((uint64_t)(uintptr_t)pd & PTE_ADDR_MASK) | VMM_FLAG_PRESENT | VMM_FLAG_WRITE;
+                }
+                uint64_t *pd = (uint64_t *)(pdpt[chunk] & PTE_ADDR_MASK);
+                for (int i = 0; i < 512; i++) {
+                    uint64_t phys = base + (uint64_t)i * (2ull<<20);
+                    if (phys >= total && (phys & ((1ull<<21)-1)) == 0 && phys > total) { /* alem da RAM: nao mapear */ }
+                    pd[i] = phys | VMM_FLAG_PRESENT | VMM_FLAG_WRITE | (1ull << 7);
+                }
+            }
+        }
+    }
     /* Set PAT entry 1 to WC (1). Default entry 1 is WT (4). */
     uint64_t pat = rdmsr64(0x277);
     pat &= ~((uint64_t)0xFF << 8);
@@ -129,6 +156,65 @@ int vmm_unmap_page(uint64_t virt) {
     invlpg(virt);
     smp_tlb_shootdown();
     return 0;
+}
+
+int vmm_unmap_range(uint64_t virt, uint32_t pages) {
+    if (!kernel_pml4) return -1;
+    for (uint32_t n = 0; n < pages; ++n) {
+        uint64_t va = virt + (uint64_t)n * 4096u;
+        uint16_t pml4_i = (va >> 39) & 0x1FF;
+        uint16_t pdpt_i = (va >> 30) & 0x1FF;
+        uint16_t pd_i   = (va >> 21) & 0x1FF;
+        uint16_t pt_i   = (va >> 12) & 0x1FF;
+        uint64_t pml4e = kernel_pml4[pml4_i];
+        if (!(pml4e & VMM_FLAG_PRESENT)) continue;
+        uint64_t *pdpt = (uint64_t *)(pml4e & PTE_ADDR_MASK);
+        uint64_t pdpte = pdpt[pdpt_i];
+        if (!(pdpte & VMM_FLAG_PRESENT)) continue;
+        uint64_t *pd = (uint64_t *)(pdpte & PTE_ADDR_MASK);
+        uint64_t pde = pd[pd_i];
+        if (!(pde & VMM_FLAG_PRESENT) || (pde & (1ull << 7))) continue;
+        uint64_t *pt = (uint64_t *)(pde & PTE_ADDR_MASK);
+        pt[pt_i] = 0;
+        invlpg(va);
+    }
+    if (pages) smp_tlb_shootdown();
+    return 0;
+}
+
+/* Libera paginas de um processo encerrado: so desce em tabelas marcadas
+ * PRIV (copias do clone/COW) e so libera folhas cujo fisico != virtual
+ * (identidade compartilhada nunca e liberada). */
+void vmm_release_user_pml4(uint64_t *pml4){
+    if(!pml4 || pml4==kernel_pml4) return;
+    uint64_t e0 = pml4[0];
+    if(e0 & VMM_FLAG_PRESENT){
+        uint64_t *pdpt = (uint64_t *)(e0 & PTE_ADDR_MASK);
+        for(int pdpti=0; pdpti<512; pdpti++){
+            uint64_t pe = pdpt[pdpti];
+            if(!(pe & VMM_FLAG_PRESENT)) continue;
+            if(!(pe & (1ull<<52))) continue; /* PD compartilhada (kernel) */
+            uint64_t *pd = (uint64_t *)(pe & PTE_ADDR_MASK);
+            for(int pdi=0; pdi<512; pdi++){
+                uint64_t pde = pd[pdi];
+                if(!(pde & VMM_FLAG_PRESENT)) continue;
+                if(pde & (1ull<<7)) continue; /* huge identity compartilhado */
+                if(!(pde & (1ull<<52))) continue; /* PT compartilhada */
+                uint64_t *pt = (uint64_t *)(pde & PTE_ADDR_MASK);
+                for(int pti=0; pti<512; pti++){
+                    uint64_t le = pt[pti];
+                    if(!(le & VMM_FLAG_PRESENT)) continue;
+                    uint64_t va = ((uint64_t)pdpti<<30) | ((uint64_t)pdi<<21) | ((uint64_t)pti<<12);
+                    uint64_t phys = le & PTE_ADDR_MASK;
+                    if(phys != va) pmm_free_page((void *)(uintptr_t)phys);
+                }
+                pmm_free_page(pt);
+            }
+            pmm_free_page(pd);
+        }
+        pmm_free_page(pdpt);
+    }
+    pmm_free_page(pml4);
 }
 
 uint64_t vmm_get_cr3(void) { return read_cr3(); }
@@ -212,7 +298,7 @@ static void clone_user_pt(uint64_t *pd2, int pd_idx){
     uint64_t *pt = (uint64_t*)(pde & PTE_ADDR_MASK);
     uint64_t *pt2 = clone_table_level(pt);
     if(!pt2) return;
-    pd2[pd_idx] = ((uint64_t)(uintptr_t)pt2 & PTE_ADDR_MASK) | (pde & 0xFFFull);
+    pd2[pd_idx] = ((uint64_t)(uintptr_t)pt2 & PTE_ADDR_MASK) | (pde & 0xFFFull) | (1ull << 52); /* PRIV */
 }
 
 uint64_t *vmm_new_user_pml4(void){
@@ -250,9 +336,9 @@ uint64_t *vmm_new_user_pml4(void){
                 /* stack near 0x80000000 maps into PDPT[1], high PD indexes */
                 clone_user_pt(pd2, 508); clone_user_pt(pd2, 509); clone_user_pt(pd2, 510); clone_user_pt(pd2, 511);
             }
-            pdpt2[pdpti] = ((uint64_t)(uintptr_t)pd2 & PTE_ADDR_MASK) | (pe & 0xFFFull);
+            pdpt2[pdpti] = ((uint64_t)(uintptr_t)pd2 & PTE_ADDR_MASK) | (pe & 0xFFFull) | (1ull << 52); /* PRIV */
         }
-        pml4[i] = ((uint64_t)(uintptr_t)pdpt2 & PTE_ADDR_MASK) | (e & 0xFFFull);
+        pml4[i] = ((uint64_t)(uintptr_t)pdpt2 & PTE_ADDR_MASK) | (e & 0xFFFull) | (1ull << 52); /* PRIV */
     }
     return pml4;
 }

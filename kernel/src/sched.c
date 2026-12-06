@@ -260,6 +260,7 @@ uint64_t sched_tick(struct interrupt_frame *f) {
         if (in_use) continue;
         if (rq_contains_any(&tasks[i])) continue;
         if (tasks[i].stack_base) { for(uint32_t p=0;p<tasks[i].stack_pages;++p) pmm_free_page((uint8_t*)tasks[i].stack_base + p*4096); }
+        if (tasks[i].cr3) vmm_release_user_pml4((uint64_t *)(uintptr_t)tasks[i].cr3);
         memset(&tasks[i],0,sizeof(tasks[i]));
     }
     task_t *cur = current_cpu[cpu];
@@ -523,6 +524,24 @@ int sched_task_state(int id) {
     return st;
 }
 
+/* Colhe tarefa morta/zumbi: libera stack do kernel + paginas do usuario.
+ * Usado pelo cleanup de janelas (servidor nunca faz waitpid nos apps). */
+void sched_reap_task(int id) {
+    if(id<=0) return;
+    uint64_t cr3 = 0;
+    uint64_t __slf = sched_lock_acquire();
+    for(int i=0;i<MAX_TASKS;++i){
+        if(tasks[i].id==id && (tasks[i].state==TASK_ZOMBIE || tasks[i].state==TASK_DEAD)){
+            if(tasks[i].stack_base){ for(uint32_t p=0;p<tasks[i].stack_pages;++p) pmm_free_page((uint8_t*)tasks[i].stack_base+p*4096); }
+            cr3 = tasks[i].cr3;
+            memset(&tasks[i],0,sizeof(tasks[i]));
+            break;
+        }
+    }
+    sched_lock_release(__slf);
+    if(cr3) vmm_release_user_pml4((uint64_t *)(uintptr_t)cr3);
+}
+
 int sched_list(sched_task_info_t *out, int max) {
     if(!out || max<=0) return 0;
     uint64_t __slf11 = sched_lock_acquire();
@@ -551,6 +570,7 @@ int sched_waitpid(int pid, int *status) {
             if(t->state==TASK_ZOMBIE){
                 int rid=t->id, code=t->exit_code;
                 if(t->stack_base){ for(uint32_t p=0;p<t->stack_pages;++p) pmm_free_page((uint8_t*)t->stack_base+p*4096); }
+                if(t->cr3) vmm_release_user_pml4((uint64_t *)(uintptr_t)t->cr3);
                 memset(t,0,sizeof(*t));
                 sched_lock_release(__slf12);
                 if(status) *status=code;

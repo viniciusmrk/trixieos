@@ -309,7 +309,8 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     gfx2d_winbuf_t *wb=wn->wb;
                     int dead_tid=wn->tid;
                     syscall_win_unregister(dead_tid);
-                    if(wb) gfx2d_winbuf_destroy(wb);
+                    if(wb){ gfx2d_lock(); gfx2d_winbuf_destroy(wb); gfx2d_unlock(); }
+                    sched_reap_task(dead_tid); /* libera stack + paginas do processo */
                     if(focused_app_tid==dead_tid) focused_app_tid=0;
                     continue;
                 }
@@ -381,8 +382,8 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                         memcpy(nwb->display_buf, nwb->buf, (size_t)nwb->pitch*(uint32_t)ch);
                     gfx2d_winbuf_t *old=wn->wb;
                     wn->wb=nwb; wn->w=cw; wn->h=ch; wn->wb->dirty=1;
+                    gfx2d_winbuf_destroy(old); /* devolve paginas/VA (ainda sob o gfx_lock) */
                     gfx2d_unlock();
-                    gfx2d_winbuf_destroy(old); /* paginas vazam (como antes), sem uso apos troca */
                 }
                 __asm__ volatile("sti");
                 if (saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);

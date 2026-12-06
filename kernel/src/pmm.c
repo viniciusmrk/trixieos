@@ -58,6 +58,9 @@ void pmm_init(uint32_t mb_info_addr) {
     }
 
     total_pages = max_addr / PAGE_SIZE;
+    /* Identidade estendida em vmm_init ate a RAM toda (teto 64 GiB) */
+    if (total_pages > (64ULL<<30) / PAGE_SIZE) total_pages = (64ULL<<30) / PAGE_SIZE;
+    if (total_mem > (64ULL<<30)) total_mem = (64ULL<<30);
     bitmap_size = (total_pages + 7) / 8;
 
     /* Place bitmap after kernel end, page-aligned */
@@ -82,7 +85,11 @@ void pmm_init(uint32_t mb_info_addr) {
     uint64_t kernel_end_addr = bitmap_addr + bitmap_size;
     mark_region(kernel_start, kernel_end_addr - kernel_start, 0);
     spinlock_init(&pmm_lock);
-    serial_write("[KLOG] PMM inicializado\n");
+    serial_write("[KLOG] PMM inicializado total=");
+    { char nb[24]; int ni=0; char tmp[24]; int tj=0; uint64_t v=total_mem/(1024*1024); if(!v)tmp[tj++]='0'; while(v>0){tmp[tj++]='0'+(v%10);v/=10;} while(tj>0)nb[ni++]=tmp[--tj]; nb[ni]=0; serial_write(nb); }
+    serial_write(" MiB livres=");
+    { char nb[24]; int ni=0; char tmp[24]; int tj=0; uint64_t v=free_pages_count/(1024*1024/4096); if(!v)tmp[tj++]='0'; while(v>0){tmp[tj++]='0'+(v%10);v/=10;} while(tj>0)nb[ni++]=tmp[--tj]; nb[ni]=0; serial_write(nb); }
+    serial_write(" MiB\n");
 }
 
 void *pmm_alloc_page(void) { return pmm_alloc_pages(1); }
@@ -90,11 +97,19 @@ void *pmm_alloc_page(void) { return pmm_alloc_pages(1); }
 void *pmm_alloc_pages(uint32_t count) {
     if (count == 0) return 0;
     uint64_t __plf0 = spinlock_acquire_irqsave(&pmm_lock);
-    for (uint64_t i = 0; i + count <= total_pages; ++i) {
+    /* Hint: comeca a busca do ultimo ponto alocado (fronteira), nao do
+     * zero — com 2-4 GiB a busca linear toda vez virava O(n^2). */
+    static uint64_t alloc_hint;
+    if (alloc_hint >= total_pages) alloc_hint = 0;
+    for (uint64_t iter = 0; iter < total_pages; ++iter) {
+        uint64_t i = alloc_hint + iter;
+        if (i >= total_pages) i -= total_pages;
+        if (i + count > total_pages) continue;
         int ok = 1;
-        for (uint32_t j = 0; j < count; ++j) { if (bitmap_test(i+j)) { ok = 0; i += j; break; } }
+        for (uint32_t j = 0; j < count; ++j) { if (bitmap_test(i+j)) { ok = 0; break; } }
         if (!ok) continue;
         for (uint32_t j = 0; j < count; ++j) { bitmap_set(i+j); if (free_pages_count) free_pages_count--; }
+        alloc_hint = i + count; if (alloc_hint >= total_pages) alloc_hint = 0;
         spinlock_release_irqrestore(&pmm_lock, __plf0);
         void *addr = (void *)(i * PAGE_SIZE);
         memset(addr, 0, (size_t)count * PAGE_SIZE);
@@ -113,6 +128,8 @@ void pmm_free_page(void *page) {
         free_pages_count++;
     }
     spinlock_release_irqrestore(&pmm_lock, __plf1);
+    /* A hint vive em pmm_alloc_pages (static local); paginas liberadas
+     * abaixo dela sao reencontradas na volta completa da busca. */
 }
 
 uint64_t pmm_total_memory(void) { return total_mem; }

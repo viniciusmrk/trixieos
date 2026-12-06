@@ -722,17 +722,46 @@ int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh,
 }
 
 static uint64_t winbuf_va_next = 0x0000000180000000ULL; /* 6GB, kernel VA for winbufs */
+/* Freelist de faixas de VA ja mapeadas (reuso ao fechar/redimensionar) */
+typedef struct { uint64_t va; uint32_t pages; } winbuf_va_range_t;
+static winbuf_va_range_t winbuf_va_free[32];
+static int winbuf_va_free_n;
 static uint8_t *winbuf_alloc_pmm(uint32_t sz, uint32_t *out_pages){
     uint32_t pages = (sz + 4095u) / 4096u;
-    uint64_t va = winbuf_va_next;
+    uint64_t va = 0;
+    for (int i=0;i<winbuf_va_free_n;++i) {
+        if (winbuf_va_free[i].pages == pages) {
+            va = winbuf_va_free[i].va;
+            winbuf_va_free[i] = winbuf_va_free[--winbuf_va_free_n];
+            break;
+        }
+    }
+    if (!va) { va = winbuf_va_next; winbuf_va_next += (uint64_t)pages * 4096u; }
     for (uint32_t i=0;i<pages;++i) {
         void *pg = pmm_alloc_page();
         if (!pg) return 0;
         if (vmm_map_page(va + (uint64_t)i*4096u, (uint64_t)(uintptr_t)pg, VMM_FLAG_PRESENT|VMM_FLAG_WRITE) != 0) return 0;
     }
-    winbuf_va_next += (uint64_t)pages * 4096u;
     if(out_pages) *out_pages = pages;
     return (uint8_t*)(uintptr_t)va;
+}
+/* Libera as paginas fisicas de uma faixa VA e devolve a faixa p/ reuso */
+static void winbuf_release_range(uint8_t *va_buf, uint32_t pages){
+    if (!va_buf || !pages) return;
+    uint64_t base = (uint64_t)(uintptr_t)va_buf;
+    for (uint32_t off = 0; off < pages; ) {
+        uint32_t chunk = pages - off > 256 ? 256 : pages - off;
+        uint64_t phys_list[256];
+        for (uint32_t j=0;j<chunk;++j) phys_list[j] = vmm_virt_to_phys(base + (uint64_t)(off+j)*4096u);
+        vmm_unmap_range(base + (uint64_t)off*4096u, chunk);
+        for (uint32_t j=0;j<chunk;++j) if (phys_list[j]) pmm_free_page((void*)(uintptr_t)phys_list[j]);
+        off += chunk;
+    }
+    if (winbuf_va_free_n < 32) {
+        winbuf_va_free[winbuf_va_free_n].va = base;
+        winbuf_va_free[winbuf_va_free_n].pages = pages;
+        winbuf_va_free_n++;
+    }
 }
 
 gfx2d_winbuf_t *gfx2d_winbuf_create(uint32_t w, uint32_t h) {
@@ -758,7 +787,11 @@ void gfx2d_winbuf_destroy(gfx2d_winbuf_t *wb) {
     if (cur_wb == wb) gfx2d_winbuf_unbind();
     if (wb->display_buf && wb->display_buf != wb->buf && !wb->display_pmm_backed) kfree(wb->display_buf);
     if (wb->buf && !wb->pmm_backed) kfree(wb->buf);
-    /* pmm_backed: pages leak (no unmap); acceptable for now */
+    /* pmm_backed: desmapear VA + devolver paginas ao PMM (sem vazar) */
+    if (wb->display_buf && wb->display_buf != wb->buf && wb->display_pmm_backed)
+        winbuf_release_range(wb->display_buf, wb->display_pages);
+    if (wb->buf && wb->pmm_backed)
+        winbuf_release_range(wb->buf, wb->pages);
     kfree(wb);
 }
 void gfx2d_winbuf_bind(gfx2d_winbuf_t *wb) {
