@@ -586,6 +586,7 @@ static rq_cmd_t rq[RQ_MAX];
 static volatile uint32_t rq_head, rq_tail;
 static spinlock_t rq_lock;
 static volatile uint64_t rq_done_seq, rq_flush_seq;
+static volatile uint64_t rq_ops_done, rq_flush_timeouts, rq_max_backlog, rq_drain_cycles;
 static int rq_active, rq_init_done, rq_render_cpu;
 static uint64_t tsc_hz;
 
@@ -698,11 +699,22 @@ void gfx2d_render_flush_wait(void){
         rq_kick();
         sched_sleep_ms(1);
     }
+    { uint32_t hh = __atomic_load_n(&rq_head, __ATOMIC_ACQUIRE);
+      uint32_t tt = __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE);
+      uint64_t bl = (uint64_t)(hh - tt);
+      if (bl > rq_max_backlog) rq_max_backlog = bl; }
     rq_kick();
+    /* Spin curto primeiro (dreno tipico <1ms): dormir 1 tick (10ms)
+     * por frame deixava o cursor engasgado em ~50-60Hz com jitter. */
+    for (int i = 0; i < 30000; i++) {
+        if (__atomic_load_n(&rq_done_seq, __ATOMIC_ACQUIRE) >= seq) return;
+        __asm__ volatile("pause");
+    }
     for (int i = 0; i < 200; i++) {
         if (__atomic_load_n(&rq_done_seq, __ATOMIC_ACQUIRE) >= seq) return;
         sched_sleep_ms(1);
     }
+    rq_flush_timeouts++;
     gfx2d_present(); /* nucleo de render nao respondeu: fallback local */
 }
 
@@ -724,6 +736,7 @@ void gfx2d_render_drain(void){
         char text[RQ_TEXT];
         for (int i = 0; i < RQ_TEXT; i++) text[i] = c->text[i];
         __atomic_store_n(&rq_tail, tail + 1, __ATOMIC_RELEASE);
+        rq_ops_done++;
         if (op == RQ_OP_FLUSH) {
             gfx2d_present();
             __atomic_store_n(&rq_done_seq, seq, __ATOMIC_RELEASE);
@@ -750,6 +763,7 @@ void gfx2d_render_drain(void){
         }
         spinlock_release(&gfx_lock);
     }
+    { uint64_t cyc = rq_rdtsc() - t0; rq_drain_cycles += cyc; }
     if (tsc_hz) {
         /* Acumula fracoes entre drenos (dreno curto nao pode cobrar 0
          * nem arredondar para cima): entradas = tempo * 200/s. */
@@ -759,6 +773,20 @@ void gfx2d_render_drain(void){
         work_rem = total % tsc_hz;
         if (entries) sched_charge_work(rq_render_cpu, entries);
     }
+}
+
+void gfx2d_render_stats(gfx_render_stats_t *o){
+    if(!o) return;
+    o->ops = rq_ops_done;
+    o->timeouts = rq_flush_timeouts;
+    o->max_backlog = rq_max_backlog;
+    o->drain_cycles = rq_drain_cycles;
+    o->flush_seq = rq_flush_seq;
+    o->done_seq = rq_done_seq;
+    o->tsc_hz = tsc_hz;
+    { uint32_t hh = __atomic_load_n(&rq_head, __ATOMIC_ACQUIRE);
+      uint32_t tt = __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE);
+      o->backlog = (uint64_t)(hh - tt); }
 }
 
 void gfx2d_sync_from_front(void) {

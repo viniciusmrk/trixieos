@@ -92,6 +92,8 @@ void _start(void){
     long last_sample=0;
     int ncpus=0, total_pct=0;
     unsigned long mem_total_p=0, mem_free_p=0;
+    uint64_t r_backlog=0, r_timeouts=0, r_maxbacklog=0;
+    uint64_t drawn_rbacklog=(uint64_t)-1, drawn_rtimeouts=0;
     uint64_t prev_task_ticks[128];
     proc_t procs[32]; int nproc=0;
     /* snapshot do ultimo frame desenhado (pular redesenho ocioso) */
@@ -133,6 +135,7 @@ void _start(void){
                 ncpus=n;
             }
             { unsigned long mi=sys_meminfo(); mem_total_p=mi&0xffffffffUL; mem_free_p=(mi>>32)&0xffffffffUL; }
+            { render_stats_t rs; if(sys_render_stats(&rs)==0){ r_backlog=rs.backlog; r_timeouts=rs.timeouts; r_maxbacklog=rs.max_backlog; } }
             /* processos */
             {
                 task_info_t ti[32];
@@ -170,7 +173,8 @@ void _start(void){
          * o winbuf nao fica dirty e o servidor tambem pula o repaint. */
         {
             int changed = !drawn_valid || mem_total_p!=drawn_totp || mem_free_p!=drawn_frep ||
-                          ncpus!=drawn_ncpus || total_pct!=drawn_total || nproc!=drawn_nproc;
+                          ncpus!=drawn_ncpus || total_pct!=drawn_total || nproc!=drawn_nproc ||
+                          r_backlog!=drawn_rbacklog || r_timeouts!=drawn_rtimeouts;
             if(!changed) for(int i=0;i<ncpus;i++) if(pcts[i]!=drawn_pcts[i]) changed=1;
             if(!changed) for(int i=0;i<nproc;i++)
                 if(procs[i].id!=drawn_procs[i].id || procs[i].pct!=drawn_procs[i].pct ||
@@ -246,10 +250,15 @@ void _start(void){
             char ln[48]; ln[0]=0; scat(ln,"+"); { char nb[12]; u2s((unsigned int)(nproc-rows),nb); scat(ln,nb); scat(ln," processos"); }
             sys_text(12,y,ln,0x8892A0,bg);
         }
+        { char ln[128], nb[24]; ln[0]=0; scat(ln,"Render: fila "); u2s((unsigned int)r_backlog,nb); scat(ln,nb);
+          scat(ln,"  max "); u2s((unsigned int)r_maxbacklog,nb); scat(ln,nb);
+          scat(ln,"  timeouts "); u2s((unsigned int)r_timeouts,nb); scat(ln,nb);
+          sys_text(12,y+16,ln,0x8892A0,bg); }
 
         /* salva snapshot do que foi desenhado */
         drawn_valid=1; drawn_ncpus=ncpus; drawn_total=total_pct; drawn_nproc=nproc;
         drawn_totp=mem_total_p; drawn_frep=mem_free_p;
+        drawn_rbacklog=r_backlog; drawn_rtimeouts=r_timeouts;
         for(int i=0;i<16;i++) drawn_pcts[i]=i<ncpus?pcts[i]:0;
         for(int i=0;i<nproc;i++) drawn_procs[i]=procs[i];
 

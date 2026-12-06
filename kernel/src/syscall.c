@@ -441,6 +441,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 72: /* fb_reset_clip */
             gfx2d_render_reset_clip();
             return 0;
+        case 73: { /* render_stats(out*): telemetria da fila de render */
+            gfx_render_stats_t *o=(gfx_render_stats_t*)(uintptr_t)f->rdi;
+            if(!o) return (uint64_t)-1;
+            gfx2d_render_stats(o);
+            return 0;
+        }
         case 67: { /* draw_bmp_scaled(path,x,y,w,h,radius) */
             if(!f->rdi) return (uint64_t)-1;
             if(!win_current() && gfx2d_render_offload_active() && gfx2d_render_enqueue_bmp((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9)) return 0;

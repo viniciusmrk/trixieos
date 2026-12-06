@@ -396,7 +396,7 @@ void _start(void){
                 sys_sleep(33); /* polling a ~30fps: mouse/relogio nao pedem mais */
                 continue;
             }
-            if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin && mb == last_mb && last_mx != -999) {
+            if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999) {
                 damage_only = 1;
                 ndmg = 0;
                 if (mx != last_mx || my != last_my) {
