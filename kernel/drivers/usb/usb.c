@@ -551,6 +551,10 @@ static int xhci_enumerate_port(uint8_t p) {
             uint32_t *epctx = (uint32_t*)(input + cs*(dci+1));
             uint8_t etype = (heps[e].attr&3)==3 ? (ep_in?7:3) : (ep_in?6:2);
             epctx[1] = (3u<<1) | ((uint32_t)etype<<3) | ((uint32_t)heps[e].mps<<16);
+            /* Interval (DW0 bits 23:16) p/ endpoints de interrupcao: sem
+             * ele o controlador real usa intervalo enorme padrao e o
+             * mouse parece em camera lenta (QEMU ignora o campo). */
+            if ((heps[e].attr&3)==3) epctx[0] |= ((uint32_t)heps[e].interval<<16);
             uint64_t ering = (uint64_t)(uintptr_t)ep_ring;
             epctx[2] = (uint32_t)ering | 1; epctx[3] = (uint32_t)(ering>>32);
             epctx[4] = heps[e].mps;
@@ -1390,6 +1394,15 @@ static void ms_handle_report(const uint8_t *r) {
         serial_write(" btn="); putdec(ms_btn); serial_write(" ready="); putdec(ms_ready); serial_write("\n");
         ++ms_reports_logged;
     }
+    /* Aceleracao suave por relatorio (precision em baixa velocidade,
+     * ganho em movimento rapido), com resto fracionario por eixo. */
+    { static int ms_fx, ms_fy;
+      int mag = (dx<0?-dx:dx) + (dy<0?-dy:dy);
+      int gain = mag<=3 ? 100 : (mag<=8 ? 150 : 225);
+      int sx = dx*gain + ms_fx, sy = dy*gain + ms_fy;
+      int adx = sx/100, ady = sy/100;
+      ms_fx = sx - adx*100; ms_fy = sy - ady*100;
+      dx = adx; dy = ady; }
     ms_x += dx; ms_y += dy;
     ms_pdx += dx; ms_pdy += dy;
     gfx_fb_t fb; gfx2d_get_fb(&fb);
