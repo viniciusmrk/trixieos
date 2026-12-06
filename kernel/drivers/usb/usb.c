@@ -202,7 +202,7 @@ static uint32_t ehci_msc_tag;
 static int ehci_msc_ready;
 static block_device_t ehci_msc_blk;
 /* EHCI HID mouse (polling): porta USB2-only/EHCI nao tem xHCI */
-static uint8_t ehci_ms_ready, ehci_ms_addr, ehci_ms_ep, ehci_ms_iface, ehci_ms_tog;
+static uint8_t ehci_ms_ready, ehci_ms_addr, ehci_ms_ep, ehci_ms_iface, ehci_ms_tog, ehci_ms_port;
 static uint16_t ehci_ms_mps;
 static uint8_t ehci_ms_buf[16];
 static volatile int ehci_ms_polling;
@@ -555,8 +555,8 @@ static int xhci_enumerate_port(uint8_t p) {
             epctx[4] = heps[e].mps;
             ep_ring[CMD_RING_SIZE-1].lo=(uint32_t)ering; ep_ring[CMD_RING_SIZE-1].hi=(uint32_t)(ering>>32);
             ep_ring[CMD_RING_SIZE-1].control=TRB_TYPE(6)|(1<<1)|1;
-            if (heps[e].prot==1) { hid_slot=slot; hid_dci=(uint8_t)dci; hid_ring=ep_ring; hid_idx=0; hid_cycle=1; hid_ready=1; new_kbd=1; }
-            else if (heps[e].prot==2) { ms_slot=slot; ms_dci=(uint8_t)dci; ms_port=p; ms_ring=ep_ring; ms_idx=0; ms_cycle=1; ms_ready=1; new_ms=1; }
+            if (heps[e].prot==1 && !hid_ready) { hid_slot=slot; hid_dci=(uint8_t)dci; hid_ring=ep_ring; hid_idx=0; hid_cycle=1; hid_ready=1; new_kbd=1; }
+            else if (heps[e].prot==2 && !ms_ready) { ms_slot=slot; ms_dci=(uint8_t)dci; ms_port=p; ms_ring=ep_ring; ms_idx=0; ms_cycle=1; ms_ready=1; new_ms=1; }
             serial_write("[KLOG] USB: HID prot="); putdec(heps[e].prot); serial_write(" ep="); puthex32(heps[e].addr); serial_write(" dci="); putdec(dci); serial_write("\n");
         }
         /* MSC bulk endpoints */
@@ -612,7 +612,7 @@ static int xhci_enumerate_port(uint8_t p) {
             if (ms_idx>=CMD_RING_SIZE-1){trb_t *l=&ms_ring[CMD_RING_SIZE-1]; uint64_t a=(uint64_t)(uintptr_t)ms_ring; l->lo=(uint32_t)a; l->hi=(uint32_t)(a>>32); l->status=0; l->control=TRB_TYPE(6)|(1<<1)|ms_cycle; ms_cycle^=1; ms_idx=0;}
             xhci_ring_doorbell(ms_slot,ms_dci); serial_write("[KLOG] USB: HID mouse armed\n"); } else ms_ready=0;
         }
-        if (is_msc && msc_rin && msc_rout) {
+        if (is_msc && msc_rin && msc_rout && !msc_ready) {
             (void)msc_iface;
             usb_msc_init_device(slot, p, msc_dci_in_l, msc_dci_out_l, msc_rin, msc_rout, msc_mps_in_l, msc_mps_out_l);
         }
@@ -1103,6 +1103,52 @@ static void ehci_wait_ms(uint32_t ms){
     }
 }
 
+/* Reset de porta EHCI (PORTSC RW1C: CSC(16) PEC(17) OCC(18) + PE/PR).
+ * Retorna 1 se a porta ficou conectada e habilitada (PED). */
+static int ehci_reset_port(uint8_t p){
+    uint32_t off = 0x44u + (uint32_t)p*4u;
+    uint32_t ps = ehci_rd32(off);
+    if(!(ps & 1u)) return 0;
+    const uint32_t ehci_rwc = (1u<<1)|(1u<<3)|(1u<<5)|(1u<<16)|(1u<<17)|(1u<<18);
+    ehci_wr32(off, (ps & ~ehci_rwc & ~(1u<<2)) | (1u<<8)); /* assert reset, PE=0 */
+    ehci_wait_ms(50);
+    ps = ehci_rd32(off);
+    ehci_wr32(off, (ps & ~ehci_rwc) & ~(1u<<8));             /* release PR */
+    for(int i=0;i<2000000;++i){ if(!(ehci_rd32(off)&(1u<<8))) break; __asm__ volatile("pause"); }
+    ehci_wait_ms(10);                                         /* recovery */
+    ps = ehci_rd32(off);
+    if(!(ps & 1u)) return 0;
+    if(!(ps & (1u<<2))) { serial_write("[KLOG] USB: EHCI port nao habilitado (companheiro?)\n"); return 0; }
+    return 1;
+}
+
+/* Hotplug EHCI por nivel: porta conectada e nao habilitada recebe
+ * reset+enumeracao (MSC ou HID mouse) se o slot correspondente esta
+ * livre; desconexao do mouse limpa o estado. Cada porta e tratada
+ * de forma independente (endereco 5 ou 6 conforme o ocupante). */
+static void ehci_hotplug_scan(void){
+    if(!ehci_ready) return;
+    for(uint8_t p=0;p<ehci_ports;++p){
+        uint32_t off = 0x44u + (uint32_t)p*4u;
+        uint32_t ps = ehci_rd32(off);
+        if(ps & (1u<<16)) /* CSC: limpa so esse bit RW1C */
+            ehci_wr32(off, (ps & ~((1u<<1)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<8)|(1u<<17)|(1u<<18))) | (1u<<16));
+        if(!(ps & 1u)){
+            if(ehci_ms_ready && ehci_ms_port==(uint8_t)(p+1)){ ehci_ms_ready=0; ehci_ms_port=0; serial_write("[KLOG] USB: EHCI mouse desconectado\n"); }
+            continue;
+        }
+        if(ps & (1u<<2)) continue;              /* PED: ja habilitada */
+        if(ehci_msc_ready && ehci_ms_ready) continue;
+        serial_write("[KLOG] USB: EHCI hotplug porta "); putdec(p+1); serial_write("\n");
+        if(!ehci_reset_port(p)) continue;
+        uint8_t addr = ehci_msc_ready ? 6 : 5;
+        if(ehci_control_xfer(0,64,0x00,5,addr,0,0,0)!=0) continue;
+        for(volatile int dly=0; dly<500000; ++dly) __asm__ volatile("pause");
+        if(!ehci_msc_ready && ehci_enumerate_msc(addr)==0){ serial_write("[KLOG] USB: EHCI MSC pronto (hotplug)\n"); continue; }
+        if(!ehci_ms_ready && ehci_enumerate_hid_mouse(addr)==0){ ehci_ms_port=(uint8_t)(p+1); serial_write("[KLOG] USB: EHCI HID mouse pronto (hotplug)\n"); }
+    }
+}
+
 static void ehci_probe(const pci_device_t *d) {
     if(!d || ehci_ready) return;
     uint32_t bar0 = pci_read_config32(d->bus,d->slot,d->func,0x10);
@@ -1176,32 +1222,16 @@ static void ehci_probe(const pci_device_t *d) {
     ehci_ready = 1;
     serial_write("[KLOG] USB: EHCI pronto ports="); putdec(ehci_ports); serial_write("\n");
 
-    /* Port scan: enumerate first MSC device */
-    for(uint8_t p=0;p<ehci_ports && !ehci_msc_ready; ++p){
-        uint32_t off = 0x44u + (uint32_t)p*4u;
-        uint32_t ps = ehci_rd32(off);
+    /* Port scan: enumerate first MSC/HID device found on any port */
+    for(uint8_t p=0;p<ehci_ports && !ehci_msc_ready && !ehci_ms_ready; ++p){
+        uint32_t ps = ehci_rd32(0x44u + (uint32_t)p*4u);
         if(!(ps & 1u)) continue;
-        /* EHCI port reset. PORTSC has RW1C bits CSC(1) PEC(3) OCC(5)=0x2A;
-         * mask them so we never write back a 1 accidentally, and never
-         * preserve PE(2)/PR(8). Clear PE, assert PR, hold >=50ms, release
-         * PR, wait ~10ms recovery. (EHCI spec; reference SaguiOS
-         * ehci_porta_resetar. The old 0x3A mask wrongly covered OCA(4).) */
-        const uint32_t ehci_rwc = (1u<<1)|(1u<<3)|(1u<<5);
-        ehci_wr32(off, (ps & ~ehci_rwc & ~(1u<<2)) | (1u<<8)); /* assert reset, PE=0 */
-        ehci_wait_ms(50);
-        ps = ehci_rd32(off);
-        ehci_wr32(off, ps & ~ehci_rwc & ~(1u<<8));             /* release PR */
-        for(int i=0;i<2000000;++i){ if(!(ehci_rd32(off)&(1u<<8))) break; __asm__ volatile("pause"); }
-        ehci_wait_ms(10);                                      /* reset recovery */
-        ps = ehci_rd32(off);
-        if(!(ps & 1u)) continue;
-        /* check port enabled; if not, may be low/full speed owned by companion */
-        if(!(ps & (1u<<2))) { serial_write("[KLOG] USB: EHCI port nao habilitado (companheiro?)\n"); continue; }
+        if(!ehci_reset_port(p)) continue;
         uint8_t addr = 5; /* avoid xHCI slot addr collisions conceptually; EHCI local */
         if(ehci_control_xfer(0,64,0x00,5,addr,0,0,0)==0){
             for(volatile int dly=0; dly<500000; ++dly) __asm__ volatile("pause");
             if(ehci_enumerate_msc(addr)==0) { serial_write("[KLOG] USB: EHCI MSC pronto\n"); break; }
-            if(ehci_enumerate_hid_mouse(addr)==0) { serial_write("[KLOG] USB: EHCI HID mouse pronto\n"); break; }
+            if(ehci_enumerate_hid_mouse(addr)==0) { ehci_ms_port=(uint8_t)(p+1); serial_write("[KLOG] USB: EHCI HID mouse pronto\n"); break; }
         } else {
             serial_write("[KLOG] USB: EHCI SET_ADDRESS falhou\n");
         }
@@ -1415,7 +1445,8 @@ void usb_poll(void) {
     if (now_tick - last_poll_tick < 1) return;
     last_poll_tick = now_tick;
     if (!usb_enabled) return;
-    if (ehci_ms_ready && !ms_ready) ehci_ms_poll(); /* xHCI tem preferencia */
+    if (ehci_ms_ready && !ms_ready) ehci_ms_poll();
+    { static uint32_t ehci_hp_cnt; if(++ehci_hp_cnt>=200){ ehci_hp_cnt=0; ehci_hotplug_scan(); } } /* xHCI tem preferencia */
     if (!xhci_found || !evt_ring || !xhci_rt) return;
     int got_kbd=0, got_ms=0;
     for (int n=0;n<64;++n) {
@@ -1481,11 +1512,14 @@ void usb_poll(void) {
             wr32(xhci_op, off, (sc & 0x0E01C3E0u) | (1u<<17)|(1u<<18)|(1u<<20)|(1u<<21)|(1u<<22)|(1u<<23));
             serial_write("[KLOG] USB: hotplug port "); putdec(p); serial_write(ccs?" connect\n":" disconnect\n");
             if (!ccs && ms_ready && ms_port == p) { ms_ready = 0; ms_port = 0; serial_write("[KLOG] USB: mouse desconectado\n"); }
+            if (!ccs && msc_ready && msc_port == p) { msc_ready = 0; serial_write("[KLOG] USB: MSC desconectado\n"); }
             if (ccs) {
                 uint32_t cur_sc = rd32(xhci_op, off);
                 /* always clear CSC */
                 wr32(xhci_op, off, (cur_sc & 0x0E00C3E0u) | (1u<<17));
-                if (!ms_ready && !msc_ready) (void)xhci_enumerate_port(p);
+                /* PED=0: porta conectada ainda nao enumerada (independente
+                 * de mouse/MSC ja ativos em outras portas) */
+                if (!(cur_sc & 2u)) (void)xhci_enumerate_port(p);
             }
         }
     }
