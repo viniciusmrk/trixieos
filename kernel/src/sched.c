@@ -437,7 +437,7 @@ void sched_wake(int id) {
     sched_lock_release(__slf4);
 }
 
-int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name) {
+int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name, const uint64_t *bss_flat, int bss_n) {
     uint32_t ksp=0;
     uint8_t *stack = alloc_kstack(&ksp);
     if (!stack) return -1;
@@ -456,6 +456,14 @@ int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char
     t->rsp = top; t->cr3 = cr3; t->state = TASK_READY; t->id = next_id++;
     t->parent_id = sched_current_id();
     t->heap_brk = 0x40000000ULL;
+    t->stack_top_dyn = (user_rsp + 0xFFFULL) & ~0xFFFULL;
+    t->stack_dyn_bottom = t->stack_top_dyn - 16*4096ULL;
+    t->demand_bss_n = 0;
+    if (bss_flat && bss_n > 0) {
+        if (bss_n > 4) bss_n = 4;
+        t->demand_bss_n = bss_n;
+        for (int bi=0; bi<bss_n; bi++) { t->demand_bss[bi][0]=bss_flat[bi*2]; t->demand_bss[bi][1]=bss_flat[bi*2+1]; }
+    }
     t->priority = 0;
     t->quantum = DEFAULT_QUANTUM;
     t->stack_base = stack; t->stack_pages = ksp; task_count++;
@@ -782,6 +790,35 @@ int sched_fd_stat(int fd, uint32_t *size, uint32_t *type){
     if(size) *size=st.size; if(type) *type=st.type; return 0;
 }
 
+/* Demand paging de usuario: mapeia a pagina que faltou se o endereco
+ * pertence a uma regiao crescivel da tarefa atual (pilha ate 4MB,
+ * heap ate o brk atual, faixas BSS do ELF). Retorna 1 se mapeou. */
+int sched_user_demand_grow(uint64_t addr) {
+    int cpu = smp_cpu_index();
+    if (cpu < 0 || cpu >= MAX_CPUS) return 0;
+    task_t *cur = current_cpu[cpu];
+    if (!cur || !cur->cr3) return 0;
+    uint64_t page = addr & ~0xFFFULL;
+    int is_stack = 0, is_heap = 0, is_bss = 0;
+    if (cur->stack_top_dyn && page >= cur->stack_top_dyn - 4*1024*1024ULL && page < cur->stack_dyn_bottom) is_stack = 1;
+    if (page >= 0x40000000ULL && page < cur->heap_brk) is_heap = 1;
+    if (!is_stack && !is_heap) {
+        for (int i=0; i<cur->demand_bss_n; i++)
+            if (page >= cur->demand_bss[i][0] && page < cur->demand_bss[i][1]) { is_bss = 1; break; }
+    }
+    if (!is_stack && !is_heap && !is_bss) return 0;
+    void *pg = pmm_alloc_page();
+    if (!pg) return 0;
+    memset(pg, 0, 4096);
+    if (vmm_map_page_in((uint64_t*)(uintptr_t)cur->cr3, page, (uint64_t)(uintptr_t)pg,
+                         VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER) != 0) {
+        pmm_free_page(pg);
+        return 0;
+    }
+    if (is_stack && page < cur->stack_dyn_bottom) cur->stack_dyn_bottom = page;
+    return 1;
+}
+
 uint64_t sched_sbrk(int64_t inc) {
     int cpu = smp_cpu_index();
     uint64_t __slf22 = sched_lock_acquire();
@@ -793,20 +830,10 @@ uint64_t sched_sbrk(int64_t inc) {
     uint64_t heap_base = 0x40000000ULL;
     uint64_t heap_limit = 0x7F800000ULL; /* ~1GB por app; pilha comeca em 0x7FC00000 */
     if (new_brk < heap_base || new_brk > heap_limit) { sched_lock_release(__slf22); return (uint64_t)-1; }
-    uint64_t old_page = (old + 0xFFFULL) & ~0xFFFULL;
-    uint64_t new_page = (new_brk + 0xFFFULL) & ~0xFFFULL;
-    uint64_t pml4 = cur->cr3;
     cur->heap_brk = new_brk;
     sched_lock_release(__slf22);
-
-    if (new_page > old_page) {
-        for (uint64_t va = old_page; va < new_page; va += 0x1000) {
-            void *pg = pmm_alloc_page();
-            if (!pg) return (uint64_t)-1;
-            memset(pg, 0, 4096);
-            if (vmm_map_page_in((uint64_t*)pml4, va, (uint64_t)(uintptr_t)pg, VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER) != 0) return (uint64_t)-1;
-        }
-    }
-    /* shrink: we don't unmap for simplicity */
+    /* Lazy: paginas do heap sao mapeadas sob demanda no #PF
+     * (sched_user_demand_grow) — app leve nao paga pelo que nao toca.
+     * Shrink: nao desmapeia (como antes). */
     return old;
 }

@@ -11,8 +11,25 @@
 #include <kernel/sched.h>
 #include <kernel/port.h>
 #include <kernel/vfs.h>
+#include <kernel/app.h>
 
 extern void syscall_entry(void);
+
+/* Toca (mapeia sob demanda) as paginas do buffer de usuario ANTES de
+ * o kernel copiar para/dele: sem isso, copiar para uma pagina BSS/
+ * heap ainda nao tocada pelo app perdia os dados silenciosamente
+ * (o grow mapeava uma pagina apos o fault no meio do memcpy). */
+static void touch_user_range(uint64_t addr, uint64_t len){
+    if(!addr || !len) return;
+    uint64_t cr3 = sched_current_cr3();
+    if(!cr3) return;
+    uint64_t a0 = addr & ~0xFFFULL;
+    uint64_t a1 = (addr + len + 0xFFFULL) & ~0xFFFULL;
+    for(uint64_t va=a0; va<a1; va+=0x1000){
+        if(vmm_virt_to_phys_in((uint64_t*)(uintptr_t)cr3, va) == 0)
+            sched_user_demand_grow(va);
+    }
+}
 
 typedef struct { uint32_t w,h,pitch,bpp; } fb_info_t;
 
@@ -243,10 +260,17 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         }
         case 30: /* vfs_read(path,buf,max) */ {
             if(!f->rdi||!f->rsi) return (uint64_t)-1;
+            touch_user_range(f->rsi,(uint64_t)f->rdx);
             return (uint64_t)(int64_t)vfs_read((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(size_t)f->rdx);
+        }
+        case 75: /* vfs_read_at(path,buf,len,off) */ {
+            if(!f->rdi||!f->rsi) return (uint64_t)-1;
+            touch_user_range(f->rsi,(uint64_t)f->rdx);
+            return (uint64_t)(int64_t)vfs_read_at((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(size_t)f->rdx,(size_t)f->r10);
         }
         case 31: /* vfs_write(path,buf,len) */ {
             if(!f->rdi||!f->rsi) return (uint64_t)-1;
+            touch_user_range(f->rsi,(uint64_t)f->rdx);
             return (uint64_t)(int64_t)vfs_write((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(size_t)f->rdx);
         }
         case 32: /* vfs_list(path,buf,max_entries) - buf is vfs_node_t-like */ {
@@ -441,6 +465,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 72: /* fb_reset_clip */
             gfx2d_render_reset_clip();
             return 0;
+        case 74: { /* app_install_pkg(path): instala pacote .txpk */
+            const char *p=(const char*)(uintptr_t)f->rdi;
+            if(!p) return (uint64_t)-1;
+            char pbuf[160]; int pi=0; for(; pi<159 && p[pi]; pi++) pbuf[pi]=p[pi]; pbuf[pi]=0;
+            return (uint64_t)(int64_t)app_install_pkg(pbuf);
+        }
         case 73: { /* render_stats(out*): telemetria da fila de render */
             gfx_render_stats_t *o=(gfx_render_stats_t*)(uintptr_t)f->rdi;
             if(!o) return (uint64_t)-1;
@@ -484,7 +514,7 @@ void syscall_init(void) {
 
 
 extern void proc_enter_user(uint64_t entry, uint64_t user_rsp, uint64_t pml4_phys);
-extern int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name);
+extern int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name, const uint64_t *bss_flat, int bss_n);
 
 static int proc_last_tid = 0;
 int proc_last_task_id(void){ return proc_last_tid; }
@@ -507,8 +537,9 @@ static uint64_t push_user_str(uint64_t *rsp, uint64_t pml4, const char *s){
 
 int proc_exec(const char *path, char *const argv[]) {
     uint64_t entry=0, pml4=0, stack_top=0;
+    uint64_t bss_ranges[4][2]; int bss_n=0;
     serial_write("[KLOG] exec: load begin "); serial_write(path); serial_write("\n");
-    if (elf_load_user(path, &entry, &pml4, &stack_top) != 0) {
+    if (elf_load_user(path, &entry, &pml4, &stack_top, bss_ranges, &bss_n) != 0) {
         serial_write("[KLOG] exec: load fail "); serial_write(path); serial_write("\n");
         return -1;
     }
@@ -529,7 +560,7 @@ int proc_exec(const char *path, char *const argv[]) {
     serial_write("[KLOG] exec: stack ready\n");
     { uint64_t *p=(uint64_t*)pml4; for(int i=0;i<256;i++){ if(p[i]&1) p[i]|=4; } }
     serial_write("[KLOG] exec: spawning\n");
-    int tid = sched_spawn_user(entry, rsp, pml4, path);
+    int tid = sched_spawn_user(entry, rsp, pml4, path, &bss_ranges[0][0], bss_n);
     if (tid < 0) { serial_write("[KLOG] exec: spawn fail\n"); return -1; }
     proc_last_tid = tid;
     serial_write("[KLOG] exec: spawned tid="); /* simple decimal */

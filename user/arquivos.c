@@ -55,6 +55,16 @@ static int load_default_app(const char*ext, char*out, int outsz){
 static void set_status(char *st,const char*msg){ sncpy(st,msg,96); }
 static void open_file(const char*fullpath, const char*name, char*status){
     const char*ext = file_ext(name);
+    /* Pacote TXPK: duplo clique abre o instalador com o caminho
+     * depositado no arquivo pendente (launch nao passa argv). */
+    if(ext_eq(ext,".txpk")){
+        const char *hint="/usuario/.install-pending";
+        sys_vfs_create(hint);
+        { char buf[200]; int bi=0; for(int i=0;fullpath[i] && bi<190;i++) buf[bi++]=fullpath[i]; buf[bi++]='\n'; sys_vfs_write(hint,buf,(unsigned long)bi); }
+        if(sys_launch_gui("/aplicativos/Instalador/bin/instalador","Instalador")==0) set_status(status,"Abrindo instalador do pacote");
+        else set_status(status,"Instalador nao encontrado");
+        return;
+    }
     /* no extension: try as executable/app */
     if(ext[0]==0){ sys_launch_gui(fullpath,name); return; }
     /* known text-like types default to editor if no mime mapping */

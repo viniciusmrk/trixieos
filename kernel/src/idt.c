@@ -69,6 +69,10 @@ uint64_t isr_handler(struct interrupt_frame *f) {
          * SIGSEGV), nao o sistema inteiro. Falha no kernel continua panic. */
         int user_ctx = ((f->cs & 3) == 3) || (f->int_no == 14 && sched_current_cr3() != 0);
         if (user_ctx && f->int_no != 8) {
+            if (f->int_no == 14) {
+                uint64_t cr2v; __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2v));
+                if (sched_user_demand_grow(cr2v)) return (uint64_t)f;
+            }
             serial_write_nolock("[KLOG] tarefa morta por excecao tid="); serial_hex64((uint64_t)(uint32_t)sched_current_id());
             serial_write_nolock(" int="); serial_hex64(f->int_no);
             serial_write_nolock(" rip="); serial_hex64(f->rip);

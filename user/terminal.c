@@ -122,7 +122,7 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
     if(!cmd[0]) return;
     if(seqs(cmd,"help")){
         pushc("Comandos:",0x7DCFFF);
-        push("  help clear exit pwd cd ls cat echo mkdir touch stat rm cp mv");
+        push("  help clear exit pwd cd ls cat echo mkdir touch stat rm cp mv install");
         push("  rmdir head tail wc grep env export unset history");
         push("  uname whoami uptime ticks ps kill reboot poweroff");
     } else if(seqs(cmd,"clear")){
@@ -153,6 +153,14 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
         if(n<0){ pusherr("ls: erro ao listar"); }
         else if(n==0){ push("(vazio)"); }
         else for(int i=0;i<n;i++){ char line[96]; line[0]=0; scat(line,nodes[i].type==2?"[D] ":"[F] "); scat(line,nodes[i].name); if(nodes[i].type!=2){ char sz[16]; scat(line,"  "); u2s(nodes[i].size,sz); scat(line,sz); scat(line,"B"); } pushc(line, nodes[i].type==2?0x7AA2F7:0xC0CAF5); }
+    } else if(sstarts(cmd,"install ")){
+        char *arg=cmd+8; while(*arg==' ') arg++;
+        char path[160]; resolve_path(path,sizeof(path),cwd,arg);
+        long r=sys_app_install(path);
+        if(r==0) pushok("ok: pacote instalado (confira a dock)");
+        else if(r==-2) pusherr("install: manifest.txpk nao encontrado no pacote");
+        else if(r==-3) pusherr("install: dependencia ausente (veja o log de boot)");
+        else pusherr("install: falha ao instalar pacote");
     } else if(sstarts(cmd,"cat ")){
         char *arg=cmd+4; while(*arg==' ') arg++;
         char p[128]; resolve_path(p,sizeof(p),cwd,arg);

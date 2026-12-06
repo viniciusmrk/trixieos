@@ -30,6 +30,7 @@ build_app user/calculadora.c "$STAGE/aplicativos/Calculadora/bin/calculadora"
 build_app user/editor.c      "$STAGE/aplicativos/Bloco de Notas/bin/editor"
 build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app user/monitor.c     "$STAGE/aplicativos/Monitor/bin/monitor"
+build_app user/instalador.c  "$STAGE/aplicativos/Instalador/bin/instalador"
 build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
 
 mkdir -p "$STAGE/system/kernel"

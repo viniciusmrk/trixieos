@@ -1,0 +1,6 @@
+name=Instalador
+version=1.0
+exec=bin/instalador
+icon=/system/icons/info.bmp
+author=TrixieOS
+description=Instala pacotes .txpk (duplo clique no Arquivos)

@@ -15,7 +15,8 @@
 typedef struct { unsigned char e_ident[EI_NIDENT]; uint16_t e_type; uint16_t e_machine; uint32_t e_version; uint64_t e_entry; uint64_t e_phoff; uint64_t e_shoff; uint32_t e_flags; uint16_t e_ehsize; uint16_t e_phentsize; uint16_t e_phnum; uint16_t e_shentsize; uint16_t e_shnum; uint16_t e_shstrndx; } __attribute__((packed)) Elf64_Ehdr;
 typedef struct { uint32_t p_type; uint32_t p_flags; uint64_t p_offset; uint64_t p_vaddr; uint64_t p_paddr; uint64_t p_filesz; uint64_t p_memsz; uint64_t p_align; } __attribute__((packed)) Elf64_Phdr;
 
-int elf_load_user(const char *path, uint64_t *entry_out, uint64_t *pml4_out, uint64_t *stack_top_out) {
+int elf_load_user(const char *path, uint64_t *entry_out, uint64_t *pml4_out, uint64_t *stack_top_out, uint64_t bss_ranges[][2], int *bss_n_out) {
+    if (bss_n_out) *bss_n_out = 0;
     vfs_stat_t st;
     if (vfs_stat(path, &st) != 0) return -1;
     if (st.size < sizeof(Elf64_Ehdr) || st.size > 32*1024*1024) return -1; /* 64-bit: binario grande ok */
@@ -35,9 +36,19 @@ int elf_load_user(const char *path, uint64_t *entry_out, uint64_t *pml4_out, uin
         if (ph->p_type != PT_LOAD) continue;
         uint64_t seg_start = ph->p_vaddr & ~0xFFFULL;
         uint64_t seg_end = (ph->p_vaddr + ph->p_memsz + 0xFFFULL) & ~0xFFFULL;
+        uint64_t file_end = (ph->p_vaddr + ph->p_filesz + 0xFFFULL) & ~0xFFFULL;
+        if (file_end > seg_end) file_end = seg_end;
         uint64_t flags = VMM_FLAG_PRESENT | VMM_FLAG_USER;
         if (ph->p_flags & PF_W) flags |= VMM_FLAG_WRITE;
-        for (uint64_t va=seg_start; va<seg_end; va+=0x1000) {
+        /* Paginas alem de filesz (BSS) NAO sao mapeadas agora: o
+         * demand pager do fault-handler as mapeia zeradas ao tocar.
+         * App leve nao paga pelo BSS que nao usa. */
+        if (file_end < seg_end && bss_ranges && bss_n_out && *bss_n_out < 4) {
+            bss_ranges[*bss_n_out][0] = file_end;
+            bss_ranges[*bss_n_out][1] = seg_end;
+            (*bss_n_out)++;
+        }
+        for (uint64_t va=seg_start; va<file_end; va+=0x1000) {
             void *pg = pmm_alloc_page();
             if (!pg) { kfree(buf); return -1; }
             memset(pg, 0, 4096);
@@ -52,9 +63,10 @@ int elf_load_user(const char *path, uint64_t *entry_out, uint64_t *pml4_out, uin
         }
     }
 
-    /* allocate user stack (4MB: apps com buffers grandes em stack) */
+    /* allocate user stack: so o topo (64KB) agora; o resto cresce
+     * sob demanda via fault até 4MB abaixo do topo */
     uint64_t stack_top = 0x0000000080000000ULL; /* 2GB */
-    for (uint64_t va=stack_top - 1024*0x1000; va<stack_top; va+=0x1000) {
+    for (uint64_t va=stack_top - 16*0x1000; va<stack_top; va+=0x1000) {
         void *pg = pmm_alloc_page();
         if (!pg) { kfree(buf); return -1; }
         memset(pg,0,4096);

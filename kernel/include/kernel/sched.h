@@ -22,6 +22,10 @@ typedef struct task {
     int exit_code;
     uint64_t wake_tick;
     uint64_t heap_brk;
+    uint64_t stack_top_dyn;    /* topo da pilha de usuario (demand paging) */
+    uint64_t stack_dyn_bottom; /* pagina mais baixa ja mapeada da pilha */
+    uint64_t demand_bss[4][2]; /* faixas BSS sob demanda [lo,hi) */
+    int demand_bss_n;
     void *stack_base;
     uint32_t stack_pages;
     uint64_t entry_rip;  /* recuperacao de frame corrompido/fora da stack */
@@ -41,8 +45,9 @@ void sched_init(void);
 uint64_t sched_tick(struct interrupt_frame *f);
 uint64_t sched_tick_nocount(struct interrupt_frame *f); /* yield/IPI: troca sem cobrar estatistica */
 void sched_charge_work(int cpu, uint64_t entries); /* soma ticks de trabalho (render offload) */
+int sched_user_demand_grow(uint64_t fault_addr); /* mapeia pagina sob demanda (pilha/heap/BSS) */
 int sched_spawn(void (*entry)(void), const char *name);
-int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name);
+int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name, const uint64_t *bss_flat, int bss_n);
 void sched_kill_current(int code);
 void sched_kill(int id);
 uint64_t sched_current_cr3(void);

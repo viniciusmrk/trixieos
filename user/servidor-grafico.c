@@ -209,6 +209,7 @@ void _start(void){
     int drag_tid = 0, drag_dx = 0, drag_dy = 0; /* arrastar janela pela barra de titulo */
     int menu_open = 0; /* menu do botao TrixieOS na barra superior */
     int last_mx = -999, last_my = -999, last_mb = -999, last_sec = -999, last_nwin = -1;
+    long last_scan_tick = 0;
     win_info_t wins[16];
 
     for (;;){
@@ -227,6 +228,15 @@ void _start(void){
         if (mx < 0) mx = 0; if (my < 0) my = 0;
         if (mx >= W) mx = W-1; if (my >= H) my = H-1;
 
+        /* Rescan da dock a cada ~3s: app recem-instalado via TXPK
+         * aparece sem reiniciar o servidor */
+        if (sys_ticks() - last_scan_tick >= 300) {
+            last_scan_tick = sys_ticks();
+            scan_dock(W);
+            dock_w = dyn_n * SLOT_W + 12;
+            dock_x = (W - dock_w) / 2;
+        }
+
         /* Lista de janelas (compositor) - em idle, consulta menos
          * frequentemente para reduzir syscalls/sem preempcoes a toa */
         static int win_poll_cnt = 0;
@@ -242,7 +252,8 @@ void _start(void){
 
         /* Foca automaticamente a janela recem-aberta (e limpa foco morto/minimizado) */
         {
-            if (focus_newest) {
+            static int prev_nwin_auto = 0;
+            if (focus_newest || nwin > prev_nwin_auto) {
                 focus_newest = 0;
                 focused_tid = 0;
                 for (int wi = nwin-1; wi >= 0; wi--) if (!wins[wi].minimized) { focused_tid = wins[wi].tid; break; }
@@ -256,6 +267,7 @@ void _start(void){
                     if (focused_tid) sys_win_focus(focused_tid);
                 }
             }
+            prev_nwin_auto = nwin;
         }
 
         /* Cliques: icone desktop/dock abre janela; janela foca; bolinha fecha */

@@ -167,6 +167,20 @@ static int txpk_extract(const char *pkg_path, const char *id){
 static int dep_is_known(const char *d){
     return strcmp(d,"libc")==0 || strcmp(d,"libgfx2d")==0 || strcmp(d,"libtrixie")==0 || strcmp(d,"libm")==0;
 }
+/* Dependencia satisfeita: lib do sistema OU app instalado (pasta ou
+ * arquivo .txpk presente em /aplicativos). */
+static int dep_is_satisfied(const char *d){
+    if(dep_is_known(d)) return 1;
+    if(app_find(d)) return 1;
+    char p[160]; vfs_stat_t st;
+    strncpy(p,"/aplicativos/",sizeof(p)-1); p[sizeof(p)-1]=0;
+    strncat(p,d,sizeof(p)-strlen(p)-1); strncat(p,"/manifest.txpk",sizeof(p)-strlen(p)-1);
+    if(vfs_stat(p,&st)==0) return 1;
+    strncpy(p,"/aplicativos/",sizeof(p)-1); p[sizeof(p)-1]=0;
+    strncat(p,d,sizeof(p)-strlen(p)-1); strncat(p,".txpk",sizeof(p)-strlen(p)-1);
+    if(vfs_stat(p,&st)==0) return 1;
+    return 0;
+}
 static int check_system_deps(const app_info_t *a){
     if(!a->deps[0]) return 0;
     char buf[64]; strncpy(buf,a->deps,sizeof(buf)-1); buf[sizeof(buf)-1]=0;
@@ -178,11 +192,29 @@ static int check_system_deps(const app_info_t *a){
         char tok[32]; int t=0;
         while(*p && *p!=' ' && *p!='\t' && t<31) tok[t++]=*p++;
         tok[t]=0;
-        if(tok[0] && !dep_is_known(tok)){
+        if(tok[0] && !dep_is_satisfied(tok)){
             serial_write("[KLOG] APP: dependencia ausente: "); serial_write(tok); serial_write("\\n");
             return -1;
         }
     }
+    return 0;
+}
+
+/* Instala um pacote .txpk (arquivo) sob demanda: le o manifest do
+ * pacote, confere dependencias (libs + apps instalados), extrai
+ * para /aplicativos/<id>/ com a marca .txpk-installed e re-escaneia
+ * o registro. Retorna 0 ok, -2 sem manifest, -3 dependencia, -4 extracao. */
+int app_install_pkg(const char *pkg_path){
+    if(!pkg_path || !pkg_path[0]) return -1;
+    const char *bn=pkg_path; for(const char *q=pkg_path;*q;q++) if(*q=='/') bn=q+1;
+    char id[64]; int ii=0; for(; bn[ii] && bn[ii]!='.' && ii<63; ii++) id[ii]=bn[ii]; id[ii]=0;
+    if(!id[0]) return -1;
+    app_info_t tmp; memset(&tmp,0,sizeof(tmp));
+    if(txpk_read_manifest(pkg_path, id, &tmp)!=0) return -2;
+    if(check_system_deps(&tmp)!=0) return -3;
+    if(txpk_extract(pkg_path, id)!=0) return -4;
+    app_scan();
+    serial_write("[KLOG] APP: instalado "); serial_write(id); serial_write("\n");
     return 0;
 }
 

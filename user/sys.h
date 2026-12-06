@@ -23,12 +23,14 @@ static inline long sys_fb_set_clip(int x,int y,int w,int h){ return _sc(71,x,y,w
 static inline long sys_fb_reset_clip(void){ return _sc(72,0,0,0,0,0,0); }
 typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; } render_stats_t;
 static inline long sys_render_stats(render_stats_t*st){ return _sc(73,(long)st,0,0,0,0,0); }
+static inline long sys_app_install(const char*path){ return _sc(74,(long)path,0,0,0,0,0); }
 static inline long sys_get_event(app_event_t*e){ return _sc(16,(long)e,0,0,0,0,0); }
 static inline long sys_sleep(uint32_t ms){ return _sc(17,ms,0,0,0,0,0); }
 static inline long sys_ticks(void){ return _sc(18,0,0,0,0,0,0); }
 static inline long sys_put_pixel(int x,int y,uint32_t c){ return _sc(19,x,y,c,0,0,0); }
 static inline long sys_draw_bmp(const char*path,int x,int y){ return _sc(20,(long)path,x,y,0,0,0); }
 static inline long sys_vfs_read(const char*path,void*buf,unsigned long max){ return _sc(30,(long)path,(long)buf,(long)max,0,0,0); }
+static inline long sys_vfs_read_at(const char*path,void*buf,unsigned long max,unsigned long off){ return _sc(75,(long)path,(long)buf,(long)max,(long)off,0,0); }
 static inline long sys_vfs_write(const char*path,const void*buf,unsigned long len){ return _sc(31,(long)path,(long)buf,(long)len,0,0,0); }
 static inline long sys_vfs_list(const char*path,void*buf,int max){ return _sc(32,(long)path,(long)buf,max,0,0,0); }
 typedef struct { uint32_t inode; uint8_t type; uint32_t size; } vfs_stat_t;
