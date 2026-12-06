@@ -44,6 +44,7 @@ typedef struct { int tid,x,y,w,h,wx,wy,ww,wh; char title[48]; } win_info_t;
 static inline long sys_win_list(win_info_t*buf,int max){ return _sc(60,(long)buf,max,0,0,0,0); }
 static inline long sys_win_blit(int tid){ return _sc(61,tid,0,0,0,0,0); }
 static inline long sys_win_focus(int tid){ return _sc(62,tid,0,0,0,0,0); }
+static inline long sys_win_push_event(int tid,int type,int key,int mx,int my,int mb){ return _sc(63,tid,type,key,mx,my,mb); }
 static inline void* sys_sbrk(long inc){ long r=_sc(48,inc,0,0,0,0,0); if(r==(long)-1) return (void*)0; return (void*)r; }
 #define O_RDONLY 0
 #define O_WRONLY 1

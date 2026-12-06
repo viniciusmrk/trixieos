@@ -26,7 +26,10 @@ void sleep_ms(uint32_t ms) {
     /* PIT configured at 100Hz in our init; 1 tick = 10ms */
     uint64_t wait_ticks = (ms + 9) / 10;
     uint64_t target = ticks + wait_ticks;
+    /* Restaurar flags da entrada no fim (syscall entra com cli) */
+    uint64_t saved; __asm__ volatile("pushfq; pop %0":"=r"(saved)::"memory");
     while (ticks < target) {
-        __asm__ volatile ("hlt");
+        __asm__ volatile ("sti; hlt; cli");
     }
+    __asm__ volatile("push %0; popfq"::"r"(saved):"memory","cc");
 }

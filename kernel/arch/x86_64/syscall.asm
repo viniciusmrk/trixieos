@@ -7,6 +7,8 @@ EXTERN sched_kill_current
 section .text
 ; syscall: rax=num, rdi,rsi,rdx,r10,r8,r9=args; rcx=rip, r11=rflags
 syscall_entry:
+    cli                     ; sem tick na janela com RSP do usuario
+                            ; (frame de IRQ cairia na stack do usuario)
     swapgs
     mov [gs:16], rsp        ; save user rsp
     mov rsp, [gs:8]         ; kernel stack
@@ -64,6 +66,7 @@ syscall_entry:
     mov ax, 0x10
     mov ds, ax
     mov es, ax
+    sti                     ; entrada de syscall fez cli; religar ao voltar
     pop r15
     pop r14
     pop r13

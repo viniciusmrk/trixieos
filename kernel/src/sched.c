@@ -28,6 +28,20 @@ static uint64_t stat_ticks[MAX_CPUS];
 static uint64_t stat_idle[MAX_CPUS];
 static uint64_t stat_switches[MAX_CPUS];
 static uint64_t stat_steals[MAX_CPUS];
+
+/* Tracking do dono do sched_lock (diagnostico de deadlock) */
+static volatile uint64_t sched_lock_owner_rip;
+static volatile int sched_lock_owner_cpu = -1;
+static inline uint64_t sched_lock_acquire(void){
+    uint64_t f = spinlock_acquire_irqsave(&sched_lock);
+    sched_lock_owner_rip = (uint64_t)__builtin_return_address(0);
+    sched_lock_owner_cpu = smp_cpu_index();
+    return f;
+}
+static inline void sched_lock_release(uint64_t f){
+    sched_lock_owner_rip = 0; sched_lock_owner_cpu = -1;
+    spinlock_release_irqrestore(&sched_lock, f);
+}
 #define DEFAULT_QUANTUM 100  /* ticks before preemption */
 
 static task_t *alloc_task(void) {
@@ -36,10 +50,16 @@ static task_t *alloc_task(void) {
     return 0;
 }
 
+static int rq_contains_any(task_t *x);
 static void rq_push(int cpu, task_t *t) {
+    if (rq_contains_any(t)) return; /* ja enfileirada: evita ciclo/duplicacao */
     t->next = 0;
     if (!runq[cpu]) { runq[cpu]=t; return; }
-    task_t *p = runq[cpu]; while (p->next) p=p->next; p->next=t;
+    task_t *p = runq[cpu];
+    int guard = 0;
+    while (p->next && ++guard < MAX_TASKS) p = p->next;
+    if (guard >= MAX_TASKS) return; /* fila corrompida: nao loopar */
+    p->next = t;
 }
 
 static task_t *rq_pop(int cpu) {
@@ -86,6 +106,7 @@ static void setup_idle(int cpu, int make_current) {
     f->rip=(uint64_t)(uintptr_t)idle_fn; f->cs=0x08; f->rflags=0x202;
     f->rsp=top+sizeof(struct interrupt_frame); f->ss=0x10;
     t->rsp=top; t->id=next_id++; t->stack_base=stack; t->stack_pages=sp;
+    t->entry_rip=(uint64_t)(uintptr_t)idle_fn; t->entry_rsp=0; t->entry_arg=0; t->entry_cs=0x08; t->entry_ss=0x10;
     t->priority = 0; t->quantum = DEFAULT_QUANTUM;
     idle_task[cpu]=t;
     if(make_current){ t->state=TASK_RUNNING; current_cpu[cpu]=t; }
@@ -95,6 +116,7 @@ static void setup_idle(int cpu, int make_current) {
 
 void sched_init(void) {
     spinlock_init(&sched_lock);
+    { extern void gdt_fix_ist1(void); gdt_fix_ist1(); }
     kernel_cr3 = (uint64_t)(uintptr_t)vmm_kernel_pml4();
 
     memset(tasks,0,sizeof(tasks));
@@ -110,11 +132,11 @@ void sched_init(void) {
     serial_write("[KLOG] Scheduler inicializado\n");
 }
 
-static int rq_contains(int cpu, task_t *x){ for(task_t *p=runq[cpu]; p; p=p->next) if(p==x) return 1; return 0; }
+static int rq_contains(int cpu, task_t *x){ int g=0; for(task_t *p=runq[cpu]; p && g++<MAX_TASKS+2; p=p->next) if(p==x) return 1; return 0; }
 static int rq_contains_any(task_t *x){ int n=acpi_cpu_count(); if(n<=0) n=1; for(int c=0;c<n;c++) if(rq_contains(c,x)) return 1; return 0; }
 
 static int rq_count(int cpu){
-    int n=0; for(task_t *p=runq[cpu]; p; p=p->next) n++; return n;
+    int n=0; for(task_t *p=runq[cpu]; p && n<MAX_TASKS+2; p=p->next) n++; return n;
 }
 
 static task_t *pick_next(int cpu) {
@@ -149,13 +171,81 @@ static task_t *pick_next(int cpu) {
     return idle_task[cpu];
 }
 
+static void log_hex(const char *tag, uint64_t v){
+    char hx[17]; for (int i = 15; i >= 0; i--) { int d = (int)(v & 0xF); hx[i] = d < 10 ? '0' + d : 'a' + d - 10; v >>= 4; } hx[16] = 0;
+    serial_write(tag); serial_write(hx);
+}
+static void log_dec(const char *tag, int v){
+    char nb[16]; int ni = 0; char tmp[12]; int tj = 0;
+    serial_write(tag);
+    if (v < 0) { serial_write("-"); v = -v; }
+    if (!v) tmp[tj++] = '0';
+    while (v > 0) { tmp[tj++] = '0' + (v % 10); v /= 10; }
+    while (tj > 0) nb[ni++] = tmp[--tj]; nb[ni] = 0; serial_write(nb);
+}
+/* Se o frame salvo de t estiver fora da stack do kernel de t, reconstrói
+ * um frame limpo de entrada (rip/rsp/cs/ss de spawn) no topo da stack. */
+static uint64_t fix_frame(task_t *t){
+    if (!t || !t->stack_base || !t->rsp || !t->entry_rip) return t ? t->rsp : 0;
+    uint64_t lo = (uint64_t)(uintptr_t)t->stack_base;
+    uint64_t hi = lo + ((uint64_t)t->stack_pages << 12);
+    if (t->rsp >= lo && t->rsp < hi) return t->rsp;
+    static volatile int ff_left = 12;
+    if (__atomic_sub_fetch(&ff_left, 1, __ATOMIC_RELAXED) >= 0) {
+        serial_write("[KLOG] FIXFRAME tid="); log_dec("", t->id);
+        log_hex(" rsp=", t->rsp); log_hex(" stack=", lo); serial_write("\n");
+    }
+    struct interrupt_frame *nf = (struct interrupt_frame*)(uintptr_t)(hi - sizeof(struct interrupt_frame));
+    memset(nf, 0, sizeof(*nf));
+    nf->rip = t->entry_rip;
+    nf->cs = t->entry_cs ? t->entry_cs : 0x08;
+    nf->rflags = 0x202;
+    nf->ss = t->entry_ss ? t->entry_ss : 0x10;
+    nf->rsp = (nf->cs == 0x23) ? t->entry_rsp : hi;
+    nf->rdi = t->entry_arg;
+    nf->int_no = 48;
+    t->rsp = (uint64_t)nf;
+    return t->rsp;
+}
+/* Checagem na entrada de syscall: [gs:8] deve ser o topo da stack do kernel
+ * da tarefa atual. Retorna 1 se ok; senao grava [gs:8] em *out. */
+int sched_check_gs8(uint64_t *out){
+    uint64_t g8; __asm__ volatile("mov %%gs:8, %0" : "=r"(g8));
+    if (out) *out = g8;
+    int cpu = smp_cpu_index();
+    if (cpu < 0 || cpu >= MAX_CPUS) return 1;
+    task_t *cur = current_cpu[cpu];
+    if (!cur || !cur->stack_base) return 1;
+    uint64_t lo = (uint64_t)(uintptr_t)cur->stack_base;
+    uint64_t hi = lo + ((uint64_t)cur->stack_pages << 12);
+    return (g8 >= lo && g8 <= hi) ? 1 : 0;
+}
+
 uint64_t sched_tick(struct interrupt_frame *f) {
     int cpu = smp_cpu_index();
     if (cpu < 0 || cpu >= MAX_CPUS) return (uint64_t)f;
-    uint64_t __slf0 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf0;
+    if (!spinlock_try_acquire_irqsave(&sched_lock, &__slf0)) {
+        /* Lock ocupado (dono em outra CPU ou yield com lock tomado):
+         * nunca girar no handler de IRQ. Pula esta rodada. */
+        static volatile int busy_log_left = 6;
+        if (__atomic_sub_fetch(&busy_log_left, 1, __ATOMIC_RELAXED) >= 0) {
+            char nb[24]; int ni = 0;
+            serial_write("[KLOG] tick pula: sched_lock ocupado owner_cpu=");
+            int oc = sched_lock_owner_cpu;
+            if (oc < 0) serial_write("-1");
+            else { char tmp[12]; int tj = 0; int v = oc; if (!v) tmp[tj++] = '0'; while (v > 0) { tmp[tj++] = '0' + (v % 10); v /= 10; } while (tj > 0) nb[ni++] = tmp[--tj]; nb[ni] = 0; serial_write(nb); }
+            serial_write(" owner_rip=");
+            { uint64_t r = sched_lock_owner_rip; char hx[17]; for (int hi = 15; hi >= 0; hi--) { int d = (int)(r & 0xF); hx[hi] = d < 10 ? '0' + d : 'a' + d - 10; r >>= 4; } hx[16] = 0; serial_write(hx); }
+            serial_write("\n");
+        }
+        return (uint64_t)f;
+    }
+    sched_lock_owner_rip = (uint64_t)__builtin_return_address(0);
+    sched_lock_owner_cpu = cpu;
     stat_ticks[cpu]++;
     if(current_cpu[cpu] == idle_task[cpu]) stat_idle[cpu]++;
-    if (!kernel_cr3) { spinlock_release_irqrestore(&sched_lock, __slf0); return (uint64_t)f; }
+    if (!kernel_cr3) { sched_lock_release(__slf0); return (uint64_t)f; }
     uint64_t now = timer_get_ticks();
     for (int i=0;i<MAX_TASKS;++i) {
         if (tasks[i].state==TASK_BLOCKED && tasks[i].wake_tick!=0 && now>=tasks[i].wake_tick) {
@@ -173,13 +263,30 @@ uint64_t sched_tick(struct interrupt_frame *f) {
         memset(&tasks[i],0,sizeof(tasks[i]));
     }
     task_t *cur = current_cpu[cpu];
-    if (!cur) { spinlock_release_irqrestore(&sched_lock, __slf0); return (uint64_t)f; }
+    if (!cur) { sched_lock_release(__slf0); return (uint64_t)f; }
     /* Don't preempt a synchronous user process running inside a kernel task */
     if ((f->cs & 3) == 3 && cur->cr3 == 0) {
-        spinlock_release_irqrestore(&sched_lock, __slf0);
+        sched_lock_release(__slf0);
         return (uint64_t)f;
     }
     cur->rsp = (uint64_t)f;
+    /* Frame salvo deve estar na stack do kernel da propria tarefa;
+     * se estiver fora, log detalhado + reconstruir frame limpo. */
+    if (cur->stack_base) {
+        uint64_t lo = (uint64_t)(uintptr_t)cur->stack_base;
+        uint64_t hi = lo + ((uint64_t)cur->stack_pages << 12);
+        if ((uint64_t)f < lo || (uint64_t)f >= hi) {
+            static volatile int bf2_left = 8;
+            if (__atomic_sub_fetch(&bf2_left, 1, __ATOMIC_RELAXED) >= 0) {
+                uint64_t g8; __asm__ volatile("mov %%gs:8, %0" : "=r"(g8));
+                serial_write("[KLOG] BADF2 cpu="); log_dec("", cpu);
+                log_dec(" tid=", cur->id);
+                log_hex(" cs=", f->cs); log_hex(" rip=", f->rip); log_hex(" gs8=", g8);
+                serial_write("\n");
+            }
+        }
+    }
+    fix_frame(cur);
     /* Decrement quantum and preempt if expired */
     if (cur != idle_task[cpu]) {
         if (cur->quantum > 0) cur->quantum--;
@@ -207,7 +314,8 @@ uint64_t sched_tick(struct interrupt_frame *f) {
                 else __asm__ volatile("mov %%gs:40, %0" : "=r"(rsp0_val));
                 if (rsp0_val) { gdt_set_rsp0(cpu, rsp0_val); __asm__ volatile("mov %0, %%gs:8" :: "r"(rsp0_val) : "memory"); }
             }
-            spinlock_release_irqrestore(&sched_lock, __slf0);
+            sched_lock_release(__slf0);
+            fix_frame(next);
             return next->rsp ? next->rsp : (uint64_t)f;
         }
     }
@@ -236,17 +344,18 @@ uint64_t sched_tick(struct interrupt_frame *f) {
         else __asm__ volatile("mov %%gs:40, %0" : "=r"(rsp0_val));
         if (rsp0_val) { gdt_set_rsp0(cpu, rsp0_val); __asm__ volatile("mov %0, %%gs:8" :: "r"(rsp0_val) : "memory"); }
     }
-    spinlock_release_irqrestore(&sched_lock, __slf0);
+    sched_lock_release(__slf0);
+    fix_frame(next);
     return next->rsp ? next->rsp : (uint64_t)f;
 }
 
 static void task_trampoline(void (*entry)(void)) {
     entry();
-    uint64_t __slf1 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf1 = sched_lock_acquire();
     int cpu = smp_cpu_index();
     task_t *cur = current_cpu[cpu];
     if (cur) { cur->state = TASK_DEAD; task_count--; }
-    spinlock_release_irqrestore(&sched_lock, __slf1);
+    sched_lock_release(__slf1);
     for(;;) { __asm__ volatile("sti; hlt"); }
 }
 
@@ -254,9 +363,9 @@ int sched_spawn(void (*entry)(void), const char *name) {
     uint32_t ksp=0;
     uint8_t *stack = alloc_kstack(&ksp);
     if (!stack) return -1;
-    uint64_t __slf2 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf2 = sched_lock_acquire();
     task_t *t = alloc_task();
-    if (!t) { spinlock_release_irqrestore(&sched_lock, __slf2); for(uint32_t i=0;i<ksp;i++) pmm_free_page(stack+i*4096); return -1; }
+    if (!t) { sched_lock_release(__slf2); for(uint32_t i=0;i<ksp;i++) pmm_free_page(stack+i*4096); return -1; }
     uint64_t top = (uint64_t)stack + (uint64_t)ksp*4096;
     top -= sizeof(struct interrupt_frame);
     struct interrupt_frame *f = (struct interrupt_frame*)top;
@@ -268,12 +377,13 @@ int sched_spawn(void (*entry)(void), const char *name) {
     t->rsp = top; t->state = TASK_READY; t->id = next_id++; t->parent_id = sched_current_id(); t->stack_base=stack; t->stack_pages=ksp; task_count++;
     t->priority = 0;
     t->quantum = DEFAULT_QUANTUM;
+    t->entry_rip=(uint64_t)(uintptr_t)task_trampoline; t->entry_rsp=top+sizeof(struct interrupt_frame); t->entry_arg=(uint64_t)(uintptr_t)entry; t->entry_cs=0x08; t->entry_ss=0x10;
     if(name){ int i=0; for(;i<31 && name[i];i++) t->name[i]=name[i]; t->name[i]=0; }
     int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
     int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
     rq_push(target, t);
     send_resched(target);
-    spinlock_release_irqrestore(&sched_lock, __slf2);
+    sched_lock_release(__slf2);
     return t->id;
 }
 
@@ -281,16 +391,16 @@ void sched_yield(void) { __asm__ volatile("int $48"); }
 int sched_task_count(void) { return task_count; }
 
 void sched_block_current(void) {
-    uint64_t __slf3 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf3 = sched_lock_acquire();
     int cpu = smp_cpu_index();
     task_t *cur = current_cpu[cpu];
     if (cur && cur != idle_task[cpu]) cur->state = TASK_BLOCKED;
-    spinlock_release_irqrestore(&sched_lock, __slf3);
+    sched_lock_release(__slf3);
     sched_yield();
 }
 
 void sched_wake(int id) {
-    uint64_t __slf4 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf4 = sched_lock_acquire();
     for (int i=0;i<MAX_TASKS;++i) {
         if (tasks[i].id==id && tasks[i].state==TASK_BLOCKED) {
             tasks[i].state=TASK_READY; tasks[i].wake_tick=0;
@@ -301,16 +411,16 @@ void sched_wake(int id) {
             break;
         }
     }
-    spinlock_release_irqrestore(&sched_lock, __slf4);
+    sched_lock_release(__slf4);
 }
 
 int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name) {
     uint32_t ksp=0;
     uint8_t *stack = alloc_kstack(&ksp);
     if (!stack) return -1;
-    uint64_t __slf5 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf5 = sched_lock_acquire();
     task_t *t = alloc_task();
-    if (!t) { spinlock_release_irqrestore(&sched_lock, __slf5); for(uint32_t i=0;i<ksp;i++) pmm_free_page(stack+i*4096); return -1; }
+    if (!t) { sched_lock_release(__slf5); for(uint32_t i=0;i<ksp;i++) pmm_free_page(stack+i*4096); return -1; }
     uint64_t top = (uint64_t)stack + (uint64_t)ksp*4096;
     top -= sizeof(struct interrupt_frame);
     struct interrupt_frame *f = (struct interrupt_frame*)top;
@@ -326,28 +436,29 @@ int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char
     t->priority = 0;
     t->quantum = DEFAULT_QUANTUM;
     t->stack_base = stack; t->stack_pages = ksp; task_count++;
+    t->entry_rip=entry; t->entry_rsp=user_rsp; t->entry_arg=0; t->entry_cs=0x23; t->entry_ss=0x1b;
     if(name){ int i=0; for(;i<31 && name[i];i++) t->name[i]=name[i]; t->name[i]=0; }
     int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
     int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
     rq_push(target, t);
     send_resched(target);
-    spinlock_release_irqrestore(&sched_lock, __slf5);
+    sched_lock_release(__slf5);
     return t->id;
 }
 
 void sched_kill_current(int code) {
-    uint64_t __slf6 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf6 = sched_lock_acquire();
     int cpu = smp_cpu_index();
     task_t *cur = current_cpu[cpu];
     if (cur && cur != idle_task[cpu]) { cur->exit_code = code; cur->state = TASK_ZOMBIE; task_count--; }
-    spinlock_release_irqrestore(&sched_lock, __slf6);
+    sched_lock_release(__slf6);
     sched_yield();
     for(;;) __asm__ volatile("hlt");
 }
 
 void sched_kill(int id) {
     if (id <= 0) return;
-    uint64_t __slf7 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf7 = sched_lock_acquire();
     for (int i=0;i<MAX_TASKS;++i) {
         if (tasks[i].id==id && tasks[i].state!=TASK_DEAD) {
             tasks[i].state = TASK_DEAD;
@@ -355,19 +466,21 @@ void sched_kill(int id) {
             break;
         }
     }
-    spinlock_release_irqrestore(&sched_lock, __slf7);
+    sched_lock_release(__slf7);
 }
 
 void sched_sleep_ms(uint32_t ms) {
     uint64_t wait_ticks = (ms + 9) / 10;
     uint64_t target = timer_get_ticks() + wait_ticks;
-    uint64_t __slf8 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t saved; __asm__ volatile("pushfq; pop %0":"=r"(saved)::"memory");
+    uint64_t __slf8 = sched_lock_acquire();
     int cpu = smp_cpu_index();
     task_t *cur = current_cpu[cpu];
     if (cur && cur != idle_task[cpu]) { cur->wake_tick = target; cur->state = TASK_BLOCKED; }
-    spinlock_release_irqrestore(&sched_lock, __slf8);
+    sched_lock_release(__slf8);
     sched_yield();
-    while (timer_get_ticks() < target) __asm__ volatile("hlt");
+    while (timer_get_ticks() < target) __asm__ volatile("sti; hlt; cli");
+    __asm__ volatile("push %0; popfq"::"r"(saved):"memory","cc");
 }
 
 void sched_stats(uint64_t *ticks, uint64_t *switches, uint64_t *steals, int cpu) {
@@ -385,25 +498,25 @@ void sched_cpu_usage(int cpu, uint64_t *total_ticks, uint64_t *idle_ticks){
 uint64_t sched_current_cr3(void) {
     int cpu=smp_cpu_index();
     if(cpu<0||cpu>=MAX_CPUS) return 0;
-    uint64_t __slf9 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf9 = sched_lock_acquire();
     task_t *c=current_cpu[cpu];
     uint64_t cr3=c?c->cr3:0;
-    spinlock_release_irqrestore(&sched_lock, __slf9);
+    sched_lock_release(__slf9);
     return cr3;
 }
 
 int sched_task_alive(int id) {
     if(id<=0) return 0;
-    uint64_t __slf10 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf10 = sched_lock_acquire();
     int alive=0;
     for(int i=0;i<MAX_TASKS;++i){ if(tasks[i].id==id && tasks[i].state!=TASK_DEAD){ alive=1; break; } }
-    spinlock_release_irqrestore(&sched_lock, __slf10);
+    sched_lock_release(__slf10);
     return alive;
 }
 
 int sched_list(sched_task_info_t *out, int max) {
     if(!out || max<=0) return 0;
-    uint64_t __slf11 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf11 = sched_lock_acquire();
     int n=0;
     for(int i=0;i<MAX_TASKS && n<max;i++){
         if(tasks[i].id==0 || tasks[i].state==TASK_DEAD || tasks[i].state==TASK_ZOMBIE) continue;
@@ -413,14 +526,14 @@ int sched_list(sched_task_info_t *out, int max) {
         out[n].name[31]=0;
         n++;
     }
-    spinlock_release_irqrestore(&sched_lock, __slf11);
+    sched_lock_release(__slf11);
     return n;
 }
 
 int sched_waitpid(int pid, int *status) {
     int me = sched_current_id();
     for(;;){
-        uint64_t __slf12 = spinlock_acquire_irqsave(&sched_lock);
+        uint64_t __slf12 = sched_lock_acquire();
         for(int i=0;i<MAX_TASKS;i++){
             task_t *t=&tasks[i];
             if(t->id==0) continue;
@@ -430,7 +543,7 @@ int sched_waitpid(int pid, int *status) {
                 int rid=t->id, code=t->exit_code;
                 if(t->stack_base){ for(uint32_t p=0;p<t->stack_pages;++p) pmm_free_page((uint8_t*)t->stack_base+p*4096); }
                 memset(t,0,sizeof(*t));
-                spinlock_release_irqrestore(&sched_lock, __slf12);
+                sched_lock_release(__slf12);
                 if(status) *status=code;
                 return rid;
             }
@@ -442,7 +555,7 @@ int sched_waitpid(int pid, int *status) {
             if(pid>0 && tasks[i].id==pid){ has=1; break; }
             if(pid==-1 && tasks[i].parent_id==me && tasks[i].state!=TASK_DEAD){ has=1; break; }
         }
-        spinlock_release_irqrestore(&sched_lock, __slf12);
+        sched_lock_release(__slf12);
         if(!has) return -1;
         sched_sleep_ms(10);
     }
@@ -501,59 +614,59 @@ int sched_fd_open(const char *path, uint32_t flags){
     if(!exists) return -1;
     if(st.type==2) return -1; /* no dir fd yet */
     if(flags & VFS_O_TRUNC){ vfs_write(path,"",0); }
-    uint64_t __slf13 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf13 = sched_lock_acquire();
     task_t *cur=current_task();
-    if(!cur){ spinlock_release_irqrestore(&sched_lock, __slf13); return -1; }
+    if(!cur){ sched_lock_release(__slf13); return -1; }
     int fd=-1;
     for(int i=0;i<TASK_FD_MAX;i++){ if(!cur->fds[i].used){ fd=i; break; } }
-    if(fd<0){ spinlock_release_irqrestore(&sched_lock, __slf13); return -1; }
+    if(fd<0){ sched_lock_release(__slf13); return -1; }
     cur->fds[fd].used=1; cur->fds[fd].flags=flags; cur->fds[fd].off=0;
     int i=0; for(;i<127 && path[i];i++) cur->fds[fd].path[i]=path[i]; cur->fds[fd].path[i]=0;
-    spinlock_release_irqrestore(&sched_lock, __slf13);
+    sched_lock_release(__slf13);
     return fd;
 }
 int sched_fd_close(int fd){
-    uint64_t __slf14 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf14 = sched_lock_acquire();
     task_t *cur=current_task();
-    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ spinlock_release_irqrestore(&sched_lock, __slf14); return -1; }
+    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ sched_lock_release(__slf14); return -1; }
     cur->fds[fd].used=0; cur->fds[fd].path[0]=0; cur->fds[fd].off=0; cur->fds[fd].flags=0;
-    spinlock_release_irqrestore(&sched_lock, __slf14);
+    sched_lock_release(__slf14);
     return 0;
 }
 int sched_fd_read(int fd, void *buf, int len){
     if(!buf||len<=0) return -1;
     char path[128]; uint64_t off=0;
-    uint64_t __slf15 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf15 = sched_lock_acquire();
     task_t *cur=current_task();
-    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ spinlock_release_irqrestore(&sched_lock, __slf15); return -1; }
+    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ sched_lock_release(__slf15); return -1; }
     int i=0; for(;i<127&&cur->fds[fd].path[i];i++) path[i]=cur->fds[fd].path[i]; path[i]=0;
     off=cur->fds[fd].off;
-    spinlock_release_irqrestore(&sched_lock, __slf15);
+    sched_lock_release(__slf15);
     int r=vfs_read_at(path,buf,(size_t)len,(size_t)off);
-    if(r>0){ uint64_t __slf16 = spinlock_acquire_irqsave(&sched_lock); cur=current_task(); if(cur && cur->fds[fd].used) cur->fds[fd].off=off+(uint64_t)r; spinlock_release_irqrestore(&sched_lock, __slf16); }
+    if(r>0){ uint64_t __slf16 = sched_lock_acquire(); cur=current_task(); if(cur && cur->fds[fd].used) cur->fds[fd].off=off+(uint64_t)r; sched_lock_release(__slf16); }
     return r;
 }
 int sched_fd_write(int fd, const void *buf, int len){
     if(!buf||len<0) return -1;
     char path[128]; uint64_t off=0; uint32_t flags=0;
-    uint64_t __slf17 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf17 = sched_lock_acquire();
     task_t *cur=current_task();
-    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ spinlock_release_irqrestore(&sched_lock, __slf17); return -1; }
+    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ sched_lock_release(__slf17); return -1; }
     int i=0; for(;i<127&&cur->fds[fd].path[i];i++) path[i]=cur->fds[fd].path[i]; path[i]=0;
     off=cur->fds[fd].off; flags=cur->fds[fd].flags;
-    spinlock_release_irqrestore(&sched_lock, __slf17);
+    sched_lock_release(__slf17);
     if(flags & VFS_O_APPEND){ vfs_stat_t st; if(vfs_stat(path,&st)==0) off=st.size; }
     int r=vfs_write_at(path,buf,(size_t)len,(size_t)off);
-    if(r>0){ uint64_t __slf18 = spinlock_acquire_irqsave(&sched_lock); cur=current_task(); if(cur && cur->fds[fd].used) cur->fds[fd].off=off+(uint64_t)r; spinlock_release_irqrestore(&sched_lock, __slf18); }
+    if(r>0){ uint64_t __slf18 = sched_lock_acquire(); cur=current_task(); if(cur && cur->fds[fd].used) cur->fds[fd].off=off+(uint64_t)r; sched_lock_release(__slf18); }
     return r;
 }
 int sched_fd_lseek(int fd, int off, int whence){
-    uint64_t __slf19 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf19 = sched_lock_acquire();
     task_t *cur=current_task();
-    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ spinlock_release_irqrestore(&sched_lock, __slf19); return -1; }
+    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ sched_lock_release(__slf19); return -1; }
     char path[128]; int i=0; for(;i<127&&cur->fds[fd].path[i];i++) path[i]=cur->fds[fd].path[i]; path[i]=0;
     uint64_t cur_off=cur->fds[fd].off;
-    spinlock_release_irqrestore(&sched_lock, __slf19);
+    sched_lock_release(__slf19);
     uint64_t base=0;
     if(whence==0) base=0;
     else if(whence==1) base=cur_off;
@@ -561,36 +674,36 @@ int sched_fd_lseek(int fd, int off, int whence){
     else return -1;
     int64_t n=(int64_t)base + (int64_t)off;
     if(n<0) n=0;
-    uint64_t __slf20 = spinlock_acquire_irqsave(&sched_lock); cur=current_task(); if(cur && cur->fds[fd].used) cur->fds[fd].off=(uint64_t)n; spinlock_release_irqrestore(&sched_lock, __slf20);
+    uint64_t __slf20 = sched_lock_acquire(); cur=current_task(); if(cur && cur->fds[fd].used) cur->fds[fd].off=(uint64_t)n; sched_lock_release(__slf20);
     return (int)n;
 }
 int sched_fd_stat(int fd, uint32_t *size, uint32_t *type){
     char path[128];
-    uint64_t __slf21 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf21 = sched_lock_acquire();
     task_t *cur=current_task();
-    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ spinlock_release_irqrestore(&sched_lock, __slf21); return -1; }
+    if(!cur || fd<0 || fd>=TASK_FD_MAX || !cur->fds[fd].used){ sched_lock_release(__slf21); return -1; }
     int i=0; for(;i<127&&cur->fds[fd].path[i];i++) path[i]=cur->fds[fd].path[i]; path[i]=0;
-    spinlock_release_irqrestore(&sched_lock, __slf21);
+    sched_lock_release(__slf21);
     vfs_stat_t st; if(vfs_stat(path,&st)!=0) return -1;
     if(size) *size=st.size; if(type) *type=st.type; return 0;
 }
 
 uint64_t sched_sbrk(int64_t inc) {
     int cpu = smp_cpu_index();
-    uint64_t __slf22 = spinlock_acquire_irqsave(&sched_lock);
+    uint64_t __slf22 = sched_lock_acquire();
     task_t *cur = current_cpu[cpu];
-    if (!cur || !cur->cr3 || cur->heap_brk == 0) { spinlock_release_irqrestore(&sched_lock, __slf22); return (uint64_t)-1; }
+    if (!cur || !cur->cr3 || cur->heap_brk == 0) { sched_lock_release(__slf22); return (uint64_t)-1; }
     uint64_t old = cur->heap_brk;
-    if (inc == 0) { spinlock_release_irqrestore(&sched_lock, __slf22); return old; }
+    if (inc == 0) { sched_lock_release(__slf22); return old; }
     uint64_t new_brk = old + (uint64_t)inc;
     uint64_t heap_base = 0x40000000ULL;
     uint64_t heap_limit = 0x70000000ULL; /* below stack area */
-    if (new_brk < heap_base || new_brk > heap_limit) { spinlock_release_irqrestore(&sched_lock, __slf22); return (uint64_t)-1; }
+    if (new_brk < heap_base || new_brk > heap_limit) { sched_lock_release(__slf22); return (uint64_t)-1; }
     uint64_t old_page = (old + 0xFFFULL) & ~0xFFFULL;
     uint64_t new_page = (new_brk + 0xFFFULL) & ~0xFFFULL;
     uint64_t pml4 = cur->cr3;
     cur->heap_brk = new_brk;
-    spinlock_release_irqrestore(&sched_lock, __slf22);
+    sched_lock_release(__slf22);
 
     if (new_page > old_page) {
         for (uint64_t va = old_page; va < new_page; va += 0x1000) {

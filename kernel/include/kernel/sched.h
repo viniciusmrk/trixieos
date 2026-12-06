@@ -24,6 +24,11 @@ typedef struct task {
     uint64_t heap_brk;
     void *stack_base;
     uint32_t stack_pages;
+    uint64_t entry_rip;  /* recuperacao de frame corrompido/fora da stack */
+    uint64_t entry_rsp;
+    uint64_t entry_arg;
+    uint32_t entry_cs;
+    uint32_t entry_ss;
     int priority;
     uint32_t quantum;
     char name[32];

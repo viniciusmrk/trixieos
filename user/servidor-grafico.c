@@ -137,15 +137,14 @@ void _start(void){
          * get_event preenche mx/my/mb mesmo quando retorna 0 - do-while
          * garante atualizar o mouse todo frame. Antes do primeiro pacote
          * o kernel reporta (0,0): mantem o centro ate mexer de verdade. */
-        app_event_t ev; int key = 0; long eret;
+        app_event_t ev; int keys[32]; int nkeys = 0; long eret;
         static int have_pos = 0;
         do {
             eret = sys_get_event(&ev);
             if (have_pos || ev.mx != 0 || ev.my != 0) { mx = ev.mx; my = ev.my; have_pos = 1; }
             mb = ev.mb;
-            if (ev.type == 1) key = ev.key;
+            if (ev.type == 1 && nkeys < 32) keys[nkeys++] = ev.key;
         } while (eret == 1);
-        if (key == 27) sys_exit(); /* ESC sai do servidor */
         if (mx < 0) mx = 0; if (my < 0) my = 0;
         if (mx >= W) mx = W-1; if (my >= H) my = H-1;
 
@@ -160,6 +159,16 @@ void _start(void){
             last_nwin = nwin;
         } else {
             nwin = last_nwin;
+        }
+
+        /* Foca automaticamente a janela recem-aberta (e limpa foco morto) */
+        {
+            int foc_ok = 0;
+            for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == focused_tid) foc_ok = 1;
+            if (!foc_ok && nwin > 0) {
+                focused_tid = wins[nwin-1].tid;
+                sys_win_focus(focused_tid);
+            }
         }
 
         /* Cliques: icone desktop/dock abre janela; janela foca; bolinha fecha */
@@ -205,8 +214,21 @@ void _start(void){
             }
             if (handled) { last_mx = -999; }
         }
-        /* Atalhos 1-4 abrem apps da dock */
-        if (key >= '1' && key <= '4') launch_app(key - '1');
+        /* Teclado: encaminha TODAS as teclas do frame para a janela focada;
+         * sem foco: ESC sai do servidor, 1-4 abrem apps da dock */
+        for (int ki = 0; ki < nkeys; ki++) {
+            int key = keys[ki];
+            if (focused_tid > 0) {
+                int relx = mx, rely = my;
+                for (int wi = 0; wi < nwin; wi++)
+                    if (wins[wi].tid == focused_tid) { relx = mx - wins[wi].x; rely = my - wins[wi].y; break; }
+                sys_win_push_event(focused_tid, 1, key, relx, rely, mb);
+            } else if (key == 27) {
+                sys_exit(); /* ESC sem foco: sai do servidor */
+            } else if (key >= '1' && key <= '4') {
+                launch_app(key - '1');
+            }
+        }
 
         /* So redesenha se algo mudou (janelas sempre redesenham: conteudo vivo) */
         {

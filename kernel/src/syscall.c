@@ -337,6 +337,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             syscall_win_set_focus((int)f->rdi);
             return 0;
         }
+        case 63: { /* win_push_event(tid,type,key,mx,my,mb): servidor -> fila da janela */
+            syscall_win_push_event((int)f->rdi, (int)f->rsi, (int)f->rdx, (int)f->r10, (int)f->r8, (int)f->r9);
+            return 0;
+        }
         case 50: { /* open(path,flags) */ if(!f->rdi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_open((const char*)(uintptr_t)f->rdi,(uint32_t)f->rsi); }
         case 51: { /* close(fd) */ return (uint64_t)(int64_t)sched_fd_close((int)f->rdi); }
         case 52: { /* read(fd,buf,len) */ if(!f->rsi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_read((int)f->rdi,(void*)(uintptr_t)f->rsi,(int)f->rdx); }
@@ -357,7 +361,8 @@ void syscall_init(void) {
     uint64_t star = ((uint64_t)0x08 << 32) | ((uint64_t)0x10 << 48);
     wrmsr(0xC0000081, star);
     wrmsr(0xC0000082, (uint64_t)(uintptr_t)syscall_entry);
-    wrmsr(0xC0000084, 0); /* SFMASK */
+    wrmsr(0xC0000084, 0x200); /* SFMASK: IF mascarado na entrada da syscall
+                                 (sem janela de IRQ com RSP do usuario) */
     serial_write("[KLOG] SYSCALL habilitado\n");
 }
 

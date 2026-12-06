@@ -86,6 +86,15 @@ void gdt_init_ap(int cpu_index) {
     __asm__ volatile ("ltr %w0" : : "r"((uint16_t)0x28));
 }
 
+/* CPU0: gdt_init roda antes do pmm_init, entao ist1 pode ter ficado 0.
+ * Chamar depois do pmm_init para alocar a stack de double-fault. */
+void gdt_fix_ist1(void) {
+    if (!tss[0].ist1) {
+        void *ist1 = pmm_alloc_pages(4);
+        if (ist1) tss[0].ist1 = (uint64_t)ist1 + 4*4096;
+    }
+}
+
 void gdt_set_rsp0(int cpu_index, uint64_t rsp0) {
     if (cpu_index < 0 || cpu_index >= MAX_CPUS) return;
     tss[cpu_index].rsp0 = rsp0;
