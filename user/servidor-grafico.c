@@ -12,6 +12,7 @@
 #include "sys.h"
 
 static int slen2(const char *s){ int n=0; while(s && s[n]) n++; return n; }
+static int seqs2(const char *a, const char *b){ if(!a||!b) return 0; int i=0; while(a[i]&&b[i]){ if(a[i]!=b[i]) return 0; i++; } return a[i]==b[i]; }
 static void put_str(int x,int y,const char*s,uint32_t fg,uint32_t bg){ sys_text(x,y,s,fg,bg); }
 
 static int isqrt_int(int v){ int r=0; while((r+1)*(r+1)<=v) r++; return r; }
@@ -291,6 +292,10 @@ void _start(void){
             int hov = (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H);
             if (hov) fill_rounded(sx+2, dock_y+4, SLOT_W-4, DOCK_H-8, 10, 0x232936);
             draw_app_icon(i, ix, iy, hov);
+            /* Pontinho embaixo do ícone quando o app está aberto */
+            int rodando = 0;
+            for (int wi = 0; wi < nwin; wi++) if (seqs2(wins[wi].title, DOCK[i].title)) rodando = 1;
+            if (rodando) fill_rounded(sx + SLOT_W/2 - 3, dock_y + DOCK_H - 9, 6, 6, 3, 0xE8EDF3);
         }
 
         /* Menu do botao TrixieOS (por cima de tudo, menos o cursor) */
