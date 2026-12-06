@@ -214,7 +214,7 @@ void _start(void){
             }
             for (int i = nwin-1; i >= 0 && !handled; i--) {
                 win_info_t *wn = &wins[i];
-                if (wn->tid != focused_tid) { /* clique em janela nao focada foca */ }
+                if (wn->minimized) continue; /* janela oculta: sem cliques na decoracao */
                 /* Botao fechar (vermelho) */
                 if (mx >= wn->wx+10 && mx < wn->wx+24 && my >= wn->wy+8 && my < wn->wy+24) {
                     sys_kill(wn->tid);
@@ -227,12 +227,38 @@ void _start(void){
                     if (focused_tid == wn->tid) focused_tid = 0;
                     handled = 1; break;
                 }
+                /* Botao maximizar (verde): maximiza na area util ou restaura */
+                if (mx >= wn->wx+46 && mx < wn->wx+60 && my >= wn->wy+8 && my < wn->wy+24) {
+                    if (wn->maximized) {
+                        sys_win_resize(wn->tid, wn->rx, wn->ry, wn->rw, wn->rh, 0);
+                    } else {
+                        int mw2 = W - 16, mh2 = H - (TOPBAR_H + 6) - 84;
+                        if (mh2 < 220) mh2 = H - (TOPBAR_H + 6) - 8;
+                        sys_win_resize(wn->tid, 8, TOPBAR_H + 6, mw2, mh2, 1);
+                    }
+                    focused_tid = wn->tid; sys_win_focus(wn->tid);
+                    handled = 1; break;
+                }
                 if (mx >= wn->wx && mx < wn->wx+wn->ww && my >= wn->wy && my < wn->wy+wn->wh) {
                     focused_tid = wn->tid;
                     sys_win_focus(wn->tid);
-                    /* Arrastar pela barra de titulo (longe dos botoes) */
+                    /* Barra de titulo: duplo clique maximiza/restaura; simples arrasta */
                     if (my >= wn->wy && my < wn->wy+34 && mx >= wn->wx+64) {
-                        drag_tid = wn->tid; drag_dx = mx - wn->wx; drag_dy = my - wn->wy;
+                        static int last_title_tid = 0; static long last_title_tick = 0;
+                        long now = sys_ticks();
+                        if (wn->tid == last_title_tid && now - last_title_tick < 120) {
+                            last_title_tid = 0; drag_tid = 0;
+                            if (wn->maximized) {
+                                sys_win_resize(wn->tid, wn->rx, wn->ry, wn->rw, wn->rh, 0);
+                            } else {
+                                int mw2 = W - 16, mh2 = H - (TOPBAR_H + 6) - 84;
+                                if (mh2 < 220) mh2 = H - (TOPBAR_H + 6) - 8;
+                                sys_win_resize(wn->tid, 8, TOPBAR_H + 6, mw2, mh2, 1);
+                            }
+                        } else {
+                            last_title_tid = wn->tid; last_title_tick = now;
+                            if (!wn->maximized) { drag_tid = wn->tid; drag_dx = mx - wn->wx; drag_dy = my - wn->wy; }
+                        }
                     }
                     handled = 1;
                 }
@@ -321,9 +347,11 @@ void _start(void){
             if ((pass == 0) == foc) continue; /* passe 0: nao-focadas; passe 1: focada */
             /* Moldura completa atras do conteudo */
             fill_rounded(wn->wx-1, wn->wy-1, wn->ww+2, wn->wh+2, 10, foc ? 0x4A5565 : 0x2E3440);
-            sys_fill(wn->wx, wn->wy, wn->ww, wn->wh, foc ? 0x1F2125 : 0x1A1D24);
-            /* Barra de titulo */
-            sys_fill(wn->wx, wn->wy, wn->ww, 34, foc ? 0x2B3444 : 0x20242C);
+            /* Fundo com cantos arredondados de verdade (transparente nos cantos) */
+            fill_rounded(wn->wx, wn->wy, wn->ww, wn->wh, 9, foc ? 0x1F2125 : 0x1A1D24);
+            /* Barra de titulo (topo arredondado, base reta) */
+            fill_rounded(wn->wx, wn->wy, wn->ww, 34, 9, foc ? 0x2B3444 : 0x20242C);
+            sys_fill(wn->wx, wn->wy+9, wn->ww, 25, foc ? 0x2B3444 : 0x20242C);
             /* Botoes de janela (fechar/minimizar/maximizar) */
             fill_rounded(wn->wx+10, wn->wy+9, 14, 14, 7, 0xFF5F57);
             fill_rounded(wn->wx+28, wn->wy+9, 14, 14, 7, 0xFEBC2E);

@@ -294,7 +294,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         }
         case 48: { /* sbrk(inc) */ int64_t inc=(int64_t)f->rdi; return sched_sbrk(inc); }
         case 60: { /* win_list(buf,max): compositor do servidor grafico */
-            typedef struct { int tid,x,y,w,h,wx,wy,ww,wh; char title[48]; int minimized; int dirty; } win_info_t;
+            typedef struct { int tid,x,y,w,h,wx,wy,ww,wh; char title[48]; int minimized; int dirty; int maximized; int rx,ry,rw,rh; } win_info_t;
             win_info_t *out=(win_info_t*)(uintptr_t)f->rdi; int max=(int)f->rsi;
             if(!out||max<=0) return 0;
             int n=0;
@@ -317,6 +317,8 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 out[n].wx=wn->wx; out[n].wy=wn->wy; out[n].ww=wn->ww; out[n].wh=wn->wh;
                 out[n].minimized=wn->minimized;
                 out[n].dirty=(wn->wb && wn->wb->dirty)?1:0;
+                out[n].maximized=wn->maximized;
+                out[n].rx=wn->rx; out[n].ry=wn->ry; out[n].rw=wn->rw; out[n].rh=wn->rh;
                 for(int k=0;k<47;k++) out[n].title[k]=wn->title[k];
                 out[n].title[47]=0;
                 n++;
@@ -354,6 +356,40 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 65: { /* win_minimize(tid,val) */
             app_win_t *wn=win_by_tid((int)f->rdi);
             if(wn) wn->minimized = ((int)f->rsi!=0);
+            return 0;
+        }
+        case 66: { /* win_resize(tid,wx,wy,ww,wh,maxim): move/redimensiona + novo winbuf */
+            app_win_t *wn=win_by_tid((int)f->rdi);
+            if(!wn || !wn->wb) return (uint64_t)-1;
+            int maxim = ((int)f->r9!=0);
+            int nwx=(int)f->rsi, nwy=(int)f->rdx, nww=(int)f->r10, nwh=(int)f->r8;
+            int cw=nww-2, ch=nwh-35;
+            if(cw<160) cw=160; if(ch<120) ch=120;
+            if(maxim && !wn->maximized){ wn->rx=wn->wx; wn->ry=wn->wy; wn->rw=wn->ww; wn->rh=wn->wh; }
+            if(cw!=wn->w || ch!=wn->h){
+                uint64_t saved_cr3 = sched_current_cr3();
+                if (saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
+                __asm__ volatile("cli");
+                gfx2d_winbuf_t *nwb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch);
+                if(nwb){
+                    gfx2d_lock();
+                    int copy_w = wn->w<cw?wn->w:cw;
+                    int copy_h = wn->h<ch?wn->h:ch;
+                    for(int row=0; row<copy_h; row++)
+                        memcpy(nwb->buf + (size_t)row*nwb->pitch, wn->wb->buf + (size_t)row*wn->wb->pitch, (size_t)copy_w*4);
+                    if(nwb->display_buf && nwb->display_buf!=nwb->buf)
+                        memcpy(nwb->display_buf, nwb->buf, (size_t)nwb->pitch*(uint32_t)ch);
+                    gfx2d_winbuf_t *old=wn->wb;
+                    wn->wb=nwb; wn->w=cw; wn->h=ch; wn->wb->dirty=1;
+                    gfx2d_unlock();
+                    gfx2d_winbuf_destroy(old); /* paginas vazam (como antes), sem uso apos troca */
+                }
+                __asm__ volatile("sti");
+                if (saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
+            }
+            wn->wx=nwx; wn->wy=nwy; wn->ww=nww; wn->wh=nwh;
+            wn->x=nwx+1; wn->y=nwy+34;
+            wn->maximized=maxim; wn->minimized=0;
             return 0;
         }
         case 50: { /* open(path,flags) */ if(!f->rdi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_open((const char*)(uintptr_t)f->rdi,(uint32_t)f->rsi); }
