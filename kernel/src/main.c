@@ -500,6 +500,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         boot_step("Timer source: OK", 0x007CFC00);
         sched_init(); boot_step("Scheduler: OK", 0x007CFC00);
         smp_init();   boot_step("SMP: OK", 0x007CFC00);
+        usb_service_start(); /* poll/hotplug USB fora do caminho dos apps */
     }
 
     {

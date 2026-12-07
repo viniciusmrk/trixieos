@@ -9,6 +9,7 @@
 #include <kernel/drivers/video/gfx2d.h>
 #include <kernel/blk.h>
 #include <kernel/sched.h>
+#include <kernel/spinlock.h>
 
 /*
  * USB driver (xHCI) - robustez primeiro.
@@ -69,8 +70,22 @@ static void xhci_ack_event(void){
     wr64(xhci_rt, 0x20 + 0x18, erdp & ~(1u<<3)); /* EHB=0 */
 }
 
+/* Consumo unico da event ring: poll (servico), cmd_submit e ep0/bulk
+ * waits bombeiam via xhci_pump_one; completions vao para mailbox
+ * (nunca se perdem porque outro consumidor leu primeiro). */
+static spinlock_t evt_lock;
+static spinlock_t cmd_lock;
+static volatile uint32_t cmd_done_counter, xfer_done_counter;
+static uint32_t cmd_last_cc, cmd_last_slot;
+static uint32_t xfer_last_cc, xfer_last_slot, xfer_last_ep;
+static int xhci_got_kbd, xhci_got_ms;
+static uint32_t xhci_pump_one(int from_submit);
+
 static int xhci_cmd_submit(uint32_t lo, uint32_t hi, uint32_t status, uint32_t control, uint32_t *out_cc, uint8_t *out_slot) {
     if (!cmd_ring || !evt_ring || !xhci_op) { if(out_cc)*out_cc=0xFF; return -1; }
+    uint64_t lfl = spinlock_acquire_irqsave(&cmd_lock); /* um submit por vez */
+    uint32_t seq0 = cmd_done_counter;
+    uint32_t expect_slot = (control>>24)&0xFF;
     uint32_t i = cmd_idx;
     trb_t *trb = &cmd_ring[i];
     trb->lo=lo; trb->hi=hi; trb->status=status; trb->control=control | cmd_cycle;
@@ -83,25 +98,19 @@ static int xhci_cmd_submit(uint32_t lo, uint32_t hi, uint32_t status, uint32_t c
         cmd_cycle ^= 1; cmd_idx = 0;
     }
     xhci_ring_doorbell(0, 0);
+    int result = -1; uint32_t my_cc=0xFF, my_slot=0; int timed_out=1;
     for (int spin=0; spin<3000000; ++spin) {
-        trb_t *ev = &evt_ring[evt_idx];
-        uint8_t c = ev->control & 1;
-        if (c != evt_cycle) { __asm__ volatile("pause"); continue; }
-        uint32_t type = (ev->control >> 10) & 0x3F;
-        uint32_t cc = (ev->status >> 24) & 0xFF;
-        uint8_t slot = (ev->control >> 24) & 0xFF;
-        evt_idx++;
-        if (evt_idx >= EVT_RING_SIZE) { evt_idx = 0; evt_cycle ^= 1; }
-        xhci_ack_event();
-        if (type == 33) { /* Command Completion */
-            if(out_cc)*out_cc=cc; if(out_slot)*out_slot=slot;
-            return cc==1?0:-1;
-        }
-        /* ignore other events during command wait */
+        xhci_pump_one(1); /* despacha transfers em vez de descarta-las */
+        uint32_t cnt, lcc, lslot;
+        { uint64_t f2=spinlock_acquire_irqsave(&evt_lock); cnt=cmd_done_counter; lcc=cmd_last_cc; lslot=cmd_last_slot; spinlock_release_irqrestore(&evt_lock,f2); }
+        /* slot 0 no pedido (EnableSlot/NOP): completion traz o slot novo */
+        if (cnt != seq0 && (expect_slot==0 || lslot == expect_slot)) { my_cc=lcc; my_slot=lslot; result=(lcc==1)?0:-1; timed_out=0; break; }
+        __asm__ volatile("pause");
     }
-    if(out_cc)*out_cc=0xFF;
-    serial_write("[KLOG] USB: cmd timeout\n");
-    return -1;
+    spinlock_release_irqrestore(&cmd_lock,lfl);
+    if(out_cc)*out_cc=my_cc; if(out_slot)*out_slot=my_slot;
+    if(timed_out) serial_write("[KLOG] USB: cmd timeout\n");
+    return result;
 }
 
 static int xhci_cmd_nop(void) {
@@ -254,28 +263,66 @@ static void ring_push(trb_t *ring, uint32_t *idx, uint8_t *cyc, uint32_t lo, uin
     }
 }
 
+static void hid_handle_report(const uint8_t *r);
+static void ms_handle_report(const uint8_t *r);
+static void hid_rearm(void);
+static void ms_rearm(void);
+static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc);
+static uint32_t kbd_stall_ticks, ms_stall_ticks;
+
+static int xhci_next_event(uint32_t *type,uint32_t *cc,uint32_t *slot,uint32_t *epid){
+    uint64_t fl=spinlock_acquire_irqsave(&evt_lock);
+    trb_t *ev=&evt_ring[evt_idx];
+    if((ev->control&1)!=evt_cycle){ spinlock_release_irqrestore(&evt_lock,fl); return 0; }
+    *type=(ev->control>>10)&0x3F; *cc=(ev->status>>24)&0xFF; *slot=(ev->control>>24)&0xFF; *epid=(ev->control>>16)&0x1F;
+    evt_idx++; if(evt_idx>=EVT_RING_SIZE){evt_idx=0; evt_cycle^=1;}
+    xhci_ack_event();
+    if(*type==32){ xfer_last_slot=*slot; xfer_last_ep=*epid; xfer_last_cc=*cc; xfer_done_counter++; }
+    else if(*type==33){ cmd_last_slot=*slot; cmd_last_cc=*cc; cmd_done_counter++; }
+    spinlock_release_irqrestore(&evt_lock,fl);
+    return 1;
+}
+
+static void xhci_handle_transfer(uint32_t slot,uint32_t epid,uint32_t cc,int from_submit){
+    if (hid_ready && slot==hid_slot && epid==hid_dci) {
+        xhci_got_kbd=1; kbd_stall_ticks=0;
+        if (cc==1||cc==13) hid_handle_report(hid_buf);
+        else if ((cc==6 || cc==4) && !from_submit) { usb_recover_ep(hid_slot,hid_dci,hid_ring,hid_idx,hid_cycle); }
+        hid_rearm();
+    } else if (ms_ready && slot==ms_slot && epid==ms_dci) {
+        xhci_got_ms=1; ms_stall_ticks=0;
+        if (cc==1||cc==13) ms_handle_report(ms_buf);
+        else if ((cc==6 || cc==4) && !from_submit) { usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); }
+        ms_rearm();
+    }
+    if (ms_ready && !xhci_got_ms) ms_rearm();
+}
+
+static uint32_t xhci_pump_one(int from_submit){
+    uint32_t type,cc,slot,epid;
+    if(!xhci_next_event(&type,&cc,&slot,&epid)) return 0;
+    if(type==32) xhci_handle_transfer(slot,epid,cc,from_submit);
+    return type;
+}
+
 static int xhci_bulk_xfer(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t *idx, uint8_t *cyc, void *buf, uint32_t len, int in){
     if(!ring || !evt_ring || !buf || len==0) return -1;
     uint64_t phys = (uint64_t)(uintptr_t)buf;
     uint32_t dir = in ? (1u<<16) : 0u;
     ring_push(ring, idx, cyc, (uint32_t)phys, (uint32_t)(phys>>32), len, TRB_TYPE(1)|dir|(1<<5)); /* Normal, IOC */
     xhci_ring_doorbell(slot, dci);
+    { uint32_t xseq0 = xfer_done_counter;
     for (int spin=0; spin<4000000; ++spin) {
-        trb_t *ev = &evt_ring[evt_idx];
-        uint8_t c = ev->control & 1;
-        if (c != evt_cycle) { __asm__ volatile("pause"); continue; }
-        uint32_t type = (ev->control >> 10) & 0x3F;
-        uint32_t cc = (ev->status >> 24) & 0xFF;
-        uint8_t eslot = (ev->control >> 24) & 0xFF;
-        uint8_t epid = (ev->control >> 16) & 0x1F;
-        evt_idx++; if (evt_idx >= EVT_RING_SIZE) { evt_idx = 0; evt_cycle ^= 1; }
-        xhci_ack_event();
-        if (type == 32 && eslot == slot && epid == dci) {
-            if (cc==1 || cc==13) return 0; /* success / short packet */
-            serial_write("[KLOG] USB MSC bulk cc="); putdec(cc); serial_write("\n");
+        xhci_pump_one(1);
+        uint32_t cnt,lcc,lslot,lep;
+        { uint64_t f2=spinlock_acquire_irqsave(&evt_lock); cnt=xfer_done_counter; lcc=xfer_last_cc; lslot=xfer_last_slot; lep=xfer_last_ep; spinlock_release_irqrestore(&evt_lock,f2); }
+        if (cnt != xseq0 && lslot==slot && lep==dci) {
+            if (lcc==1 || lcc==13) return 0; /* success / short packet */
+            serial_write("[KLOG] USB MSC bulk cc="); putdec(lcc); serial_write("\n");
             return -1;
         }
-        /* ignore unrelated events */
+        __asm__ volatile("pause");
+    }
     }
     serial_write("[KLOG] USB MSC bulk timeout\n");
     return -1;
@@ -306,27 +353,14 @@ static int xhci_ep0_control(uint8_t slot, uint8_t bmReq, uint8_t bReq, uint16_t 
     ep0_ring_push(ep0_ring_cur,&ep0_idx_cur,&ep0_cycle_cur, 0,0,0, TRB_TYPE(4)|(1<<5)|dir); /* Status, IOC */
 
     xhci_ring_doorbell(slot, 1);
+    { uint32_t xseq0 = xfer_done_counter;
     for (int spin=0; spin<5000000; ++spin) {
-        trb_t *ev = &evt_ring[evt_idx];
-        uint8_t c = ev->control & 1;
-        if (c != evt_cycle) { __asm__ volatile("pause"); continue; }
-        uint32_t type = (ev->control >> 10) & 0x3F;
-        uint32_t cc = (ev->status >> 24) & 0xFF;
-        uint8_t eslot = (ev->control >> 24) & 0xFF; /* don't shadow `slot` */
-        uint8_t ep = (ev->control >> 16) & 0x1F;
-        evt_idx++; if (evt_idx >= EVT_RING_SIZE) { evt_idx = 0; evt_cycle ^= 1; }
-        xhci_ack_event();
-        /* Reverted aggressive filtering: one shared event ring; don't
-         * starve other consumers (mouse HID + MSC + PS/2 fallback). */
-        if (type == 32) { /* Transfer Event */
-            serial_write("[KLOG] USB: xfer event slot="); putdec(eslot); serial_write(" ep="); putdec(ep); serial_write(" cc="); putdec(cc); serial_write("\n");
-            if (cc==1 || cc==13) return 0;
-            return -1;
-        }
-        /* Log non-transfer events for diagnostics */
-        if (type != 0) {
-            serial_write("[KLOG] USB: evt type="); putdec(type); serial_write(" cc="); putdec(cc); serial_write("\n");
-        }
+        xhci_pump_one(1);
+        uint32_t cnt,lcc,lslot,lep;
+        { uint64_t f2=spinlock_acquire_irqsave(&evt_lock); cnt=xfer_done_counter; lcc=xfer_last_cc; lslot=xfer_last_slot; lep=xfer_last_ep; spinlock_release_irqrestore(&evt_lock,f2); }
+        if (cnt != xseq0 && lslot==slot && lep==1) return (lcc==1||lcc==13)?0:-1;
+        __asm__ volatile("pause");
+    }
     }
     serial_write("[KLOG] USB: xHCI xfer timeout\n"); return -1;
 }
@@ -1490,34 +1524,14 @@ void usb_poll(void) {
     if (ehci_ms_ready && !ms_ready) ehci_ms_poll();
     { static uint32_t ehci_hp_cnt; if(++ehci_hp_cnt>=200){ ehci_hp_cnt=0; ehci_hotplug_scan(); } } /* xHCI tem preferencia */
     if (!xhci_found || !evt_ring || !xhci_rt) return;
-    int got_kbd=0, got_ms=0;
+    xhci_got_kbd=0; xhci_got_ms=0;
     for (int n=0;n<64;++n) {
-        trb_t *ev = &evt_ring[evt_idx];
-        uint8_t c = ev->control & 1;
-        if (c != evt_cycle) break;
-        uint32_t type = (ev->control >> 10) & 0x3F;
-        uint32_t cc = (ev->status >> 24) & 0xFF;
-        uint8_t slot = (ev->control >> 24) & 0xFF;
-        uint8_t epid = (ev->control >> 16) & 0x1F;
-        evt_idx++; if (evt_idx >= EVT_RING_SIZE) { evt_idx = 0; evt_cycle ^= 1; }
-        xhci_ack_event();
-        if (type == 32) { /* Transfer Event */
-            if (hid_ready && slot==hid_slot && epid==hid_dci) {
-                got_kbd=1; kbd_stall_ticks=0;
-                if (cc==1||cc==13) hid_handle_report(hid_buf);
-                else if (cc==6 || cc==4) { usb_recover_ep(hid_slot,hid_dci,hid_ring,hid_idx,hid_cycle); }
-                hid_rearm();
-            } else if (ms_ready && slot==ms_slot && epid==ms_dci) {
-                got_ms=1; ms_stall_ticks=0;
-                if (cc==1||cc==13) ms_handle_report(ms_buf);
-                else if (cc==6 || cc==4) { usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); }
-                ms_rearm();
-            }
-            /* event-ring discipline: rearm mouse interrupt every event batch
-             * so slow-pendrive traffic can't leave it unarmed (replug=reset). */
-            if (ms_ready && !got_ms) ms_rearm();
-        }
+        uint32_t type,cc,slot,epid;
+        if (!xhci_next_event(&type,&cc,&slot,&epid)) break;
+        if (type == 32) xhci_handle_transfer(slot,epid,cc,0);
+        /* type 33 ja foi para a mailbox dentro de xhci_next_event */
     }
+    int got_kbd=xhci_got_kbd, got_ms=xhci_got_ms;
     /* Stall recovery */
     if (hid_ready && !got_kbd && dcbaa) {
         uint8_t *devctx = (uint8_t*)dcbaa[hid_slot];
@@ -1573,6 +1587,19 @@ void usb_poll(void) {
             }
         }
     }
+}
+
+/* Servico USB: poll + hotplug + enumeracao rodam aqui, fora do
+ * caminho de quem chama get_event (servidor/apps nao engasgam
+ * mais com enumeracao inline). */
+static int usb_service_started;
+static void usb_service_fn(void){
+    for(;;){ usb_poll(); sched_sleep_ms(10); }
+}
+void usb_service_start(void){
+    if (usb_service_started) return;
+    usb_service_started = 1;
+    sched_spawn(usb_service_fn, "usb-service");
 }
 
 void usb_set_enabled(int en){ usb_enabled = en ? 1 : 0; }

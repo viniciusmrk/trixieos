@@ -202,7 +202,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             return 0;
         }
         case 16: { /* get_event(out*) -> 1 if event */
-            usb_poll();
+            /* poll USB roda no servico dedicado; aqui so consome deltas */
             app_event_t *e = (app_event_t*)(uintptr_t)f->rdi;
             if (!e) return 0;
             app_win_t *wn = win_current();

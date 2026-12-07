@@ -142,13 +142,13 @@ static int txpk_extract(const char *pkg_path, const char *id){
         } else if(!bad && type=='0'){
             char fpath[160]; strcpy(fpath,outdir); strcat(fpath,"/"); strncat(fpath,nm,80);
             if(data_off + fsz <= len) (void)write_file(fpath, buf+data_off, fsz);
-            usb_poll(); /* keep mouse/input alive during slow USB extraction */
+            /* poll USB: servico dedicado */
         } else if(!bad && type=='5'){
             /* directory already handled above */
         }
         if(next <= off) break;
         off = next;
-        if((off & 0x7FFF) == 0) usb_poll();
+        /* poll USB: servico dedicado */
     }
     kfree(buf);
     /* marker per spec */

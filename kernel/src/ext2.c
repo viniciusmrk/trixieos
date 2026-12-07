@@ -868,7 +868,7 @@ int vfs_read_at(const char *path, void *buf, size_t max, size_t off) {
         if (chunk > remaining) chunk = remaining;
         memcpy(out + pos, blkbuf + boff, chunk);
         pos += chunk; remaining -= chunk; boff = 0;
-        if((bi & 0x7) == 0) usb_poll();
+        /* poll USB: servico dedicado */
     }
     kfree(blkbuf);
     spinlock_release(&vfs_lock);
@@ -1012,7 +1012,7 @@ int vfs_write_at(const char *path, const void *buf, size_t len, size_t off) {
             if (write_block(b, in + pos) != 0) { ok = 0; break; }
         }
         pos += chunk; remaining -= chunk; bi++; boff = 0;
-        if((bi & 0x7) == 0) usb_poll();
+        /* poll USB: servico dedicado */
     }
     uint32_t endpos = (uint32_t)off + (uint32_t)pos;
     if (endpos > ino.i_size) ino.i_size = endpos;
