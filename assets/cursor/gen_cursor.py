@@ -5,7 +5,7 @@ Saida (copias identicas):
   user/cursor_bitmap.h            (cursor software do servidor)
   kernel/drivers/gpu/cursor_bitmap.h (cursor HW via plane CUR)
 
-CUR_W x CUR_H = 12x19 (tamanho escolhido pelo usuario).
+CUR_W x CUR_H = 10x16 (reduzido de 12x19 a pedido).
 CURSOR_COV     = cobertura (alpha) por pixel, 0..255 (AA por area).
 CURSOR_OUTLINE = forca da borda 0..255 (difusao de 1px a partir da
                  silhueta) — o cursor HW mistura branco->preto por
@@ -14,7 +14,7 @@ CURSOR_OUTLINE = forca da borda 0..255 (difusao de 1px a partir da
 import os, subprocess, sys
 
 SRC = os.path.expanduser("~/Downloads/cursor.png")
-W, H = 12, 19
+W, H = 10, 16
 REPO = os.path.join(os.path.dirname(__file__), "..", "..")
 OUTS = [
     os.path.join(REPO, "user", "cursor_bitmap.h"),
