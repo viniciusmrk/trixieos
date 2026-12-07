@@ -423,9 +423,17 @@ static void igpu_blt_init(void){
     blt_scratch_ggtt = (slot+4u)<<12;
 
     gt_forcewake(); /* ANTES de qualquer reg GT: escrita sem forcewake e ignorada */
-    volatile uint32_t *gm = (volatile uint32_t*)(mmio_base + 0x229Cu); /* GFX_MODE */
+    volatile uint32_t *gm = (volatile uint32_t*)(mmio_base + 0x229Cu); /* GFX_MODE (RCS) */
     *gm = 0x02000000u; (void)*gm;  /* masked write: bit9 (PPGTT) = 0 -> GGTT */
     serial_write("[KLOG] IGPU: blitter: GFX_MODE lido="); puthex32(*gm); serial_write("\n");
+    /* BCS tem MODE proprio (0x2229C): sob o Linux le-se 0x200 (bit9=1,
+     * c/ PDPs programados pelo i915). Se o BIOS deixou bit9=1 aqui com
+     * PDPs zerados, os writes do BLT somem na traducao (ring executa,
+     * dado nao chega) — assinatura do nosso st=2. Limpa igual ao RCS. */
+    volatile uint32_t *bm = (volatile uint32_t*)(mmio_base + 0x2229Cu); /* BCS_MODE GEN7 */
+    serial_write("[KLOG] IGPU: blitter: BCS_MODE antes="); puthex32(*bm);
+    *bm = 0x02000000u; (void)*bm;
+    serial_write(" lido="); puthex32(*bm); serial_write("\n");
 
     volatile uint32_t *r = (volatile uint32_t*)mmio_base;
     r[BCS_HEAD/4u] = r[BCS_TAIL/4u]; (void)r[BCS_HEAD/4u];
@@ -467,6 +475,7 @@ static void igpu_blt_init(void){
     }
 fail:
     *gm = 0x02000200u; /* restaura PPGTT ao estado BIOS */
+    *bm = 0x02000200u;
     blt_ok = 0;
     serial_write("[KLOG] IGPU: blitter: fallback software (nada integrado)\n");
 }
