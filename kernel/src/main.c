@@ -236,6 +236,7 @@ static const char *cmdline_get_root(const char *cmdline, char *out, size_t outsz
     return 0;
 }
 
+/* 1 se algum token comeca com `want` (aceita chave=valor qualquer) */
 static int cmdline_has_token(const char *cmdline, const char *want) {
     if (!cmdline || !want) return 0;
     size_t wl = 0; while (want[wl]) ++wl;
@@ -245,7 +246,7 @@ static int cmdline_has_token(const char *cmdline, const char *want) {
         if (!*p) break;
         const char *tok = p;
         while (*p && *p != ' ') ++p;
-        if ((size_t)(p - tok) == wl) {
+        if ((size_t)(p - tok) >= wl) {
             size_t i; int m = 1;
             for (i=0;i<wl;++i) if (tok[i] != want[i]) { m=0; break; }
             if (m) return 1;
@@ -391,7 +392,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     keyboard_init();        boot_step("Teclado PS/2: OK", 0x007CFC00);
     ps2mouse_init();        boot_step("Mouse PS/2: OK", 0x007CFC00);
 
-    igpu_init(cmdline_has_token(find_cmdline((void *)(uint64_t)g_mb_info), "igpu_blt=1"));
+    igpu_init(cmdline_has_token(find_cmdline((void *)(uint64_t)g_mb_info), "igpu_blt"));
                             boot_step("iGPU probe: OK", 0x007CFC00);
     lapic_init(acpi_lapic_addr()); boot_step("LAPIC: OK", 0x007CFC00);
     ioapic_init(acpi_ioapic_addr()); boot_step("IOAPIC: OK", 0x007CFC00);
