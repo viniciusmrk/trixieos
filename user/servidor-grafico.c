@@ -142,10 +142,19 @@ static void manifest_get(const char *buf, const char *key, char *out, int outsz)
  * le o manifest.txpk de cada pasta (name/exec/icon) e o icone
  * permanente resources/icon.bmp da pasta do app. */
 static void scan_dock(int W){
-    dyn_n = 0;
     int maxn = (W - 40) / SLOT_W; if(maxn > 10) maxn = 10; if(maxn < 1) maxn = 1;
     static vfs_node_t nodes[16];
     int nn = sys_vfs_list("/aplicativos", nodes, 16);
+    /* Assinatura da listagem: sem mudanca, mantem a dock atual e
+     * nao rele manifests via AHCI a cada poucos segundos (engasgo). */
+    {
+        static char last_sig[512];
+        char sig[512]; sig[0]=0;
+        for(int i=0;i<nn && i<16;i++){ if(nodes[i].type!=2) continue; scat2(sig,nodes[i].name,sizeof(sig)); scat2(sig,"/",sizeof(sig)); }
+        if (dyn_n > 0 && seqs2(sig,last_sig)) return;
+        scpy2(last_sig,sig,sizeof(last_sig));
+    }
+    dyn_n = 0;
     if (nn > 0) {
         for (int i = 0; i < nn && dyn_n < maxn; i++) {
             if (nodes[i].type != 2) continue;
