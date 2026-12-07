@@ -151,6 +151,9 @@ static void scan_dock(int W){
             if (nodes[i].type != 2) continue;
             const char *dir = nodes[i].name;
             if (!dir[0] || (dir[0]=='.' && (dir[1]==0 || (dir[1]=='.'&&dir[2]==0)))) continue;
+            /* Instalador nao ganha icone na dock: abre pelo duplo
+             * clique no .txpk (associacao), nao como app normal. */
+            if (seqs2(dir, "Instalador")) continue;
             char mpath[160]; mpath[0]=0;
             scat2(mpath, "/aplicativos/", sizeof(mpath)); scat2(mpath, dir, sizeof(mpath)); scat2(mpath, "/manifest.txpk", sizeof(mpath));
             static char mbuf[2048];

@@ -19,6 +19,9 @@ static uint64_t kernel_cr3;
 static task_t tasks[MAX_TASKS];
 static task_t *runq[MAX_CPUS];
 static task_t *current_cpu[MAX_CPUS];
+static int sched_started;
+int sched_is_running(void){ return sched_started; }
+
 static task_t *idle_task[MAX_CPUS];
 static spinlock_t sched_lock;
 static int next_id = 1;
@@ -130,6 +133,7 @@ void sched_init(void) {
     current_cpu[0]=bsp; task_count=1;
     int ncpu = acpi_cpu_count(); if(ncpu<=0) ncpu=1;
     for(int c=0;c<ncpu;c++) setup_idle(c, c!=0);
+    sched_started = 1;
     serial_write("[KLOG] Scheduler inicializado\n");
 }
 

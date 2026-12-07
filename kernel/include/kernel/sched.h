@@ -46,6 +46,7 @@ uint64_t sched_tick(struct interrupt_frame *f);
 uint64_t sched_tick_nocount(struct interrupt_frame *f); /* yield/IPI: troca sem cobrar estatistica */
 void sched_charge_work(int cpu, uint64_t entries); /* soma ticks de trabalho (render offload) */
 int sched_user_demand_grow(uint64_t fault_addr); /* mapeia pagina sob demanda (pilha/heap/BSS) */
+int sched_is_running(void);
 int sched_spawn(void (*entry)(void), const char *name);
 int sched_spawn_user(uint64_t entry, uint64_t user_rsp, uint64_t cr3, const char *name, const uint64_t *bss_flat, int bss_n);
 void sched_kill_current(int code);

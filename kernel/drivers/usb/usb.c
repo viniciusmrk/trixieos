@@ -8,6 +8,7 @@
 #include <kernel/drivers/input/keyboard.h>
 #include <kernel/drivers/video/gfx2d.h>
 #include <kernel/blk.h>
+#include <kernel/sched.h>
 
 /*
  * USB driver (xHCI) - robustez primeiro.
@@ -132,6 +133,22 @@ static void xhci_scan_ports(void) {
     serial_write("[KLOG] USB: xHCI connected="); putdec(xhci_connected_ports); serial_write("\n");
 }
 
+/* Espera de ~10ms/tick em pauses com sched_yield entre lotes:
+ * busy-wait puro travava o get_event por ~100ms por tentativa de
+ * enumeracao (interrupcoes visiveis com porta defeituosa). Antes
+ * do scheduler existir (boot, IRQ0 mascarado) e spin puro, como
+ * sempre foi — hlt ali dormiria para sempre. */
+static void xhci_wait_ticks(int n){
+    int total = n * 250000;
+    int done = 0;
+    while (done < total) {
+        int chunk = total - done > 100000 ? 100000 : total - done;
+        for (volatile int d=0; d<chunk; ++d) __asm__ volatile("pause");
+        done += chunk;
+        if (sched_is_running()) sched_yield();
+    }
+}
+
 static int xhci_reset_port(uint8_t port1) {
     if(!xhci_op || port1<1 || port1>xhci_ports) return -1;
     uint32_t off = 0x400 + (uint32_t)(port1-1)*0x10;
@@ -150,10 +167,10 @@ static int xhci_reset_port(uint8_t port1) {
     sc = rd32(xhci_op, off);
     /* Re-affirm PP after reset (real HW may clear it) */
     wr32(xhci_op, off, (sc & 0x0E00C3E0u) | (1u<<9));
-    for(volatile int d=0; d<500000; ++d) __asm__ volatile("pause");
+    xhci_wait_ticks(5);
     sc = rd32(xhci_op, off);
     /* Wait 20ms for link stability (real HW needs this) */
-    for(volatile int d=0; d<2000000; ++d) __asm__ volatile("pause");
+    xhci_wait_ticks(2);
     sc = rd32(xhci_op, off);
     serial_write("[KLOG] USB: xHCI port "); putdec(port1); serial_write(" reset "); 
     serial_write((sc & (1u<<1))?"enabled":"fail");
@@ -347,12 +364,12 @@ static int xhci_address_device(uint8_t port1, uint8_t slot) {
     int r = -1; uint32_t cc = 0; uint8_t out_slot = 0;
     /* Up to 3 attempts with 20ms between (real HW needs settling time) */
     for (int attempt = 0; attempt < 3 && r != 0; ++attempt) {
-        if (attempt > 0) { for(volatile int d=0; d<2000000; ++d) __asm__ volatile("pause"); serial_write("[KLOG] USB: AddressDevice retry "); putdec(attempt+1); serial_write("\n"); }
+        if (attempt > 0) { xhci_wait_ticks(2); serial_write("[KLOG] USB: AddressDevice retry "); putdec(attempt+1); serial_write("\n"); }
         cc = 0; out_slot = 0;
         r = xhci_cmd_submit((uint32_t)in_addr, (uint32_t)(in_addr>>32), 0, TRB_TYPE(11) | ((uint32_t)slot<<24), &cc, &out_slot);
         serial_write("[KLOG] USB: xHCI AddressDevice cc="); putdec(cc); serial_write(" slot="); putdec(slot); serial_write(r==0?" ok\n":" fail\n");
     }
-    if (r==0) { ep0_ring_cur = ep0; ep0_idx_cur = 0; ep0_cycle_cur = 1; for(volatile int d=0; d<2000000; ++d) __asm__ volatile("pause"); }
+    if (r==0) { ep0_ring_cur = ep0; ep0_idx_cur = 0; ep0_cycle_cur = 1; xhci_wait_ticks(2); }
     return r;
 }
 
@@ -487,7 +504,7 @@ static int xhci_enumerate_port(uint8_t p) {
         uint8_t slot=0;
         if (xhci_cmd_enable_slot(&slot)!=0 || slot==0) { serial_write("[KLOG] USB: enum falha EnableSlot\n"); return -1; }
         if (xhci_address_device(p, slot)!=0) { serial_write("[KLOG] USB: enum falha AddressDevice\n"); return -1; }
-        for(volatile int d=0; d<2000000; ++d) __asm__ volatile("pause"); /* let device settle after Address Device */
+        xhci_wait_ticks(2); /* let device settle after Address Device */
         uint8_t *buf = (uint8_t*)pmm_alloc_page();
         if (!buf) { serial_write("[KLOG] USB: enum oom\n"); return -1; }
         memset(buf,0,4096);
@@ -1533,8 +1550,16 @@ void usb_poll(void) {
                 /* always clear CSC */
                 wr32(xhci_op, off, (cur_sc & 0x0E00C3E0u) | (1u<<17));
                 /* PED=0: porta conectada ainda nao enumerada (independente
-                 * de mouse/MSC ja ativos em outras portas) */
-                if (!(cur_sc & 2u)) (void)xhci_enumerate_port(p);
+                 * de mouse/MSC ja ativos em outras portas). Backoff de
+                 * 10s por porta apos falha (porta fantasma/ruidosa nao
+                 * fica reenumerando e engasgando o sistema). */
+                if (!(cur_sc & 2u)) {
+                    static uint64_t port_fail_tick[32];
+                    uint64_t nowt = timer_get_ticks();
+                    if (nowt - port_fail_tick[p] >= 1000) {
+                        if (xhci_enumerate_port(p) != 0) port_fail_tick[p] = nowt;
+                    }
+                }
             }
         }
     }
