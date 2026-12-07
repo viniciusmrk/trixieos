@@ -4,6 +4,7 @@
 #include <kernel/vmm.h>
 #include <kernel/string.h>
 #include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/gpu/igpu.h>
 #include <kernel/drivers/input/keyboard.h>
 #include <kernel/drivers/input/ps2mouse.h>
 #include <kernel/drivers/usb/usb.h>
@@ -464,6 +465,9 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             return 0;
         case 72: /* fb_reset_clip */
             gfx2d_render_reset_clip();
+            return 0;
+        case 76: /* cursor_set_pos(x,y): 1 se cursor HW ativo (servidor dispensa cursor software) */
+            if (igpu_cursor_active()) { igpu_cursor_set_pos((int)f->rdi,(int)f->rsi); return 1; }
             return 0;
         case 74: { /* app_install_pkg(path): instala pacote .txpk */
             const char *p=(const char*)(uintptr_t)f->rdi;

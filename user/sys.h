@@ -21,6 +21,7 @@ static inline long sys_text(int x,int y,const char*s,uint32_t fg,uint32_t bg){ r
 static inline long sys_present(void){ return _sc(15,0,0,0,0,0,0); }
 static inline long sys_fb_set_clip(int x,int y,int w,int h){ return _sc(71,x,y,w,h,0,0); }
 static inline long sys_fb_reset_clip(void){ return _sc(72,0,0,0,0,0,0); }
+static inline long sys_cursor_set(int x,int y){ return _sc(76,x,y,0,0,0,0); }
 typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; } render_stats_t;
 static inline long sys_render_stats(render_stats_t*st){ return _sc(73,(long)st,0,0,0,0,0); }
 static inline long sys_app_install(const char*path){ return _sc(74,(long)path,0,0,0,0,0); }

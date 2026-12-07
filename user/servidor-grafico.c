@@ -65,6 +65,11 @@ static void draw_cursor(int mx,int my){
         }
 }
 
+/* Cursor HW do kernel (degrau 1b): -1 nao sondado, 0/1 software/HW.
+ * Com HW ativo, mover o mouse so escreve CUR_POS (syscall 76) e
+ * nao suja mais o framebuffer — sem redraw nem damage de cursor. */
+static int hw_cursor = -1;
+
 typedef struct { char path[128]; char title[48]; char icon[128]; } dock_app_t;
 static dock_app_t dyn[10];
 static int dyn_n = 0; /* apps instalados em /aplicativos (montados no _start) */
@@ -418,13 +423,17 @@ void _start(void){
          * Se so o mouse/relogio mudou, redesenha SO os retangulos
          * danificados (cursor velho+novo, relogio) com clip na fila:
          * o nucleo de render nao recompoe a tela inteira por frame. */
+        if (hw_cursor < 0) hw_cursor = (sys_cursor_set(mx, my) == 1) ? 1 : 0;
+        else if (hw_cursor && (mx != last_mx || my != last_my)) sys_cursor_set(mx, my);
+
         int dmg_rects[2][4]; int ndmg = 1; int damage_only = 0;
         {
             static int drawn_nwin = -1;
             int cur_sec = (int)(sys_ticks()/100);
             int any_dirty = 0;
             for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) any_dirty = 1;
-            int mouse_changed = (mx != last_mx || my != last_my || mb != last_mb);
+            int mouse_changed = (mb != last_mb) ||
+                                (!hw_cursor && (mx != last_mx || my != last_my));
             int sec_changed = (cur_sec != last_sec);
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
                 !mouse_changed && !sec_changed) {
@@ -434,7 +443,7 @@ void _start(void){
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999) {
                 damage_only = 1;
                 ndmg = 0;
-                if (mx != last_mx || my != last_my) {
+                if (!hw_cursor && (mx != last_mx || my != last_my)) {
                     int x0 = mx < last_mx ? mx : last_mx; if (x0 < 0) x0 = 0;
                     int y0 = my < last_my ? my : last_my; if (y0 < 0) y0 = 0;
                     int x1 = (mx > last_mx ? mx : last_mx) + CUR_W + 4; if (x1 > W) x1 = W;
@@ -543,7 +552,7 @@ void _start(void){
         if (damage_only) sys_fb_reset_clip();
         } /* fim dos passes de damage */
 
-        draw_cursor(mx, my);
+        if (!hw_cursor) draw_cursor(mx, my); /* HW: CUR_POS ja atualizado acima */
         sys_present();
         sys_sleep(damage_only ? 8 : 33); /* damage: cursor fluido; full: teto ~30fps */
     }

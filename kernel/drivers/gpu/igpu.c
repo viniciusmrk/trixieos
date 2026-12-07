@@ -176,55 +176,95 @@ static void dump_ggtt_summary(uint32_t dspsurf){
     }
 }
 
-/* Degrau 1: cursor HW de teste. O dump do HW mostrou pipe EDP
- * ativo (PIPE_CONF_EDP=0xC0000010, timings batendo com o DTD da
- * VBT) e CUR_CTL_A no dominio "always on", com o plane A
- * escaneando a stolen no offset GGTT 0. Aqui so tocamos nos
- * registradores CUR_* (plane separado do primario): se algo
- * nao casar, o pior caso e o bloco de teste nao aparecer —
- * o scanout primario nao e alterado.
- * Superficie: pagina fisica <4GB (PTE GGTT 32 bits guarda o
- * endereco em [31:12]) num slot GGTT livre apos a stolen
- * mapeada pelo BIOS (slots 0..8191 validos no HW), preenchida
- * com magenta ARGB 64x64 em (100,100) — inconfundivel na tela. */
-static void igpu_cursorhw_test(void){
+/* Degrau 1: cursor HW (plane CUR). Validado no HW com bloco de
+ * teste magenta (slot GGTT 8193, CTL=0x27, POS ok — o bloco
+ * apareceu na tela). Agora a seta real (mesmo bitmap do servidor,
+ * cursor_bitmap.h) numa superficie ARGB 64x64 completa: 16KB em
+ * 4 paginas fisicas <4GB mapeadas em 4 slots GGTT consecutivos
+ * livres apos a stolen do BIOS. A posicao e movida pelo servidor
+ * via syscall 76 (igpu_cursor_set_pos) — mover o mouse deixa de
+ * gerar redraw de cursor no framebuffer. */
+#include "cursor_bitmap.h"
+#define CUR_H ((int)(sizeof(CURSOR_COV) / sizeof(CURSOR_COV[0])))
+#define CUR_W ((int)(sizeof(CURSOR_COV[0]) / sizeof(CURSOR_COV[0][0])))
+#define CURHW_W 64
+#define CURHW_H 64
+static uint8_t *cur_pg[4];
+static int cur_active;
+
+static int alloc_low_page(uint8_t **out){
+    for (int t=0;t<64;++t){
+        void *cand = pmm_alloc_page();
+        if (!cand) return 0;
+        if ((uint64_t)(uintptr_t)cand < 0x80000000ull){ *out=(uint8_t*)cand; return 1; }
+        pmm_free_page(cand);
+    }
+    return 0;
+}
+
+static uint32_t *cur_pixel(int x,int y){
+    uint32_t off = (uint32_t)y*(CURHW_W*4u) + (uint32_t)x*4u;
+    return (uint32_t*)(cur_pg[off>>12] + (off & 0xFFFu));
+}
+
+static void igpu_cursor_init(void){
     if (!mmio_base || mmio_size < 0x200000u) return;
     volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
     uint32_t slot = 0;
-    for (uint32_t i=8192u;i<65536u;++i){ if ((gtt[i]&1u)==0){ slot=i; break; } }
-    if (!slot){ serial_write("[KLOG] IGPU: cursor HW: sem slot GGTT livre\n"); return; }
-
-    uint8_t *pg = 0; uint64_t phys = 0;
-    for (int t=0;t<64;++t){
-        void *cand = pmm_alloc_page();
-        if (!cand) break;
-        uint64_t cp = (uint64_t)(uintptr_t)cand;
-        if (cp < 0x80000000ull){ pg=(uint8_t*)cand; phys=cp; break; }
-        pmm_free_page(cand);
+    for (uint32_t i=8192u;i+3u<65536u;++i){
+        if (!(gtt[i]&1u) && !(gtt[i+1]&1u) && !(gtt[i+2]&1u) && !(gtt[i+3]&1u)){ slot=i; break; }
     }
-    if (!pg){ serial_write("[KLOG] IGPU: cursor HW: sem pagina baixa p/ superficie\n"); return; }
-
-    memset(pg, 0, 4096);
-    uint32_t *px = (uint32_t*)pg;
-    for (int i=0;i<64*64;++i) px[i]=0xFFFF00FFu; /* magenta opaco */
+    if (!slot){ serial_write("[KLOG] IGPU: cursor HW: sem 4 slots GGTT livres\n"); return; }
+    for (int k=0;k<4;++k){
+        if (!alloc_low_page(&cur_pg[k])){
+            serial_write("[KLOG] IGPU: cursor HW: sem pagina baixa p/ superficie\n");
+            return;
+        }
+        memset(cur_pg[k], 0, 4096);
+    }
+    /* Sombra suave (+2,+2) e seta: mesmos tons do draw_cursor do servidor */
+    for (int y=0;y<CUR_H;y++) for (int x=0;x<CUR_W;x++){
+        unsigned char c = CURSOR_COV[y][x];
+        if (!c) continue;
+        *cur_pixel(x+2,y+2) = (uint32_t)((c*3u/5u)<<24) | 0x05070Au;
+    }
+    for (int y=0;y<CUR_H;y++) for (int x=0;x<CUR_W;x++){
+        unsigned char c = CURSOR_COV[y][x];
+        if (!c) continue;
+        uint32_t rgb = CURSOR_OUTLINE[y][x]
+            ? (c>200?0x000000u : c>100?0x3A3A3Au : 0x707070u)
+            : (c>200?0xFFFFFFu : c>100?0xC8C8C8u : 0x909090u);
+        *cur_pixel(x,y) = ((uint32_t)c<<24) | rgb;
+    }
     __asm__ volatile("sfence");
     __sync_synchronize();
     __asm__ volatile("wbinvd");  /* GPU le a RAM, nao o cache da CPU */
 
-    gtt[slot] = (uint32_t)phys | 0x1u;  /* PTE: valido (mesmo padrao do BIOS) */
+    for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(uintptr_t)cur_pg[k] | 0x1u;
     __asm__ volatile("sfence");
 
     volatile uint32_t *r = (volatile uint32_t*)mmio_base;
     r[0x70084u/4u] = slot << 12;            /* CUR_BASE_A (offset GGTT) */
-    r[0x70088u/4u] = (100u<<16) | 100u;     /* CUR_POS_A: sinal=0, mag Y/X */
+    r[0x70088u/4u] = (100u<<16) | 100u;     /* CUR_POS_A inicial (servidor reposiciona) */
     r[0x70080u/4u] = 0x27u;                 /* CUR_CTL_A: modo ARGB 64x64 */
     (void)r[0x70080u/4u];                   /* posting read */
+    cur_active = 1;
 
-    serial_write("[KLOG] IGPU: cursor HW teste slot="); putdec32(slot);
-    serial_write(" phys="); puthex32((uint32_t)phys);
+    serial_write("[KLOG] IGPU: cursor HW ativo slot="); putdec32(slot);
     serial_write(" CTL="); puthex32(mmio_rd(0x70080u));
-    serial_write(" BASE="); puthex32(mmio_rd(0x70084u));
-    serial_write(" POS="); puthex32(mmio_rd(0x70088u)); serial_write("\n");
+    serial_write(" BASE="); puthex32(mmio_rd(0x70084u)); serial_write("\n");
+}
+
+int igpu_cursor_active(void){ return cur_active; }
+
+void igpu_cursor_set_pos(int x,int y){
+    if (!cur_active || !mmio_base) return;
+    uint32_t v = 0;
+    if (y<0){ v |= (1u<<31); v |= (uint32_t)((-y) & 0xFFF) << 16; }
+    else    { v |= (uint32_t)(y & 0xFFF) << 16; }
+    if (x<0){ v |= (1u<<15); v |= (uint32_t)((-x) & 0x1FFF); }
+    else    { v |= (uint32_t)(x & 0x1FFF); }
+    *(volatile uint32_t*)(mmio_base + 0x70088u) = v;  /* CUR_POS_A */
 }
 
 /* uses pci_bar_size from pci.h */
@@ -269,7 +309,7 @@ void igpu_init(void) {
                 dump_pipe_full("EDP", 0x6F000u, 0x7F000u, 0); /* timing EDP proprio */
                 dump_transcoders();
                 dump_ggtt_summary(surf);
-                igpu_cursorhw_test();
+                igpu_cursor_init();
             }
             serial_write("[KLOG] IGPU: probe (degrau 0, read-only) concluido\n");
             return;
