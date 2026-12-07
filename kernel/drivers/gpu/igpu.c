@@ -80,23 +80,58 @@ static void dump_gt_regs(void){
     serial_write(" BGSM(mmio)="); puthex32(mmio_rd(0x108100u)); serial_write("\n");
 }
 
-static uint32_t dump_pipe_a(void){
-    uint32_t conf = mmio_rd(0x70008u);   /* PIPECONF_A */
-    uint32_t htot = mmio_rd(0x70018u);   /* HTOTAL_A */
-    uint32_t vtot = mmio_rd(0x70020u);   /* VTOTAL_A */
-    uint32_t cntr = mmio_rd(0x70180u);   /* DSPCNTR_A */
-    uint32_t strd = mmio_rd(0x70188u);   /* DSPSTRIDE_A */
-    uint32_t size = mmio_rd(0x70194u);   /* DSPSIZE_A */
-    uint32_t surf = mmio_rd(0x7019Cu);   /* DSPSURF_A (offset GGTT do fb) */
-    uint32_t cur  = mmio_rd(0x70080u);   /* CURCNTR_A */
-    serial_write("[KLOG] IGPU: PIPECONF_A="); puthex32(conf);
-    serial_write(" HTOTAL_A="); puthex32(htot); serial_write(" VTOTAL_A="); puthex32(vtot); serial_write("\n");
-    serial_write("[KLOG] IGPU: DSPCNTR_A="); puthex32(cntr);
-    serial_write(" DSPSTRIDE_A="); puthex32(strd);
-    serial_write(" DSPSIZE_A="); puthex32(size); serial_write("\n");
-    serial_write("[KLOG] IGPU: DSPSURF_A="); puthex32(surf);
-    serial_write(" CURCNTR_A="); puthex32(cur); serial_write("\n");
+/* Dump de um pipe (A=0,B=1,C=2), base Gen7 0x70000+n*0x1000.
+ * PIPECONF_A leu 0 no HW com o plane ativo — este dump compara
+ * os tres pipes + transcoders para achar quem escaneia o eDP. */
+static uint32_t dump_pipe(int p){
+    uint32_t b = 0x70000u + (uint32_t)p*0x1000u;
+    char tag[2] = { (char)('A'+p), 0 };
+    uint32_t conf = mmio_rd(b+0x008u);   /* PIPECONF */
+    uint32_t htot = mmio_rd(b+0x018u);   /* HTOTAL */
+    uint32_t hblk = mmio_rd(b+0x01Cu);   /* HBLANK */
+    uint32_t vtot = mmio_rd(b+0x020u);   /* VTOTAL */
+    uint32_t vblk = mmio_rd(b+0x024u);   /* VBLANK */
+    uint32_t cntr = mmio_rd(b+0x180u);   /* DSPCNTR */
+    uint32_t strd = mmio_rd(b+0x188u);   /* DSPSTRIDE */
+    uint32_t pos  = mmio_rd(b+0x190u);   /* DSPPOS */
+    uint32_t size = mmio_rd(b+0x194u);   /* DSPSIZE */
+    uint32_t surf = mmio_rd(b+0x19Cu);   /* DSPSURF (offset GGTT do fb) */
+    uint32_t curc = mmio_rd(b+0x080u);   /* CURCNTR */
+    uint32_t curb = mmio_rd(b+0x084u);   /* CURBASE */
+    uint32_t curp = mmio_rd(b+0x088u);   /* CURPOS */
+    uint32_t curs = mmio_rd(b+0x08Cu);   /* CURSIZE */
+    serial_write("[KLOG] IGPU: PIPE"); serial_write(tag);
+    serial_write(" CONF="); puthex32(conf);
+    serial_write(" HTOT="); puthex32(htot); serial_write(" HBLK="); puthex32(hblk);
+    serial_write(" VTOT="); puthex32(vtot); serial_write(" VBLK="); puthex32(vblk); serial_write("\n");
+    serial_write("[KLOG] IGPU: PLANE"); serial_write(tag);
+    serial_write(" CNTR="); puthex32(cntr);
+    serial_write(" STRIDE="); puthex32(strd);
+    serial_write(" POS="); puthex32(pos); serial_write(" SIZE="); puthex32(size);
+    serial_write(" SURF="); puthex32(surf); serial_write("\n");
+    serial_write("[KLOG] IGPU: CUR"); serial_write(tag);
+    serial_write(" CNTR="); puthex32(curc);
+    serial_write(" BASE="); puthex32(curb);
+    serial_write(" POS="); puthex32(curp); serial_write(" SIZE="); puthex32(curs); serial_write("\n");
     return surf;
+}
+
+static void dump_transcoders(void){
+    /* TRANS_CONF: A 0xF0008, B 0xF1008, C 0xF2008, EDP 0xF0808 (bit31 enable)
+     * DDI_BUF_CTL: A 0x64000, B 0x64100, C 0x64200, EDP 0x64F00 (bit31 enable)
+     * PWR_WELL_CTL1/2: 0x45400/0x45404 (janela 0x45400..0x45410) */
+    serial_write("[KLOG] IGPU: TRANS_CONF A="); puthex32(mmio_rd(0xF0008u));
+    serial_write(" B="); puthex32(mmio_rd(0xF1008u));
+    serial_write(" C="); puthex32(mmio_rd(0xF2008u));
+    serial_write(" EDP="); puthex32(mmio_rd(0xF0808u)); serial_write("\n");
+    serial_write("[KLOG] IGPU: DDI_BUF_CTL A="); puthex32(mmio_rd(0x64000u));
+    serial_write(" B="); puthex32(mmio_rd(0x64100u));
+    serial_write(" C="); puthex32(mmio_rd(0x64200u));
+    serial_write(" EDP="); puthex32(mmio_rd(0x64F00u)); serial_write("\n");
+    serial_write("[KLOG] IGPU: PWR_WELL 0x45400="); puthex32(mmio_rd(0x45400u));
+    serial_write(" 04="); puthex32(mmio_rd(0x45404u));
+    serial_write(" 08="); puthex32(mmio_rd(0x45408u));
+    serial_write(" 0C="); puthex32(mmio_rd(0x4540Cu)); serial_write("\n");
 }
 
 static void dump_ggtt_summary(uint32_t dspsurf){
@@ -164,7 +199,10 @@ void igpu_init(void) {
             dump_pci_config();
             if (mmio_base) {
                 dump_gt_regs();
-                uint32_t surf = dump_pipe_a();
+                uint32_t surf = dump_pipe(0);
+                dump_pipe(1);
+                dump_pipe(2);
+                dump_transcoders();
                 dump_ggtt_summary(surf);
             }
             serial_write("[KLOG] IGPU: probe (degrau 0, read-only) concluido\n");
