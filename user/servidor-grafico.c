@@ -21,16 +21,16 @@ static int isqrt_int(int v){ int r=0; while((r+1)*(r+1)<=v) r++; return r; }
 static void fill_rounded(int x,int y,int w,int h,int r,uint32_t col){
     if (r > w/2) r = w/2;
     if (r > h/2) r = h/2;
-    for (int row = 0; row < h; row++) {
-        int inset = 0;
-        if (row < r) {
-            int dy = r - row;
-            inset = r - isqrt_int(r*r - dy*dy);
-        } else if (row >= h - r) {
-            int dy = row - (h - r - 1);
-            inset = r - isqrt_int(r*r - dy*dy);
+    /* Banda central cheia (1 op) + linhas dos cantos (2r ops):
+     * antes era 1 sys_fill por linha (~450 ops por janela!). */
+    if (h - 2*r > 0) sys_fill(x, y+r, w, h-2*r, col);
+    for (int row = 0; row < r; row++) {
+        int dy = r - row;
+        int inset = r - isqrt_int(r*r - dy*dy);
+        if (w - 2*inset > 0) {
+            sys_fill(x+inset, y+row, w-2*inset, 1, col);
+            sys_fill(x+inset, y+h-1-row, w-2*inset, 1, col);
         }
-        if (w - 2*inset > 0) sys_fill(x+inset, y+row, w-2*inset, 1, col);
     }
 }
 
@@ -451,7 +451,8 @@ void _start(void){
         }
 
         for (int dmg_i = 0; dmg_i < (damage_only ? ndmg : 1); dmg_i++) {
-        if (damage_only) sys_fb_set_clip(dmg_rects[dmg_i][0], dmg_rects[dmg_i][1], dmg_rects[dmg_i][2], dmg_rects[dmg_i][3]);
+        int drx=0, dry=0, drw=0, drh=0;
+        if (damage_only) { drx=dmg_rects[dmg_i][0]; dry=dmg_rects[dmg_i][1]; drw=dmg_rects[dmg_i][2]; drh=dmg_rects[dmg_i][3]; sys_fb_set_clip(drx,dry,drw,drh); }
 
         /* Papel de parede: gradiente vertical suave (bandas de 8px) */
         for (int y = 0; y < H; y += 8) {
@@ -461,6 +462,7 @@ void _start(void){
             uint32_t b = 64 - (t >> 3);
             uint32_t col = (r<<16) | (g<<8) | b;
             int bh = H - y < 8 ? H - y : 8;
+            if (damage_only && (y+8<=dry || y>=dry+drh)) continue; /* banda fora do damage */
             sys_fill(0, y, W, bh, col);
         }
 
@@ -482,6 +484,7 @@ void _start(void){
             if (wn->minimized) continue; /* minimizada: nao desenha (ponto na dock fica) */
             int foc = (wn->tid == focused_tid);
             if ((pass == 0) == foc) continue; /* passe 0: nao-focadas; passe 1: focada */
+            if (damage_only && (wn->wx+wn->ww+1<=drx || wn->wx-1>=drx+drw || wn->wy+wn->wh+1<=dry || wn->wy-1>=dry+drh)) continue; /* fora do damage: nem decoracao nem blit */
             /* Moldura completa atras do conteudo */
             fill_rounded(wn->wx-1, wn->wy-1, wn->ww+2, wn->wh+2, 10, foc ? 0x4A5565 : 0x2E3440);
             /* Fundo com cantos arredondados de verdade (transparente nos cantos) */
@@ -507,7 +510,7 @@ void _start(void){
             int iy = dock_y + (DOCK_H - 44)/2;
             int hov = (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H);
             if (hov) fill_rounded(sx+2, dock_y+4, SLOT_W-4, DOCK_H-8, 10, 0x232936);
-            draw_app_icon(i, ix, iy, hov);
+            if (!damage_only || (ix+44>drx && ix<drx+drw && iy+44>dry && iy<dry+drh)) draw_app_icon(i, ix, iy, hov);
             /* Pontinho embaixo do ícone quando o app está aberto */
             int rodando = 0;
             for (int wi = 0; wi < nwin; wi++) if (seqs2(wins[wi].title, dyn[i].title)) rodando = 1;
