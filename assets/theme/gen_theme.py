@@ -22,7 +22,7 @@ def sdf_round_rect(px, py, w, h, r):
     ax = max(qx, 0.0); ay = max(qy, 0.0)
     return math.hypot(ax, ay) + min(max(qx, qy), 0.0) - r
 
-def render(path, w, h, top_r, bot_r, top_fill, bot_fill, border=None, border_w=2.0):
+def render(path, w, h, top_r, bot_r, top_fill, bot_fill, border=None, border_w=2.0, bottom_line=None):
     # pixels finais (top-down): (r,g,b,a)
     px = []
     for y in range(h):
@@ -42,6 +42,8 @@ def render(path, w, h, top_r, bot_r, top_fill, bot_fill, border=None, border_w=2
                     col = fill
                     if border is not None and d >= -border_w:
                         col = border
+                    if bottom_line is not None and y == h - 1:
+                        col = bottom_line
                     r_acc += col[0]; g_acc += col[1]; b_acc += col[2]; a_acc += 1.0
             n = SS * SS
             a = a_acc / n
@@ -83,6 +85,12 @@ def main():
            (0x1F, 0x21, 0x25), (0x1A, 0x1C, 0x20), border=(0x4A, 0x55, 0x65), border_w=1.0)
     render(os.path.join(OUT, "winbg-i.bmp"), 512, 512, 7, 7,
            (0x1A, 0x1D, 0x24), (0x15, 0x18, 0x1F), border=(0x2E, 0x34, 0x40), border_w=1.0)
+    # barra superior: gradiente + linha de destaque assada na ultima linha
+    render(os.path.join(OUT, "topbar.bmp"), 1024, 24, 0.01, 0.01,
+           (0x10, 0x12, 0x16), (0x0C, 0x0E, 0x12), bottom_line=(0x2E, 0x34, 0x40))
+    # dock: cantos r15 + borda assada
+    render(os.path.join(OUT, "dock.bmp"), 512, 64, 15, 15,
+           (0x14, 0x18, 0x21), (0x10, 0x14, 0x1B), border=(0x3A, 0x43, 0x52), border_w=2.0)
 
 if __name__ == "__main__":
     main()

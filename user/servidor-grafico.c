@@ -77,7 +77,10 @@ static int hw_cursor = -1;
 #define THEME_TITLE_I "/sistema/temas/padrao/titlebar-i.bmp"
 #define THEME_WINBG_A "/sistema/temas/padrao/winbg-a.bmp"
 #define THEME_WINBG_I "/sistema/temas/padrao/winbg-i.bmp"
+#define THEME_TOPBAR "/sistema/temas/padrao/topbar.bmp"
+#define THEME_DOCK "/sistema/temas/padrao/dock.bmp"
 static int theme_ok = -1;
+static int theme_bar = -1; /* topbar+dock do tema (cache RAM do kernel) */
 
 typedef struct { char path[128]; char title[48]; char icon[128]; } dock_app_t;
 static dock_app_t dyn[10];
@@ -437,6 +440,9 @@ void _start(void){
         if (theme_ok < 0)
             theme_ok = (sys_draw_bmp_scaled(THEME_TITLE_A, -5000, -5000, 1, 1, 0) == 0 &&
                         sys_draw_bmp_scaled(THEME_WINBG_A, -5000, -5000, 1, 1, 0) == 0) ? 1 : 0;
+        if (theme_bar < 0)
+            theme_bar = (sys_draw_bmp_scaled(THEME_TOPBAR, -5000, -5000, 1, 1, 0) == 0 &&
+                         sys_draw_bmp_scaled(THEME_DOCK, -5000, -5000, 1, 1, 0) == 0) ? 1 : 0;
 
         int dmg_rects[2][4]; int ndmg = 1; int damage_only = 0;
         {
@@ -487,9 +493,12 @@ void _start(void){
             sys_fill(0, y, W, bh, col);
         }
 
-        /* Barra superior (fina) */
-        sys_fill(0, 0, W, TOPBAR_H, 0x101216);
-        sys_fill(0, TOPBAR_H-1, W, 1, 0x2E3440);
+        /* Barra superior (fina): tema do HD ou fills vetoriais */
+        if (theme_bar) sys_draw_bmp_scaled(THEME_TOPBAR, 0, 0, W, TOPBAR_H, 0);
+        else {
+            sys_fill(0, 0, W, TOPBAR_H, 0x101216);
+            sys_fill(0, TOPBAR_H-1, W, 1, 0x2E3440);
+        }
         put_str(14, 4, "TrixieOS", 0xF2F5F8, 0x101216);
         char clk[6]; fmt_clock(clk, (uint32_t)(sys_ticks()/100));
         fill_rounded(W-62, 3, 54, TOPBAR_H-6, 6, 0x1A1E26);
@@ -530,9 +539,12 @@ void _start(void){
             sys_win_blit(wn->tid);
         }
 
-        /* Dock menor com cantos arredondados + borda */
-        fill_rounded(dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 15, 0x3A4352);
-        fill_rounded(dock_x, dock_y, dock_w, DOCK_H, 14, 0x141821);
+        /* Dock menor com cantos arredondados + borda: tema ou vetorial */
+        if (theme_bar) sys_draw_bmp_scaled(THEME_DOCK, dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 0);
+        else {
+            fill_rounded(dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 15, 0x3A4352);
+            fill_rounded(dock_x, dock_y, dock_w, DOCK_H, 14, 0x141821);
+        }
         for (int i = 0; i < dyn_n; i++) {
             int sx = dock_x + 6 + i*SLOT_W;
             int ix = sx + (SLOT_W - 44)/2;
