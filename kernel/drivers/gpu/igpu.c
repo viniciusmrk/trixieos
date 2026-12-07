@@ -374,18 +374,33 @@ static int blt_verify_region(int x0, uint32_t val){
     return -1;
 }
 
+/* Diagnostico de falha: quantos e onde os pixels divergem */
+static void blt_diag_region(int x0, uint32_t val){
+    __asm__ volatile("wbinvd");
+    int cnt = 0, fx = -1, fy = -1; uint32_t fv = 0;
+    for (int y=0;y<16;++y) for (int x=0;x<16;++x){
+        uint32_t got = blt_scratch[y*16+x0+x];
+        if (got != val){ if (cnt==0){ fx=x; fy=y; fv=got; } cnt++; }
+    }
+    serial_write("[KLOG] IGPU: blitter diag x0="); putdec32((uint32_t)x0);
+    serial_write(" mismatches="); putdec32((uint32_t)cnt);
+    serial_write(" first=("); putdec32((uint32_t)fx);
+    serial_write(","); putdec32((uint32_t)fy);
+    serial_write(")= "); puthex32(fv); serial_write("\n");
+}
+
 static int blt_self_test(void){
     for (int i=0;i<1024;++i) blt_scratch[i]=0;
     __asm__ volatile("sfence");
     if (blt_fill(blt_scratch_ggtt, 64, 0,0,16,16, 0xDEADBEEFu)!=0) return -1;
-    if (blt_verify_region(0, 0xDEADBEEFu)!=0) return -2;
+    if (blt_verify_region(0, 0xDEADBEEFu)!=0){ blt_diag_region(0, 0xDEADBEEFu); return -2; }
     serial_write("[KLOG] IGPU: blitter: fill ok\n");
     for (int i=256;i<1024;++i) if (blt_scratch[i]) return -3;
     for (int i=0;i<1024;++i) blt_scratch[i]=0;
     __asm__ volatile("sfence"); __asm__ volatile("wbinvd");
     if (blt_fill(blt_scratch_ggtt, 64, 0,0,16,16, 0x11223344u)!=0) return -1;
     if (blt_copy(blt_scratch_ggtt,64,32,0, blt_scratch_ggtt,64,0,0,16,16)!=0) return -4;
-    if (blt_verify_region(32, 0x11223344u)!=0) return -5;
+    if (blt_verify_region(32, 0x11223344u)!=0){ blt_diag_region(32, 0x11223344u); return -5; }
     return 0;
 }
 
@@ -446,7 +461,9 @@ static void igpu_blt_init(void){
       serial_write(" scratch[0]="); puthex32(blt_scratch[0]);
       serial_write(" [1]="); puthex32(blt_scratch[1]);
       serial_write(" [16]="); puthex32(blt_scratch[16]);
-      serial_write(" [32]="); puthex32(blt_scratch[32]); serial_write("\n");
+      serial_write(" [32]="); puthex32(blt_scratch[32]);
+      serial_write(" [15]="); puthex32(blt_scratch[15]);
+      serial_write(" [255]="); puthex32(blt_scratch[255]); serial_write("\n");
     }
 fail:
     *gm = 0x02000200u; /* restaura PPGTT ao estado BIOS */
