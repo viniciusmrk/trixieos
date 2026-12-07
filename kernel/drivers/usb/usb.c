@@ -1150,10 +1150,13 @@ static int ehci_reset_port(uint8_t p){
  * de forma independente (endereco 5 ou 6 conforme o ocupante). */
 static void ehci_hotplug_scan(void){
     if(!ehci_ready) return;
-    for(uint8_t p=0;p<ehci_ports;++p){
+    static uint64_t port_try_tick[16];
+    for(uint8_t p=0;p<ehci_ports && p<16;++p){
         uint32_t off = 0x44u + (uint32_t)p*4u;
         uint32_t ps = ehci_rd32(off);
-        if(ps & (1u<<16)) /* CSC: limpa so esse bit RW1C */
+        int csc = (ps & (1u<<16)) != 0;
+        (void)csc;
+        if(csc) /* CSC: limpa so esse bit RW1C */
             ehci_wr32(off, (ps & ~((1u<<1)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<8)|(1u<<17)|(1u<<18))) | (1u<<16));
         if(!(ps & 1u)){
             if(ehci_ms_ready && ehci_ms_port==(uint8_t)(p+1)){ ehci_ms_ready=0; ehci_ms_port=0; serial_write("[KLOG] USB: EHCI mouse desconectado\n"); }
@@ -1161,6 +1164,13 @@ static void ehci_hotplug_scan(void){
         }
         if(ps & (1u<<2)) continue;              /* PED: ja habilitada */
         if(ehci_msc_ready && ehci_ms_ready) continue;
+        /* Nivel (CCS && !PED) + backoff 10s por porta: o CSC nem
+         * sempre e levantado (QEMU nao o faz no attach); a porta
+         * roteada ao xHCI aparece conectada-mas-nunca-habilita e
+         * nao pode ficar retentando reset a cada scan. */
+        uint64_t nowt = timer_get_ticks();
+        if(nowt - port_try_tick[p] < 1000) continue;
+        port_try_tick[p] = nowt;
         serial_write("[KLOG] USB: EHCI hotplug porta "); putdec(p+1); serial_write("\n");
         if(!ehci_reset_port(p)) continue;
         uint8_t addr = ehci_msc_ready ? 6 : 5;
