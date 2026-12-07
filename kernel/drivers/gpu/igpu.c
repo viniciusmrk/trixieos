@@ -267,9 +267,172 @@ void igpu_cursor_set_pos(int x,int y){
     *(volatile uint32_t*)(mmio_base + 0x70088u) = v;  /* CUR_POS_A */
 }
 
+/* --- Degrau 2a: Blitter BCS (ring + self-test atras de flag) ---
+ * Portado do driver do sotao (intel-hd-graphics-attic), conferido
+ * contra o PRM vol02b (XY_COLOR_BLT: client2 opcode50h len4,
+ * byte-mask 11b, depth 11b=32bpp, ROP F0=SRCCOPY; SRC_COPY
+ * opcode53h) e vol02c (BCS HEAD/TAIL/BASE/CTL 0x22030..0x2203C,
+ * MI_MODE 0x2209C, GFX_MODE 0x229C, FORCEWAKE_MT 0xA188).
+ * Padrao i915: forcewake do dominio render, ring em paginas
+ * proprias mapeadas na GGTT, comandos via GraphicsAddress.
+ * Qualquer timeout -> blt_dead e fallback software total:
+ * nesta fase nada do gfx2d usa o blitter ainda. */
+#define BCS_TAIL   0x22030u
+#define BCS_HEAD   0x22034u
+#define BCS_BASE   0x22038u
+#define BCS_CTL    0x2203Cu
+#define BCS_MI_MODE 0x2209Cu
+static uint32_t blt_ring[4096] __attribute__((aligned(4096)));
+static uint32_t blt_scratch[1024] __attribute__((aligned(4096)));
+static int blt_ok, blt_dead;
+static uint32_t blt_tail_off;
+static uint32_t blt_scratch_ggtt;
+
+static void gt_forcewake(void){
+    volatile uint32_t *fw = (volatile uint32_t*)(mmio_base + 0xA188u);
+    volatile uint32_t *ack = (volatile uint32_t*)(mmio_base + 0x130044u);
+    *fw = 0x00010001u; /* render: mask bit0 | valor bit0 */
+    (void)*fw;
+    for (int i=0;i<1000000;++i){ if ((*ack & 1u)==1u) break; __asm__ volatile("pause"); }
+}
+
+static void blt_submit(const uint32_t *dws, uint32_t n){
+    for (uint32_t i=0;i<n;++i) blt_ring[(blt_tail_off+i)&4095u] = dws[i];
+    blt_tail_off = (blt_tail_off+n)&4095u;
+    __sync_synchronize();
+    __asm__ volatile("wbinvd");
+    *(volatile uint32_t*)(mmio_base + BCS_TAIL) = blt_tail_off*4u;
+}
+
+static int blt_wait(uint32_t target){
+    for (uint32_t i=0;i<5000000u;++i){
+        uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD);
+        if ((head & ~7u) == (target & ~7u)) return 1;
+        __asm__ volatile("pause");
+    }
+    blt_dead = 1;
+    return 0;
+}
+
+static int blt_fill(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,uint32_t cor){
+    uint32_t d[6];
+    d[0] = (2u<<29)|(0x50u<<22)|0x300000u|4u;            /* XY_COLOR_BLT len=6-2 */
+    d[1] = (pitch/4u) | (0xF0u<<16) | (1u<<24)|(1u<<25); /* 32bpp SRCCOPY */
+    d[2] = ((uint32_t)y<<16)|(uint32_t)x;
+    d[3] = ((uint32_t)(y+h)<<16)|(uint32_t)(x+w);        /* XY2 exclusivo */
+    d[4] = dst_ggtt + (uint32_t)y*pitch + (uint32_t)x*4u;
+    d[5] = cor;
+    uint32_t target = ((blt_tail_off+6u)&4095u)*4u;
+    blt_submit(d,6);
+    if (!blt_wait(target)) return -1;
+    __asm__ volatile("wbinvd");
+    return 0;
+}
+
+static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
+                    uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h){
+    uint32_t d[8];
+    d[0] = (2u<<29)|(0x53u<<22)|0x300000u|6u;            /* XY_SRC_COPY_BLT len=8-2 */
+    d[1] = (dst_pitch/4u) | (0xF0u<<16) | (1u<<24)|(1u<<25); /* ROP SRCCOPY=0xF0 (PRM) */
+    d[2] = ((uint32_t)dy<<16)|(uint32_t)dx;
+    d[3] = ((uint32_t)(dy+h)<<16)|(uint32_t)(dx+w);
+    d[4] = dst_ggtt + (uint32_t)dy*dst_pitch + (uint32_t)dx*4u;
+    d[5] = ((uint32_t)sy<<16)|(uint32_t)sx;
+    d[6] = (src_pitch/4u);                               /* DW6: so o pitch (PRM) */
+    d[7] = src_ggtt + (uint32_t)sy*src_pitch + (uint32_t)sx*4u;
+    uint32_t target = ((blt_tail_off+8u)&4095u)*4u;
+    blt_submit(d,8);
+    if (!blt_wait(target)) return -1;
+    __asm__ volatile("wbinvd");
+    return 0;
+}
+
+/* Self-test em pagina scratch propria (nunca toca no fb):
+ * fill 16x16 -> verifica -> fill2 -> copy p/ x=32 -> verifica.
+ * Retorno: 0 ok; -1 fill timeout; -2 fill nao gravou;
+ * -3 fill vazou; -4 copy timeout; -5 copy nao gravou. */
+static int blt_self_test(void){
+    for (int i=0;i<1024;++i) blt_scratch[i]=0;
+    __asm__ volatile("sfence");
+    if (blt_fill(blt_scratch_ggtt, 64, 0,0,16,16, 0xDEADBEEFu)!=0) return -1;
+    __asm__ volatile("wbinvd");
+    for (int y=0;y<16;++y) for (int x=0;x<16;++x)
+        if (blt_scratch[y*16+x]!=0xDEADBEEFu) return -2;
+    for (int i=256;i<1024;++i) if (blt_scratch[i]) return -3;
+    for (int i=0;i<1024;++i) blt_scratch[i]=0;
+    __asm__ volatile("sfence"); __asm__ volatile("wbinvd");
+    if (blt_fill(blt_scratch_ggtt, 64, 0,0,16,16, 0x11223344u)!=0) return -1;
+    if (blt_copy(blt_scratch_ggtt,64,32,0, blt_scratch_ggtt,64,0,0,16,16)!=0) return -4;
+    for (int y=0;y<16;++y) for (int x=32;x<48;++x)
+        if (blt_scratch[y*16+x]!=0x11223344u) return -5;
+    return 0;
+}
+
+static void igpu_blt_init(void){
+    blt_ok = 0; blt_dead = 0; blt_tail_off = 0;
+    serial_write("[KLOG] IGPU: blitter BCS: init (self-test)\n");
+    volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
+    uint32_t slot = 0;
+    for (uint32_t i=8192u;i+4u<65536u;++i){
+        int livres = 1;
+        for (int k=0;k<5;++k) if (gtt[i+(uint32_t)k]&1u){ livres=0; break; }
+        if (livres){ slot=i; break; }
+    }
+    if (!slot){ serial_write("[KLOG] IGPU: blitter: sem 5 slots GGTT livres\n"); return; }
+    uint64_t ring_phys = (uint64_t)(uintptr_t)blt_ring;
+    for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(ring_phys + (uint64_t)k*4096u) | 1u;
+    gtt[slot+4] = (uint32_t)(uintptr_t)blt_scratch | 1u;
+    __asm__ volatile("sfence");
+    uint32_t ring_ggtt = slot<<12;
+    blt_scratch_ggtt = (slot+4u)<<12;
+
+    volatile uint32_t *gm = (volatile uint32_t*)(mmio_base + 0x229Cu); /* GFX_MODE */
+    *gm = 0x02000000u; (void)*gm;  /* masked write: bit9 (PPGTT) = 0 */
+    gt_forcewake();
+
+    volatile uint32_t *r = (volatile uint32_t*)mmio_base;
+    r[BCS_HEAD/4u] = r[BCS_TAIL/4u]; (void)r[BCS_HEAD/4u];
+    r[BCS_CTL/4u] = 0; (void)r[BCS_CTL/4u];
+    r[BCS_HEAD/4u] = 0; r[BCS_TAIL/4u] = 0; (void)r[BCS_HEAD/4u];
+    memset(blt_ring, 0, sizeof(blt_ring));
+    __asm__ volatile("wbinvd"); __asm__ volatile("sfence");
+
+    r[BCS_BASE/4u] = ring_ggtt; (void)r[BCS_BASE/4u];
+    int ok = 0;
+    for (int i=0;i<1000000;++i){ r[BCS_HEAD/4u]=0; if (r[BCS_HEAD/4u]==0){ ok=1; break; } __asm__ volatile("pause"); }
+    if (!ok) goto fail;
+    r[BCS_TAIL/4u] = 0; (void)r[BCS_TAIL/4u];
+    if (r[BCS_HEAD/4u] != r[BCS_TAIL/4u]) goto fail;
+    r[BCS_CTL/4u] = ((4u-1u)<<12) | 1u;  /* 4 paginas | RING_VALID */
+    ok = 0;
+    for (int i=0;i<5000000;++i){ if ((r[BCS_CTL/4u]&1u)==1u){ ok=1; break; } __asm__ volatile("pause"); }
+    if (!ok) goto fail;
+    r[BCS_MI_MODE/4u] = (1u<<24); (void)r[BCS_MI_MODE/4u]; /* limpa STOP_RING */
+
+    serial_write("[KLOG] IGPU: blitter: ring ok BASE="); puthex32(r[BCS_BASE/4u]);
+    serial_write(" HEAD="); puthex32(r[BCS_HEAD/4u]);
+    serial_write(" TAIL="); puthex32(r[BCS_TAIL/4u]);
+    serial_write(" CTL="); puthex32(r[BCS_CTL/4u]); serial_write("\n");
+
+    { int st = blt_self_test();
+      if (st==0){
+          blt_ok = 1;
+          serial_write("[KLOG] IGPU: blitter BCS OK (fill+copy verificados)\n");
+          return;
+      }
+      serial_write("[KLOG] IGPU: blitter self-test FALHOU st="); putdec32((uint32_t)-st); serial_write("\n");
+    }
+fail:
+    *gm = 0x02000200u; /* restaura PPGTT ao estado BIOS */
+    blt_ok = 0;
+    serial_write("[KLOG] IGPU: blitter: fallback software (nada integrado)\n");
+}
+
+int igpu_blt_ready(void){ return (found && blt_ok && !blt_dead) ? 1 : 0; }
+
 /* uses pci_bar_size from pci.h */
 
-void igpu_init(void) {
+void igpu_init(int blt_test) {
     found = 0; dev_id = 0; bar0_addr = 0; mmio_base = 0; mmio_size = 0;
     int n = pci_get_device_count();
     for (int i=0;i<n;++i) {
@@ -310,6 +473,8 @@ void igpu_init(void) {
                 dump_transcoders();
                 dump_ggtt_summary(surf);
                 igpu_cursor_init();
+                if (blt_test) igpu_blt_init();
+                else serial_write("[KLOG] IGPU: blitter BCS off (cmdline igpu_blt=1 testa)\n");
             }
             serial_write("[KLOG] IGPU: probe (degrau 0, read-only) concluido\n");
             return;
