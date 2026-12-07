@@ -333,7 +333,7 @@ static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
                     uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h){
     uint32_t d[8];
     d[0] = (2u<<29)|(0x53u<<22)|0x300000u|6u;            /* XY_SRC_COPY_BLT len=8-2 */
-    d[1] = (dst_pitch/4u) | (0xF0u<<16) | (1u<<24)|(1u<<25); /* ROP SRCCOPY=0xF0 (PRM) */
+    d[1] = (dst_pitch/4u) | (0xCCu<<16) | (1u<<24)|(1u<<25); /* ROP3 0xCC = saida S (confere i915 BLT_ROP_SRC_COPY) */
     d[2] = ((uint32_t)dy<<16)|(uint32_t)dx;
     d[3] = ((uint32_t)(dy+h)<<16)|(uint32_t)(dx+w);
     d[4] = dst_ggtt + (uint32_t)dy*dst_pitch + (uint32_t)dx*4u;
