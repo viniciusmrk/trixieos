@@ -358,8 +358,12 @@ static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
  * Log do HW: st=2 com scratch[0..32] ja corretos = corrida.
  * Verificar com poll: wbinvd + rele ate bater (timeout). */
 static int blt_verify_region(int x0, uint32_t val){
-    for (int t=0;t<100000;++t){
-        __asm__ volatile("wbinvd");
+    /* Bound apertado: dreno do GT leva <<1ms apos HEAD==TAIL.
+     * 100k wbinvd (versao anterior) travava o boot por minutos
+     * quando a regiao nao batia — e o flush do bootlog e depois
+     * do igpu_init, entao nem log salvava. */
+    for (int t=0;t<3000;++t){
+        if ((t & 31) == 0) __asm__ volatile("wbinvd");
         int bad = 0;
         for (int y=0;y<16 && !bad;++y)
             for (int x=0;x<16;++x)
@@ -375,6 +379,7 @@ static int blt_self_test(void){
     __asm__ volatile("sfence");
     if (blt_fill(blt_scratch_ggtt, 64, 0,0,16,16, 0xDEADBEEFu)!=0) return -1;
     if (blt_verify_region(0, 0xDEADBEEFu)!=0) return -2;
+    serial_write("[KLOG] IGPU: blitter: fill ok\n");
     for (int i=256;i<1024;++i) if (blt_scratch[i]) return -3;
     for (int i=0;i<1024;++i) blt_scratch[i]=0;
     __asm__ volatile("sfence"); __asm__ volatile("wbinvd");
