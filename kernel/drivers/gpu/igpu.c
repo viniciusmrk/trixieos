@@ -352,20 +352,34 @@ static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
  * fill 16x16 -> verifica -> fill2 -> copy p/ x=32 -> verifica.
  * Retorno: 0 ok; -1 fill timeout; -2 fill nao gravou;
  * -3 fill vazou; -4 copy timeout; -5 copy nao gravou. */
+/* HEAD==TAIL so prova que o comando foi BUSCADO; os writes do
+ * BLT podem nao ter drenado dos store buffers do GT ainda.
+ * Log do HW: st=2 com scratch[0..32] ja corretos = corrida.
+ * Verificar com poll: wbinvd + rele ate bater (timeout). */
+static int blt_verify_region(int x0, uint32_t val){
+    for (int t=0;t<100000;++t){
+        __asm__ volatile("wbinvd");
+        int bad = 0;
+        for (int y=0;y<16 && !bad;++y)
+            for (int x=0;x<16;++x)
+                if (blt_scratch[y*16+x0+x]!=val){ bad=1; break; }
+        if (!bad) return 0;
+        __asm__ volatile("pause");
+    }
+    return -1;
+}
+
 static int blt_self_test(void){
     for (int i=0;i<1024;++i) blt_scratch[i]=0;
     __asm__ volatile("sfence");
     if (blt_fill(blt_scratch_ggtt, 64, 0,0,16,16, 0xDEADBEEFu)!=0) return -1;
-    __asm__ volatile("wbinvd");
-    for (int y=0;y<16;++y) for (int x=0;x<16;++x)
-        if (blt_scratch[y*16+x]!=0xDEADBEEFu) return -2;
+    if (blt_verify_region(0, 0xDEADBEEFu)!=0) return -2;
     for (int i=256;i<1024;++i) if (blt_scratch[i]) return -3;
     for (int i=0;i<1024;++i) blt_scratch[i]=0;
     __asm__ volatile("sfence"); __asm__ volatile("wbinvd");
     if (blt_fill(blt_scratch_ggtt, 64, 0,0,16,16, 0x11223344u)!=0) return -1;
     if (blt_copy(blt_scratch_ggtt,64,32,0, blt_scratch_ggtt,64,0,0,16,16)!=0) return -4;
-    for (int y=0;y<16;++y) for (int x=32;x<48;++x)
-        if (blt_scratch[y*16+x]!=0x11223344u) return -5;
+    if (blt_verify_region(32, 0x11223344u)!=0) return -5;
     return 0;
 }
 
