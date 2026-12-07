@@ -80,39 +80,48 @@ static void dump_gt_regs(void){
     serial_write(" BGSM(mmio)="); puthex32(mmio_rd(0x108100u)); serial_write("\n");
 }
 
-/* Dump de um pipe (A=0,B=1,C=2), base Gen7 0x70000+n*0x1000.
- * PIPECONF_A leu 0 no HW com o plane ativo — este dump compara
- * os tres pipes + transcoders para achar quem escaneia o eDP. */
-static uint32_t dump_pipe(int p){
-    uint32_t b = 0x70000u + (uint32_t)p*0x1000u;
-    char tag[2] = { (char)('A'+p), 0 };
-    uint32_t conf = mmio_rd(b+0x008u);   /* PIPECONF */
-    uint32_t htot = mmio_rd(b+0x018u);   /* HTOTAL */
-    uint32_t hblk = mmio_rd(b+0x01Cu);   /* HBLANK */
-    uint32_t vtot = mmio_rd(b+0x020u);   /* VTOTAL */
-    uint32_t vblk = mmio_rd(b+0x024u);   /* VBLANK */
-    uint32_t cntr = mmio_rd(b+0x180u);   /* DSPCNTR */
-    uint32_t strd = mmio_rd(b+0x188u);   /* DSPSTRIDE */
-    uint32_t pos  = mmio_rd(b+0x190u);   /* DSPPOS */
-    uint32_t size = mmio_rd(b+0x194u);   /* DSPSIZE */
-    uint32_t surf = mmio_rd(b+0x19Cu);   /* DSPSURF (offset GGTT do fb) */
-    uint32_t curc = mmio_rd(b+0x080u);   /* CURCNTR */
-    uint32_t curb = mmio_rd(b+0x084u);   /* CURBASE */
-    uint32_t curp = mmio_rd(b+0x088u);   /* CURPOS */
-    uint32_t curs = mmio_rd(b+0x08Cu);   /* CURSIZE */
+/* Mapa de registradores conferido no PRM Haswell (vol02c):
+ * - timing generator: bloco 0x60000 (A) / 0x61000 (B) / 0x62000 (C) /
+ *   0x6F000 (EDP); offsets HTOTAL+0 HBLANK+4 HSYNC+8 VTOTAL+C
+ *   VBLANK+10h VSYNC+14h. (O dump anterior lia HTOTAL em 0x70018 —
+ *   registrador errado: 0x70000 e o bloco de CONF/plane/cursor.)
+ * - PIPE_CONF: A 0x70008, B 0x71008, C 0x72008, EDP 0x7F008
+ *   (bit31 enable, bit30 state RO). EDP tem power "always on".
+ * - plane primario (DSPCNTR+180h STRIDE+188h POS+190h SIZE+194h
+ *   SURF+19Ch) e cursor (CTL+80h BASE+84h POS+88h SZ+8Ch) no
+ *   bloco 0x70000+n*0x1000; pipe EDP nao tem plane proprio.
+ * No HW: DSPSTRIDE_A leu 5504 (pitch exato) — offsets do plane ok. */
+static uint32_t dump_pipe_full(const char *tag, uint32_t tbase, uint32_t base, int has_plane){
+    uint32_t conf = mmio_rd(base+0x008u);   /* PIPE_CONF */
+    uint32_t htot = mmio_rd(tbase+0x00u);   /* PIPE_HTOTAL */
+    uint32_t hblk = mmio_rd(tbase+0x04u);   /* PIPE_HBLANK */
+    uint32_t hsyn = mmio_rd(tbase+0x08u);   /* PIPE_HSYNC */
+    uint32_t vtot = mmio_rd(tbase+0x0Cu);   /* PIPE_VTOTAL */
+    uint32_t vblk = mmio_rd(tbase+0x10u);   /* PIPE_VBLANK */
     serial_write("[KLOG] IGPU: PIPE"); serial_write(tag);
     serial_write(" CONF="); puthex32(conf);
     serial_write(" HTOT="); puthex32(htot); serial_write(" HBLK="); puthex32(hblk);
-    serial_write(" VTOT="); puthex32(vtot); serial_write(" VBLK="); puthex32(vblk); serial_write("\n");
+    serial_write(" VTOT="); puthex32(vtot); serial_write(" VBLK="); puthex32(vblk);
+    serial_write(" HSYNC="); puthex32(hsyn); serial_write("\n");
+    if (!has_plane) return 0;
+    uint32_t cntr = mmio_rd(base+0x180u);   /* DSPCNTR */
+    uint32_t strd = mmio_rd(base+0x188u);   /* DSPSTRIDE */
+    uint32_t pos  = mmio_rd(base+0x190u);   /* DSPPOS */
+    uint32_t size = mmio_rd(base+0x194u);   /* DSPSIZE */
+    uint32_t surf = mmio_rd(base+0x19Cu);   /* DSPSURF (offset GGTT do fb) */
+    uint32_t curc = mmio_rd(base+0x080u);   /* CUR_CTL */
+    uint32_t curb = mmio_rd(base+0x084u);   /* CUR_BASE */
+    uint32_t curp = mmio_rd(base+0x088u);   /* CUR_POS */
+    uint32_t curs = mmio_rd(base+0x08Cu);   /* CUR_SZ */
     serial_write("[KLOG] IGPU: PLANE"); serial_write(tag);
     serial_write(" CNTR="); puthex32(cntr);
     serial_write(" STRIDE="); puthex32(strd);
     serial_write(" POS="); puthex32(pos); serial_write(" SIZE="); puthex32(size);
     serial_write(" SURF="); puthex32(surf); serial_write("\n");
     serial_write("[KLOG] IGPU: CUR"); serial_write(tag);
-    serial_write(" CNTR="); puthex32(curc);
+    serial_write(" CTL="); puthex32(curc);
     serial_write(" BASE="); puthex32(curb);
-    serial_write(" POS="); puthex32(curp); serial_write(" SIZE="); puthex32(curs); serial_write("\n");
+    serial_write(" POS="); puthex32(curp); serial_write(" SZ="); puthex32(curs); serial_write("\n");
     return surf;
 }
 
@@ -124,10 +133,12 @@ static void dump_transcoders(void){
     serial_write(" B="); puthex32(mmio_rd(0xF1008u));
     serial_write(" C="); puthex32(mmio_rd(0xF2008u));
     serial_write(" EDP="); puthex32(mmio_rd(0xF0808u)); serial_write("\n");
+    /* DDI A..E em 0x64000+n*0x100 (PRM). Nao ha "DDI EDP" separado:
+     * nesta maquina o eDP e o DDI A (VBT: DDI A/PHY A). */
     serial_write("[KLOG] IGPU: DDI_BUF_CTL A="); puthex32(mmio_rd(0x64000u));
     serial_write(" B="); puthex32(mmio_rd(0x64100u));
     serial_write(" C="); puthex32(mmio_rd(0x64200u));
-    serial_write(" EDP="); puthex32(mmio_rd(0x64F00u)); serial_write("\n");
+    serial_write(" D="); puthex32(mmio_rd(0x64300u)); serial_write("\n");
     serial_write("[KLOG] IGPU: PWR_WELL 0x45400="); puthex32(mmio_rd(0x45400u));
     serial_write(" 04="); puthex32(mmio_rd(0x45404u));
     serial_write(" 08="); puthex32(mmio_rd(0x45408u));
@@ -199,9 +210,10 @@ void igpu_init(void) {
             dump_pci_config();
             if (mmio_base) {
                 dump_gt_regs();
-                uint32_t surf = dump_pipe(0);
-                dump_pipe(1);
-                dump_pipe(2);
+                uint32_t surf = dump_pipe_full("A", 0x60000u, 0x70000u, 1);
+                dump_pipe_full("B", 0x61000u, 0x71000u, 1);
+                dump_pipe_full("C", 0x62000u, 0x72000u, 1);
+                dump_pipe_full("EDP", 0x6F000u, 0x7F000u, 0); /* timing EDP proprio */
                 dump_transcoders();
                 dump_ggtt_summary(surf);
             }
