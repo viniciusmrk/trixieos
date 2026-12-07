@@ -70,6 +70,15 @@ static void draw_cursor(int mx,int my){
  * nao suja mais o framebuffer — sem redraw nem damage de cursor. */
 static int hw_cursor = -1;
 
+/* Tema em disco (/sistema/temas/padrao): decoracao como assets
+ * BMP cacheados pelo kernel — 1 blit por janela em vez de fills
+ * vetoriais por frame. Fallback: desenho vetorial procedurual. */
+#define THEME_TITLE_A "/sistema/temas/padrao/titlebar-a.bmp"
+#define THEME_TITLE_I "/sistema/temas/padrao/titlebar-i.bmp"
+#define THEME_WINBG_A "/sistema/temas/padrao/winbg-a.bmp"
+#define THEME_WINBG_I "/sistema/temas/padrao/winbg-i.bmp"
+static int theme_ok = -1;
+
 typedef struct { char path[128]; char title[48]; char icon[128]; } dock_app_t;
 static dock_app_t dyn[10];
 static int dyn_n = 0; /* apps instalados em /aplicativos (montados no _start) */
@@ -425,6 +434,9 @@ void _start(void){
          * o nucleo de render nao recompoe a tela inteira por frame. */
         if (hw_cursor < 0) hw_cursor = (sys_cursor_set(mx, my) == 1) ? 1 : 0;
         else if (hw_cursor && (mx != last_mx || my != last_my)) sys_cursor_set(mx, my);
+        if (theme_ok < 0)
+            theme_ok = (sys_draw_bmp_scaled(THEME_TITLE_A, -5000, -5000, 1, 1, 0) == 0 &&
+                        sys_draw_bmp_scaled(THEME_WINBG_A, -5000, -5000, 1, 1, 0) == 0) ? 1 : 0;
 
         int dmg_rects[2][4]; int ndmg = 1; int damage_only = 0;
         {
@@ -494,13 +506,21 @@ void _start(void){
             int foc = (wn->tid == focused_tid);
             if ((pass == 0) == foc) continue; /* passe 0: nao-focadas; passe 1: focada */
             if (damage_only && (wn->wx+wn->ww+1<=drx || wn->wx-1>=drx+drw || wn->wy+wn->wh+1<=dry || wn->wy-1>=dry+drh)) continue; /* fora do damage: nem decoracao nem blit */
-            /* Moldura completa atras do conteudo */
-            fill_rounded(wn->wx-1, wn->wy-1, wn->ww+2, wn->wh+2, 10, foc ? 0x4A5565 : 0x2E3440);
-            /* Fundo com cantos arredondados de verdade (transparente nos cantos) */
-            fill_rounded(wn->wx, wn->wy, wn->ww, wn->wh, 9, foc ? 0x1F2125 : 0x1A1D24);
-            /* Barra de titulo (topo arredondado, base reta) */
-            fill_rounded(wn->wx, wn->wy, wn->ww, 34, 9, foc ? 0x2B3444 : 0x20242C);
-            sys_fill(wn->wx, wn->wy+9, wn->ww, 25, foc ? 0x2B3444 : 0x20242C);
+            if (theme_ok) {
+                /* Tema do HD: fundo+borda e titlebar de BMP cacheado */
+                sys_draw_bmp_scaled(foc ? THEME_WINBG_A : THEME_WINBG_I,
+                                    wn->wx-1, wn->wy-1, wn->ww+2, wn->wh+2, 0);
+                sys_draw_bmp_scaled(foc ? THEME_TITLE_A : THEME_TITLE_I,
+                                    wn->wx, wn->wy, wn->ww, 34, 0);
+            } else {
+                /* Moldura completa atras do conteudo */
+                fill_rounded(wn->wx-1, wn->wy-1, wn->ww+2, wn->wh+2, 10, foc ? 0x4A5565 : 0x2E3440);
+                /* Fundo com cantos arredondados de verdade (transparente nos cantos) */
+                fill_rounded(wn->wx, wn->wy, wn->ww, wn->wh, 9, foc ? 0x1F2125 : 0x1A1D24);
+                /* Barra de titulo (topo arredondado, base reta) */
+                fill_rounded(wn->wx, wn->wy, wn->ww, 34, 9, foc ? 0x2B3444 : 0x20242C);
+                sys_fill(wn->wx, wn->wy+9, wn->ww, 25, foc ? 0x2B3444 : 0x20242C);
+            }
             /* Botoes de janela (fechar/minimizar/maximizar) */
             fill_rounded(wn->wx+10, wn->wy+9, 14, 14, 7, 0xFF5F57);
             fill_rounded(wn->wx+28, wn->wy+9, 14, 14, 7, 0xFEBC2E);
