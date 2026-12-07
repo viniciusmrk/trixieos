@@ -387,9 +387,10 @@ static void igpu_blt_init(void){
     uint32_t ring_ggtt = slot<<12;
     blt_scratch_ggtt = (slot+4u)<<12;
 
+    gt_forcewake(); /* ANTES de qualquer reg GT: escrita sem forcewake e ignorada */
     volatile uint32_t *gm = (volatile uint32_t*)(mmio_base + 0x229Cu); /* GFX_MODE */
-    *gm = 0x02000000u; (void)*gm;  /* masked write: bit9 (PPGTT) = 0 */
-    gt_forcewake();
+    *gm = 0x02000000u; (void)*gm;  /* masked write: bit9 (PPGTT) = 0 -> GGTT */
+    serial_write("[KLOG] IGPU: blitter: GFX_MODE lido="); puthex32(*gm); serial_write("\n");
 
     volatile uint32_t *r = (volatile uint32_t*)mmio_base;
     r[BCS_HEAD/4u] = r[BCS_TAIL/4u]; (void)r[BCS_HEAD/4u];
@@ -421,7 +422,11 @@ static void igpu_blt_init(void){
           serial_write("[KLOG] IGPU: blitter BCS OK (fill+copy verificados)\n");
           return;
       }
-      serial_write("[KLOG] IGPU: blitter self-test FALHOU st="); putdec32((uint32_t)-st); serial_write("\n");
+      serial_write("[KLOG] IGPU: blitter self-test FALHOU st="); putdec32((uint32_t)-st);
+      serial_write(" scratch[0]="); puthex32(blt_scratch[0]);
+      serial_write(" [1]="); puthex32(blt_scratch[1]);
+      serial_write(" [16]="); puthex32(blt_scratch[16]);
+      serial_write(" [32]="); puthex32(blt_scratch[32]); serial_write("\n");
     }
 fail:
     *gm = 0x02000200u; /* restaura PPGTT ao estado BIOS */
