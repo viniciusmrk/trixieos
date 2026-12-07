@@ -97,7 +97,10 @@ def outline_strength(cov):
                 if 0 <= nx < W and 0 <= ny < H:
                     nb = max(nb, b[ny][nx])
             b2[y][x] = max(b[y][x], nb // 2) if cov[y][x] else 0
-    return b2
+    # Sem bordas pretas (pedido do usuario): forca da borda zerada,
+    # seta branca pura com AA. TOOL: OUTLINE_FACTOR=1 restaura o contorno.
+    OUTLINE_FACTOR = 0.0
+    return [[round(v * OUTLINE_FACTOR) for v in row] for row in b2]
 
 def emit(cov, out):
     lines = []
