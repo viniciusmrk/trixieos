@@ -475,13 +475,10 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         }
     }
     boot_step_ok(vfs_is_mounted() ? "VFS/ext2: OK" : "VFS/ext2: sem montar (continua)", vfs_is_mounted()?0x007CFC00:0x00FFD700);
-    /* Partition mounted, but apps are separate: don't claim OK with 0 apps. */
-    int apps_found = app_scan();
-    char appmsg[64]; appmsg[0]=0;
-    strcpy(appmsg, "Apps: ");
-    if (apps_found > 0) { char n[16]; n[0]=0; u32_to_dec(n, (uint32_t)apps_found); strcat(appmsg, n); strcat(appmsg, " ok"); }
-    else { strcat(appmsg, "NENHUMA app (.txpk) em /aplicativos"); }
-    boot_step(appmsg, apps_found > 0 ? 0x007CFC00 : 0x00FFD700);
+    /* TXPK e pacote de instalacao (nao executavel de boot): nenhum
+     * scan/extracao no boot. O compositor descobre os apps direto
+     * dos manifestos em /aplicativos; instalacao e sob demanda
+     * via Instalador (duplo clique) ou comando install. */
     boot_step("Pre-STI...", 0x00FFD700);
     /* bootlog flush desabilitado aqui: escrita ext2/AHCI pode travar em HW real */
     boot_step("pre-sti...", 0x00FFD700);

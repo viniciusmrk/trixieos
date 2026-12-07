@@ -36,4 +36,4 @@ void log_app_render(uint32_t x, uint32_t y, uint32_t w, uint32_t h){
     gfx2d_reset_clip();
 }
 
-void log_app_register(void){ /* registration done in app_scan() */ }
+void log_app_register(void){ /* apps sao descobertos pelo compositor via /aplicativos */ }

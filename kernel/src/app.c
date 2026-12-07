@@ -5,9 +5,6 @@
 #include <kernel/heap.h>
 #include <kernel/drivers/usb/usb.h>
 
-static app_info_t apps[APP_MAX];
-static int apps_n;
-
 static void trim(char *s){ char *p=s; while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n') p++; if(p!=s) memmove(s,p,strlen(p)+1); size_t l=strlen(s); while(l>0 && (s[l-1]==' '||s[l-1]=='\t'||s[l-1]=='\r'||s[l-1]=='\n')) s[--l]=0; }
 static int ends_with(const char *s,const char *suf){ size_t ls=strlen(s), lf=strlen(suf); if(lf>ls) return 0; return strcmp(s+ls-lf,suf)==0; }
 
@@ -32,11 +29,6 @@ static int parse_kv_buf(const char *buf, int len, app_info_t *a){
         else if(strcmp(k,"deps")==0) strncpy(a->deps,v,sizeof(a->deps)-1);
     }
     return a->name[0]?0:-1;
-}
-
-static int parse_cfg(const char *path, app_info_t *a){
-    char buf[512]; int r=vfs_read(path,buf,sizeof(buf)-1); if(r<=0) return -1; buf[r]=0;
-    return parse_kv_buf(buf,r,a);
 }
 
 static int mkdir_p(const char *path){
@@ -171,7 +163,6 @@ static int dep_is_known(const char *d){
  * arquivo .txpk presente em /aplicativos). */
 static int dep_is_satisfied(const char *d){
     if(dep_is_known(d)) return 1;
-    if(app_find(d)) return 1;
     char p[160]; vfs_stat_t st;
     strncpy(p,"/aplicativos/",sizeof(p)-1); p[sizeof(p)-1]=0;
     strncat(p,d,sizeof(p)-strlen(p)-1); strncat(p,"/manifest.txpk",sizeof(p)-strlen(p)-1);
@@ -213,78 +204,10 @@ int app_install_pkg(const char *pkg_path){
     if(txpk_read_manifest(pkg_path, id, &tmp)!=0) return -2;
     if(check_system_deps(&tmp)!=0) return -3;
     if(txpk_extract(pkg_path, id)!=0) return -4;
-    app_scan();
     serial_write("[KLOG] APP: instalado "); serial_write(id); serial_write("\n");
     return 0;
 }
 
-int app_ensure_installed(const char *id){
-    app_info_t *a = (app_info_t*)app_find(id);
-    if(!a) return -1;
-    if(a->pkg[0] == 0) return 0; /* directory bundle / kernel builtin, already there */
-    /* Fast path: already installed AND binary present -> skip slow re-extract. */
-    vfs_stat_t st;
-    if(a->exec[0] && vfs_stat(a->exec, &st)==0) return 0;
-    if(check_system_deps(a)!=0) return -1;
-    serial_write("[KLOG] APP: extraindo "); serial_write(a->pkg); serial_write("\\n");
-    if(txpk_extract(a->pkg, a->id)!=0) return -1;
-    return 0;
-}
-
-int app_scan(void){
-    apps_n=0; memset(apps,0,sizeof(apps));
-    vfs_node_t nodes[32]; int n=vfs_list("/aplicativos", nodes, 32);
-    if(n<=0){ serial_write("[KLOG] APP: sem /aplicativos\n"); return apps_n; }
-    for(int i=0;i<n && apps_n<APP_MAX;++i){
-        if(nodes[i].name[0]=='.') continue;
-        char p[128]; strcpy(p,"/aplicativos/"); strncat(p,nodes[i].name,64);
-        if(nodes[i].type==2){
-            char cfg[160]; strcpy(cfg,p); strcat(cfg,"/app.cfg");
-            char mft[160]; strcpy(mft,p); strcat(mft,"/manifest.txpk");
-            app_info_t tmp; memset(&tmp,0,sizeof(tmp));
-            strncpy(tmp.id,nodes[i].name,sizeof(tmp.id)-1);
-            size_t idl = strlen(tmp.id);
-            if(idl > 5 && strcmp(tmp.id + idl - 5, ".txpk") == 0) tmp.id[idl-5] = 0;
-            /* Prefer manifest.txpk (new spec), fallback to app.cfg */
-            if(parse_cfg(mft,&tmp)!=0) { memset(&tmp,0,sizeof(tmp)); strncpy(tmp.id,nodes[i].name,sizeof(tmp.id)-1); if(idl>5 && strcmp(tmp.id+idl-5,".txpk")==0) tmp.id[idl-5]=0; if(parse_cfg(cfg,&tmp)!=0) continue; }
-            int dup=0; for(int j=0;j<apps_n;j++) if(strcmp(apps[j].id,tmp.id)==0){ dup=1; break; }
-            if(dup) continue;
-            /* resolve relative exec/icon against app dir */
-            if(tmp.exec[0] && tmp.exec[0]!='/'){ char e[64]; strncpy(e,tmp.exec,63); e[63]=0; strncpy(tmp.exec,p,sizeof(tmp.exec)-1); tmp.exec[sizeof(tmp.exec)-1]=0; strncat(tmp.exec,"/",sizeof(tmp.exec)-strlen(tmp.exec)-1); strncat(tmp.exec,e,sizeof(tmp.exec)-strlen(tmp.exec)-1); }
-            if(tmp.icon[0] && tmp.icon[0]!='/'){ char ic[64]; strncpy(ic,tmp.icon,63); ic[63]=0; strncpy(tmp.icon,p,sizeof(tmp.icon)-1); tmp.icon[sizeof(tmp.icon)-1]=0; strncat(tmp.icon,"/",sizeof(tmp.icon)-strlen(tmp.icon)-1); strncat(tmp.icon,ic,sizeof(tmp.icon)-strlen(tmp.icon)-1); }
-            apps[apps_n++]=tmp;
-            serial_write("[KLOG] APP: "); serial_write(tmp.id); serial_write(" -> "); serial_write(tmp.name); serial_write("\n");
-        } else if(nodes[i].type==1 && ends_with(nodes[i].name,".txpk")){
-            app_info_t tmp; memset(&tmp,0,sizeof(tmp));
-            strncpy(tmp.id,nodes[i].name,sizeof(tmp.id)-1);
-            size_t idl = strlen(tmp.id);
-            if(idl > 5 && strcmp(tmp.id + idl - 5, ".txpk") == 0) tmp.id[idl-5] = 0;
-            int dup=0; for(int j=0;j<apps_n;j++) if(strcmp(apps[j].id,tmp.id)==0){ dup=1; break; }
-            if(dup) continue;
-            strncpy(tmp.pkg,p,sizeof(tmp.pkg)-1);
-            if(txpk_read_manifest(p, tmp.id, &tmp)==0){
-                apps[apps_n++]=tmp;
-                serial_write("[KLOG] APP(txpk): "); serial_write(tmp.id); serial_write(" -> "); serial_write(tmp.name); serial_write("\n");
-            } else {
-                serial_write("[KLOG] APP(txpk): falha "); serial_write(p); serial_write("\n");
-            }
-        }
-    }
-    return apps_n;
-}
-int app_count(void){ return apps_n; }
-
-/* Extract every .txpk once at boot (before the desktop loop). Opening an app
- * then only runs proc_exec. Doing it on click froze the desktop loop: slow
- * USB writes run with interrupts off and usb_poll() never runs, so the mouse
- * stops and the xHCI event ring backs up. */
-int app_preinstall_all(void){
-    int ok = 0;
-    for(int i=0;i<apps_n;++i){
-        if(apps[i].pkg[0]==0) continue;
-        if(app_ensure_installed(apps[i].id)==0) ++ok;
-    }
-    return ok;
-}
-const app_info_t *app_get(int idx){ if(idx<0||idx>=apps_n) return 0; return &apps[idx]; }
-const app_info_t *app_find(const char *id){ for(int i=0;i<apps_n;++i) if(strcmp(apps[i].id,id)==0) return &apps[i]; return 0; }
+/* Registro/scan de boot removidos: .txpk e pacote de instalacao
+ * (extraido sob demanda por app_install_pkg), nao executavel de
+ * boot. O compositor descobre os apps direto do filesystem. */
