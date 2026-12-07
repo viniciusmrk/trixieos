@@ -392,7 +392,9 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     keyboard_init();        boot_step("Teclado PS/2: OK", 0x007CFC00);
     ps2mouse_init();        boot_step("Mouse PS/2: OK", 0x007CFC00);
 
-    igpu_init(cmdline_has_token(find_cmdline((void *)(uint64_t)g_mb_info), "igpu_blt"));
+    /* Self-test do BCS roda por padrao (so toca paginas proprias,
+     * com timeouts+fallback); igpu_blt=0 na cmdline desliga. */
+    igpu_init(!cmdline_has_token(find_cmdline((void *)(uint64_t)g_mb_info), "igpu_blt=0"));
                             boot_step("iGPU probe: OK", 0x007CFC00);
     lapic_init(acpi_lapic_addr()); boot_step("LAPIC: OK", 0x007CFC00);
     ioapic_init(acpi_ioapic_addr()); boot_step("IOAPIC: OK", 0x007CFC00);
@@ -468,6 +470,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         const char *rs = cmdline_get_root(cmdline, root_spec, sizeof(root_spec));
         if (rs) { serial_write("[KLOG] cmdline root="); serial_write(rs); serial_write("\n"); }
         else { serial_write("[KLOG] cmdline root=(auto)\n"); }
+        if (cmdline) { serial_write("[KLOG] cmdline: "); serial_write(cmdline); serial_write("\n"); }
         int vfsr = vfs_mount_first_ext2(rs);
         if (vfsr != 0) {
             /* Boot-media independent: rescan USB (late/hotplug) + retry any

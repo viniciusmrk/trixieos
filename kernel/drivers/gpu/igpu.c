@@ -10,7 +10,8 @@
  *                    no GPU). Revela o estado que BIOS/GOP deixou:
  *                    pipe ligado? stride/surf do fb? GGTT? cursor?
  *   Degrau 1: cursor HW (plane CUR) sobre o pipe que o GOP ja ligou.
- *   Degrau 2: Blitter BCS (ring + self-test atras de flag).
+ *   Degrau 2: Blitter BCS (ring + self-test; padrao ligado,
+ *            igpu_blt=0 na cmdline desliga).
  *   Degrau 3: backlight via VBT.  Degrau 4: modesetting proprio.
  * Referencias: PRM Haswell vol12 (PCI config) / vol11a (display) e o
  * driver i915 — offsets de registradores sao fatos publicos do PRM. */
@@ -474,7 +475,7 @@ void igpu_init(int blt_test) {
                 dump_ggtt_summary(surf);
                 igpu_cursor_init();
                 if (blt_test) igpu_blt_init();
-                else serial_write("[KLOG] IGPU: blitter BCS off (cmdline igpu_blt=1 testa)\n");
+                else serial_write("[KLOG] IGPU: blitter BCS desativado (cmdline igpu_blt=0)\n");
             }
             serial_write("[KLOG] IGPU: probe (degrau 0, read-only) concluido\n");
             return;

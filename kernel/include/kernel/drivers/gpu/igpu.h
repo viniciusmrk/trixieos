@@ -1,7 +1,7 @@
 #ifndef TRIXIEOS_IGPU_H
 #define TRIXIEOS_IGPU_H
 #include <stdint.h>
-void igpu_init(int blt_test); /* blt_test: cmdline igpu_blt=1 roda self-test do BCS */
+void igpu_init(int blt_test); /* blt_test!=0 roda self-test do BCS (padrao; igpu_blt=0 desliga) */
 int igpu_present(void);
 uint16_t igpu_device_id(void);
 uint64_t igpu_bar0(void);
