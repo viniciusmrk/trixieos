@@ -24,6 +24,7 @@ static dirty_rect_t dirty_rects[GFX_DIRTY_MAX];
 static int dirty_count;
 static int dirty_full;
 static spinlock_t gfx_lock;
+static spinlock_t glyph_lock;
 static uint64_t gfx_lock_flags[32];
 
 /* Per-window render target */
@@ -165,6 +166,7 @@ void gfx2d_init(const gfx_fb_t *fb) {
     clip_x = 0; clip_y = 0; clip_w = front.width; clip_h = front.height;
     dirty_count=0; dirty_full=0;
     spinlock_init(&gfx_lock);
+    spinlock_init(&glyph_lock);
     rt_buf = back; rt_pitch = front.pitch; rt_w = front.width; rt_h = front.height;
     rt_clip_x=clip_x; rt_clip_y=clip_y; rt_clip_w=clip_w; rt_clip_h=clip_h; rt_is_winbuf=0; winbuf_dirty=0;
     gfx2d_cache_unpack();
@@ -471,25 +473,87 @@ void gfx2d_fill_gradient_linear(uint32_t x, uint32_t y, uint32_t w, uint32_t h, 
     mark_dirty(x,y,w,h);
 }
 
+/* Cache de glifos: o glifo e rasterizado uma vez por
+ * (fonte, glifo, fg, bg) e depois apenas copiado por linhas
+ * (gfx_copy_row AVX2/SSE2) — antes eram 128 write_px com clip
+ * por caractere a cada redraw de texto. LRU simples. */
+static inline void gfx_copy_row(uint8_t *dst, const uint8_t *src, uint32_t bytes);
+#define GLYPH_CACHE_N 128
+typedef struct {
+    uint32_t gi, fg, bg, age;
+    uint8_t gw, gh, mode, valid;
+    uint32_t px[8*32];
+} glyph_ent_t;
+static glyph_ent_t glyph_cache[GLYPH_CACHE_N];
+static uint32_t glyph_age_ctr;
+
 void gfx2d_draw_char(uint32_t x, uint32_t y, uint32_t cp, uint32_t fg, uint32_t bgc) {
     if (!rt_buf) return;
     const uint8_t *glyph;
     uint32_t gh=16, gw=8;
+    uint32_t gi;
+    int mode; /* 1=PSF, 0=fallback font8x16 */
     if(psf_ready){
-        uint16_t gi = 0xFFFF;
-        if(cp < 256) gi = psf_map[cp];
-        if(gi==0xFFFF && cp<256) gi = psf_map['?'];
-        if(gi==0xFFFF) gi = 0;
+        uint16_t g16 = 0xFFFF;
+        if(cp < 256) g16 = psf_map[cp];
+        if(g16==0xFFFF && cp<256) g16 = psf_map['?'];
+        if(g16==0xFFFF) g16 = 0;
+        gi = g16;
         glyph = psf_glyphs[gi];
         gh = psf_glyph_h; gw = psf_glyph_w; if(gw>8) gw=8; if(gh>32) gh=32;
+        mode = 1;
     } else {
         if (cp > 255) cp = '?';
         if (cp < 32 || (cp >= 127 && cp < 160)) cp = (cp == 127) ? '?' : cp;
         if (cp < 32) cp = '?';
-        glyph = font8x16[cp & 0xFF];
+        gi = cp & 0xFF;
+        glyph = font8x16[gi];
+        mode = 0;
     }
     uint32_t pfg = pack(fg), pbg = pack(bgc);
     uint32_t cx0=rt_clip_x, cy0=rt_clip_y, cx1=rt_clip_x+rt_clip_w, cy1=rt_clip_y+rt_clip_h;
+
+    if (bppb == 4) {
+        uint64_t fl = spinlock_acquire_irqsave(&glyph_lock);
+        glyph_ent_t *e = 0;
+        for (int i=0;i<GLYPH_CACHE_N;++i) {
+            glyph_ent_t *c = &glyph_cache[i];
+            if (c->valid && c->mode==(uint8_t)mode && c->gi==gi && c->fg==pfg && c->bg==pbg) { e=c; break; }
+        }
+        if (!e) {
+            glyph_ent_t *victim = &glyph_cache[0];
+            for (int i=0;i<GLYPH_CACHE_N;++i) {
+                if (!glyph_cache[i].valid) { victim=&glyph_cache[i]; break; }
+                if (glyph_cache[i].age < victim->age) victim=&glyph_cache[i];
+            }
+            e = victim;
+            e->mode=(uint8_t)mode; e->gi=gi; e->fg=pfg; e->bg=pbg;
+            e->gw=(uint8_t)gw; e->gh=(uint8_t)gh;
+            for (uint32_t row=0;row<gh;++row){
+                uint8_t bits = glyph[row];
+                for (uint32_t col=0;col<gw;++col)
+                    e->px[row*gw+col] = (bits & (0x80u>>col)) ? pfg : pbg;
+            }
+            e->valid = 1;
+        }
+        e->age = ++glyph_age_ctr;
+        uint32_t egw = e->gw, egh = e->gh;
+        uint32_t x0v = x<cx0?cx0:x, x1v = (x+egw>cx1)?cx1:x+egw;
+        if (x1v>x0v) {
+            uint32_t col0 = x0v-x;
+            uint32_t npx = x1v-x0v;
+            for (uint32_t row=0;row<egh;++row){
+                uint32_t yy = y+row;
+                if (yy<cy0||yy>=cy1) continue;
+                uint8_t *line = rt_buf + (uint64_t)yy*rt_pitch;
+                gfx_copy_row(line + (uint64_t)x0v*bppb, (uint8_t*)&e->px[row*egw+col0], npx*4u);
+            }
+        }
+        spinlock_release_irqrestore(&glyph_lock, fl);
+        mark_dirty(x, y, gw, gh);
+        return;
+    }
+    /* fallback 24bpp: pixel a pixel como antes */
     for (uint32_t row = 0; row < gh; ++row) {
         uint32_t yy = y + row; if (yy < cy0 || yy >= cy1) continue;
         uint8_t bits = glyph[row];
