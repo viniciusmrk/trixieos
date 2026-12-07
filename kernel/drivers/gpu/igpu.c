@@ -232,9 +232,10 @@ static void igpu_cursor_init(void){
     for (int y=0;y<CUR_H;y++) for (int x=0;x<CUR_W;x++){
         unsigned char c = CURSOR_COV[y][x];
         if (!c) continue;
-        uint32_t rgb = CURSOR_OUTLINE[y][x]
-            ? (c>200?0x000000u : c>100?0x3A3A3Au : 0x707070u)
-            : (c>200?0xFFFFFFu : c>100?0xC8C8C8u : 0x909090u);
+        /* Borda continua: strength 0..255 mistura branco->preto
+         * (acabaram os 3 tons chapados que serrilhavam a seta). */
+        uint32_t v = 255u - (uint32_t)CURSOR_OUTLINE[y][x];
+        uint32_t rgb = (v<<16)|(v<<8)|v;
         *cur_pixel(x,y) = ((uint32_t)c<<24) | rgb;
     }
     __asm__ volatile("sfence");
