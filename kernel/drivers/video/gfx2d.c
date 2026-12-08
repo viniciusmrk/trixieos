@@ -629,47 +629,6 @@ static void blt_putdec(uint32_t v){
 }
 
 static void gfx_present_rect(uint32_t x0,uint32_t y0,uint32_t x1,uint32_t y1){
-    /* Degrau 2b: copia via BCS (backbuffer GGTT -> stolen do fb).
-     * Sincrono por retangulo (mesma disciplina do self-test);
-     * qualquer falha cai para a copia CPU abaixo. */
-    if (blt_back_ggtt != ~0u && igpu_blt_ready()) {
-        int w = (int)(x1-x0), h = (int)(y1-y0);
-        if (w>0 && h>0 &&
-            igpu_blt_copy_rect(igpu_fb_ggtt_offset(), front.pitch, (int)x0, (int)y0,
-                               blt_back_ggtt, front.pitch, (int)x0, (int)y0, w, h) == 0) {
-            if (blt_present_verified) return;
-            if (w < 64 || h < 64) return; /* verifica no primeiro retangulo grande */
-            blt_present_verified = 1;
-            __asm__ volatile("wbinvd");
-            const uint32_t *fb32 = (const uint32_t *)(uintptr_t)front.addr;
-            const uint32_t *bk32 = (const uint32_t *)back;
-            uint32_t rowpx = front.pitch / 4u;
-            uint32_t rng = 0x1234567u; int mism = 0;
-            uint32_t fx = 0, fy = 0, fgot = 0, fwant = 0;
-            for (int t=0;t<64;++t) {
-                rng = rng*1664525u + 1013904223u;
-                uint32_t px = (rng>>16) % (uint32_t)w;
-                rng = rng*1664525u + 1013904223u;
-                uint32_t py = (rng>>16) % (uint32_t)h;
-                uint32_t got = fb32[(y0+py)*rowpx + (x0+px)];
-                uint32_t want = bk32[(y0+py)*rowpx + (x0+px)];
-                if (got != want) {
-                    if (!mism) { fx = x0+px; fy = y0+py; fgot = got; fwant = want; }
-                    mism++;
-                }
-            }
-            if (!mism) {
-                serial_write("[KLOG] gfx2d: present BCS verificado ok\n");
-                return;
-            }
-            serial_write("[KLOG] gfx2d: present BCS REPROVADO mismatches=");
-            blt_putdec((uint32_t)mism);
-            serial_write(" first=("); blt_putdec(fx); serial_write(","); blt_putdec(fy);
-            serial_write(") got="); blt_putdec(fgot); serial_write(" want="); blt_putdec(fwant);
-            serial_write("; CPU assume\n");
-            blt_back_ggtt = ~0u; /* desliga BCS neste boot; CPU copia abaixo */
-        }
-    }
     uint32_t bytes = (x1-x0)*bppb;
     for (uint32_t y=y0; y<y1; ++y) {
         uint8_t *src = back + (uint64_t)y*front.pitch + x0*bppb;
@@ -682,14 +641,83 @@ void gfx2d_present(void) {
     uint64_t f; __asm__ volatile("pushfq; pop %0; cli":"=r"(f)::"memory");
     spinlock_acquire(&gfx_lock);
     if (!back || (dirty_count==0 && !dirty_full)) { spinlock_release(&gfx_lock); __asm__ volatile("push %0; popfq"::"r"(f):"memory","cc"); return; }
-    if (dirty_full) {
-        gfx_present_rect(0,0,front.width,front.height);
-    } else {
-        for (int i=0;i<dirty_count;i++) {
-            dirty_rect_t *r=&dirty_rects[i];
-            uint32_t x0=r->x0,y0=r->y0,x1=r->x1,y1=r->y1;
-            if (x1>front.width) x1=front.width; if (y1>front.height) y1=front.height;
-            if (x0<x1 && y0<y1) gfx_present_rect(x0,y0,x1,y1);
+    /* Degrau 2b em batch: 1 begin/end (1 wbinvd + 1 doorbell) e
+     * 1 wait p/ todos os retangulos do frame (API igpu_blt_*).
+     * Verificacao por amostragem 1x; falha desliga e CPU assume. */
+    int done = 0;
+    if (blt_back_ggtt != ~0u && igpu_blt_ready() && igpu_blt_begin() == 0) {
+        uint32_t bx0 = front.width, by0 = front.height, bx1 = 0, by1 = 0;
+        uint32_t fboff = igpu_fb_ggtt_offset();
+        if (dirty_full) {
+            igpu_blt_emit_copy(fboff, front.pitch, 0, 0,
+                               blt_back_ggtt, front.pitch, 0, 0,
+                               (int)front.width, (int)front.height);
+            bx0 = 0; by0 = 0; bx1 = front.width; by1 = front.height;
+        } else {
+            for (int i=0;i<dirty_count;i++) {
+                dirty_rect_t *r=&dirty_rects[i];
+                uint32_t x0=r->x0,y0=r->y0,x1=r->x1,y1=r->y1;
+                if (x1>front.width) x1=front.width; if (y1>front.height) y1=front.height;
+                if (x0<x1 && y0<y1) {
+                    igpu_blt_emit_copy(fboff, front.pitch, (int)x0, (int)y0,
+                                       blt_back_ggtt, front.pitch, (int)x0, (int)y0,
+                                       (int)(x1-x0), (int)(y1-y0));
+                    if (x0<bx0) bx0=x0; if (y0<by0) by0=y0;
+                    if (x1>bx1) bx1=x1; if (y1>by1) by1=y1;
+                }
+            }
+        }
+        igpu_blt_end();
+        if (igpu_blt_wait_idle()) {
+            if (blt_present_verified) {
+                done = 1;
+            } else if (bx1 > bx0 && by1 > by0 && (bx1-bx0) >= 64u && (by1-by0) >= 64u) {
+                blt_present_verified = 1;
+                __asm__ volatile("wbinvd");
+                const uint32_t *fb32 = (const uint32_t *)(uintptr_t)front.addr;
+                const uint32_t *bk32 = (const uint32_t *)back;
+                uint32_t rowpx = front.pitch / 4u;
+                uint32_t bw = bx1-bx0, bh = by1-by0;
+                uint32_t rng = 0x1234567u; int mism = 0;
+                uint32_t fx = 0, fy = 0, fgot = 0, fwant = 0;
+                for (int t=0;t<64;++t) {
+                    rng = rng*1664525u + 1013904223u;
+                    uint32_t px = (rng>>16) % bw;
+                    rng = rng*1664525u + 1013904223u;
+                    uint32_t py = (rng>>16) % bh;
+                    uint32_t got = fb32[(by0+py)*rowpx + (bx0+px)];
+                    uint32_t want = bk32[(by0+py)*rowpx + (bx0+px)];
+                    if (got != want) {
+                        if (!mism) { fx = bx0+px; fy = by0+py; fgot = got; fwant = want; }
+                        mism++;
+                    }
+                }
+                if (!mism) {
+                    serial_write("[KLOG] gfx2d: present BCS verificado ok\n");
+                    done = 1;
+                } else {
+                    serial_write("[KLOG] gfx2d: present BCS REPROVADO mismatches=");
+                    blt_putdec((uint32_t)mism);
+                    serial_write(" first=("); blt_putdec(fx); serial_write(","); blt_putdec(fy);
+                    serial_write(") got="); blt_putdec(fgot); serial_write(" want="); blt_putdec(fwant);
+                    serial_write("; CPU assume\n");
+                    blt_back_ggtt = ~0u;
+                }
+            } else {
+                done = 1; /* retangulos pequenos: aceita sem verificar ainda */
+            }
+        }
+    }
+    if (!done) {
+        if (dirty_full) {
+            gfx_present_rect(0,0,front.width,front.height);
+        } else {
+            for (int i=0;i<dirty_count;i++) {
+                dirty_rect_t *r=&dirty_rects[i];
+                uint32_t x0=r->x0,y0=r->y0,x1=r->x1,y1=r->y1;
+                if (x1>front.width) x1=front.width; if (y1>front.height) y1=front.height;
+                if (x0<x1 && y0<y1) gfx_present_rect(x0,y0,x1,y1);
+            }
         }
     }
     dirty_count=0; dirty_full=0;

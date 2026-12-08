@@ -15,5 +15,13 @@ uint32_t igpu_fb_ggtt_offset(void); /* offset GGTT do framebuffer (DSPSURF) */
 uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages); /* ~0u se faltar espaco */
 int igpu_blt_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
                        uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h);
+/* Batch BCS (padrao intel_ring_begin/advance): begin esvazia e
+ * abre o cursor; emits anexam comandos; end faz flush+doorbell
+ * uma unica vez; wait_idle espera HEAD==TAIL. */
+int igpu_blt_begin(void);
+void igpu_blt_emit_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
+                        uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h);
+int igpu_blt_end(void);
+int igpu_blt_wait_idle(void);
 void igpu_cursor_set_pos(int x, int y);
 #endif

@@ -301,14 +301,6 @@ static void gt_forcewake(void){
     for (int i=0;i<1000000;++i){ if ((*ack & 1u)==1u) break; __asm__ volatile("pause"); }
 }
 
-static void blt_submit(const uint32_t *dws, uint32_t n){
-    for (uint32_t i=0;i<n;++i) blt_ring[(blt_tail_off+i)&4095u] = dws[i];
-    blt_tail_off = (blt_tail_off+n)&4095u;
-    __sync_synchronize();
-    __asm__ volatile("wbinvd");
-    *(volatile uint32_t*)(mmio_base + BCS_TAIL) = blt_tail_off*4u;
-}
-
 static int blt_wait(uint32_t target){
     for (uint32_t i=0;i<5000000u;++i){
         uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD);
@@ -319,7 +311,36 @@ static int blt_wait(uint32_t target){
     return 0;
 }
 
-static int blt_fill(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,uint32_t cor){
+/* API de batch BCS (padrao intel_ring_begin/advance do i915):
+ * begin espera esvaziar (v1 sincrono) e posiciona o cursor;
+ * emits anexam comandos (wrap = padding NOOP ate o fim, como
+ * o need_wrap do i915); end faz 1 flush + 1 doorbell. Antes
+ * eram 1 wbinvd + 1 wait POR RETANGULO no present. */
+static uint32_t *blt_cs;
+static int blt_begin(void){
+    if (blt_dead) return -1;
+    if (!blt_wait(blt_tail_off*4u)) return -1;
+    blt_cs = &blt_ring[blt_tail_off];
+    return 0;
+}
+static void blt_emit(const uint32_t *dws, uint32_t n){
+    uint32_t off = (uint32_t)(blt_cs - blt_ring);
+    if (off + n > 4096u) {
+        while (off < 4096u) *blt_cs++ = 0; /* MI_NOOP ate o fim -> wrap */
+        blt_cs = &blt_ring[0];
+    }
+    for (uint32_t i=0;i<n;++i) *blt_cs++ = dws[i];
+}
+static int blt_end(void){
+    blt_tail_off = (uint32_t)(blt_cs - blt_ring);
+    __sync_synchronize();
+    __asm__ volatile("wbinvd");
+    *(volatile uint32_t*)(mmio_base + BCS_TAIL) = blt_tail_off*4u;
+    return 0;
+}
+static int blt_wait_idle(void){ return blt_wait(blt_tail_off*4u); }
+
+static void emit_color_blt(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,uint32_t cor){
     uint32_t d[6];
     d[0] = (2u<<29)|(0x50u<<22)|0x300000u|4u;            /* XY_COLOR_BLT len=6-2 */
     d[1] = pitch | (0xF0u<<16) | (1u<<24)|(1u<<25); /* 32bpp SRCCOPY; pitch linear em BYTES (vol10) */
@@ -327,15 +348,11 @@ static int blt_fill(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,u
     d[3] = ((uint32_t)(y+h)<<16)|(uint32_t)(x+w);        /* XY2 exclusivo */
     d[4] = dst_ggtt + (uint32_t)y*pitch + (uint32_t)x*4u;
     d[5] = cor;
-    uint32_t target = ((blt_tail_off+6u)&4095u)*4u;
-    blt_submit(d,6);
-    if (!blt_wait(target)) return -1;
-    __asm__ volatile("wbinvd");
-    return 0;
+    blt_emit(d,6);
 }
 
-static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
-                    uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h){
+static void emit_src_copy_blt(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
+                              uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h){
     uint32_t d[8];
     d[0] = (2u<<29)|(0x53u<<22)|0x300000u|6u;            /* XY_SRC_COPY_BLT len=8-2 */
     d[1] = dst_pitch | (0xCCu<<16) | (1u<<24)|(1u<<25); /* ROP3 0xCC = saida S (i915); pitch em bytes */
@@ -345,12 +362,36 @@ static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
     d[5] = ((uint32_t)sy<<16)|(uint32_t)sx;
     d[6] = src_pitch;                                    /* DW6: pitch em bytes (linear) */
     d[7] = src_ggtt + (uint32_t)sy*src_pitch + (uint32_t)sx*4u;
-    uint32_t target = ((blt_tail_off+8u)&4095u)*4u;
-    blt_submit(d,8);
-    if (!blt_wait(target)) return -1;
+    blt_emit(d,8);
+}
+
+static int blt_fill(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,uint32_t cor){
+    if (blt_begin()) return -1;
+    emit_color_blt(dst_ggtt, pitch, x, y, w, h, cor);
+    blt_end();
+    if (!blt_wait_idle()) return -1;
     __asm__ volatile("wbinvd");
     return 0;
 }
+
+static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
+                    uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h){
+    if (blt_begin()) return -1;
+    emit_src_copy_blt(dst_ggtt, dst_pitch, dx, dy, src_ggtt, src_pitch, sx, sy, w, h);
+    blt_end();
+    if (!blt_wait_idle()) return -1;
+    __asm__ volatile("wbinvd");
+    return 0;
+}
+
+/* API publica de batch (usada pelo present do gfx2d) */
+int igpu_blt_begin(void){ if (!igpu_blt_ready()) return -1; return blt_begin(); }
+void igpu_blt_emit_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
+                        uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h){
+    emit_src_copy_blt(dst_ggtt, dst_pitch, dx, dy, src_ggtt, src_pitch, sx, sy, w, h);
+}
+int igpu_blt_end(void){ return blt_end(); }
+int igpu_blt_wait_idle(void){ return igpu_blt_ready() ? blt_wait_idle() : -1; }
 
 /* --- Degrau 2b: present via BCS ---
  * Mapeia paginas fisicas (<4GB) em slots GGTT consecutivos livres
