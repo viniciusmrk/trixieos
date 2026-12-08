@@ -319,7 +319,7 @@ static int blt_wait(uint32_t target){
 static int blt_fill(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,uint32_t cor){
     uint32_t d[6];
     d[0] = (2u<<29)|(0x50u<<22)|0x300000u|4u;            /* XY_COLOR_BLT len=6-2 */
-    d[1] = (pitch/4u) | (0xF0u<<16) | (1u<<24)|(1u<<25); /* 32bpp SRCCOPY */
+    d[1] = pitch | (0xF0u<<16) | (1u<<24)|(1u<<25); /* 32bpp SRCCOPY; pitch linear em BYTES (vol10) */
     d[2] = ((uint32_t)y<<16)|(uint32_t)x;
     d[3] = ((uint32_t)(y+h)<<16)|(uint32_t)(x+w);        /* XY2 exclusivo */
     d[4] = dst_ggtt + (uint32_t)y*pitch + (uint32_t)x*4u;
@@ -335,12 +335,12 @@ static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
                     uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h){
     uint32_t d[8];
     d[0] = (2u<<29)|(0x53u<<22)|0x300000u|6u;            /* XY_SRC_COPY_BLT len=8-2 */
-    d[1] = (dst_pitch/4u) | (0xCCu<<16) | (1u<<24)|(1u<<25); /* ROP3 0xCC = saida S (confere i915 BLT_ROP_SRC_COPY) */
+    d[1] = dst_pitch | (0xCCu<<16) | (1u<<24)|(1u<<25); /* ROP3 0xCC = saida S (i915); pitch em bytes */
     d[2] = ((uint32_t)dy<<16)|(uint32_t)dx;
     d[3] = ((uint32_t)(dy+h)<<16)|(uint32_t)(dx+w);
     d[4] = dst_ggtt + (uint32_t)dy*dst_pitch + (uint32_t)dx*4u;
     d[5] = ((uint32_t)sy<<16)|(uint32_t)sx;
-    d[6] = (src_pitch/4u);                               /* DW6: so o pitch (PRM) */
+    d[6] = src_pitch;                                    /* DW6: pitch em bytes (linear) */
     d[7] = src_ggtt + (uint32_t)sy*src_pitch + (uint32_t)sx*4u;
     uint32_t target = ((blt_tail_off+8u)&4095u)*4u;
     blt_submit(d,8);
