@@ -194,6 +194,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 uint32_t sz = wb->pitch * wb->h;
                 if(wb->display_buf && wb->display_buf!=wb->buf && wb->buf && sz>0 && sz < 8*1024*1024){
                     memcpy(wb->display_buf, wb->buf, (size_t)sz);
+                    /* Flush na CPU produtora: a GPU le a display_buf
+                     * fora da coerencia MESI; sem isto o blitter le
+                     * linhas velhas/parciais do L1/L2 daqui (cintila).
+                     * O wbinvd do batch roda no nucleo de render e
+                     * nao limpa os caches desta CPU. */
+                    __asm__ volatile("wbinvd");
                 }
                 wb->dirty=1;
                 gfx2d_unlock();
@@ -420,8 +426,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     int copy_h = wn->h<ch?wn->h:ch;
                     for(int row=0; row<copy_h; row++)
                         memcpy(nwb->buf + (size_t)row*nwb->pitch, wn->wb->buf + (size_t)row*wn->wb->pitch, (size_t)copy_w*4);
-                    if(nwb->display_buf && nwb->display_buf!=nwb->buf)
+                    if(nwb->display_buf && nwb->display_buf!=nwb->buf){
                         memcpy(nwb->display_buf, nwb->buf, (size_t)nwb->pitch*(uint32_t)ch);
+                        __asm__ volatile("wbinvd"); /* flush na produtora p/ leitura da GPU */
+                    }
                     gfx2d_winbuf_t *old=wn->wb;
                     wn->wb=nwb; wn->w=cw; wn->h=ch; wn->wb->dirty=1;
                     gfx2d_winbuf_destroy(old); /* devolve paginas/VA (ainda sob o gfx_lock) */
