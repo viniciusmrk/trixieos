@@ -98,6 +98,7 @@ void _start(void){
     proc_t procs[32]; int nproc=0;
     /* snapshot do ultimo frame desenhado (pular redesenho ocioso) */
     int drawn_valid=0, drawn_ncpus=-1, drawn_total=-99, drawn_nproc=-1;
+    int sort_mem=0; /* 0=ordena por CPU, 1=por memoria (tecla m) */
     unsigned long drawn_totp=0, drawn_frep=0;
     int drawn_pcts[16];
     proc_t drawn_procs[32];
@@ -113,6 +114,7 @@ void _start(void){
             if(ev.type==1) key=ev.key;
         } while(eret==1);
         if(key==27) sys_exit();
+        if(key=='m'||key=='M'){ sort_mem=!sort_mem; drawn_valid=0; }
 
         long now = sys_ticks();
         if(!have_prev || now-last_sample >= 50){
@@ -157,9 +159,11 @@ void _start(void){
                     pr->pct=p;
                     nproc++;
                 }
-                /* ordena por %CPU desc (bubble) */
-                for(int a=0;a<nproc;a++) for(int b=a+1;b<nproc;b++)
-                    if(procs[b].pct>procs[a].pct){ proc_t tmp=procs[a]; procs[a]=procs[b]; procs[b]=tmp; }
+                /* ordena por %CPU ou por memoria desc (bubble) */
+                for(int a=0;a<nproc;a++) for(int b=a+1;b<nproc;b++){
+                    int swap = sort_mem ? (procs[b].mem>procs[a].mem) : (procs[b].pct>procs[a].pct);
+                    if(swap){ proc_t tmp=procs[a]; procs[a]=procs[b]; procs[b]=tmp; }
+                }
                 for(int i=0;i<tn;i++) if(ti[i].id>=0&&ti[i].id<128) prev_task_ticks[ti[i].id]=ti[i].cpu_ticks;
             }
             { unsigned long tot_mb=(mem_total_p*4096UL)/(1024*1024);
@@ -203,8 +207,16 @@ void _start(void){
         graph(24+gw,46,gw,52,hist_mem,hist_n,0x6CB6FF);
 
         /* memoria (numeros) */
-        { char ln[128], nb[24]; ln[0]=0;
-          scat(ln,"usado "); u2s((unsigned int)used_mb,nb); scat(ln,nb); scat(ln," MiB  livre ");
+        { char ln[160], nb[24]; ln[0]=0;
+          unsigned long proc_pages=0; for(int i=0;i<nproc;i++) proc_pages+=(unsigned long)(procs[i].mem/4096);
+          unsigned long used_pages = mem_total_p>mem_free_p ? mem_total_p-mem_free_p : 0;
+          unsigned long proc_kib = proc_pages*4UL;
+          unsigned long kern_mb = used_pages>proc_pages ? (used_pages-proc_pages)*4096UL/(1024*1024) : 0;
+          scat(ln,"usado "); u2s((unsigned int)used_mb,nb); scat(ln,nb); scat(ln," MiB (proc ");
+          if (proc_kib < 1024) { u2s((unsigned int)proc_kib,nb); scat(ln,nb); scat(ln," KiB"); }
+          else { u2s((unsigned int)(proc_kib/1024),nb); scat(ln,nb); scat(ln," MiB"); }
+          scat(ln," + kernel/res ");
+          u2s((unsigned int)kern_mb,nb); scat(ln,nb); scat(ln,")  livre ");
           u2s((unsigned int)fre_mb,nb); scat(ln,nb); scat(ln," MiB  total ");
           u2s((unsigned int)tot_mb,nb); scat(ln,nb); scat(ln," MiB");
           sys_text(12,104,ln,0x8892A0,bg); }
@@ -224,7 +236,7 @@ void _start(void){
 
         /* tabela de processos */
         y+=4;
-        sys_text(12,y,"Processos (por CPU)",0xE8EDF3,bg); y+=18;
+        sys_text(12,y,sort_mem?"Processos (por memoria) [m]":"Processos (por CPU) [m]",0xE8EDF3,bg); y+=18;
         sys_text(12,y,"PID",0x7DCFFF,bg);
         sys_text(64,y,"Processo",0x7DCFFF,bg);
         sys_text(330,y,"CPU%",0x7DCFFF,bg);
