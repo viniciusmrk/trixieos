@@ -568,7 +568,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
      * como no Linux. Se nao existir, cai para o shell de texto. */
     if (vfs_is_mounted()) {
         serial_write("[KLOG] Iniciando servidor grafico (disco)...\n");
-        boot_step("Servidor grafico (disco)...", 0x00FFD700);
+        boot_step("start desktop", 0x00FFD700);
         if (launch_graphics_server() != 0)
             serial_write("[KLOG] servidor grafico nao encontrado no disco\n");
     }
