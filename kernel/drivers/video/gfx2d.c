@@ -962,7 +962,8 @@ void gfx2d_render_drain(void){
         spinlock_acquire(&gfx_lock);
         gfx2d_winbuf_unbind();
         if (has_clip) gfx2d_set_clip((uint32_t)ccx0,(uint32_t)ccy0,(uint32_t)(ccx1-ccx0),(uint32_t)(ccy1-ccy0));
-        if (op != RQ_OP_FILL && op != RQ_OP_CLEAR) drain_blt_barrier();
+        int blit_gpu = (op == RQ_OP_BLIT && wb && ((gfx2d_winbuf_t*)wb)->ggtt_off != ~0u && igpu_blt_ready());
+        if (op != RQ_OP_FILL && op != RQ_OP_CLEAR && !blit_gpu) drain_blt_barrier();
         switch (op) {
             case RQ_OP_FILL: drain_fill(x,y,w,h,rgb); break;
             case RQ_OP_RECT: gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h,rgb); break;
@@ -973,11 +974,37 @@ void gfx2d_render_drain(void){
             case RQ_OP_TEXT: gfx2d_draw_string((uint32_t)x,(uint32_t)y,text,fg,rgb); break;
             case RQ_OP_BMP: gfx2d_draw_bmp_file_scaled_r(text,x,y,w,h,(int)fg); break;
             case RQ_OP_PUTPX: gfx2d_put_pixel((uint32_t)x,(uint32_t)y,rgb); break;
-            case RQ_OP_BLIT:
-                if (has_clip) gfx2d_winbuf_blit_clip((gfx2d_winbuf_t*)wb,x,y,ccx0,ccy0,ccx1,ccy1);
-                else gfx2d_winbuf_blit((gfx2d_winbuf_t*)wb,x,y);
-                gfx2d_winbuf_clear_dirty((gfx2d_winbuf_t*)wb);
+            case RQ_OP_BLIT: {
+                /* Degrau 2d: blit janela->backbuffer via BCS quando
+                 * a display_buf esta mapeada na GGTT; senao CPU. */
+                int done_gpu = 0;
+                gfx2d_winbuf_t *wbt = (gfx2d_winbuf_t*)wb;
+                if (blit_gpu) {
+                    int cx0 = has_clip ? ccx0 : 0, cy0 = has_clip ? ccy0 : 0;
+                    int cx1 = has_clip ? ccx1 : (int)front.width;
+                    int cy1 = has_clip ? ccy1 : (int)front.height;
+                    int ix0 = x; if (ix0 < 0) ix0 = 0; if (ix0 < cx0) ix0 = cx0;
+                    int iy0 = y; if (iy0 < 0) iy0 = 0; if (iy0 < cy0) iy0 = cy0;
+                    int ix1 = x + (int)wbt->w; if (ix1 > (int)front.width) ix1 = (int)front.width; if (ix1 > cx1) ix1 = cx1;
+                    int iy1 = y + (int)wbt->h; if (iy1 > (int)front.height) iy1 = (int)front.height; if (iy1 > cy1) iy1 = cy1;
+                    if (ix1 > ix0 && iy1 > iy0) {
+                        if (!drain_blt_open && igpu_blt_begin() == 0) drain_blt_open = 1;
+                        if (drain_blt_open) {
+                            igpu_blt_emit_copy(blt_back_ggtt, front.pitch, ix0, iy0,
+                                               wbt->ggtt_off, wbt->pitch, ix0-x, iy0-y,
+                                               ix1-ix0, iy1-iy0);
+                            mark_dirty((uint32_t)ix0,(uint32_t)iy0,(uint32_t)(ix1-ix0),(uint32_t)(iy1-iy0));
+                            done_gpu = 1;
+                        }
+                    } else done_gpu = 1; /* interseccao vazia: nada a fazer */
+                }
+                if (!done_gpu) {
+                    if (has_clip) gfx2d_winbuf_blit_clip(wbt,x,y,ccx0,ccy0,ccx1,ccy1);
+                    else gfx2d_winbuf_blit(wbt,x,y);
+                }
+                gfx2d_winbuf_clear_dirty(wbt);
                 break;
+            }
         }
         spinlock_release(&gfx_lock);
     }
@@ -1299,12 +1326,33 @@ gfx2d_winbuf_t *gfx2d_winbuf_create(uint32_t w, uint32_t h) {
     else wb->display_pmm_backed = 1;
     memset(wb->buf, 0, sz);
     if (wb->display_buf != wb->buf) memset(wb->display_buf, 0, sz);
+    /* Degrau 2d: mapeia a display_buf na GGTT p/ blit via BCS.
+     * Paginas >=4GB ou falta de espaco -> ggtt_off ~0u (CPU). */
+    wb->ggtt_off = ~0u;
+    if (igpu_blt_ready() && bppb == 4) {
+        uint8_t *sbuf = wb->display_buf ? wb->display_buf : wb->buf;
+        uint32_t npages = (sz + 4095u) / 4096u;
+        uint64_t *phys = (uint64_t*)kmalloc((size_t)npages * sizeof(uint64_t));
+        if (phys) {
+            int ok = 1;
+            for (uint32_t i=0;i<npages;++i) {
+                phys[i] = vmm_virt_to_phys((uint64_t)(uintptr_t)(sbuf + (size_t)i*4096u));
+                if (!phys[i] || phys[i] >= 0x100000000ull) { ok = 0; break; }
+            }
+            if (ok) wb->ggtt_off = igpu_ggtt_map_pages(phys, npages);
+            kfree(phys);
+        }
+    }
     wb->w=w; wb->h=h; wb->pitch=w*bppb; wb->dirty=1;
     return wb;
 }
 void gfx2d_winbuf_destroy(gfx2d_winbuf_t *wb) {
     if (!wb) return;
     if (cur_wb == wb) gfx2d_winbuf_unbind();
+    if (wb->ggtt_off != ~0u) {
+        uint32_t gp = (wb->display_buf && wb->display_buf != wb->buf && wb->display_pages) ? wb->display_pages : wb->pages;
+        igpu_ggtt_unmap(wb->ggtt_off, gp);
+    }
     if (wb->display_buf && wb->display_buf != wb->buf && !wb->display_pmm_backed) kfree(wb->display_buf);
     if (wb->buf && !wb->pmm_backed) kfree(wb->buf);
     /* pmm_backed: desmapear VA + devolver paginas ao PMM (sem vazar) */

@@ -13,6 +13,7 @@ int igpu_cursor_active(void);
 int igpu_blt_ready(void); /* 1 se o self-test do blitter BCS passou */
 uint32_t igpu_fb_ggtt_offset(void); /* offset GGTT do framebuffer (DSPSURF) */
 uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages); /* ~0u se faltar espaco */
+void igpu_ggtt_unmap(uint32_t ggtt_off, uint32_t npages);
 int igpu_blt_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
                        uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h);
 /* Batch BCS (padrao intel_ring_begin/advance): begin esvazia e

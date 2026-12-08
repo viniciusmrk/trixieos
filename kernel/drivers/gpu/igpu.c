@@ -445,14 +445,28 @@ uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
      * firmware fora da stolen nao sao servicos de runtime;
      * a regiao baixa (<16K entries: stolen+cursor+anel) fica
      * intocada e o scanout (offset 0) nao e afetado. */
-    if (max_entries < 16384u + npages) return ~0u;
-    uint32_t top = max_entries - npages;
+    /* Cursor do claim: cada reivindicacao desce a partir da
+     * anterior (backbuffer + janelas nao se sobrepoem). */
+    static uint32_t claim_cursor;
+    if (!claim_cursor) claim_cursor = max_entries;
+    if (claim_cursor < 16384u + npages) return ~0u;
+    uint32_t top = claim_cursor - npages;
+    claim_cursor = top;
     serial_write("[KLOG] IGPU: GGTT: reivindicando topo slots="); putdec32(top); serial_write("\n");
     for (uint32_t k=0;k<npages;++k)
         gtt[top+k] = (uint32_t)phys[k] | 1u;
     __asm__ volatile("sfence");
     ggtt_invalidate(); /* topo tinha traducoes vivas do firmware na TLB */
     return top << 12;
+}
+
+void igpu_ggtt_unmap(uint32_t ggtt_off, uint32_t npages){
+    if (!mmio_base || ggtt_off == ~0u || !npages) return;
+    uint32_t first = ggtt_off >> 12;
+    volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
+    for (uint32_t k=0;k<npages;++k) gtt[first+k] = 0;
+    __asm__ volatile("sfence");
+    ggtt_invalidate();
 }
 
 int igpu_blt_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,

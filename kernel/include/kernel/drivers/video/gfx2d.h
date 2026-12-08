@@ -18,6 +18,7 @@ typedef struct gfx2d_winbuf {
     uint32_t pages;
     int display_pmm_backed;
     uint32_t display_pages;
+    uint32_t ggtt_off; /* offset GGTT da display_buf (~0u = blit via CPU) */
 } gfx2d_winbuf_t;
 
 void gfx2d_init(const gfx_fb_t *fb);
