@@ -331,11 +331,27 @@ static void blt_emit(const uint32_t *dws, uint32_t n){
     }
     for (uint32_t i=0;i<n;++i) *blt_cs++ = dws[i];
 }
+/* Gen6/Gen7 (doc i915 "Forcewake", intel_uncore.c __gen6_gt_wait_for_fifo):
+ * escrever em registrador de GT (offset < 0x40000) sem checar o FIFO
+ * pode perder a escrita. Espera GTFIFOCTL (0x120008) ter mais que
+ * GT_FIFO_NUM_RESERVED_ENTRIES (20) entradas livres, com limite. */
+static void gt_fifo_wait(void){
+    volatile uint32_t *f = (volatile uint32_t*)(mmio_base + 0x120008u);
+    for (int i=0;i<200000;++i){
+        if ((*f & 0x7Fu) > 20u) return;
+        __asm__ volatile("pause");
+    }
+}
+static void gt_wr32(uint32_t off, uint32_t v){
+    gt_fifo_wait();
+    *(volatile uint32_t*)(mmio_base + off) = v;
+}
+
 static int blt_end(void){
     blt_tail_off = (uint32_t)(blt_cs - blt_ring);
     __sync_synchronize();
     __asm__ volatile("wbinvd");
-    *(volatile uint32_t*)(mmio_base + BCS_TAIL) = blt_tail_off*4u;
+    gt_wr32(BCS_TAIL, blt_tail_off*4u);
     return 0;
 }
 static int blt_wait_idle(void){ return blt_wait(blt_tail_off*4u); }
@@ -576,7 +592,7 @@ static void igpu_blt_init(void){
 
     gt_forcewake(); /* ANTES de qualquer reg GT: escrita sem forcewake e ignorada */
     volatile uint32_t *gm = (volatile uint32_t*)(mmio_base + 0x229Cu); /* GFX_MODE (RCS) */
-    *gm = 0x02000000u; (void)*gm;  /* masked write: bit9 (PPGTT) = 0 -> GGTT */
+    gt_wr32(0x229Cu, 0x02000000u);  /* masked write: bit9 (PPGTT) = 0 -> GGTT */
     serial_write("[KLOG] IGPU: blitter: GFX_MODE lido="); puthex32(*gm); serial_write("\n");
     /* BCS tem MODE proprio (0x2229C): sob o Linux le-se 0x200 (bit9=1,
      * c/ PDPs programados pelo i915). Se o BIOS deixou bit9=1 aqui com
@@ -584,27 +600,27 @@ static void igpu_blt_init(void){
      * dado nao chega) — assinatura do nosso st=2. Limpa igual ao RCS. */
     volatile uint32_t *bm = (volatile uint32_t*)(mmio_base + 0x2229Cu); /* BCS_MODE GEN7 */
     serial_write("[KLOG] IGPU: blitter: BCS_MODE antes="); puthex32(*bm);
-    *bm = 0x02000000u; (void)*bm;
+    gt_wr32(0x2229Cu, 0x02000000u);
     serial_write(" lido="); puthex32(*bm); serial_write("\n");
 
     volatile uint32_t *r = (volatile uint32_t*)mmio_base;
-    r[BCS_HEAD/4u] = r[BCS_TAIL/4u]; (void)r[BCS_HEAD/4u];
-    r[BCS_CTL/4u] = 0; (void)r[BCS_CTL/4u];
-    r[BCS_HEAD/4u] = 0; r[BCS_TAIL/4u] = 0; (void)r[BCS_HEAD/4u];
+    gt_wr32(BCS_HEAD, r[BCS_TAIL/4u]);
+    gt_wr32(BCS_CTL, 0);
+    gt_wr32(BCS_HEAD, 0); gt_wr32(BCS_TAIL, 0);
     memset(blt_ring, 0, sizeof(blt_ring));
     __asm__ volatile("wbinvd"); __asm__ volatile("sfence");
 
-    r[BCS_BASE/4u] = ring_ggtt; (void)r[BCS_BASE/4u];
+    gt_wr32(BCS_BASE, ring_ggtt);
     int ok = 0;
-    for (int i=0;i<1000000;++i){ r[BCS_HEAD/4u]=0; if (r[BCS_HEAD/4u]==0){ ok=1; break; } __asm__ volatile("pause"); }
+    for (int i=0;i<1000000;++i){ gt_wr32(BCS_HEAD, 0); if (r[BCS_HEAD/4u]==0){ ok=1; break; } __asm__ volatile("pause"); }
     if (!ok) goto fail;
-    r[BCS_TAIL/4u] = 0; (void)r[BCS_TAIL/4u];
+    gt_wr32(BCS_TAIL, 0);
     if (r[BCS_HEAD/4u] != r[BCS_TAIL/4u]) goto fail;
-    r[BCS_CTL/4u] = ((4u-1u)<<12) | 1u;  /* 4 paginas | RING_VALID */
+    gt_wr32(BCS_CTL, ((4u-1u)<<12) | 1u);  /* 4 paginas | RING_VALID */
     ok = 0;
     for (int i=0;i<5000000;++i){ if ((r[BCS_CTL/4u]&1u)==1u){ ok=1; break; } __asm__ volatile("pause"); }
     if (!ok) goto fail;
-    r[BCS_MI_MODE/4u] = (1u<<24); (void)r[BCS_MI_MODE/4u]; /* limpa STOP_RING */
+    gt_wr32(BCS_MI_MODE, (1u<<24)); /* limpa STOP_RING (masked write) */
 
     serial_write("[KLOG] IGPU: blitter: ring ok BASE="); puthex32(r[BCS_BASE/4u]);
     serial_write(" HEAD="); puthex32(r[BCS_HEAD/4u]);
@@ -626,8 +642,8 @@ static void igpu_blt_init(void){
       serial_write(" [255]="); puthex32(blt_scratch[255]); serial_write("\n");
     }
 fail:
-    *gm = 0x02000200u; /* restaura PPGTT ao estado BIOS */
-    *bm = 0x02000200u;
+    gt_wr32(0x229Cu, 0x02000200u);  /* restaura PPGTT ao estado BIOS */
+    gt_wr32(0x2229Cu, 0x02000200u);
     blt_ok = 0;
     serial_write("[KLOG] IGPU: blitter: fallback software (nada integrado)\n");
 }
