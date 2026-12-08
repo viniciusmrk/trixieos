@@ -346,7 +346,7 @@ static void emit_color_blt(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,
     d[1] = pitch | (0xF0u<<16) | (1u<<24)|(1u<<25); /* 32bpp SRCCOPY; pitch linear em BYTES (vol10) */
     d[2] = ((uint32_t)y<<16)|(uint32_t)x;
     d[3] = ((uint32_t)(y+h)<<16)|(uint32_t)(x+w);        /* XY2 exclusivo */
-    d[4] = dst_ggtt + (uint32_t)y*pitch + (uint32_t)x*4u;
+    d[4] = dst_ggtt; /* base = origem da superficie (engine soma o rect) */
     d[5] = cor;
     blt_emit(d,6);
 }
@@ -358,10 +358,10 @@ static void emit_src_copy_blt(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int 
     d[1] = dst_pitch | (0xCCu<<16) | (1u<<24)|(1u<<25); /* ROP3 0xCC = saida S (i915); pitch em bytes */
     d[2] = ((uint32_t)dy<<16)|(uint32_t)dx;
     d[3] = ((uint32_t)(dy+h)<<16)|(uint32_t)(dx+w);
-    d[4] = dst_ggtt + (uint32_t)dy*dst_pitch + (uint32_t)dx*4u;
+    d[4] = dst_ggtt; /* base = origem da superficie dst */
     d[5] = ((uint32_t)sy<<16)|(uint32_t)sx;
     d[6] = src_pitch/4u;                                 /* DW6: pitch em DWords (vol02b; teste padrao valida) */
-    d[7] = src_ggtt + (uint32_t)sy*src_pitch + (uint32_t)sx*4u;
+    d[7] = src_ggtt; /* base = origem da superficie src */
     blt_emit(d,8);
 }
 
