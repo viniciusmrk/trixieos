@@ -13,6 +13,11 @@ ROOT_SIZE=560968704
 
 mkdir -p "$STAGE" build/qemu
 cp -a rootfs/. "$STAGE/"
+# Wallpaper do mascote gerado na build (sem IM, o servidor usa o gradiente)
+if command -v convert >/dev/null 2>&1; then
+  python3 assets/theme/gen_wallpaper.py "$STAGE/sistema/temas/padrao/wallpaper.bmp" >/dev/null 2>&1 \
+    || echo "aviso: wallpaper nao gerado (fallback: gradiente)"
+fi
 mkdir -p "$STAGE/var/log"
 rm -f "$STAGE/var/log/boot.log"   # imagem sempre limpa: log so apos boot
 

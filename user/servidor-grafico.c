@@ -79,8 +79,16 @@ static int hw_cursor = -1;
 #define THEME_WINBG_I "/sistema/temas/padrao/winbg-i.bmp"
 #define THEME_TOPBAR "/sistema/temas/padrao/topbar.bmp"
 #define THEME_DOCK "/sistema/temas/padrao/dock.bmp"
+#define THEME_WALLPAPER "/sistema/temas/padrao/wallpaper.bmp"
 static int theme_ok = -1;
 static int theme_bar = -1; /* topbar+dock do tema (cache RAM do kernel) */
+static int wall_ok = -1;   /* wallpaper do mascote (fallback: gradiente) */
+/* Probe de existencia via leitura real: draw enfileirado retorna ok
+ * mesmo se o arquivo nao carrega (o drain descobre depois). */
+static unsigned char probe54[54];
+static int bmp_present(const char *p){
+    return sys_vfs_read(p, probe54, 54) >= 54 && probe54[0]=='B' && probe54[1]=='M';
+}
 
 typedef struct { char path[128]; char title[48]; char icon[128]; } dock_app_t;
 static dock_app_t dyn[10];
@@ -438,11 +446,11 @@ void _start(void){
         if (hw_cursor < 0) hw_cursor = (sys_cursor_set(mx, my) == 1) ? 1 : 0;
         else if (hw_cursor && (mx != last_mx || my != last_my)) sys_cursor_set(mx, my);
         if (theme_ok < 0)
-            theme_ok = (sys_draw_bmp_scaled(THEME_TITLE_A, -5000, -5000, 1, 1, 0) == 0 &&
-                        sys_draw_bmp_scaled(THEME_WINBG_A, -5000, -5000, 1, 1, 0) == 0) ? 1 : 0;
+            theme_ok = (bmp_present(THEME_TITLE_A) && bmp_present(THEME_WINBG_A)) ? 1 : 0;
         if (theme_bar < 0)
-            theme_bar = (sys_draw_bmp_scaled(THEME_TOPBAR, -5000, -5000, 1, 1, 0) == 0 &&
-                         sys_draw_bmp_scaled(THEME_DOCK, -5000, -5000, 1, 1, 0) == 0) ? 1 : 0;
+            theme_bar = (bmp_present(THEME_TOPBAR) && bmp_present(THEME_DOCK)) ? 1 : 0;
+        if (wall_ok < 0)
+            wall_ok = bmp_present(THEME_WALLPAPER) ? 1 : 0;
 
         int dmg_rects[2][4]; int ndmg = 1; int damage_only = 0;
         {
@@ -481,16 +489,20 @@ void _start(void){
         int drx=0, dry=0, drw=0, drh=0;
         if (damage_only) { drx=dmg_rects[dmg_i][0]; dry=dmg_rects[dmg_i][1]; drw=dmg_rects[dmg_i][2]; drh=dmg_rects[dmg_i][3]; sys_fb_set_clip(drx,dry,drw,drh); }
 
-        /* Papel de parede: gradiente vertical suave (bandas de 8px) */
-        for (int y = 0; y < H; y += 8) {
-            int t = H ? (y * 255 / H) : 0;
-            uint32_t r = 26 - (t >> 4);
-            uint32_t g = 35 - (t >> 4);
-            uint32_t b = 64 - (t >> 3);
-            uint32_t col = (r<<16) | (g<<8) | b;
-            int bh = H - y < 8 ? H - y : 8;
-            if (damage_only && (y+8<=dry || y>=dry+drh)) continue; /* banda fora do damage */
-            sys_fill(0, y, W, bh, col);
+        /* Papel de parede: arte do mascote (tema) ou gradiente */
+        if (wall_ok) {
+            sys_draw_bmp_scaled(THEME_WALLPAPER, 0, 0, W, H, 0);
+        } else {
+            for (int y = 0; y < H; y += 8) {
+                int t = H ? (y * 255 / H) : 0;
+                uint32_t r = 26 - (t >> 4);
+                uint32_t g = 35 - (t >> 4);
+                uint32_t b = 64 - (t >> 3);
+                uint32_t col = (r<<16) | (g<<8) | b;
+                int bh = H - y < 8 ? H - y : 8;
+                if (damage_only && (y+8<=dry || y>=dry+drh)) continue; /* banda fora do damage */
+                sys_fill(0, y, W, bh, col);
+            }
         }
 
         /* Barra superior (fina): tema do HD ou fills vetoriais */

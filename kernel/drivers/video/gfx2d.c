@@ -919,7 +919,7 @@ static bmp_cache_t *bmp_cache_get(const char *path) {
     for (int i=0;i<16;++i) {
         if (bmp_cache[i].rgba) continue;
         vfs_stat_t st;
-        if (vfs_stat(path, &st) != 0 || st.size < 54 || st.size > 4*1024*1024) { serial_write("[KLOG] BMP: stat fail "); serial_write(path); serial_write("\n"); return 0; }
+        if (vfs_stat(path, &st) != 0 || st.size < 54 || st.size > 16*1024*1024) { serial_write("[KLOG] BMP: stat fail "); serial_write(path); serial_write("\n"); return 0; }
         uint8_t *buf = (uint8_t*)kmalloc(st.size);
         if (!buf) return 0;
         int rd = vfs_read(path, buf, st.size);
