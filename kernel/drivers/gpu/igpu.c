@@ -349,6 +349,39 @@ static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
     return 0;
 }
 
+/* --- Degrau 2b: present via BCS ---
+ * Mapeia paginas fisicas (<4GB) em slots GGTT consecutivos livres
+ * apos a stolen/cursor/anel e expoe copia sincronizada dst<-src
+ * (mesma disciplina do self-test: TAIL doorbell + poll HEAD).
+ * Pitch linear em BYTES (fix6). Falha/timeout -> blt_dead e o
+ * chamador cai para o caminho CPU existente. */
+static uint32_t fb_ggtt_off;
+
+uint32_t igpu_fb_ggtt_offset(void){ return fb_ggtt_off; }
+
+uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
+    if (!mmio_base || !phys || !npages) return ~0u;
+    volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
+    uint32_t run_start = 0, run_len = 0;
+    for (uint32_t i=8192u;i<65536u;++i){
+        if (!(gtt[i]&1u)){
+            if (!run_len) run_start = i;
+            if (++run_len >= npages) break;
+        } else run_len = 0;
+    }
+    if (run_len < npages) return ~0u;
+    for (uint32_t k=0;k<npages;++k)
+        gtt[run_start+k] = (uint32_t)phys[k] | 1u;
+    __asm__ volatile("sfence");
+    return run_start << 12;
+}
+
+int igpu_blt_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
+                       uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h){
+    if (!igpu_blt_ready()) return -1;
+    return blt_copy(dst_ggtt, dst_pitch, dx, dy, src_ggtt, src_pitch, sx, sy, w, h);
+}
+
 /* Self-test em pagina scratch propria (nunca toca no fb):
  * fill 16x16 -> verifica -> fill2 -> copy p/ x=32 -> verifica.
  * Retorno: 0 ok; -1 fill timeout; -2 fill nao gravou;
@@ -519,6 +552,7 @@ void igpu_init(int blt_test) {
             if (mmio_base) {
                 dump_gt_regs();
                 uint32_t surf = dump_pipe_full("A", 0x60000u, 0x70000u, 1);
+                fb_ggtt_off = surf; /* offset GGTT do fb p/ o present via BCS */
                 dump_pipe_full("B", 0x61000u, 0x71000u, 1);
                 dump_pipe_full("C", 0x62000u, 0x72000u, 1);
                 dump_pipe_full("EDP", 0x6F000u, 0x7F000u, 0); /* timing EDP proprio */

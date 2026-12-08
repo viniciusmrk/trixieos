@@ -3,6 +3,7 @@
 #include <kernel/heap.h>
 #include <kernel/string.h>
 #include <kernel/spinlock.h>
+#include <kernel/drivers/gpu/igpu.h>
 #include <kernel/pmm.h>
 #include <kernel/vmm.h>
 #include <kernel/vfs.h>
@@ -130,6 +131,10 @@ static inline uint32_t pack(uint32_t rgb) {
 static uint64_t gfx_back_va_base = 0x0000000100000000ULL; /* 4GB, mapped on demand */
 
 static uint32_t um_rm,um_gm,um_bm;
+/* Degrau 2b: present via BCS — offset GGTT do backbuffer
+ * (~0u = present via CPU). Paginas fisicas coletadas no init. */
+static uint32_t blt_back_ggtt = ~0u;
+static uint64_t blt_pgphys[4096];
 static inline void gfx2d_cache_unpack(void){
     um_rm=(1u<<front.rsz)-1u; um_gm=(1u<<front.gsz)-1u; um_bm=(1u<<front.bsz)-1u;
 }
@@ -147,22 +152,43 @@ void gfx2d_init(const gfx_fb_t *fb) {
     /* Try to map framebuffer as write-combining for faster present */
     vmm_map_wc((uint64_t)(uintptr_t)front.addr, back_size_bytes);
     back = 0;
-    if (back_size_bytes > 0 && back_size_bytes <= GFX2D_MAX_BACKBUF) {
-        back = (uint8_t *)kmalloc(back_size_bytes);
-        if (!back) {
-            /* fallback: allocate pages from PMM and map contiguously */
-            uint32_t pages = (back_size_bytes + 4095u) / 4096u;
-            uint64_t va = gfx_back_va_base;
-            int ok = 1;
-            for (uint32_t i=0;i<pages;++i) {
-                void *pg = pmm_alloc_page();
-                if (!pg) { ok = 0; break; }
-                if (vmm_map_page(va + (uint64_t)i*4096u, (uint64_t)(uintptr_t)pg, VMM_FLAG_PRESENT|VMM_FLAG_WRITE) != 0) { ok = 0; break; }
+    blt_back_ggtt = ~0u;
+    {
+        uint32_t npages = (back_size_bytes + 4095u) / 4096u;
+        int want_blit = (bppb == 4 && npages <= 4096u && igpu_blt_ready());
+        if (back_size_bytes > 0 && back_size_bytes <= GFX2D_MAX_BACKBUF) {
+            back = (uint8_t *)kmalloc(back_size_bytes);
+            if (!back) {
+                /* fallback: allocate pages from PMM and map contiguously */
+                uint64_t va = gfx_back_va_base;
+                int ok = 1;
+                for (uint32_t i=0;i<npages;++i) {
+                    void *pg = pmm_alloc_page();
+                    if (!pg) { ok = 0; break; }
+                    if (want_blit) blt_pgphys[i] = (uint64_t)(uintptr_t)pg;
+                    if (vmm_map_page(va + (uint64_t)i*4096u, (uint64_t)(uintptr_t)pg, VMM_FLAG_PRESENT|VMM_FLAG_WRITE) != 0) { ok = 0; break; }
+                }
+                if (ok) back = (uint8_t*)(uintptr_t)va;
+            } else if (want_blit) {
+                for (uint32_t i=0;i<npages;++i)
+                    blt_pgphys[i] = (uint64_t)(uintptr_t)(back + (size_t)i*4096u); /* heap identidade */
             }
-            if (ok) back = (uint8_t*)(uintptr_t)va;
+        }
+        if (back) memset(back, 0, back_size_bytes);
+        if (back && want_blit) {
+            int ok = 1;
+            for (uint32_t i=0;i<npages;++i)
+                if (blt_pgphys[i] >= 0x100000000ull) { ok = 0; break; }
+            if (ok) {
+                uint32_t off = igpu_ggtt_map_pages(blt_pgphys, npages);
+                if (off != ~0u) {
+                    blt_back_ggtt = off;
+                    serial_write("[KLOG] gfx2d: present via BCS blitter ativo\n");
+                }
+            }
+            if (!ok) serial_write("[KLOG] gfx2d: backbuffer >=4GB, present via CPU\n");
         }
     }
-    if (back) memset(back, 0, back_size_bytes);
     clip_x = 0; clip_y = 0; clip_w = front.width; clip_h = front.height;
     dirty_count=0; dirty_full=0;
     spinlock_init(&gfx_lock);
@@ -593,6 +619,16 @@ static inline void gfx_copy_row(uint8_t *dst, const uint8_t *src, uint32_t bytes
 }
 __attribute__((target("sse2")))
 static void gfx_present_rect(uint32_t x0,uint32_t y0,uint32_t x1,uint32_t y1){
+    /* Degrau 2b: copia via BCS (backbuffer GGTT -> stolen do fb).
+     * Sincrono por retangulo (mesma disciplina do self-test);
+     * qualquer falha cai para a copia CPU abaixo. */
+    if (blt_back_ggtt != ~0u && igpu_blt_ready()) {
+        int w = (int)(x1-x0), h = (int)(y1-y0);
+        if (w>0 && h>0 &&
+            igpu_blt_copy_rect(igpu_fb_ggtt_offset(), front.pitch, (int)x0, (int)y0,
+                               blt_back_ggtt, front.pitch, (int)x0, (int)y0, w, h) == 0)
+            return;
+    }
     uint32_t bytes = (x1-x0)*bppb;
     for (uint32_t y=y0; y<y1; ++y) {
         uint8_t *src = back + (uint64_t)y*front.pitch + x0*bppb;
