@@ -360,7 +360,7 @@ static void emit_src_copy_blt(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int 
     d[3] = ((uint32_t)(dy+h)<<16)|(uint32_t)(dx+w);
     d[4] = dst_ggtt + (uint32_t)dy*dst_pitch + (uint32_t)dx*4u;
     d[5] = ((uint32_t)sy<<16)|(uint32_t)sx;
-    d[6] = src_pitch;                                    /* DW6: pitch em bytes (linear) */
+    d[6] = src_pitch/4u;                                 /* DW6: pitch em DWords (vol02b; teste padrao valida) */
     d[7] = src_ggtt + (uint32_t)sy*src_pitch + (uint32_t)sx*4u;
     blt_emit(d,8);
 }
@@ -524,9 +524,34 @@ static int blt_self_test(void){
     for (int i=256;i<1024;++i) if (blt_scratch[i]) return -3;
     for (int i=0;i<1024;++i) blt_scratch[i]=0;
     __asm__ volatile("sfence"); __asm__ volatile("wbinvd");
-    if (blt_fill(blt_scratch_ggtt, 64, 0,0,16,16, 0x11223344u)!=0) return -1;
+    /* Padrao por linha (cor distinta por linha): torna o stride
+     * da FONTE observavel — fill uniforme escondia a unidade
+     * do DW6 e o copy passava vacuamente. */
+    for (int r=0;r<16;++r)
+        if (blt_fill(blt_scratch_ggtt, 64, 0, r, 16, 1, 0x11010000u + (uint32_t)r*0x00010101u)!=0) return -1;
     if (blt_copy(blt_scratch_ggtt,64,32,0, blt_scratch_ggtt,64,0,0,16,16)!=0) return -4;
-    if (blt_verify_region(32, 0x11223344u)!=0){ blt_diag_region(32, 0x11223344u); return -5; }
+    { int ok=0;
+      for (int t=0;t<3000 && !ok;++t){
+        if ((t&31)==0) __asm__ volatile("wbinvd");
+        ok=1;
+        for (int y=0;y<16 && ok;++y)
+            for (int x=0;x<16;++x)
+                if (blt_scratch[y*16+32+x] != 0x11010000u + (uint32_t)y*0x00010101u){ ok=0; break; }
+        if (!ok) __asm__ volatile("pause");
+      }
+      if (!ok){
+          __asm__ volatile("wbinvd");
+          int cnt=0, fx=-1, fy=-1; uint32_t fv=0;
+          for (int y=0;y<16;++y) for (int x=0;x<16;++x){
+              uint32_t want = 0x11010000u + (uint32_t)y*0x00010101u;
+              if (blt_scratch[y*16+32+x] != want){ if(!cnt){fx=x;fy=y;fv=blt_scratch[y*16+32+x];} cnt++; }
+          }
+          serial_write("[KLOG] IGPU: blitter diagcopy mismatches="); putdec32((uint32_t)cnt);
+          serial_write(" first=("); putdec32((uint32_t)fx); serial_write(","); putdec32((uint32_t)fy);
+          serial_write(")= "); puthex32(fv); serial_write("\n");
+          return -5;
+      }
+    }
     return 0;
 }
 
