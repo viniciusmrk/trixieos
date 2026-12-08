@@ -6,13 +6,13 @@
 #include <kernel/string.h>
 
 /* Driver Intel iGPU (Gen7/7.5 Haswell) — retomada em degraus:
- *   Degrau 0 (aqui): probe PCI + dump read-only de MMIO (zero escritas
- *                    no GPU). Revela o estado que BIOS/GOP deixou:
- *                    pipe ligado? stride/surf do fb? GGTT? cursor?
+ *   Degrau 0: probe PCI + dump de MMIO do estado que BIOS/GOP deixou.
  *   Degrau 1: cursor HW (plane CUR) sobre o pipe que o GOP ja ligou.
  *   Degrau 2: Blitter BCS (ring + self-test; padrao ligado,
  *            igpu_blt=0 na cmdline desliga).
- *   Degrau 3: backlight via VBT.  Degrau 4: modesetting proprio.
+ *   Degrau 3: backlight via VBT.
+ *   Degrau 4a: adocao do plane primário reaplicando CTL/STRIDE/OFFSET/
+ *            SURF herdados do GOP; 4b+ modesetting completo.
  * Referencias: PRM Haswell vol12 (PCI config) / vol11a (display) e o
  * driver i915 — offsets de registradores sao fatos publicos do PRM. */
 
@@ -53,6 +53,9 @@ static const char *igpu_name(uint16_t id){
 
 static uint32_t mmio_rd(uint32_t reg){
     return *(volatile uint32_t*)(mmio_base + reg);
+}
+static void mmio_wr(uint32_t reg, uint32_t val){
+    *(volatile uint32_t*)(mmio_base + reg) = val;
 }
 
 /* --- Degrau 0: dumps read-only --- */
@@ -112,6 +115,7 @@ static uint32_t dump_pipe_full(const char *tag, uint32_t tbase, uint32_t base, i
     uint32_t pos  = mmio_rd(base+0x190u);   /* DSPPOS */
     uint32_t size = mmio_rd(base+0x194u);   /* DSPSIZE */
     uint32_t surf = mmio_rd(base+0x19Cu);   /* DSPSURF (offset GGTT do fb) */
+    uint32_t off  = mmio_rd(base+0x1A4u);   /* DSPOFFSET (HSW usa este, nao POS/SIZE) */
     uint32_t curc = mmio_rd(base+0x080u);   /* CUR_CTL */
     uint32_t curb = mmio_rd(base+0x084u);   /* CUR_BASE */
     uint32_t curp = mmio_rd(base+0x088u);   /* CUR_POS */
@@ -120,6 +124,7 @@ static uint32_t dump_pipe_full(const char *tag, uint32_t tbase, uint32_t base, i
     serial_write(" CNTR="); puthex32(cntr);
     serial_write(" STRIDE="); puthex32(strd);
     serial_write(" POS="); puthex32(pos); serial_write(" SIZE="); puthex32(size);
+    serial_write(" OFF="); puthex32(off);
     serial_write(" SURF="); puthex32(surf); serial_write("\n");
     serial_write("[KLOG] IGPU: CUR"); serial_write(tag);
     serial_write(" CTL="); puthex32(curc);
@@ -422,6 +427,60 @@ static uint32_t fb_ggtt_off;
 
 uint32_t igpu_fb_ggtt_offset(void){ return fb_ggtt_off; }
 
+/* Degrau 4a: adocao do plane primario A.
+ * Reaplica exatamente os valores herdados do GOP (nada muda visualmente),
+ * na ordem do i915 (stride -> offset -> ctl -> surf). Validacoes:
+ * enable, formato 6 (BGRX888), linear (bit10=0), trickle bit14=0,
+ * stride nao-zero/multiplo de 64/<=32K e sem bits reservados.
+ * PRI_SURF recebe GraphicsAddress (bits31:12, offset GGTT), nao o
+ * endereco fisico. O fb_ggtt_off usado pelo BCS soma o PRI_OFFSET
+ * exibido (esperado 0 no GOP). */
+static int pri_adopted;
+static void igpu_primary_plane_adopt(void){
+    if (!mmio_base) return;
+    uint32_t ctl    = mmio_rd(0x70180u); /* PRI_CTL_A */
+    uint32_t stride = mmio_rd(0x70188u); /* PRI_STRIDE_A: campo bits15:6, unidades de 64B */
+    uint32_t off    = mmio_rd(0x701A4u); /* PRI_OFFSET_A */
+    uint32_t surf   = mmio_rd(0x7019Cu) & 0xFFFFF000u; /* PRI_SURF_A: mascara DISP_ADDR */
+    uint32_t stride_bytes = stride & 0x0000FFC0u;
+    uint32_t fmt = (ctl >> 26) & 0xFu;
+    uint32_t ox = off & 0x1FFFu;
+    uint32_t oy = (off >> 16) & 0xFFFu;
+    uint64_t eff = (uint64_t)surf + (uint64_t)oy * stride_bytes + (uint64_t)ox * 4u;
+    fb_ggtt_off = (uint32_t)eff;
+
+    serial_write("[KLOG] IGPU: plane primario CTL="); puthex32(ctl);
+    serial_write(" STRIDE="); puthex32(stride); serial_write(" pitch="); putdec32(stride_bytes);
+    serial_write(" OFF="); puthex32(off); serial_write(" SURF="); puthex32(surf);
+    serial_write(" fb_ggtt="); puthex32(fb_ggtt_off); serial_write("\n");
+
+    if (!(ctl & 0x80000000u) || fmt != 6u || (ctl & (1u<<10)) || (ctl & (1u<<14)) ||
+        !stride_bytes || stride_bytes > 32768u || (stride & ~0x0000FFC0u) != 0) {
+        serial_write("[KLOG] IGPU: plane primario nao adotado (config inesperada)\n");
+        return;
+    }
+
+    mmio_wr(0x70188u, stride_bytes); /* PRI_STRIDE */
+    mmio_wr(0x701A4u, off);          /* PRI_OFFSET */
+    mmio_wr(0x70180u, ctl);          /* PRI_CTL */
+    mmio_wr(0x7019Cu, surf);         /* PRI_SURF: arma o flip */
+    (void)mmio_rd(0x7019Cu);         /* posting read */
+
+    uint32_t rb_ctl = mmio_rd(0x70180u);
+    uint32_t rb_stride = mmio_rd(0x70188u);
+    uint32_t rb_off = mmio_rd(0x701A4u);
+    uint32_t rb_surf = mmio_rd(0x7019Cu) & 0xFFFFF000u;
+    if (rb_ctl == ctl && rb_stride == stride_bytes && rb_off == off && rb_surf == surf) {
+        pri_adopted = 1;
+        serial_write("[KLOG] IGPU: plane primario adotado (mesmos valores do GOP)\n");
+    } else {
+        serial_write("[KLOG] IGPU: plane primario: readback difere (ctl="); puthex32(rb_ctl);
+        serial_write(" stride="); puthex32(rb_stride); serial_write(" off="); puthex32(rb_off);
+        serial_write(" surf="); puthex32(rb_surf); serial_write(")\n");
+    }
+}
+int igpu_primary_plane_adopted(void){ return pri_adopted; }
+
 /* Invalida a TLB da GT apos reescrever PTEs (gen6_ggtt_invalidate
  * do i915: GFX_FLSH_CNTL_GEN6 bit0 + posting read). Sem isso, VAs
  * ja acessados pelo firmware mantem traducao stale na TLB — o
@@ -682,22 +741,23 @@ void igpu_init(int blt_test) {
             serial_write(" bar0="); puthex32((uint32_t)(bar0_addr>>32)); puthex32((uint32_t)bar0_addr);
             serial_write(" size="); puthex32((uint32_t)mmio_size); serial_write("\n");
 
-            /* Degrau 0: somente leituras — nada e programado no GPU */
+            /* Dumps do estado herdado; Degrau 4a adota o plane primario
+             * reaplicando os mesmos valores antes de cursor/blitter. */
             dump_pci_config();
             if (mmio_base) {
                 dump_gt_regs();
                 uint32_t surf = dump_pipe_full("A", 0x60000u, 0x70000u, 1);
-                fb_ggtt_off = surf; /* offset GGTT do fb p/ o present via BCS */
                 dump_pipe_full("B", 0x61000u, 0x71000u, 1);
                 dump_pipe_full("C", 0x62000u, 0x72000u, 1);
                 dump_pipe_full("EDP", 0x6F000u, 0x7F000u, 0); /* timing EDP proprio */
                 dump_transcoders();
                 dump_ggtt_summary(surf);
+                igpu_primary_plane_adopt();
                 igpu_cursor_init();
                 if (blt_test) igpu_blt_init();
                 else serial_write("[KLOG] IGPU: blitter BCS desativado (cmdline igpu_blt=0)\n");
             }
-            serial_write("[KLOG] IGPU: probe (degrau 0, read-only) concluido\n");
+            serial_write("[KLOG] IGPU: probe (degrau 0) + adocao do plane concluidos\n");
             return;
         }
     }

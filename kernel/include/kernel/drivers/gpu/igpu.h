@@ -17,6 +17,7 @@ void igpu_mmio_write32(uint32_t reg, uint32_t val);
 int igpu_cursor_active(void);
 int irongfx_ready(void); /* 1 se o self-test do blitter BCS passou */
 uint32_t igpu_fb_ggtt_offset(void); /* offset GGTT do framebuffer (DSPSURF) */
+int igpu_primary_plane_adopted(void); /* 1 apos o Degrau 4a reaplicar PRI_CTL/STRIDE/OFFSET/SURF do GOP */
 uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages); /* ~0u se faltar espaco */
 void igpu_ggtt_unmap(uint32_t ggtt_off, uint32_t npages);
 int irongfx_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
