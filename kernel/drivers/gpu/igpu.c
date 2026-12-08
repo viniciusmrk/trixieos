@@ -545,14 +545,14 @@ static int blt_self_test(void){
      * do DW6 e o copy passava vacuamente. */
     for (int r=0;r<16;++r)
         if (blt_fill(blt_scratch_ggtt, 64, 0, r, 16, 1, 0x11010000u + (uint32_t)r*0x00010101u)!=0) return -1;
-    if (blt_copy(blt_scratch_ggtt,64,32,0, blt_scratch_ggtt,64,0,0,16,16)!=0) return -4;
+    if (blt_copy(blt_scratch_ggtt+1024u,64,0,0, blt_scratch_ggtt,64,0,0,16,16)!=0) return -4; /* dst = linhas 16..31 (sem sobrepor a fonte) */
     { int ok=0;
       for (int t=0;t<3000 && !ok;++t){
         if ((t&31)==0) __asm__ volatile("wbinvd");
         ok=1;
         for (int y=0;y<16 && ok;++y)
             for (int x=0;x<16;++x)
-                if (blt_scratch[y*16+32+x] != 0x11010000u + (uint32_t)y*0x00010101u){ ok=0; break; }
+                if (blt_scratch[256+y*16+x] != 0x11010000u + (uint32_t)y*0x00010101u){ ok=0; break; }
         if (!ok) __asm__ volatile("pause");
       }
       if (!ok){
@@ -560,7 +560,7 @@ static int blt_self_test(void){
           int cnt=0, fx=-1, fy=-1; uint32_t fv=0;
           for (int y=0;y<16;++y) for (int x=0;x<16;++x){
               uint32_t want = 0x11010000u + (uint32_t)y*0x00010101u;
-              if (blt_scratch[y*16+32+x] != want){ if(!cnt){fx=x;fy=y;fv=blt_scratch[y*16+32+x];} cnt++; }
+              if (blt_scratch[256+y*16+x] != want){ if(!cnt){fx=x;fy=y;fv=blt_scratch[256+y*16+x];} cnt++; }
           }
           serial_write("[KLOG] IGPU: blitter diagcopy mismatches="); putdec32((uint32_t)cnt);
           serial_write(" first=("); putdec32((uint32_t)fx); serial_write(","); putdec32((uint32_t)fy);
