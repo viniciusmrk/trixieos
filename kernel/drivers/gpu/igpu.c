@@ -376,11 +376,25 @@ uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
             if (++run_len >= npages) break;
         } else run_len = 0;
     }
-    if (run_len < npages) return ~0u;
+    if (run_len >= npages) {
+        for (uint32_t k=0;k<npages;++k)
+            gtt[run_start+k] = (uint32_t)phys[k] | 1u;
+        __asm__ volatile("sfence");
+        return run_start << 12;
+    }
+    /* Sem run livre em 512K entries (firmware mapeia denso):
+     * reivindica a janela do topo da GGTT, como o i915 faz com
+     * o ring (0x7FFA0000). Apos ExitBootServices, entries do
+     * firmware fora da stolen nao sao servicos de runtime;
+     * a regiao baixa (<16K entries: stolen+cursor+anel) fica
+     * intocada e o scanout (offset 0) nao e afetado. */
+    if (max_entries < 16384u + npages) return ~0u;
+    uint32_t top = max_entries - npages;
+    serial_write("[KLOG] IGPU: GGTT: reivindicando topo slots="); putdec32(top); serial_write("\n");
     for (uint32_t k=0;k<npages;++k)
-        gtt[run_start+k] = (uint32_t)phys[k] | 1u;
+        gtt[top+k] = (uint32_t)phys[k] | 1u;
     __asm__ volatile("sfence");
-    return run_start << 12;
+    return top << 12;
 }
 
 int igpu_blt_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
