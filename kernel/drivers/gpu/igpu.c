@@ -177,6 +177,8 @@ static void dump_ggtt_summary(uint32_t dspsurf){
     }
 }
 
+static void ggtt_invalidate(void);
+
 /* Degrau 1: cursor HW (plane CUR). Validado no HW com bloco de
  * teste magenta (slot GGTT 8193, CTL=0x27, POS ok — o bloco
  * apareceu na tela). Agora a seta real (mesmo bitmap do servidor,
@@ -244,6 +246,7 @@ static void igpu_cursor_init(void){
 
     for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(uintptr_t)cur_pg[k] | 0x1u;
     __asm__ volatile("sfence");
+    ggtt_invalidate();
 
     volatile uint32_t *r = (volatile uint32_t*)mmio_base;
     r[0x70084u/4u] = slot << 12;            /* CUR_BASE_A (offset GGTT) */
@@ -359,6 +362,15 @@ static uint32_t fb_ggtt_off;
 
 uint32_t igpu_fb_ggtt_offset(void){ return fb_ggtt_off; }
 
+/* Invalida a TLB da GT apos reescrever PTEs (gen6_ggtt_invalidate
+ * do i915: GFX_FLSH_CNTL_GEN6 bit0 + posting read). Sem isso, VAs
+ * ja acessados pelo firmware mantem traducao stale na TLB — o
+ * sintoma era BCS copiando de paginas erradas (tela pixelada). */
+static void ggtt_invalidate(void){
+    volatile uint32_t *r = (volatile uint32_t*)(mmio_base + 0x101008u);
+    *r = 1u; (void)*r;
+}
+
 uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
     if (!mmio_base || !phys || !npages) return ~0u;
     if (mmio_size <= 0x200000u) return ~0u;
@@ -380,6 +392,7 @@ uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
         for (uint32_t k=0;k<npages;++k)
             gtt[run_start+k] = (uint32_t)phys[k] | 1u;
         __asm__ volatile("sfence");
+        ggtt_invalidate();
         return run_start << 12;
     }
     /* Sem run livre em 512K entries (firmware mapeia denso):
@@ -394,6 +407,7 @@ uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
     for (uint32_t k=0;k<npages;++k)
         gtt[top+k] = (uint32_t)phys[k] | 1u;
     __asm__ volatile("sfence");
+    ggtt_invalidate(); /* topo tinha traducoes vivas do firmware na TLB */
     return top << 12;
 }
 
@@ -473,6 +487,7 @@ static void igpu_blt_init(void){
     for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(ring_phys + (uint64_t)k*4096u) | 1u;
     gtt[slot+4] = (uint32_t)(uintptr_t)blt_scratch | 1u;
     __asm__ volatile("sfence");
+    ggtt_invalidate();
     uint32_t ring_ggtt = slot<<12;
     blt_scratch_ggtt = (slot+4u)<<12;
 
