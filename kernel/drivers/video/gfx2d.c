@@ -184,6 +184,8 @@ void gfx2d_init(const gfx_fb_t *fb) {
                 if (off != ~0u) {
                     blt_back_ggtt = off;
                     serial_write("[KLOG] gfx2d: present via BCS blitter ativo\n");
+                } else {
+                    serial_write("[KLOG] gfx2d: sem run GGTT p/ backbuffer, present via CPU\n");
                 }
             }
             if (!ok) serial_write("[KLOG] gfx2d: backbuffer >=4GB, present via CPU\n");

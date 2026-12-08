@@ -361,9 +361,16 @@ uint32_t igpu_fb_ggtt_offset(void){ return fb_ggtt_off; }
 
 uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
     if (!mmio_base || !phys || !npages) return ~0u;
+    if (mmio_size <= 0x200000u) return ~0u;
     volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
+    /* GGTT inteira: 2MB de tabela = 512K entries (2GB de VA).
+     * Nos primeiros 64K entries o firmware salpica mapeamentos
+     * e nao ha run contiguo p/ o backbuffer (visto no HW: 2b
+     * ficava inativo em silencio). Busca o primeiro run livre. */
+    uint32_t max_entries = (uint32_t)((mmio_size - 0x200000u) / 4u);
+    if (max_entries > 524288u) max_entries = 524288u;
     uint32_t run_start = 0, run_len = 0;
-    for (uint32_t i=8192u;i<65536u;++i){
+    for (uint32_t i=8192u;i<max_entries;++i){
         if (!(gtt[i]&1u)){
             if (!run_len) run_start = i;
             if (++run_len >= npages) break;
