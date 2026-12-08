@@ -390,6 +390,9 @@ void igpu_blt_emit_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
                         uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h){
     emit_src_copy_blt(dst_ggtt, dst_pitch, dx, dy, src_ggtt, src_pitch, sx, sy, w, h);
 }
+void igpu_blt_emit_fill(uint32_t dst_ggtt, uint32_t dst_pitch, int x, int y, int w, int h, uint32_t color_packed){
+    emit_color_blt(dst_ggtt, dst_pitch, x, y, w, h, color_packed);
+}
 int igpu_blt_end(void){ return blt_end(); }
 int igpu_blt_wait_idle(void){ return igpu_blt_ready() ? blt_wait_idle() : -1; }
 

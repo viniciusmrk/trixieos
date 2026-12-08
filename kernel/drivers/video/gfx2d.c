@@ -900,13 +900,47 @@ void gfx2d_render_flush_wait(void){
     gfx2d_present(); /* nucleo de render nao respondeu: fallback local */
 }
 
+/* Degrau 2c: fills do drain via COLOR_BLT no batch BCS.
+ * Lote fica aberto entre ops FILL/CLEAR consecutivos; qualquer
+ * op CPU (texto/BMP/blit/putpx/rect), FLUSH ou fim do drain
+ * fecha o lote (end+wait) antes de executar — ordem visual
+ * preservada (GPU termina antes da CPU desenhar por cima). */
+static int drain_blt_open;
+static void drain_blt_barrier(void){
+    if (!drain_blt_open) return;
+    igpu_blt_end();
+    igpu_blt_wait_idle();
+    drain_blt_open = 0;
+}
+static void drain_fill(int x,int y,int w,int h,uint32_t rgb){
+    if (blt_back_ggtt != ~0u && igpu_blt_ready()) {
+        int cx0=x, cy0=y, cx1=x+w, cy1=y+h;
+        if (cx0 < (int)rt_clip_x) cx0 = (int)rt_clip_x;
+        if (cy0 < (int)rt_clip_y) cy0 = (int)rt_clip_y;
+        if (cx1 > (int)(rt_clip_x+rt_clip_w)) cx1 = (int)(rt_clip_x+rt_clip_w);
+        if (cy1 > (int)(rt_clip_y+rt_clip_h)) cy1 = (int)(rt_clip_y+rt_clip_h);
+        if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0;
+        if (cx1 > (int)front.width) cx1 = (int)front.width;
+        if (cy1 > (int)front.height) cy1 = (int)front.height;
+        if (cx1 > cx0 && cy1 > cy0) {
+            if (!drain_blt_open && igpu_blt_begin() == 0) drain_blt_open = 1;
+            if (drain_blt_open) {
+                igpu_blt_emit_fill(blt_back_ggtt, front.pitch, cx0, cy0, cx1-cx0, cy1-cy0, pack(rgb));
+                mark_dirty((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0));
+                return;
+            }
+        }
+    }
+    gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h,rgb);
+}
+
 void gfx2d_render_drain(void){
     if (!rq_active) return;
     uint64_t t0 = rq_rdtsc();
     for (;;) {
         uint32_t tail = __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE);
         uint32_t head = __atomic_load_n(&rq_head, __ATOMIC_ACQUIRE);
-        if (tail == head) break;
+        if (tail == head) { drain_blt_barrier(); break; }
         rq_cmd_t *c = &rq[tail & (RQ_MAX - 1)];
         uint8_t op = c->op;
         int32_t x = c->x, y = c->y, w = c->w, h = c->h;
@@ -920,6 +954,7 @@ void gfx2d_render_drain(void){
         __atomic_store_n(&rq_tail, tail + 1, __ATOMIC_RELEASE);
         rq_ops_done++;
         if (op == RQ_OP_FLUSH) {
+            drain_blt_barrier();
             gfx2d_present();
             __atomic_store_n(&rq_done_seq, seq, __ATOMIC_RELEASE);
             continue;
@@ -927,12 +962,13 @@ void gfx2d_render_drain(void){
         spinlock_acquire(&gfx_lock);
         gfx2d_winbuf_unbind();
         if (has_clip) gfx2d_set_clip((uint32_t)ccx0,(uint32_t)ccy0,(uint32_t)(ccx1-ccx0),(uint32_t)(ccy1-ccy0));
+        if (op != RQ_OP_FILL && op != RQ_OP_CLEAR) drain_blt_barrier();
         switch (op) {
-            case RQ_OP_FILL: gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h,rgb); break;
+            case RQ_OP_FILL: drain_fill(x,y,w,h,rgb); break;
             case RQ_OP_RECT: gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h,rgb); break;
             case RQ_OP_CLEAR:
-                if (has_clip) gfx2d_fill_rect((uint32_t)ccx0,(uint32_t)ccy0,(uint32_t)(ccx1-ccx0),(uint32_t)(ccy1-ccy0),rgb);
-                else gfx2d_clear(rgb);
+                if (has_clip) drain_fill(ccx0,ccy0,ccx1-ccx0,ccy1-ccy0,rgb);
+                else { gfx2d_set_clip(0,0,front.width,front.height); drain_fill(0,0,(int)front.width,(int)front.height,rgb); gfx2d_reset_clip(); }
                 break;
             case RQ_OP_TEXT: gfx2d_draw_string((uint32_t)x,(uint32_t)y,text,fg,rgb); break;
             case RQ_OP_BMP: gfx2d_draw_bmp_file_scaled_r(text,x,y,w,h,(int)fg); break;

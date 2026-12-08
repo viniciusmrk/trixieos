@@ -21,6 +21,7 @@ int igpu_blt_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
 int igpu_blt_begin(void);
 void igpu_blt_emit_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
                         uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h);
+void igpu_blt_emit_fill(uint32_t dst_ggtt, uint32_t dst_pitch, int x, int y, int w, int h, uint32_t color_packed);
 int igpu_blt_end(void);
 int igpu_blt_wait_idle(void);
 void igpu_cursor_set_pos(int x, int y);
