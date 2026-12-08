@@ -752,7 +752,9 @@ void igpu_init(int blt_test) {
                 dump_pipe_full("EDP", 0x6F000u, 0x7F000u, 0); /* timing EDP proprio */
                 dump_transcoders();
                 dump_ggtt_summary(surf);
-                igpu_primary_plane_adopt();
+                /* igpu_blt=0 = fallback total: nao adota o plane nem liga o BCS */
+                if (blt_test) igpu_primary_plane_adopt();
+                else serial_write("[KLOG] IGPU: plane primario nao adotado (cmdline igpu_blt=0)\n");
                 igpu_cursor_init();
                 if (blt_test) igpu_blt_init();
                 else serial_write("[KLOG] IGPU: blitter BCS desativado (cmdline igpu_blt=0)\n");
