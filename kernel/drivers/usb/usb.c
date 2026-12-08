@@ -270,6 +270,17 @@ static void ms_rearm(void);
 static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc);
 static uint32_t kbd_stall_ticks, ms_stall_ticks;
 
+/* Portas com evento PSC (tipo 34) pendente, bit p-1 = porta p.
+ * Preenchido por xhci_next_event (qualquer consumidor do ring),
+ * consumido pelo usb_poll para checar so essas portas. */
+static volatile uint32_t xhci_psc_mask;
+static uint32_t xhci_psc_take(void){
+    uint64_t f=spinlock_acquire_irqsave(&evt_lock);
+    uint32_t m=xhci_psc_mask; xhci_psc_mask=0;
+    spinlock_release_irqrestore(&evt_lock,f);
+    return m;
+}
+
 static int xhci_next_event(uint32_t *type,uint32_t *cc,uint32_t *slot,uint32_t *epid){
     uint64_t fl=spinlock_acquire_irqsave(&evt_lock);
     trb_t *ev=&evt_ring[evt_idx];
@@ -279,6 +290,10 @@ static int xhci_next_event(uint32_t *type,uint32_t *cc,uint32_t *slot,uint32_t *
     xhci_ack_event();
     if(*type==32){ xfer_last_slot=*slot; xfer_last_ep=*epid; xfer_last_cc=*cc; xfer_done_counter++; }
     else if(*type==33){ cmd_last_slot=*slot; cmd_last_cc=*cc; cmd_done_counter++; }
+    else if(*type==34){ /* Port Status Change: porta no bits 31:24 do DW0 */
+        uint32_t pid=(ev->lo>>24)&0xFFu;
+        if(pid>=1 && pid<=32) xhci_psc_mask |= 1u<<(pid-1);
+    }
     spinlock_release_irqrestore(&evt_lock,fl);
     return 1;
 }
@@ -495,6 +510,20 @@ static int msc_blk_write(block_device_t *dev, uint64_t lba, uint32_t count, cons
     return 0;
 }
 
+/* Um bloco USB e registrado UMA vez: reconexoes reutilizam a mesma
+ * entrada (antes cada conexao acrescentava outra na lista de blocos). */
+static int msc_blk_registered, ehci_msc_blk_registered;
+static int msc_blk_register_once(void){
+    if (msc_blk_registered) return 0;
+    if (blk_register(&msc_blk) == 0) { msc_blk_registered = 1; return 0; }
+    return -1;
+}
+static int ehci_msc_blk_register_once(void){
+    if (ehci_msc_blk_registered) return 0;
+    if (blk_register(&ehci_msc_blk) == 0) { ehci_msc_blk_registered = 1; return 0; }
+    return -1;
+}
+
 static int usb_msc_init_device(uint8_t slot, uint8_t port, uint8_t dci_in, uint8_t dci_out, trb_t *ring_in, trb_t *ring_out, uint16_t mps_in, uint16_t mps_out){
     msc_slot=slot; msc_port=port; msc_dci_in=dci_in; msc_dci_out=dci_out;
     msc_ring_in=ring_in; msc_ring_out=ring_out; msc_idx_in=0; msc_idx_out=0; msc_cyc_in=1; msc_cyc_out=1;
@@ -506,11 +535,12 @@ static int usb_msc_init_device(uint8_t slot, uint8_t port, uint8_t dci_in, uint8
     if(msc_scsi_read_capacity(&sectors,&bsz)!=0) { serial_write("[KLOG] USB MSC: read capacity falhou\n"); msc_ready=0; return -1; }
     memset(&msc_blk,0,sizeof(msc_blk));
     msc_blk.name="usbmsc0";
+    msc_blk.removable=1; msc_blk.online=1;
     msc_blk.sector_size=bsz;
     msc_blk.sector_count=sectors;
     msc_blk.read=msc_blk_read;
     msc_blk.write=msc_blk_write;
-    if(blk_register(&msc_blk)==0) { serial_write("[KLOG] USB MSC: registrado como bloco ("); serial_write(msc_blk.name); serial_write(", "); 
+    if(msc_blk_register_once()==0) { serial_write("[KLOG] USB MSC: registrado como bloco ("); serial_write(msc_blk.name); serial_write(", "); 
         char sc[16]; int si=0, sv=msc_blk.sector_count; if(sv==0){sc[si++]='0';}else{char t[16];int j=0;while(sv>0){t[j++]='0'+(sv%10);sv/=10;}while(j>0)sc[si++]=t[--j];} sc[si]=0; serial_write(sc); serial_write(" setores)\n"); }
     else serial_write("[KLOG] USB MSC: falha ao registrar bloco\n");
     return 0;
@@ -530,7 +560,17 @@ static int xhci_cmd_set_tr_dequeue(uint8_t slot, uint8_t dci, uint64_t deq, uint
     return r;
 }
 
-static int xhci_enumerate_port(uint8_t p) {
+/* Porta com dispositivo ja enumerado (slot atribuido). O PED nao serve
+ * de criterio: portas SuperSpeed chegam com PED=1 logo ao conectar. */
+static uint8_t xhci_port_enumerated[33];
+static int xhci_enumerate_port_raw(uint8_t p);
+static int xhci_enumerate_port(uint8_t p){
+    int r = xhci_enumerate_port_raw(p);
+    if (r == 0) xhci_port_enumerated[p] = 1;
+    return r;
+}
+
+static int xhci_enumerate_port_raw(uint8_t p) {
         if(!xhci_op) return -1;
         uint32_t scp = rd32(xhci_op, 0x400 + (uint32_t)(p-1)*0x10);
         if (!(scp & 1)) return -1;
@@ -1056,11 +1096,12 @@ static int ehci_enumerate_msc(uint8_t addr){
     if(!bsz) bsz=512;
     memset(&ehci_msc_blk,0,sizeof(ehci_msc_blk));
     ehci_msc_blk.name="usbmsc_ehci";
+    ehci_msc_blk.removable=1; ehci_msc_blk.online=1;
     ehci_msc_blk.sector_size=bsz;
     ehci_msc_blk.sector_count=(uint64_t)last_lba+1;
     ehci_msc_blk.read=ehci_msc_read;
     ehci_msc_blk.write=ehci_msc_write_blk;
-    if(blk_register(&ehci_msc_blk)==0) { serial_write("[KLOG] USB EHCI MSC: registrado como bloco ("); serial_write(ehci_msc_blk.name); serial_write(", "); 
+    if(ehci_msc_blk_register_once()==0) { serial_write("[KLOG] USB EHCI MSC: registrado como bloco ("); serial_write(ehci_msc_blk.name); serial_write(", "); 
         char sc[16]; int si=0, sv=ehci_msc_blk.sector_count; if(sv==0){sc[si++]='0';}else{char t[16];int j=0;while(sv>0){t[j++]='0'+(sv%10);sv/=10;}while(j>0)sc[si++]=t[--j];} sc[si]=0; serial_write(sc); serial_write(" setores)\n"); }
     else serial_write("[KLOG] USB EHCI MSC: falha ao registrar bloco\n");
     return 0;
@@ -1306,7 +1347,7 @@ static void ehci_probe(const pci_device_t *d) {
 
 void usb_init(void) {
     xhci_found=0; ehci_found=0; uhci_found=0; xhci_mmio=0; ehci_mmio=0; xhci_ports=0; ehci_ports=0; xhci_ready=0; xhci_max_slots=0; xhci_connected_ports=0; xhci_ctx_size=32;
-    ehci_ready=0; ehci_msc_ready=0; ehci_msc_addr=0; ehci_msc_in_ep=0; ehci_msc_out_ep=0; ehci_msc_in_mps=0; ehci_msc_out_mps=0; ehci_msc_tag=0; ehci_base=0; ehci_op=0; ehci_async_head=0;
+    ehci_ready=0; ehci_msc_ready=0; ehci_msc_blk.online=0; ehci_msc_addr=0; ehci_msc_in_ep=0; ehci_msc_out_ep=0; ehci_msc_in_mps=0; ehci_msc_out_mps=0; ehci_msc_tag=0; ehci_base=0; ehci_op=0; ehci_async_head=0;
     hid_ready=0; hid_slot=0; hid_dci=0; hid_ring=0; hid_buf=0; hid_idx=0; hid_cycle=1; memset(hid_prev,0,sizeof(hid_prev));
     ms_ready=0; ms_slot=0; ms_dci=0; ms_port=0; ms_ring=0; ms_buf=0; ms_idx=0; ms_cycle=1; ms_x=400; ms_y=300; ms_btn=0; /* centro inicial */
     ehci_ms_ready=0; ehci_ms_tog=0; ehci_ms_polling=0;
@@ -1513,6 +1554,33 @@ void usb_auto_detect(void) {
     }
 }
 
+/* Checa UMA porta do xHCI: so age se o CSC estiver setado (mudanca de
+ * status). Porta conectada sem PED e enumerada; backoff de 10s por
+ * porta apos falha, para porta fantasma nao engasgar o sistema. */
+static void xhci_port_check(uint8_t p){
+    uint32_t off = 0x400 + (uint32_t)(p-1)*0x10;
+    uint32_t sc = rd32(xhci_op, off);
+    if (!(sc & (1u<<17))) return; /* sem CSC: nada mudou nesta porta */
+    uint32_t ccs = sc & 1u;
+    wr32(xhci_op, off, (sc & 0x0E01C3E0u) | (1u<<17)|(1u<<18)|(1u<<20)|(1u<<21)|(1u<<22)|(1u<<23));
+    serial_write("[KLOG] USB: hotplug port "); putdec(p); serial_write(ccs?" connect\n":" disconnect\n");
+    if (!ccs && ms_ready && ms_port == p) { ms_ready = 0; ms_port = 0; serial_write("[KLOG] USB: mouse desconectado\n"); }
+    if (!ccs && msc_ready && msc_port == p) { msc_ready = 0; msc_blk.online = 0; serial_write("[KLOG] USB: MSC desconectado\n"); }
+    if (!ccs) xhci_port_enumerated[p] = 0; /* proxima conexao enumera de novo */
+    if (ccs) {
+        uint32_t cur_sc = rd32(xhci_op, off);
+        /* always clear CSC */
+        wr32(xhci_op, off, (cur_sc & 0x0E00C3E0u) | (1u<<17));
+        if (!xhci_port_enumerated[p]) {
+            static uint64_t port_fail_tick[33];
+            uint64_t nowt = timer_get_ticks();
+            if (nowt - port_fail_tick[p] >= 1000) {
+                if (xhci_enumerate_port(p) != 0) port_fail_tick[p] = nowt;
+            }
+        }
+    }
+}
+
 void usb_poll(void) {
     /* get_event e chamado a todo instante pelos apps: limitar o poll
      * do xHCI a 1x por tick PIT (10ms) reduz o custo em idle. */
@@ -1557,35 +1625,14 @@ void usb_poll(void) {
             else ms_stall_ticks=0;
         }
     }
-    /* Hotplug */
+    /* Hotplug: evento PSC (tipo 34) checa a porta na hora; o scan de
+     * todas as portas (~2s) continua como rede de seguranca. */
+    { uint32_t pm = xhci_psc_take();
+      for (uint8_t p=1; p<=xhci_ports && p<=32; ++p)
+          if (pm & (1u<<(p-1))) xhci_port_check(p); }
     static uint32_t hp_ticks;
     if (++hp_ticks >= 200) { hp_ticks = 0;
-        for (uint8_t p=1; p<=xhci_ports && p<=32; ++p) {
-            uint32_t off = 0x400 + (uint32_t)(p-1)*0x10;
-            uint32_t sc = rd32(xhci_op, off);
-            if (!(sc & (1u<<17))) continue; /* CSC */
-            uint32_t ccs = sc & 1u;
-            wr32(xhci_op, off, (sc & 0x0E01C3E0u) | (1u<<17)|(1u<<18)|(1u<<20)|(1u<<21)|(1u<<22)|(1u<<23));
-            serial_write("[KLOG] USB: hotplug port "); putdec(p); serial_write(ccs?" connect\n":" disconnect\n");
-            if (!ccs && ms_ready && ms_port == p) { ms_ready = 0; ms_port = 0; serial_write("[KLOG] USB: mouse desconectado\n"); }
-            if (!ccs && msc_ready && msc_port == p) { msc_ready = 0; serial_write("[KLOG] USB: MSC desconectado\n"); }
-            if (ccs) {
-                uint32_t cur_sc = rd32(xhci_op, off);
-                /* always clear CSC */
-                wr32(xhci_op, off, (cur_sc & 0x0E00C3E0u) | (1u<<17));
-                /* PED=0: porta conectada ainda nao enumerada (independente
-                 * de mouse/MSC ja ativos em outras portas). Backoff de
-                 * 10s por porta apos falha (porta fantasma/ruidosa nao
-                 * fica reenumerando e engasgando o sistema). */
-                if (!(cur_sc & 2u)) {
-                    static uint64_t port_fail_tick[32];
-                    uint64_t nowt = timer_get_ticks();
-                    if (nowt - port_fail_tick[p] >= 1000) {
-                        if (xhci_enumerate_port(p) != 0) port_fail_tick[p] = nowt;
-                    }
-                }
-            }
-        }
+        for (uint8_t p=1; p<=xhci_ports && p<=32; ++p) xhci_port_check(p);
     }
 }
 

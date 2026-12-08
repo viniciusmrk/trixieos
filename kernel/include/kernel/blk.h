@@ -10,6 +10,8 @@ typedef struct block_device {
     int (*read)(struct block_device *dev, uint64_t lba, uint32_t count, void *buf);
     int (*write)(struct block_device *dev, uint64_t lba, uint32_t count, const void *buf);
     void *priv;
+    int removable;      /* 1 = midia USB (pendrive/HD USB) */
+    volatile int online; /* 1 = presente agora (USB: 0 apos desconexao) */
 } block_device_t;
 
 int blk_register(block_device_t *dev);

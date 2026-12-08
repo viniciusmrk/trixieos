@@ -104,6 +104,64 @@ static const dock_app_t DOCK[] = {
 #define DOCK_H 64
 #define TOPBAR_H 24
 
+/* Dispositivos USB presentes (pendrive/HD USB): icones de atalho na area
+ * de trabalho. A lista vem do kernel (sys_blk_list) a cada ~2s, sem I/O
+ * de disco; so redesenha o desktop quando a assinatura muda. */
+#define DRV_MAX 4
+static blk_info_t drv[DRV_MAX];
+static int ndrv = 0, drv_changed = 0;
+static uint32_t drv_sig = 0xFFFFFFFFu;
+static long drv_last = -1000;
+
+static void drive_scan(void){
+    long now = sys_ticks();
+    if (now - drv_last < 200) return; /* ticks de 10ms: 200 = 2s */
+    drv_last = now;
+    blk_info_t all[16];
+    long n = sys_blk_list(all, 16);
+    if (n < 0) n = 0;
+    int k = 0; uint32_t sig = 0;
+    for (int i = 0; i < n; i++) {
+        if (!all[i].removable || !all[i].online) continue;
+        if (k < DRV_MAX) drv[k++] = all[i];
+        for (int j = 0; j < 16 && all[i].name[j]; j++) sig = sig*31u + (uint8_t)all[i].name[j];
+        sig = sig*31u + (uint32_t)all[i].sectors;
+    }
+    if (sig != drv_sig) { drv_sig = sig; ndrv = k; drv_changed = 1; }
+}
+
+static int drv_wr_u(char *o, uint64_t v){
+    char t[24]; int k = 0, m = 0;
+    if (!v) { o[0] = '0'; return 1; }
+    while (v) { t[k++] = (char)('0' + v % 10); v /= 10; }
+    while (k) o[m++] = t[--k];
+    return m;
+}
+static void drv_size_str(const blk_info_t *d, char *out){
+    uint64_t mb = (d->sectors * (uint64_t)d->sector_size) >> 20;
+    int n;
+    if (mb >= 1024) {
+        uint64_t tenths = (mb * 10) / 1024;
+        n = drv_wr_u(out, tenths / 10);
+        out[n++] = '.'; out[n++] = (char)('0' + tenths % 10);
+        out[n++] = ' '; out[n++] = 'G'; out[n++] = 'B'; out[n] = 0;
+    } else {
+        n = drv_wr_u(out, mb);
+        out[n++] = ' '; out[n++] = 'M'; out[n++] = 'B'; out[n] = 0;
+    }
+}
+static void draw_drive_icon(int i, int W){
+    int x = W - 84, y = TOPBAR_H + 18 + i*90;
+    fill_rounded(x, y, 56, 38, 8, 0x3B4352);       /* corpo */
+    fill_rounded(x+4, y+4, 48, 24, 6, 0x2A3140);   /* face */
+    fill_rounded(x+10, y+9, 36, 7, 3, 0x1A1E26);   /* ranhura */
+    fill_rounded(x+42, y+22, 6, 6, 3, 0x34C759);   /* led de atividade */
+    char lb[24]; drv_size_str(&drv[i], lb);
+    int tw = slen2(lb)*8 + 8; int lx = x + 28 - tw/2;
+    fill_rounded(lx, y+44, tw, 16, 6, 0x1A1E26);
+    put_str(lx+4, y+46, lb, 0xE8EDF3, 0x1A1E26);
+}
+
 /* Icone permanente do pacote (resources/icon.bmp na pasta do app,
  * escalado com cache na RAM do kernel e cantos arredondados);
  * fallback: tile procedural colorido com glifo */
@@ -455,6 +513,7 @@ void _start(void){
         int dmg_rects[2][4]; int ndmg = 1; int damage_only = 0;
         {
             static int drawn_nwin = -1;
+            drive_scan(); /* marca drv_changed se a lista de USB mudou */
             int cur_sec = (int)(sys_ticks()/100);
             int any_dirty = 0;
             for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) any_dirty = 1;
@@ -462,11 +521,11 @@ void _start(void){
                                 (!hw_cursor && (mx != last_mx || my != last_my));
             int sec_changed = (cur_sec != last_sec);
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
-                !mouse_changed && !sec_changed) {
+                !mouse_changed && !sec_changed && !drv_changed) {
                 sys_sleep(33); /* polling a ~30fps: mouse/relogio nao pedem mais */
                 continue;
             }
-            if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999) {
+            if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999 && !drv_changed) {
                 damage_only = 1;
                 ndmg = 0;
                 if (!hw_cursor && (mx != last_mx || my != last_my)) {
@@ -516,7 +575,10 @@ void _start(void){
         fill_rounded(W-62, 3, 54, TOPBAR_H-6, 6, 0x1A1E26);
         put_str((int)W-52, 4, clk, 0xECECEC, 0x1A1E26);
 
-        /* Area de trabalho limpa: sem icones de programas (so na dock) */
+        /* Dispositivos USB presentes: atalho na area de trabalho */
+        for (int di = 0; di < ndrv; di++) draw_drive_icon(di, W);
+
+        /* Area de trabalho: programas so na dock; so midia USB aparece aqui */
 
         /* Janelas dos apps: decoracao (server-side) + conteudo via win_blit.
          * Janela focada desenhada por ultimo (fica por cima das outras). */
@@ -597,6 +659,7 @@ void _start(void){
         } /* fim dos passes de damage */
 
         if (!hw_cursor) draw_cursor(mx, my); /* HW: CUR_POS ja atualizado acima */
+        drv_changed = 0;
         sys_present();
         sys_sleep(damage_only ? 8 : 33); /* damage: cursor fluido; full: teto ~30fps */
     }

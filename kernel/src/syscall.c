@@ -13,6 +13,7 @@
 #include <kernel/port.h>
 #include <kernel/vfs.h>
 #include <kernel/app.h>
+#include <kernel/blk.h>
 
 extern void syscall_entry(void);
 
@@ -477,6 +478,23 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 76: /* cursor_set_pos(x,y): 1 se cursor HW ativo (servidor dispensa cursor software) */
             if (igpu_cursor_active()) { igpu_cursor_set_pos((int)f->rdi,(int)f->rsi); return 1; }
             return 0;
+        case 77: { /* blk_list(out*, max) -> n: dispositivos de bloco (removivel/presente) */
+            typedef struct { char name[16]; uint64_t sectors; uint32_t sector_size; uint32_t removable; uint32_t online; uint32_t pad; } blk_info_t;
+            blk_info_t *o=(blk_info_t*)(uintptr_t)f->rdi; int max=(int)f->rsi;
+            if(!o || max<=0) return (uint64_t)-1;
+            int k=0, n=blk_count();
+            for(int i=0;i<n && k<max;i++){
+                block_device_t *d=blk_get(i);
+                if(!d) continue;
+                blk_info_t *e=&o[k];
+                memset(e,0,sizeof(*e));
+                for(int j=0;j<15 && d->name && d->name[j];j++) e->name[j]=d->name[j];
+                e->sectors=d->sector_count; e->sector_size=d->sector_size;
+                e->removable=(uint32_t)d->removable; e->online=(uint32_t)d->online;
+                k++;
+            }
+            return (uint64_t)k;
+        }
         case 74: { /* app_install_pkg(path): instala pacote .txpk */
             const char *p=(const char*)(uintptr_t)f->rdi;
             if(!p) return (uint64_t)-1;
