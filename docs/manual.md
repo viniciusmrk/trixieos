@@ -104,7 +104,7 @@ SYS-1: GRUB-UEFI como bootloader oficial (sem BIOS legado). SYS-2: VESA removido
 - **Fase 7 (Terminal Linux)**: parcial — terminal externo em janela; faltam prompt Linux completo, histórico/edição rica e comandos completos.
 - **Fase 8 (Fonte PSF2/acentos)**: parcial — font8x16 cobre Latin-1/acentos (áéíóúãõçà) e UTF-8 decode; falta adoção formal de PSF2 Terminus carregada como especificado.
 - **Fase 9 (Userland)**: em progresso — GDT/TSS user, syscall/sysret, ELF64 loader, proc_exec síncrono, apps externos.
-- **Fase 10 (Drivers opcionais)**: inicial — Intel iGPU/HD 4400: probe completo read-only no boot (PCI GGC/BDSM/MSAC/BAR2 + MMIO GMD_ID/GFX_MODE/pipe A/GGTT, zero escritas no GPU). Degraus seguintes: cursor HW, Blitter BCS atrás de flag, backlight via VBT, modesetting próprio (sempre com fallback GOP). Material anterior em `intel-hd-graphics-attic-20261115-224339/` (driver .mod com ring BCS, self-test e parser VBT).
+- **Fase 10 (Drivers opcionais)**: inicial — Intel iGPU/HD 4400: probe completo read-only no boot (PCI GGC/BDSM/MSAC/BAR2 + MMIO GMD_ID/GFX_MODE/pipe A/GGTT, zero escritas no GPU). Degraus seguintes: cursor HW, Blitter BCS atrás de flag, backlight via VBT, modesetting próprio (sempre com fallback GOP). Material anterior em `intel-hd-graphics-attic-20261115-224339/` (driver .mod com ring BCS, self-test e parser VBT). API de submissão/aceleração 2D batizada **IronGFX** (`irongfx_begin/emit_copy/emit_fill/end/wait_idle` sobre o BCS, padrão begin/advance do i915).
 - **Fase 11 (Polimento)**: pendente.
 
 Correções recentes: `sys_get_event` passou a não bloquear (usa `keyboard_try_getchar`), corrigindo congelamento de apps que fazem polling; Arquivos recebeu cursor/clique de mouse; GUI ajustada para tema escuro macOS com dock/menu.

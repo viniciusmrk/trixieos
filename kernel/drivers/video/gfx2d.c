@@ -155,7 +155,7 @@ void gfx2d_init(const gfx_fb_t *fb) {
     blt_back_ggtt = ~0u;
     {
         uint32_t npages = (back_size_bytes + 4095u) / 4096u;
-        int want_blit = (bppb == 4 && npages <= 4096u && igpu_blt_ready());
+        int want_blit = (bppb == 4 && npages <= 4096u && irongfx_ready());
         if (back_size_bytes > 0 && back_size_bytes <= GFX2D_MAX_BACKBUF) {
             back = (uint8_t *)kmalloc(back_size_bytes);
             if (!back) {
@@ -645,11 +645,11 @@ void gfx2d_present(void) {
      * 1 wait p/ todos os retangulos do frame (API igpu_blt_*).
      * Verificacao por amostragem 1x; falha desliga e CPU assume. */
     int done = 0;
-    if (blt_back_ggtt != ~0u && igpu_blt_ready() && igpu_blt_begin() == 0) {
+    if (blt_back_ggtt != ~0u && irongfx_ready() && irongfx_begin() == 0) {
         uint32_t bx0 = front.width, by0 = front.height, bx1 = 0, by1 = 0;
         uint32_t fboff = igpu_fb_ggtt_offset();
         if (dirty_full) {
-            igpu_blt_emit_copy(fboff, front.pitch, 0, 0,
+            irongfx_emit_copy(fboff, front.pitch, 0, 0,
                                blt_back_ggtt, front.pitch, 0, 0,
                                (int)front.width, (int)front.height);
             bx0 = 0; by0 = 0; bx1 = front.width; by1 = front.height;
@@ -659,7 +659,7 @@ void gfx2d_present(void) {
                 uint32_t x0=r->x0,y0=r->y0,x1=r->x1,y1=r->y1;
                 if (x1>front.width) x1=front.width; if (y1>front.height) y1=front.height;
                 if (x0<x1 && y0<y1) {
-                    igpu_blt_emit_copy(fboff, front.pitch, (int)x0, (int)y0,
+                    irongfx_emit_copy(fboff, front.pitch, (int)x0, (int)y0,
                                        blt_back_ggtt, front.pitch, (int)x0, (int)y0,
                                        (int)(x1-x0), (int)(y1-y0));
                     if (x0<bx0) bx0=x0; if (y0<by0) by0=y0;
@@ -667,8 +667,8 @@ void gfx2d_present(void) {
                 }
             }
         }
-        igpu_blt_end();
-        if (igpu_blt_wait_idle()) {
+        irongfx_end();
+        if (irongfx_wait_idle()) {
             if (blt_present_verified) {
                 done = 1;
             } else if (bx1 > bx0 && by1 > by0 && (bx1-bx0) >= 64u && (by1-by0) >= 64u) {
@@ -908,12 +908,12 @@ void gfx2d_render_flush_wait(void){
 static int drain_blt_open;
 static void drain_blt_barrier(void){
     if (!drain_blt_open) return;
-    igpu_blt_end();
-    igpu_blt_wait_idle();
+    irongfx_end();
+    irongfx_wait_idle();
     drain_blt_open = 0;
 }
 static void drain_fill(int x,int y,int w,int h,uint32_t rgb){
-    if (blt_back_ggtt != ~0u && igpu_blt_ready()) {
+    if (blt_back_ggtt != ~0u && irongfx_ready()) {
         int cx0=x, cy0=y, cx1=x+w, cy1=y+h;
         if (cx0 < (int)rt_clip_x) cx0 = (int)rt_clip_x;
         if (cy0 < (int)rt_clip_y) cy0 = (int)rt_clip_y;
@@ -923,9 +923,9 @@ static void drain_fill(int x,int y,int w,int h,uint32_t rgb){
         if (cx1 > (int)front.width) cx1 = (int)front.width;
         if (cy1 > (int)front.height) cy1 = (int)front.height;
         if (cx1 > cx0 && cy1 > cy0) {
-            if (!drain_blt_open && igpu_blt_begin() == 0) drain_blt_open = 1;
+            if (!drain_blt_open && irongfx_begin() == 0) drain_blt_open = 1;
             if (drain_blt_open) {
-                igpu_blt_emit_fill(blt_back_ggtt, front.pitch, cx0, cy0, cx1-cx0, cy1-cy0, pack(rgb));
+                irongfx_emit_fill(blt_back_ggtt, front.pitch, cx0, cy0, cx1-cx0, cy1-cy0, pack(rgb));
                 mark_dirty((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0));
                 return;
             }
@@ -962,7 +962,7 @@ void gfx2d_render_drain(void){
         spinlock_acquire(&gfx_lock);
         gfx2d_winbuf_unbind();
         if (has_clip) gfx2d_set_clip((uint32_t)ccx0,(uint32_t)ccy0,(uint32_t)(ccx1-ccx0),(uint32_t)(ccy1-ccy0));
-        int blit_gpu = (op == RQ_OP_BLIT && wb && ((gfx2d_winbuf_t*)wb)->ggtt_off != ~0u && igpu_blt_ready());
+        int blit_gpu = (op == RQ_OP_BLIT && wb && ((gfx2d_winbuf_t*)wb)->ggtt_off != ~0u && irongfx_ready());
         if (op != RQ_OP_FILL && op != RQ_OP_CLEAR && !blit_gpu) drain_blt_barrier();
         switch (op) {
             case RQ_OP_FILL: drain_fill(x,y,w,h,rgb); break;
@@ -988,9 +988,9 @@ void gfx2d_render_drain(void){
                     int ix1 = x + (int)wbt->w; if (ix1 > (int)front.width) ix1 = (int)front.width; if (ix1 > cx1) ix1 = cx1;
                     int iy1 = y + (int)wbt->h; if (iy1 > (int)front.height) iy1 = (int)front.height; if (iy1 > cy1) iy1 = cy1;
                     if (ix1 > ix0 && iy1 > iy0) {
-                        if (!drain_blt_open && igpu_blt_begin() == 0) drain_blt_open = 1;
+                        if (!drain_blt_open && irongfx_begin() == 0) drain_blt_open = 1;
                         if (drain_blt_open) {
-                            igpu_blt_emit_copy(blt_back_ggtt, front.pitch, ix0, iy0,
+                            irongfx_emit_copy(blt_back_ggtt, front.pitch, ix0, iy0,
                                                wbt->ggtt_off, wbt->pitch, ix0-x, iy0-y,
                                                ix1-ix0, iy1-iy0);
                             mark_dirty((uint32_t)ix0,(uint32_t)iy0,(uint32_t)(ix1-ix0),(uint32_t)(iy1-iy0));
@@ -1329,7 +1329,7 @@ gfx2d_winbuf_t *gfx2d_winbuf_create(uint32_t w, uint32_t h) {
     /* Degrau 2d: mapeia a display_buf na GGTT p/ blit via BCS.
      * Paginas >=4GB ou falta de espaco -> ggtt_off ~0u (CPU). */
     wb->ggtt_off = ~0u;
-    if (igpu_blt_ready() && bppb == 4) {
+    if (irongfx_ready() && bppb == 4) {
         uint8_t *sbuf = wb->display_buf ? wb->display_buf : wb->buf;
         uint32_t npages = (sz + 4095u) / 4096u;
         uint64_t *phys = (uint64_t*)kmalloc((size_t)npages * sizeof(uint64_t));

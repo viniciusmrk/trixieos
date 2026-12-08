@@ -384,17 +384,17 @@ static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
     return 0;
 }
 
-/* API publica de batch (usada pelo present do gfx2d) */
-int igpu_blt_begin(void){ if (!igpu_blt_ready()) return -1; return blt_begin(); }
-void igpu_blt_emit_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
+/* IronGFX: API publica de batch (usada pelo present/drain do gfx2d) */
+int irongfx_begin(void){ if (!irongfx_ready()) return -1; return blt_begin(); }
+void irongfx_emit_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
                         uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h){
     emit_src_copy_blt(dst_ggtt, dst_pitch, dx, dy, src_ggtt, src_pitch, sx, sy, w, h);
 }
-void igpu_blt_emit_fill(uint32_t dst_ggtt, uint32_t dst_pitch, int x, int y, int w, int h, uint32_t color_packed){
+void irongfx_emit_fill(uint32_t dst_ggtt, uint32_t dst_pitch, int x, int y, int w, int h, uint32_t color_packed){
     emit_color_blt(dst_ggtt, dst_pitch, x, y, w, h, color_packed);
 }
-int igpu_blt_end(void){ return blt_end(); }
-int igpu_blt_wait_idle(void){ return igpu_blt_ready() ? blt_wait_idle() : -1; }
+int irongfx_end(void){ return blt_end(); }
+int irongfx_wait_idle(void){ return irongfx_ready() ? blt_wait_idle() : -1; }
 
 /* --- Degrau 2b: present via BCS ---
  * Mapeia paginas fisicas (<4GB) em slots GGTT consecutivos livres
@@ -469,9 +469,9 @@ void igpu_ggtt_unmap(uint32_t ggtt_off, uint32_t npages){
     ggtt_invalidate();
 }
 
-int igpu_blt_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
+int irongfx_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
                        uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h){
-    if (!igpu_blt_ready()) return -1;
+    if (!irongfx_ready()) return -1;
     return blt_copy(dst_ggtt, dst_pitch, dx, dy, src_ggtt, src_pitch, sx, sy, w, h);
 }
 
@@ -607,7 +607,7 @@ fail:
     serial_write("[KLOG] IGPU: blitter: fallback software (nada integrado)\n");
 }
 
-int igpu_blt_ready(void){ return (found && blt_ok && !blt_dead) ? 1 : 0; }
+int irongfx_ready(void){ return (found && blt_ok && !blt_dead) ? 1 : 0; }
 
 /* uses pci_bar_size from pci.h */
 
