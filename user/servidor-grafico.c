@@ -510,7 +510,7 @@ void _start(void){
         if (wall_ok < 0)
             wall_ok = bmp_present(THEME_WALLPAPER) ? 1 : 0;
 
-        int dmg_rects[2][4]; int ndmg = 1; int damage_only = 0;
+        int dmg_rects[20][4]; int ndmg = 1; int damage_only = 0;
         {
             static int drawn_nwin = -1;
             drive_scan(); /* marca drv_changed se a lista de USB mudou */
@@ -525,9 +525,24 @@ void _start(void){
                 sys_sleep(33); /* polling a ~30fps: mouse/relogio nao pedem mais */
                 continue;
             }
-            if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999 && !drv_changed) {
+            /* Damage tambem p/ janelas sujas: recompõe so os retangulos
+             * das janelas dirty (+mouse/relogio) em vez da tela inteira.
+             * Drag, menu aberto, janela nova ou lista USB nova forcam
+             * frame completo (geometria/estado de fundo mudou). */
+            int ndirty = 0;
+            for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) ndirty++;
+            if (drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6) {
                 damage_only = 1;
                 ndmg = 0;
+                for (int wi = 0; wi < nwin && ndmg < 20; wi++) {
+                    win_info_t *wn = &wins[wi];
+                    if (wn->minimized || !wn->dirty) continue;
+                    int x0 = wn->wx-1, y0 = wn->wy-1;
+                    int x1 = wn->wx+wn->ww+1, y1 = wn->wy+wn->wh+1;
+                    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+                    if (x1 > W) x1 = W; if (y1 > H) y1 = H;
+                    if (x1 > x0 && y1 > y0) { dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++; }
+                }
                 if (!hw_cursor && (mx != last_mx || my != last_my)) {
                     int x0 = mx < last_mx ? mx : last_mx; if (x0 < 0) x0 = 0;
                     int y0 = my < last_my ? my : last_my; if (y0 < 0) y0 = 0;
