@@ -148,6 +148,7 @@ static uint8_t *flip_cpu[3];
 static uint32_t flip_ggtt[3];
 static int flip_disp, flip_draw = 1, flip_free = 2, flip_ready, flip_enabled;
 static uint64_t flip_last_tick;
+static uint64_t flip_count;
 static inline void gfx2d_cache_unpack(void){
     um_rm=(1u<<front.rsz)-1u; um_gm=(1u<<front.gsz)-1u; um_bm=(1u<<front.bsz)-1u;
 }
@@ -714,6 +715,7 @@ void gfx2d_present(void) {
                 blt_back_ggtt = flip_ggtt[flip_draw];
                 if (!rt_is_winbuf) rt_buf = back;
                 flip_last_tick = now;
+                flip_count++;
                 if (irongfx_begin() == 0) {
                     irongfx_emit_copy(flip_ggtt[flip_draw], front.pitch, 0, 0,
                                       flip_ggtt[flip_disp], front.pitch, 0, 0,
@@ -1119,6 +1121,9 @@ void gfx2d_render_stats(gfx_render_stats_t *o){
     o->flush_seq = rq_flush_seq;
     o->done_seq = rq_done_seq;
     o->tsc_hz = tsc_hz;
+    o->flips = flip_count;
+    o->flip_on = flip_enabled ? 1u : 0u;
+    o->pad = 0;
     { uint32_t hh = __atomic_load_n(&rq_head, __ATOMIC_ACQUIRE);
       uint32_t tt = __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE);
       o->backlog = (uint64_t)(hh - tt); }
