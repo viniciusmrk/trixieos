@@ -95,6 +95,7 @@ void _start(void){
     uint64_t r_backlog=0, r_timeouts=0, r_maxbacklog=0, r_flips=0;
     uint32_t r_flipon=0;
     uint64_t drawn_rbacklog=(uint64_t)-1, drawn_rtimeouts=0, drawn_rflips=(uint64_t)-1;
+    uint32_t in_usb=0, in_ps2=0, drawn_inusb=0xFFFFFFFFu, drawn_inps2=0xFFFFFFFFu;
     uint64_t prev_task_ticks[128];
     proc_t procs[32]; int nproc=0;
     /* snapshot do ultimo frame desenhado (pular redesenho ocioso) */
@@ -139,6 +140,7 @@ void _start(void){
             }
             { unsigned long mi=sys_meminfo(); mem_total_p=mi&0xffffffffUL; mem_free_p=(mi>>32)&0xffffffffUL; }
             { render_stats_t rs; if(sys_render_stats(&rs)==0){ r_backlog=rs.backlog; r_timeouts=rs.timeouts; r_maxbacklog=rs.max_backlog; r_flips=rs.flips; r_flipon=rs.flip_on; } }
+            { long ic = sys_input_counts(); in_usb=(uint32_t)ic; in_ps2=(uint32_t)((uint64_t)ic>>32); }
             /* processos */
             {
                 task_info_t ti[32];
@@ -179,7 +181,8 @@ void _start(void){
         {
             int changed = !drawn_valid || mem_total_p!=drawn_totp || mem_free_p!=drawn_frep ||
                           ncpus!=drawn_ncpus || total_pct!=drawn_total || nproc!=drawn_nproc ||
-                          r_backlog!=drawn_rbacklog || r_timeouts!=drawn_rtimeouts || r_flips!=drawn_rflips;
+                          r_backlog!=drawn_rbacklog || r_timeouts!=drawn_rtimeouts || r_flips!=drawn_rflips ||
+                          in_usb!=drawn_inusb || in_ps2!=drawn_inps2;
             if(!changed) for(int i=0;i<ncpus;i++) if(pcts[i]!=drawn_pcts[i]) changed=1;
             if(!changed) for(int i=0;i<nproc;i++)
                 if(procs[i].id!=drawn_procs[i].id || procs[i].pct!=drawn_procs[i].pct ||
@@ -267,12 +270,14 @@ void _start(void){
           scat(ln,"  max "); u2s((unsigned int)r_maxbacklog,nb); scat(ln,nb);
           scat(ln,"  timeouts "); u2s((unsigned int)r_timeouts,nb); scat(ln,nb);
           scat(ln,"  flip "); scat(ln, r_flipon?"on ":"off "); u2s((unsigned int)r_flips,nb); scat(ln,nb);
+          scat(ln,"  inp "); u2s(in_usb,nb); scat(ln,nb); scat(ln,"/"); u2s(in_ps2,nb); scat(ln,nb);
           sys_text(12,y+16,ln,0x8892A0,bg); }
 
         /* salva snapshot do que foi desenhado */
         drawn_valid=1; drawn_ncpus=ncpus; drawn_total=total_pct; drawn_nproc=nproc;
         drawn_totp=mem_total_p; drawn_frep=mem_free_p;
         drawn_rbacklog=r_backlog; drawn_rtimeouts=r_timeouts; drawn_rflips=r_flips;
+        drawn_inusb=in_usb; drawn_inps2=in_ps2;
         for(int i=0;i<16;i++) drawn_pcts[i]=i<ncpus?pcts[i]:0;
         for(int i=0;i<nproc;i++) drawn_procs[i]=procs[i];
 

@@ -75,3 +75,4 @@ int ps2mouse_x(void){ return mx; }
 int ps2mouse_y(void){ return my; }
 int ps2mouse_btn(void){ return mbtn; }
 int ps2mouse_get_delta(int *dx,int *dy){ int ox=pdx, oy=pdy; pdx=0; pdy=0; *dx=ox; *dy=oy; return (ox||oy)?1:0; }
+uint32_t ps2mouse_packet_count(void){ return pkt_count; }

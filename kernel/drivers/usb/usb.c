@@ -207,6 +207,7 @@ static uint32_t ms_idx;
 static uint8_t ms_cycle;
 static int ms_x, ms_y, ms_btn;
 static int ms_pdx, ms_pdy; /* deltas pendentes (cursor unificado USB+PS/2) */
+static uint32_t usb_mouse_reports;
 
 /* USB Mass Storage (BOT/SCSI) */
 static uint8_t msc_slot, msc_dci_in, msc_dci_out, msc_ready, msc_port;
@@ -1493,6 +1494,7 @@ static void hid_rearm(void) {
 static int ms_reports_logged;
 static void ms_handle_report(const uint8_t *r) {
     if(!r) return;
+    usb_mouse_reports++;
     ms_btn = r[0] & 7;
     int dx = (int8_t)r[1];
     int dy = (int8_t)r[2];
@@ -1633,7 +1635,11 @@ void usb_poll(void) {
             uint64_t dq = ((uint64_t)epctx[3]<<32) | (epctx[2] & ~0xFu);
             uint64_t ring = (uint64_t)(uintptr_t)ms_ring;
             uint64_t expected = ring + (uint64_t)(ms_idx>0?ms_idx-1:CMD_RING_SIZE-2)*16;
-            if (epstate==1 && dq != expected) { ms_stall_ticks++; if (ms_stall_ticks>100) { ms_stall_ticks=0; usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); ms_rearm(); } }
+            /* Recupera tambem endpoint parado/halted/error (state!=1):
+             * antes so o estado Running era checado e um EP parado
+             * nunca voltava (cursor USB morto ate o reboot). */
+            int bad = (epstate==1) ? (dq != expected) : (epstate!=0);
+            if (bad) { ms_stall_ticks++; if (ms_stall_ticks>100) { ms_stall_ticks=0; static uint64_t rec_last; uint64_t nt=timer_get_ticks(); if(nt-rec_last>1000){rec_last=nt; serial_write("[KLOG] USB mouse: recuperando endpoint state="); putdec(epstate); serial_write("\n");} usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); ms_rearm(); } }
             else ms_stall_ticks=0;
         }
     }
@@ -1676,3 +1682,4 @@ int usb_mouse_x(void){ return ms_x; }
 int usb_mouse_y(void){ return ms_y; }
 int usb_mouse_btn(void){ return ms_btn; }
 void usb_mouse_get_delta(int *dx,int *dy){ *dx=ms_pdx; *dy=ms_pdy; ms_pdx=0; ms_pdy=0; }
+uint32_t usb_mouse_report_count(void){ return usb_mouse_reports; }

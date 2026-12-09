@@ -95,12 +95,16 @@ $(BUILD)/%.o: kernel/src/%.c | dirs $(BUILD)/buildnum.h
 $(BUILD)/initramfs_%.o: kernel/initramfs/%.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# Drivers (video/USB/IGPU/AHCI/input) compilam com -O2: sao os hotspots
-# de MMIO/pixels. O nucleo (sched/VMM/boot) fica no -O0 conservador;
+# So o gfx2d compila com -O2 (hotspot de pixels sobre buffers da CPU).
+# USB/PS2/AHCI/IGPU ficam em -O0: sao drivers de DMA/MMIO com rings
+# escritos pelo hardware sem volatile — -O2 ali e risco sem ganho.
 # SSE segue desligado no codigo geral via CFLAGS (so funcoes com
 # target especifico emitem SSE2/AVX2).
-$(BUILD)/drv_%.o: %.c | dirs $(BUILD)/buildnum.h
+$(BUILD)/drv_gfx2d.o: kernel/drivers/video/gfx2d.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -O2 -c $< -o $@
+
+$(BUILD)/drv_%.o: %.c | dirs $(BUILD)/buildnum.h
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@

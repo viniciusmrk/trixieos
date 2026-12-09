@@ -31,6 +31,7 @@ static inline long sys_get_event(app_event_t*e){ return _sc(16,(long)e,0,0,0,0,0
 static inline long sys_sleep(uint32_t ms){ return _sc(17,ms,0,0,0,0,0); }
 static inline long sys_ticks(void){ return _sc(18,0,0,0,0,0,0); }
 static inline long sys_wall_seconds(void){ return _sc(79,0,0,0,0,0,0); }
+static inline long sys_input_counts(void){ return _sc(80,0,0,0,0,0,0); }
 static inline long sys_put_pixel(int x,int y,uint32_t c){ return _sc(19,x,y,c,0,0,0); }
 static inline long sys_draw_bmp(const char*path,int x,int y){ return _sc(20,(long)path,x,y,0,0,0); }
 static inline long sys_vfs_read(const char*path,void*buf,unsigned long max){ return _sc(30,(long)path,(long)buf,(long)max,0,0,0); }

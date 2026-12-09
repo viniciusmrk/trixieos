@@ -31,6 +31,7 @@ int usb_mouse_x(void);
 int usb_mouse_y(void);
 int usb_mouse_btn(void);
 void usb_mouse_get_delta(int *dx,int *dy);
+uint32_t usb_mouse_report_count(void);
 void usb_service_start(void);
 
 #endif

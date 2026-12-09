@@ -248,6 +248,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             sched_sleep_ms((uint32_t)f->rdi); return 0;
         case 18: /* get_ticks */ return timer_get_ticks();
         case 79: /* wall_seconds: hora do RTC + uptime (relogio da barra) */ return timer_wall_seconds();
+        case 80: /* input_counts: reports USB (low32) | pacotes PS/2 (high32) */ return ((uint64_t)ps2mouse_packet_count() << 32) | usb_mouse_report_count();
         case 19: /* fb_put_pixel(x,y,rgb) */ {
             int x=(int)f->rdi,y=(int)f->rsi; app_win_t *wn=win_current();
             if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_putpx(x,y,(uint32_t)f->rdx)) return 0;
