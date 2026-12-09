@@ -559,6 +559,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
 
     /* Auto-start desktop */
     boot_step("Iniciando servidor grafico...", 0x00FFD700);
+    timer_rtc_resync(); /* ultima leitura do CMOS antes do desktop (log mostra raw) */
     /* Grava o log do boot em /var/log/boot.log (AHCI tem timeouts) */
     serial_bootlog_flush();
     if (boot_fb_ready) {

@@ -8,9 +8,16 @@ static uint32_t rtc_base_sec; /* segundos do dia lidos do CMOS no boot */
 /* RTC MC146818 via CMOS (portas 0x70/0x71): espera UIP limpar,
  * le hora/min/seg e o Registro B (BCD/binario, 12/24h). */
 static uint8_t cmos_rd(uint8_t reg){ outb(0x70, (uint8_t)(reg | 0x80u)); io_wait(); return inb(0x71); }
+static void rtc_puthex(uint32_t v){
+    char b[11]; static const char *hx="0123456789ABCDEF";
+    b[0]='0'; b[1]='x';
+    for(int i=7;i>=0;--i) b[2+(7-i)]=hx[(v>>(i*4))&15u];
+    b[10]=0; serial_write(b);
+}
 static uint32_t rtc_read_base(void){
     for (int attempt=0; attempt<10; ++attempt) {
         for (int i=0;i<100000 && (cmos_rd(0x0A) & 0x80); ++i) __asm__ volatile("pause");
+        uint8_t ra = cmos_rd(0x0A);
         uint8_t s = cmos_rd(0x00), m = cmos_rd(0x02), h = cmos_rd(0x04), rb = cmos_rd(0x0B);
         if (cmos_rd(0x0A) & 0x80) continue; /* atualizou no meio: rele */
         int binary = (rb & 0x04) != 0;
@@ -25,6 +32,9 @@ static uint32_t rtc_read_base(void){
             else if (!pm && hv == 12) hv = 0;
         }
         if (hv > 23 || mv > 59 || sv > 59) return 0;
+        serial_write("[KLOG] RTC raw A="); rtc_puthex(ra);
+        serial_write(" B="); rtc_puthex(rb); serial_write(" s="); rtc_puthex(s);
+        serial_write(" m="); rtc_puthex(m); serial_write(" h="); rtc_puthex(h); serial_write("\n");
         return hv*3600u + mv*60u + sv;
     }
     return 0;
