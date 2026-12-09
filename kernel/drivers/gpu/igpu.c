@@ -381,7 +381,7 @@ static void emit_src_copy_blt(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int 
     d[3] = ((uint32_t)(dy+h)<<16)|(uint32_t)(dx+w);
     d[4] = dst_ggtt; /* base = origem da superficie dst */
     d[5] = ((uint32_t)sy<<16)|(uint32_t)sx;
-    d[6] = src_pitch/4u;                                 /* DW6: pitch em DWords (vol02b; teste padrao valida) */
+    d[6] = src_pitch;                                    /* DW6: pitch em BYTES (provado pelo diag: 236 = stride 16B) */
     d[7] = src_ggtt; /* base = origem da superficie src */
     blt_emit(d,8);
 }
