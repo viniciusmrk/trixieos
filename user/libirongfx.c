@@ -13,23 +13,41 @@ static int fx_seq(const char *a, const char *b){ if(!a||!b) return 0; while(*a&&
 
 /* ---------- superficie ---------- */
 
-static void fx_set_from_info(fx_surface_t *s, const fx_info_t *info){
+static void fx_set_from_info(fx_surface_t *s, const fx_info_t *info, int kind){
     s->base = (uint8_t *)(uintptr_t)info->va;
     s->w = info->w; s->h = info->h; s->pitch = info->pitch;
     s->bpp = info->bpp ? info->bpp : 4;
     s->gen = info->gen; s->gpu = info->gpu ? 1 : 0; s->mapped = 1;
+    s->kind = kind; s->clip_on = 0; s->dmg_on = 0;
+}
+/* Damage acumulado (kind=1): bbox do que foi desenhado desde o ultimo present */
+static void fx_dmg_add(fx_surface_t *s, int x, int y, int w, int h){
+    if (!s || s->kind != 1 || w <= 0 || h <= 0) return;
+    if (!s->dmg_on) { s->dmg_on = 1; s->dx0 = x; s->dy0 = y; s->dx1 = x + w; s->dy1 = y + h; return; }
+    if (x < s->dx0) s->dx0 = x;
+    if (y < s->dy0) s->dy0 = y;
+    if (x + w > s->dx1) s->dx1 = x + w;
+    if (y + h > s->dy1) s->dy1 = y + h;
 }
 
 int fx_init(fx_surface_t *s){
     if(!s) return 0;
     s->base = 0; s->w = 0; s->h = 0; s->pitch = 0; s->bpp = 4;
-    s->gen = 0; s->mapped = 0; s->gpu = 0;
+    s->gen = 0; s->mapped = 0; s->gpu = 0; s->kind = 2;
+    s->clip_on = 0; s->dmg_on = 0;
     fx_info_t info;
     if(sys_fx_map(&info)==0 && info.va && info.w && info.h){
-        fx_set_from_info(s, &info);
+        fx_set_from_info(s, &info, 0);
         sys_write("[fx] superficie mapeada gen=");
         { char nb[12]; int i=0; uint32_t g=info.gen; if(!g) nb[i++]='0'; else { char t[12]; int j=0; while(g){ t[j++]='0'+g%10; g/=10; } while(j) nb[i++]=t[--j]; } nb[i]=0; sys_write(nb); }
         sys_write("\n");
+        return 1;
+    }
+    /* Servidor grafico: superficie desktop (backbuffer) mapeada —
+     * composicao inteira em userspace, present so com damage. */
+    if(sys_fx_map_desktop(&info)==0 && info.va && info.w && info.h){
+        fx_set_from_info(s, &info, 1);
+        sys_write("[fx] superficie desktop mapeada\n");
         return 1;
     }
     fb_info_t fb;
@@ -41,13 +59,14 @@ int fx_check(fx_surface_t *s){
     if(!s) return 0;
     /* Init preguicoso: superficie zerada (estatica) ainda nao foi ligada. */
     if(!s->mapped && !s->base && !s->w && !s->gen) fx_init(s);
+    if(s->kind==1) return 0; /* desktop: tamanho fixo, nunca remapeia */
     fb_info_t fb;
     if(sys_fb_info(&fb)!=0) return 0;
     if(s->mapped){
         if(fb.w==s->w && fb.h==s->h) return 0;
         fx_info_t info;
         if(sys_fx_map(&info)==0 && info.va && info.w && info.h){
-            fx_set_from_info(s, &info);
+            fx_set_from_info(s, &info, 0);
             return 1;
         }
         s->mapped = 0; s->base = 0; s->gpu = 0; /* janela sumiu: modo fila */
@@ -90,6 +109,15 @@ void fx_fill(fx_surface_t *s, int x, int y, int w, int h, uint32_t rgb){
     if(x>=(int)s->w || y>=(int)s->h || w<=0 || h<=0) return;
     if(x+w>(int)s->w) w=(int)s->w-x;
     if(y+h>(int)s->h) h=(int)s->h-y;
+    if(s->clip_on){
+        int x1=x+w, y1=y+h;
+        if(x<s->cx){ w-=s->cx-x; x=s->cx; }
+        if(y<s->cy){ h-=s->cy-y; y=s->cy; }
+        if(x1>s->cx+s->cw) w=(s->cx+s->cw)-x;
+        if(y1>s->cy+s->ch) h=(s->cy+s->ch)-y;
+        if(w<=0||h<=0) return;
+    }
+    fx_dmg_add(s,x,y,w,h);
     rgb &= 0xFFFFFFu;
     if(s->bpp==4){
         for(int r=0;r<h;r++){
@@ -145,6 +173,8 @@ void fx_put_pixel(fx_surface_t *s, int x, int y, uint32_t rgb){
     if(!s) return;
     if(!s->mapped){ sys_put_pixel(x,y,rgb); return; }
     if(x<0||y<0||x>=(int)s->w||y>=(int)s->h) return;
+    if(s->clip_on && (x<s->cx||y<s->cy||x>=s->cx+s->cw||y>=s->cy+s->ch)) return;
+    fx_dmg_add(s,x,y,1,1);
     fx_px(s,x,y,rgb);
 }
 
@@ -212,6 +242,7 @@ static void fx_draw_char(fx_surface_t *s, int x, int y, uint32_t cp, uint32_t fg
         for(uint32_t col=0;col<gw;col++){
             int xx = x+(int)col;
             if(xx<0||xx>=(int)s->w) continue;
+            if(s->clip_on && (xx<s->cx||yy<s->cy||xx>=s->cx+s->cw||yy>=s->cy+s->ch)) continue;
             fx_px(s,xx,yy,(bits & (0x80u>>col))?fg:bg);
         }
     }
@@ -231,6 +262,7 @@ void fx_text(fx_surface_t *s, int x, int y, const char *str, uint32_t fg, uint32
         else if((*p&0xF0)==0xE0 && (p[1]&0xC0)==0x80 && (p[2]&0xC0)==0x80){ cp=((uint32_t)(p[0]&0x0F)<<12)|((uint32_t)(p[1]&0x3F)<<6)|(p[2]&0x3F); p+=3; }
         else if((*p&0xF8)==0xF0 && (p[1]&0xC0)==0x80 && (p[2]&0xC0)==0x80 && (p[3]&0xC0)==0x80){ cp=((uint32_t)(p[0]&0x07)<<18)|((uint32_t)(p[1]&0x3F)<<12)|((uint32_t)(p[2]&0x3F)<<6)|((uint32_t)p[3]&0x3F); p+=4; }
         else { cp=*p; p++; }
+        fx_dmg_add(s,cx,y,8,32);
         fx_draw_char(s,cx,y,cp,fg,bg);
         cx += 8;
     }
@@ -297,6 +329,15 @@ static int fx_in_round(int x,int y,int w,int h,int r){
 
 int fx_draw_bmp_scaled(fx_surface_t *s, const char *path, int x, int y, int w, int h, int radius){
     if(!s||!path) return -1;
+    if(s->kind==1){
+        /* Desktop: BMP do tema continua no cache do kernel (arquivos
+         * grandes p/ o pool da lib); clip do produtor vai junto. */
+        if(s->clip_on) sys_fb_set_clip(s->cx,s->cy,s->cw,s->ch);
+        long r = sys_draw_bmp_scaled(path,x,y,w,h,radius);
+        if(s->clip_on) sys_fb_reset_clip();
+        fx_dmg_add(s,x,y,w>0?w:(int)s->w,h>0?h:(int)s->h);
+        return r==0?0:-1;
+    }
     if(!s->mapped) return (int)sys_draw_bmp_scaled(path,x,y,w,h,radius)==0?0:-1;
     fx_bmp_ent_t *c = fx_bmp_get(path);
     if(!c) return -1;
@@ -311,6 +352,7 @@ int fx_draw_bmp_scaled(fx_surface_t *s, const char *path, int x, int y, int w, i
         for(int sxi=0;sxi<outw;sxi++){
             int dx = x+sxi;
             if(dx<0||dx>=(int)s->w) continue;
+            if(s->clip_on && (dx<s->cx||dy<s->cy||dx>=s->cx+s->cw||dy>=s->cy+s->ch)) continue;
             if(radius>0 && !fx_in_round(sxi,syi,outw,outh,radius)) continue;
             uint32_t fx = ((uint32_t)sxi*(uint32_t)c->w*256u)/(uint32_t)outw;
             uint32_t x0=fx>>8, x1=x0+1; if(x1>=(uint32_t)c->w) x1=(uint32_t)c->w-1;
@@ -340,6 +382,11 @@ int fx_draw_bmp_scaled(fx_surface_t *s, const char *path, int x, int y, int w, i
 
 int fx_draw_bmp(fx_surface_t *s, const char *path, int x, int y){
     if(!s||!path) return -1;
+    if(s->kind==1){
+        long r = sys_draw_bmp(path,x,y);
+        fx_dmg_add(s,x,y,(int)s->w,(int)s->h); /* tamanho natural desconhecido: conservador */
+        return r==0?0:-1;
+    }
     if(!s->mapped) return (int)sys_draw_bmp(path,x,y)==0?0:-1;
     return fx_draw_bmp_scaled(s,path,x,y,0,0,0);
 }
@@ -347,15 +394,28 @@ int fx_draw_bmp(fx_surface_t *s, const char *path, int x, int y){
 /* ---------- fila / present / GPU ---------- */
 
 void fx_set_clip(fx_surface_t *s, int x, int y, int w, int h){
-    (void)s; sys_fb_set_clip(x,y,w,h);
+    if(s && s->mapped){ s->clip_on=1; s->cx=x; s->cy=y; s->cw=w; s->ch=h; return; }
+    sys_fb_set_clip(x,y,w,h);
 }
-void fx_reset_clip(fx_surface_t *s){ (void)s; sys_fb_reset_clip(); }
+void fx_reset_clip(fx_surface_t *s){
+    if(s && s->mapped){ s->clip_on=0; return; }
+    sys_fb_reset_clip();
+}
 
 void fx_present(fx_surface_t *s){
-    (void)s;
+    if(s && s->kind==1){
+        /* Desktop mapeado: kernel nao viu as escritas — present BCS
+         * so do bbox acumulado desde o ultimo present. */
+        if(s->dmg_on){
+            sys_fx_desktop_present(s->dx0,s->dy0,s->dx1-s->dx0,s->dy1-s->dy0);
+            s->dmg_on=0;
+        }
+        return;
+    }
     sys_present();
 }
 void fx_present_rect(fx_surface_t *s, int x, int y, int w, int h){
+    if(s && s->kind==1){ sys_fx_desktop_present(x,y,w,h); s->dmg_on=0; return; }
     if(s && s->mapped){ sys_fx_damage(x,y,w,h); return; }
     sys_present();
 }

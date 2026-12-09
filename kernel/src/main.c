@@ -284,6 +284,7 @@ static int launch_graphics_server(void){
     if (!vfs_is_mounted()) return -1;
     if (proc_exec("/sistema/servidor-grafico/bin/servidor-grafico", 0) != 0) return -1;
     int srv = proc_last_task_id();
+    { extern void syscall_set_gfx_server_tid(int); syscall_set_gfx_server_tid(srv); }
     char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)srv);
     serial_write("[KLOG] servidor grafico iniciado do disco tid=");
     serial_write(nb); serial_write("\n");

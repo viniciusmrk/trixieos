@@ -71,6 +71,9 @@ typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, d
  * ainda vivo) do dono; back_ggtt = GGTT do backbuffer p/ fx_copy_gpu. */
 void gfx2d_winbuf_free_zombies_for(int owner_tid);
 uint32_t gfx2d_back_ggtt(void);
+void gfx2d_set_flip_hold(int h);
+int gfx2d_back_surface(uint8_t **out_va);
+void gfx2d_present_rect(int x,int y,int w,int h);
 uint32_t gfx2d_back_pitch(void);
 void gfx2d_render_stats(gfx_render_stats_t *o);
 void gfx2d_warm_bmp_file(const char *path,int dw,int dh); /* syscall 86: cacheia BMP sem segurar o lock no 1o uso */

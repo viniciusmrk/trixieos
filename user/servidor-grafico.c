@@ -587,7 +587,7 @@ void _start(void){
 
         for (int dmg_i = 0; dmg_i < (damage_only ? ndmg : 1); dmg_i++) {
         int drx=0, dry=0, drw=0, drh=0;
-        if (damage_only) { drx=dmg_rects[dmg_i][0]; dry=dmg_rects[dmg_i][1]; drw=dmg_rects[dmg_i][2]; drh=dmg_rects[dmg_i][3]; sys_fb_set_clip(drx,dry,drw,drh); }
+        if (damage_only) { drx=dmg_rects[dmg_i][0]; dry=dmg_rects[dmg_i][1]; drw=dmg_rects[dmg_i][2]; drh=dmg_rects[dmg_i][3]; fx_set_clip(&desk,drx,dry,drw,drh); }
 
         /* Papel de parede: arte do mascote (tema) ou gradiente */
         if (wall_ok) {
@@ -696,7 +696,7 @@ void _start(void){
               } }
         }
 
-        if (damage_only) sys_fb_reset_clip();
+        if (damage_only) fx_reset_clip(&desk);
         } /* fim dos passes de damage */
 
         if (!hw_cursor) draw_cursor(mx, my); /* HW: CUR_POS ja atualizado acima */

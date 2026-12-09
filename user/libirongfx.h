@@ -24,6 +24,9 @@ typedef struct {
     uint32_t gen;       /* geracao do winbuf (muda no resize) */
     int mapped;         /* 1 = mapeada, 0 = fila (servidor) */
     int gpu;            /* superficie mapeada na GGTT (blit GPU) */
+    int kind;           /* 0=janela mapeada, 1=desktop mapeada (servidor), 2=fila */
+    int clip_on, cx, cy, cw, ch;      /* clip do produtor (damage passes) */
+    int dmg_on, dx0, dy0, dx1, dy1;   /* bbox de damage acumulado (kind=1) */
 } fx_surface_t;
 
 typedef struct {

@@ -148,6 +148,7 @@ static uint32_t blt_back2_ggtt = ~0u;
 static uint8_t *flip_cpu[3];
 static uint32_t flip_ggtt[3];
 static int flip_disp, flip_draw = 1, flip_free = 2, flip_ready, flip_enabled;
+static int flip_hold; /* servidor mapeou o backbuffer: flip desligado ate o fim */
 static uint64_t flip_last_tick;
 static uint64_t flip_count;
 /* Telemetria BCS (Degrau A): batches GPU ok, fallbacks apos tentativa
@@ -726,7 +727,7 @@ static void gfx2d_present_locked(void) {
      * entre flips garante latch do vblank anterior antes de reusar
      * o buffer. Apos flipar, precopia o exibido p/ o proximo buffer
      * de desenho (damage tracking continua valido). */
-    if (flip_enabled && flip_ready && irongfx_ready()) {
+    if (flip_enabled && !flip_hold && flip_ready && irongfx_ready()) {
         uint64_t now = timer_get_ticks();
         if (flip_last_tick == 0 || now - flip_last_tick >= 2) {
             if (igpu_plane_set_surf(flip_ggtt[flip_draw]) == 0) {
@@ -833,7 +834,7 @@ static void gfx2d_present_locked(void) {
                 }
                 if (!mism) {
                     serial_write("[KLOG] gfx2d: present BCS verificado ok\n");
-                    if (flip_ready && !flip_enabled) {
+                    if (flip_ready && !flip_enabled && !flip_hold) {
                         flip_enabled = 1;
                         serial_write("[KLOG] gfx2d: flip double-buffer ativo\n");
                     }
@@ -1705,6 +1706,26 @@ void gfx2d_winbuf_free_zombies_for(int owner_tid) {
     }
 }
 uint32_t gfx2d_back_ggtt(void){ return blt_back_ggtt; }
+/* Superficie desktop p/ o servidor grafico mapear (syscall 88):
+ * trava o flip (o VA mapeado nao pode rotacionar por baixo do
+ * processo) e expoe o backbuffer de desenho corrente. */
+void gfx2d_set_flip_hold(int h){ flip_hold = h; if (h) flip_enabled = 0; }
+int gfx2d_back_surface(uint8_t **out_va){ if(!back) return -1; *out_va = back; return 0; }
+/* Present com damage explicito (servidor em espaco de usuario):
+ * marca o retangulo e apresenta sob o mesmo lock do present. */
+void gfx2d_present_rect(int x,int y,int w,int h){
+    uint64_t f; __asm__ volatile("pushfq; pop %0; cli":"=r"(f)::"memory");
+    spinlock_acquire(&gfx_lock);
+    if (x<0) x=0; if (y<0) y=0;
+    if (x < (int)front.width && y < (int)front.height) {
+        if (x+w > (int)front.width) w = (int)front.width - x;
+        if (y+h > (int)front.height) h = (int)front.height - y;
+        if (w>0 && h>0) mark_dirty((uint32_t)x,(uint32_t)y,(uint32_t)w,(uint32_t)h);
+    }
+    gfx2d_present_locked();
+    spinlock_release(&gfx_lock);
+    __asm__ volatile("push %0; popfq"::"r"(f):"memory","cc");
+}
 uint32_t gfx2d_back_pitch(void){ return front.pitch; }
 void gfx2d_winbuf_bind(gfx2d_winbuf_t *wb) {
     if (!wb || !wb->buf) return;
