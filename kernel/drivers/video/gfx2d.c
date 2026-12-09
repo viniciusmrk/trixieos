@@ -121,7 +121,9 @@ static int clip_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) {
     *x=x0; *y=y0; *w=x1-x0; *h=y1-y0; return 1;
 }
 
+static int front_std32; /* formato padrao R16/G8/B0 8-bit: pack vira identidade */
 static inline uint32_t pack(uint32_t rgb) {
+    if (front_std32) return rgb & 0xFFFFFFu; /* sem 3 divisoes por pixel */
     uint32_t r=(rgb>>16)&0xFF,g=(rgb>>8)&0xFF,b=rgb&0xFF;
     uint32_t rm=(1u<<front.rsz)-1u, gm=(1u<<front.gsz)-1u, bm=(1u<<front.bsz)-1u;
     return ((r*rm/255u)<<front.rpos)|((g*gm/255u)<<front.gpos)|((b*bm/255u)<<front.bpos);
@@ -148,6 +150,8 @@ static inline uint32_t unpack_to_rgb(uint32_t p) {
 void gfx2d_init(const gfx_fb_t *fb) {
     front = *fb;
     bppb = front.bpp / 8; if (bppb != 3 && bppb != 4) bppb = 4;
+    front_std32 = (front.bpp==32 && front.rpos==16 && front.gpos==8 && front.bpos==0 &&
+                   front.rsz==8 && front.gsz==8 && front.bsz==8);
     back_size_bytes = front.pitch * front.height;
     /* Try to map framebuffer as write-combining for faster present */
     vmm_map_wc((uint64_t)(uintptr_t)front.addr, back_size_bytes);
@@ -1094,7 +1098,7 @@ static bmp_cache_t *bmp_cache_get(const char *path) {
 
 /* Cache do escalonamento: renderiza 1x para um buffer RGBA e depois
  * so faz blit com alpha (rapido o suficiente para icones por frame). */
-typedef struct { char path[64]; int tw,th; uint8_t *rgba; } bmp_scaled_cache_t;
+typedef struct { char path[64]; int tw,th; uint8_t *rgba; uint8_t opaque; uint8_t packed; } bmp_scaled_cache_t;
 static bmp_scaled_cache_t bmp_scaled_cache[16];
 static int bmp_scaled_slot_next;
 static int bmp_in_round(int x,int y,int w,int h,int r){
@@ -1136,13 +1140,32 @@ static uint8_t *bmp_render_scaled(bmp_cache_t *c,int outw,int outh){
     return buf;
 }
 static void bmp_blit_cached(bmp_scaled_cache_t *e,int x,int y,int radius){
-    for(int syi=0; syi<e->th; ++syi){
-        int dy=y+syi; if(dy<(int)rt_clip_y||dy>=(int)(rt_clip_y+rt_clip_h)) continue;
+    /* Segmento visivel calculado uma vez (antes: clip + mascara
+     * testados por pixel, com chamada de funcao a cada pixel). */
+    int cx0=(int)rt_clip_x, cy0=(int)rt_clip_y;
+    int cx1=cx0+(int)rt_clip_w, cy1=cy0+(int)rt_clip_h;
+    int sx0=0, sx1=e->tw, sy0=0, sy1=e->th;
+    if (x+sx0<cx0) sx0=cx0-x;
+    if (x+sx1>cx1) sx1=cx1-x;
+    if (y+sy0<cy0) sy0=cy0-y;
+    if (y+sy1>cy1) sy1=cy1-y;
+    if (sx0<0) sx0=0; if (sy0<0) sy0=0;
+    if (sx1>e->tw) sx1=e->tw; if (sy1>e->th) sy1=e->th;
+    int use_round = radius>0;
+    if (sx1>sx0 && sy1>sy0) {
+      for(int syi=sy0; syi<sy1; ++syi){
+        int dy=y+syi;
         uint8_t *dst=rt_buf+(uint64_t)(uint32_t)dy*rt_pitch;
         const uint8_t *src=e->rgba+(uint32_t)syi*(uint32_t)e->tw*4u;
-        for(int sxi=0; sxi<e->tw; ++sxi){
-            int dx=x+sxi; if(dx<(int)rt_clip_x||dx>=(int)(rt_clip_x+rt_clip_w)) continue;
-            if(!bmp_in_round(sxi,syi,e->tw,e->th,radius)) continue;
+        int dx0=x+sx0;
+        /* Superficie opaca convertida p/ packed: copia por linha (AVX) */
+        if (e->packed && bppb==4 && !use_round) {
+            gfx_copy_row(dst+(uint32_t)dx0*bppb, src+(uint32_t)sx0*4u, (uint32_t)(sx1-sx0)*4u);
+            continue;
+        }
+        for(int sxi=sx0; sxi<sx1; ++sxi){
+            int dx=x+sxi;
+            if(use_round && !bmp_in_round(sxi,syi,e->tw,e->th,radius)) continue;
             uint8_t a=src[sxi*4+3];
             if(!a) continue;
             uint32_t rgb=((uint32_t)src[sxi*4]<<16)|((uint32_t)src[sxi*4+1]<<8)|src[sxi*4+2];
@@ -1154,6 +1177,7 @@ static void bmp_blit_cached(bmp_scaled_cache_t *e,int x,int y,int radius){
                 write_px(p,pack(((((rgb>>16)&0xFF)*a+dr*ia)/255u<<16)|((((rgb>>8)&0xFF)*a+dg*ia)/255u<<8)|(((rgb&0xFF)*a+db*ia)/255u)));
             }
         }
+      }
     }
     mark_dirty(x,y,e->tw,e->th);
 }
@@ -1250,8 +1274,12 @@ int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh,
     bmp_cache_t *c = bmp_cache_get(path);
     if(!c) return -1;
     int outw=(dw>0)?dw:c->w, outh=(dh>0)?dh:c->h;
-    if(outw==(int)c->w && outh==(int)c->h) return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
-    if(outw>256 || outh>256) return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
+    /* Cache tambem p/ imagens grandes (wallpaper/tema): o limite antigo
+     * de 256px fazia o caminho sem cache recalcular bilinear por pixel
+     * a CADA frame (principal custo de CPU do gfx2d com o tema ativo).
+     * Tamanho exato tambem passa pelo cache (blit packed por linha). */
+    if(outw<=0 || outh<=0 || (uint64_t)(uint32_t)outw*(uint32_t)outh > 4194304u)
+        return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
     for(int i=0;i<16;++i){
         bmp_scaled_cache_t *e=&bmp_scaled_cache[i];
         if(e->rgba && e->tw==outw && e->th==outh && strcmp(e->path,path)==0){
@@ -1264,6 +1292,19 @@ int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh,
     e->rgba=bmp_render_scaled(c,outw,outh);
     if(!e->rgba) return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
     strncpy(e->path,path,63); e->path[63]=0; e->tw=outw; e->th=outh;
+    /* Opcional: converte p/ packed (BGRA na memoria, formato padrao)
+     * p/ o blit virar copia por linha. So quando 100% opaca. */
+    e->opaque=1; e->packed=0;
+    { size_t np=(size_t)(uint32_t)outw*(uint32_t)outh;
+      for(size_t i=0;i<np;++i) if(e->rgba[i*4+3]!=255){ e->opaque=0; break; }
+      if(e->opaque && front_std32){
+          for(size_t i=0;i<np;++i){
+              uint8_t r=e->rgba[i*4], g=e->rgba[i*4+1], b=e->rgba[i*4+2];
+              e->rgba[i*4]=b; e->rgba[i*4+1]=g; e->rgba[i*4+2]=r; e->rgba[i*4+3]=0;
+          }
+          e->packed=1;
+      }
+    }
     bmp_blit_cached(e,x,y,radius);
     return 0;
 }
