@@ -113,6 +113,15 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
         p->is   = 0xFFFFFFFFu;
     }
 
+    /* Drenar comando anterior antes de tocar nas tabelas: g_cmd_tbl_buf
+     * e dma_bounce sao buffers UNICOS compartilhados — um timeout
+     * anterior deixa o HW executando sobre eles, e o memset abaixo
+     * corromperia o descritor em voo (porta pendurada, reads seguintes
+     * estourando busy timeout em cadeia). Uso e' single-thread (vfs_lock). */
+    { uint32_t dw=50000000u;
+      while(p->ci && dw--) __asm__ volatile("pause");
+      if(p->ci){ serial_write("[KLOG] AHCI: cmd anterior nao drenou\n"); return -6; } }
+
     int slot=find_slot(p);
     if(slot<0) return -3;
 
@@ -150,15 +159,16 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
         for(volatile int d=0; d<100000; d++) __asm__ volatile("pause");
     }
 
-    /* Esperar disco não estar ocupado */
-    uint32_t t=2000000;
+    /* Esperar disco não estar ocupado (orcamento p/ wake de link/disco:
+     * 2M pauses era curto demais e gerava 'cmd timeout' falso). */
+    uint32_t t=50000000u;
     while((p->tfd & (0x80|0x08)) && t--) __asm__ volatile("pause");
     if(!t){ serial_write("[KLOG] AHCI: busy timeout\n"); return -4; }
 
     /* Emitir comando */
     p->ci = 1u<<slot;
 
-    t=2000000;
+    t=50000000u;
     while(t--){
         if(!(p->ci & (1u<<slot))) break;
         if(p->is & (1u<<30)){

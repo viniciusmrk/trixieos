@@ -311,7 +311,13 @@ static void xhci_handle_transfer(uint32_t slot,uint32_t epid,uint32_t cc,int fro
         else if ((cc==6 || cc==4) && !from_submit) { usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); }
         ms_rearm();
     }
-    if (ms_ready && !xhci_got_ms) ms_rearm();
+    /* SEM rearm aqui: rearmer a cada evento de OUTRO dispositivo
+     * acumulava dezenas de TRBs pendentes no ring do mouse (mesmo
+     * ms_buf!) — a deteccao de stall (dq esperado = ultimo TRB)
+     * falhava sempre e disparava Stop/Reset/SetTR a cada ~1s,
+     * deixando o mouse lento/travado. Disciplina correta: exatamente
+     * UM TRB pendente, rearme apenas na conclusao do proprio mouse
+     * (acima) ou apos recuperacao; evento perdido cai no stall-detect. */
 }
 
 static uint32_t xhci_pump_one(int from_submit){
