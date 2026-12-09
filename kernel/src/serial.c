@@ -3,13 +3,15 @@
 #include <kernel/spinlock.h>
 #include <kernel/vfs.h>
 #include <kernel/string.h>
+#include <kernel/sched.h>
 
 #define COM1 0x3F8
-#define BOOTLOG_MAX (48u * 1024u)
+#define BOOTLOG_MAX (128u * 1024u)
 static spinlock_t serial_lock;
 static char bootlog[BOOTLOG_MAX];
 static uint32_t bootlog_len;
-static uint32_t bootlog_flushed;
+static uint32_t bootlog_flushed; /* bytes do buffer ja persistidos (sem o magic) */
+static volatile int bootlog_flushing;
 
 void serial_init(void) {
     spinlock_init(&serial_lock);
@@ -59,22 +61,54 @@ const char *serial_bootlog_data(void) { return bootlog; }
 uint32_t serial_bootlog_size(void) { return bootlog_len; }
 
 void serial_bootlog_flush(void) {
-    /* write bootlog buffer into /boot.log on mounted ext2/ext3 partition */
-    char hdr[16];
+    /* write bootlog buffer into /var/log/boot.log on mounted ext2/ext3 */
+    if (bootlog_flushing) return;
+    bootlog_flushing = 1;
     const char *magic = "TRIXLOG1\n";
-    /* build file content: magic + raw log; file is preallocated */
     static char out[BOOTLOG_MAX];
     uint32_t mlen = 0; while (magic[mlen]) mlen++;
-    if (mlen + bootlog_len >= BOOTLOG_MAX) return;
+    uint32_t len = bootlog_len; /* snapshot: logs concorrentes ficam p/ o delta */
+    if (mlen + len >= BOOTLOG_MAX) { bootlog_flushing = 0; return; }
     memcpy(out, magic, mlen);
-    memcpy(out + mlen, bootlog, bootlog_len);
-    uint32_t total = mlen + bootlog_len;
+    memcpy(out + mlen, bootlog, len);
+    uint32_t total = mlen + len;
     int r = vfs_write("/var/log/boot.log", out, total);
     if (r <= 0) { /* imagem sem /var/log: cria e tenta de novo */
         vfs_mkdir("/var"); vfs_mkdir("/var/log");
         r = vfs_write("/var/log/boot.log", out, total);
     }
     if (r <= 0) r = vfs_write("/boot.log", out, total); /* fallback legacy */
-    if (r > 0) { bootlog_flushed = 1; serial_write("[KLOG] bootlog gravado em /var/log/boot.log\n"); }
+    if (r > 0) { bootlog_flushed = len; serial_write("[KLOG] bootlog gravado em /var/log/boot.log\n"); }
     else { serial_write("[KLOG] bootlog: falha ao gravar /var/log/boot.log\n"); }
+    bootlog_flushing = 0;
+}
+
+/* Anexa ao boot.log tudo que foi serializado apos o ultimo flush.
+ * Chamado pela task log-flush a cada 2s: eventos de runtime
+ * (present/flip verificado, hotplug USB, tarefas mortas) passam
+ * a ficar persistidos em disco, nao so no serial ao vivo. */
+void serial_bootlog_flush_delta(void) {
+    if (bootlog_flushing) return;
+    uint32_t len = bootlog_len;
+    if (len <= bootlog_flushed) return;
+    if (!bootlog_flushed) { serial_bootlog_flush(); return; }
+    bootlog_flushing = 1;
+    const char *magic = "TRIXLOG1\n";
+    uint32_t mlen = 0; while (magic[mlen]) mlen++;
+    uint32_t start = bootlog_flushed;
+    uint32_t n = len - start;
+    int r = vfs_write_at("/var/log/boot.log", bootlog + start, n, mlen + start);
+    if (r <= 0) r = vfs_write_at("/boot.log", bootlog + start, n, mlen + start);
+    if (r > 0) bootlog_flushed = start + (uint32_t)r;
+    bootlog_flushing = 0;
+}
+
+static void log_flush_task(void){
+    for (;;) { sched_sleep_ms(2000); serial_bootlog_flush_delta(); }
+}
+static int log_task_started;
+void log_service_start(void){
+    if (log_task_started) return;
+    log_task_started = 1;
+    sched_spawn(log_flush_task, "log-flush");
 }

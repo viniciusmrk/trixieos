@@ -525,6 +525,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         sched_init(); boot_step("Scheduler: OK", 0x007CFC00);
         smp_init();   boot_step("SMP: OK", 0x007CFC00);
         usb_service_start(); /* poll/hotplug USB fora do caminho dos apps */
+        log_service_start(); /* persiste eventos de runtime em /var/log/boot.log */
     }
 
     {
