@@ -317,7 +317,11 @@ static void gt_forcewake(void){
 }
 
 static int blt_wait(uint32_t target){
-    for (uint32_t i=0;i<5000000u;++i){
+    /* MMIO poll: ~0.5-1us/iteracao => 300k ~= 150-300ms no pior caso.
+     * Antes eram 5M (segundos de spin segurando o gfx_lock = sistema
+     * congelado com render a 100% se o ring travasse). Conclusao
+     * normal e <<1ms, entao o limite curto so pega wedge real. */
+    for (uint32_t i=0;i<300000u;++i){
         uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD);
         if ((head & ~7u) == (target & ~7u)) return 1;
         __asm__ volatile("pause");
@@ -332,15 +336,18 @@ static int blt_wait(uint32_t target){
  * o need_wrap do i915); end faz 1 flush + 1 doorbell. Antes
  * eram 1 wbinvd + 1 wait POR RETANGULO no present. */
 static uint32_t *blt_cs;
+static uint32_t blt_batch_start;
 static int blt_begin(void){
     if (blt_dead) return -1;
     if (!blt_wait(blt_tail_off*4u)) return -1;
+    if (blt_tail_off >= 4096u) blt_tail_off = 0;
+    blt_batch_start = blt_tail_off;
     blt_cs = &blt_ring[blt_tail_off];
     return 0;
 }
 static void blt_emit(const uint32_t *dws, uint32_t n){
     uint32_t off = (uint32_t)(blt_cs - blt_ring);
-    if (off + n > 4096u) {
+    if (off + n >= 4096u) { /* nunca encostar o fim exato: TAIL==size e ambiguo */
         while (off < 4096u) *blt_cs++ = 0; /* MI_NOOP ate o fim -> wrap */
         blt_cs = &blt_ring[0];
     }
@@ -352,7 +359,7 @@ static void blt_emit(const uint32_t *dws, uint32_t n){
  * GT_FIFO_NUM_RESERVED_ENTRIES (20) entradas livres, com limite. */
 static void gt_fifo_wait(void){
     volatile uint32_t *f = (volatile uint32_t*)(mmio_base + 0x120008u);
-    for (int i=0;i<200000;++i){
+    for (int i=0;i<20000;++i){ /* ~10ms como no i915 (GT_FIFO_TIMEOUT_MS) */
         if ((*f & 0x7Fu) > 20u) return;
         __asm__ volatile("pause");
     }
@@ -375,14 +382,21 @@ static int blt_end(void){
     emit_src_copy_blt(blt_fence_dst_ggtt, 64, 0, 0, blt_fence_src_ggtt, 64, 0, 0, 1, 1);
     blt_tail_off = (uint32_t)(blt_cs - blt_ring);
     __sync_synchronize();
-    clflush_range(blt_ring, blt_tail_off*4u);
+    /* Flush das faixas DESTE batch (inicio..tail, com wrap em 2 trechos);
+     * flushar so [0,tail) apos wrap deixava o padding com comandos velhos. */
+    if (blt_batch_start <= blt_tail_off) {
+        clflush_range(&blt_ring[blt_batch_start], (blt_tail_off - blt_batch_start)*4u);
+    } else {
+        clflush_range(&blt_ring[blt_batch_start], (4096u - blt_batch_start)*4u);
+        clflush_range(&blt_ring[0], blt_tail_off*4u);
+    }
     clflush_range(&blt_fence[0], 8);
     gt_wr32(BCS_TAIL, blt_tail_off*4u);
     return 0;
 }
 static int blt_wait_idle(void){
     if (!blt_wait(blt_tail_off*4u)) return 0;
-    for (int i=0;i<5000000;++i){
+    for (int i=0;i<1000000;++i){
         if ((i & 31) == 0) clflush_range(&blt_fence[1], 4);
         if (blt_fence[1] == blt_fence_seq) return 1;
         __asm__ volatile("pause");
