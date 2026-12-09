@@ -182,6 +182,30 @@ int vmm_unmap_range(uint64_t virt, uint32_t pages) {
     return 0;
 }
 
+int vmm_unmap_range_in(uint64_t *pml4, uint64_t virt, uint32_t pages) {
+    if (!pml4 || pml4 == kernel_pml4) return vmm_unmap_range(virt, pages);
+    int any = 0;
+    for (uint32_t n = 0; n < pages; ++n) {
+        uint64_t va = virt + (uint64_t)n * 4096u;
+        uint16_t pml4_i = (va >> 39) & 0x1FF;
+        uint16_t pdpt_i = (va >> 30) & 0x1FF;
+        uint16_t pd_i   = (va >> 21) & 0x1FF;
+        uint16_t pt_i   = (va >> 12) & 0x1FF;
+        uint64_t pml4e = pml4[pml4_i];
+        if (!(pml4e & VMM_FLAG_PRESENT)) continue;
+        uint64_t *pdpt = (uint64_t *)(pml4e & PTE_ADDR_MASK);
+        uint64_t pdpte = pdpt[pdpt_i];
+        if (!(pdpte & VMM_FLAG_PRESENT)) continue;
+        uint64_t *pd = (uint64_t *)(pdpte & PTE_ADDR_MASK);
+        uint64_t pde = pd[pd_i];
+        if (!(pde & VMM_FLAG_PRESENT) || (pde & (1ull << 7))) continue;
+        uint64_t *pt = (uint64_t *)(pde & PTE_ADDR_MASK);
+        if (pt[pt_i] & VMM_FLAG_PRESENT) { pt[pt_i] = 0; any = 1; }
+    }
+    if (any) smp_tlb_shootdown();
+    return 0;
+}
+
 /* Libera paginas de um processo encerrado: so desce em tabelas marcadas
  * PRIV (copias do clone/COW) e so libera folhas cujo fisico != virtual
  * (identidade compartilhada nunca e liberada). */
@@ -206,6 +230,10 @@ void vmm_release_user_pml4(uint64_t *pml4){
                     if(!(le & VMM_FLAG_PRESENT)) continue;
                     uint64_t va = ((uint64_t)pdpti<<30) | ((uint64_t)pdi<<21) | ((uint64_t)pti<<12);
                     uint64_t phys = le & PTE_ADDR_MASK;
+                    /* Arena de superficies IronGFX (0x10000000..0x40000000):
+                     * as paginas pertencem ao winbuf (kernel), nao ao
+                     * processo — liberar aqui causaria double-free. */
+                    if(va >= 0x10000000ull && va < 0x40000000ull) continue;
                     if(phys != va) pmm_free_page((void *)(uintptr_t)phys);
                 }
                 pmm_free_page(pt);

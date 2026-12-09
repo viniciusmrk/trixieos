@@ -34,6 +34,12 @@ static void touch_user_range(uint64_t addr, uint64_t len){
 }
 
 typedef struct { uint32_t w,h,pitch,bpp; } fb_info_t;
+/* IronGFX (libirongfx): info da superficie mapeada no VA do dono.
+ * Arena fixa por processo em 0x10000000 (64MB): ELF fica em 0x400000,
+ * heap em 0x40000000 — sem colisao com nenhuma regiao existente. */
+typedef struct { uint64_t va; uint32_t w,h,pitch; uint32_t gpu; uint32_t gen; uint32_t pad; } fx_info_t;
+#define FX_ARENA_VA 0x10000000ULL
+#define FX_ARENA_PAGES 16384u
 
 static char pending_app[32];
 
@@ -202,14 +208,14 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 gfx2d_lock();
                 gfx2d_winbuf_t *wb=wn->wb;
                 uint32_t sz = wb->pitch * wb->h;
-                if(wb->display_buf && wb->display_buf!=wb->buf && wb->buf && sz>0 && sz < 8*1024*1024){
-                    memcpy(wb->display_buf, wb->buf, (size_t)sz);
-                    /* Flush so quando o blit vai para a GPU (le a
-                     * display_buf fora da coerencia MESI). Blit por CPU
-                     * e coerente e nao precisa de wbinvd (caro). O
-                     * wbinvd do batch roda no nucleo de render e nao
-                     * limpa os caches desta CPU. */
-                    if (wb->ggtt_off != ~0u && irongfx_ready()) clflush_range(wb->display_buf, sz);
+                if(wb->buf && sz>0 && sz < 8*1024*1024){
+                    /* Superficie unica: buf==display_buf, sem copia.
+                     * Flush quando o blit vai para a GPU (le as paginas
+                     * fora da coerencia MESI — inclusive escritas do
+                     * VA mapeado do app). Blit por CPU e coerente. */
+                    if(wb->display_buf && wb->display_buf!=wb->buf)
+                        memcpy(wb->display_buf, wb->buf, (size_t)sz);
+                    if (wb->ggtt_off != ~0u && irongfx_ready()) clflush_range(wb->buf, sz);
                 }
                 wb->dirty=1;
                 gfx2d_unlock();
@@ -369,6 +375,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     int dead_tid=wn->tid;
                     syscall_win_unregister(dead_tid);
                     if(wb){ gfx2d_lock(); gfx2d_winbuf_destroy(wb); gfx2d_unlock(); }
+                    gfx2d_winbuf_free_zombies_for(dead_tid);
                     sched_reap_task(dead_tid); /* libera stack + paginas do processo */
                     if(focused_app_tid==dead_tid) focused_app_tid=0;
                     continue;
@@ -534,6 +541,91 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 53: { /* write(fd,buf,len) */ if(!f->rsi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_write((int)f->rdi,(const void*)(uintptr_t)f->rsi,(int)f->rdx); }
         case 54: { /* lseek(fd,off,whence) */ return (uint64_t)(int64_t)sched_fd_lseek((int)f->rdi,(int)f->rsi,(int)f->rdx); }
         case 55: { /* fstat(fd,&size,&type) */ uint32_t sz=0,tp=0; int r=sched_fd_stat((int)f->rdi,&sz,&tp); if(r==0){ if(f->rsi)*(uint32_t*)(uintptr_t)f->rsi=sz; if(f->rdx)*(uint32_t*)(uintptr_t)f->rdx=tp; } return (uint64_t)(int64_t)r; }
+        case 81: { /* fx_map(out*): mapeia a superficie da propria janela
+                       no VA do chamador (arena 0x10000000). So o dono
+                       (tid == janela) mapeia; o servidor segue na fila. */
+            fx_info_t *o=(fx_info_t*)(uintptr_t)f->rdi;
+            if(!o) return (uint64_t)-1;
+            touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
+            uint64_t cr3=sched_current_cr3();
+            if(!cr3) return (uint64_t)-1;
+            gfx2d_lock();
+            app_win_t *wn=win_current();
+            if(!wn||!wn->wb||!wn->wb->buf){ gfx2d_unlock(); return (uint64_t)-1; }
+            gfx2d_winbuf_t *wb=wn->wb;
+            uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
+            uint32_t npages=(uint32_t)(((uint64_t)wb->pitch*wb->h + 4095ull)/4096ull);
+            if(npages==0||npages>FX_ARENA_PAGES){ gfx2d_unlock(); return (uint64_t)-1; }
+            vmm_unmap_range_in(pml4, FX_ARENA_VA, FX_ARENA_PAGES);
+            int ok=1;
+            for(uint32_t i=0;i<npages;i++){
+                uint64_t phys=vmm_virt_to_phys((uint64_t)(uintptr_t)(wb->buf + (size_t)i*4096u));
+                if(!phys || vmm_map_page_in(pml4, FX_ARENA_VA + (uint64_t)i*4096ull, phys,
+                        VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER)!=0){ ok=0; break; }
+            }
+            if(!ok){ gfx2d_unlock(); return (uint64_t)-1; }
+            wb->user_mapped=1; wb->owner_tid=sched_current_id();
+            gfx2d_winbuf_free_zombies_for(wb->owner_tid);
+            o->va=FX_ARENA_VA; o->w=wb->w; o->h=wb->h; o->pitch=wb->pitch;
+            o->gpu=(wb->ggtt_off!=~0u && irongfx_ready())?1u:0u;
+            o->gen=wb->gen; o->pad=0;
+            gfx2d_unlock();
+            return 0;
+        }
+        case 83: { /* fx_damage(x,y,w,h): flush das linhas tocadas pela
+                       GPU-leitura + dirty (present parcial da lib). */
+            int x=(int)f->rdi, y=(int)f->rsi, w=(int)f->rdx, h=(int)f->r10;
+            app_win_t *wn=win_current();
+            if(!wn||!wn->wb||!wn->wb->buf) return (uint64_t)-1;
+            gfx2d_winbuf_t *wb=wn->wb;
+            if(x<0) x=0; if(y<0) y=0;
+            if(x>=(int)wb->w||y>=(int)wb->h) return 0;
+            if(x+w>(int)wb->w) w=(int)wb->w-x;
+            if(y+h>(int)wb->h) h=(int)wb->h-y;
+            if(w<=0||h<=0) return 0;
+            gfx2d_lock();
+            if(wb->ggtt_off!=~0u && irongfx_ready()){
+                for(int r=0;r<h;r++) clflush_range(wb->buf + (size_t)(y+r)*wb->pitch + (size_t)x*4u, (size_t)w*4u);
+            }
+            wb->dirty=1;
+            gfx2d_unlock();
+            return 0;
+        }
+        case 84: { /* fx_copy_gpu(desc*): copia BCS sincrona entre
+                       superficies (tid 0=propria, -2=backbuffer). */
+            typedef struct { int32_t dst_tid,dx,dy,src_tid,sx,sy,w,h; } fx_copy_t;
+            fx_copy_t *ud=(fx_copy_t*)(uintptr_t)f->rdi;
+            if(!ud) return (uint64_t)-1;
+            touch_user_range((uint64_t)(uintptr_t)ud, sizeof(*ud));
+            fx_copy_t d=*ud;
+            gfx2d_winbuf_t *dwb=0,*swb=0;
+            uint32_t dgg=~0u,sgg=~0u,dp=0,sp=0; int dw=0,dh=0,sw=0,sh=0;
+            if(d.dst_tid==0){ app_win_t *wn=win_current(); if(wn&&wn->wb){ dwb=wn->wb; dgg=dwb->ggtt_off; dp=dwb->pitch; dw=(int)dwb->w; dh=(int)dwb->h; } }
+            else if(d.dst_tid==-2){ dgg=gfx2d_back_ggtt(); dp=gfx2d_back_pitch(); dw=(int)gfx2d_width(); dh=(int)gfx2d_height(); }
+            else { app_win_t *wn=win_by_tid(d.dst_tid); if(wn&&wn->wb){ dwb=wn->wb; dgg=dwb->ggtt_off; dp=dwb->pitch; dw=(int)dwb->w; dh=(int)dwb->h; } }
+            if(d.src_tid==0){ app_win_t *wn=win_current(); if(wn&&wn->wb){ swb=wn->wb; sgg=swb->ggtt_off; sp=swb->pitch; sw=(int)swb->w; sh=(int)swb->h; } }
+            else if(d.src_tid==-2){ sgg=gfx2d_back_ggtt(); sp=gfx2d_back_pitch(); sw=(int)gfx2d_width(); sh=(int)gfx2d_height(); }
+            else { app_win_t *wn=win_by_tid(d.src_tid); if(wn&&wn->wb){ swb=wn->wb; sgg=swb->ggtt_off; sp=swb->pitch; sw=(int)swb->w; sh=(int)swb->h; } }
+            if(dgg==~0u||sgg==~0u||!dp||!sp||!irongfx_ready()) return (uint64_t)-1;
+            int w=d.w,h=d.h;
+            if(d.dx<0||d.dy<0||d.sx<0||d.sy<0) return (uint64_t)-1;
+            if(w>dw-d.dx) w=dw-d.dx;
+            if(h>dh-d.dy) h=dh-d.dy;
+            if(w>sw-d.sx) w=sw-d.sx;
+            if(h>sh-d.sy) h=sh-d.sy;
+            if(w<=0||h<=0) return 0;
+            gfx2d_lock();
+            if(swb && swb->buf){
+                for(int r=0;r<h;r++) clflush_range(swb->buf + (size_t)(d.sy+r)*sp + (size_t)d.sx*4u, (size_t)w*4u);
+            }
+            int rc=irongfx_copy_rect(dgg,dp,d.dx,d.dy,sgg,sp,d.sx,d.sy,w,h);
+            if(rc==0){
+                if(dwb) dwb->dirty=1;
+                else gfx2d_mark_dirty_rect((uint32_t)d.dx,(uint32_t)d.dy,(uint32_t)w,(uint32_t)h);
+            }
+            gfx2d_unlock();
+            return rc==0?0:(uint64_t)-1;
+        }
         default:
             serial_write("[KLOG] unknown syscall\n");
             return (uint64_t)-1;

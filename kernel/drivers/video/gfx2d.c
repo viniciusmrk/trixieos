@@ -149,6 +149,10 @@ static uint32_t flip_ggtt[3];
 static int flip_disp, flip_draw = 1, flip_free = 2, flip_ready, flip_enabled;
 static uint64_t flip_last_tick;
 static uint64_t flip_count;
+/* Telemetria BCS (Degrau A): batches GPU ok, fallbacks apos tentativa
+ * BCS e reamostragens periodicas do present verificado. */
+static uint64_t gpu_batches, gpu_fallbacks, present_rechecks;
+static uint32_t present_frames;
 static inline void gfx2d_cache_unpack(void){
     um_rm=(1u<<front.rsz)-1u; um_gm=(1u<<front.gsz)-1u; um_bm=(1u<<front.bsz)-1u;
 }
@@ -713,6 +717,7 @@ void gfx2d_present(void) {
      * 1 wait p/ todos os retangulos do frame (API igpu_blt_*).
      * Verificacao por amostragem 1x; falha desliga e CPU assume. */
     int done = 0;
+    int bcs_tried = 0;
     /* Flip: troca o SURF em vez de copiar p/ a tela escaneada (sem
      * tearing). So apos a copia BCS verificada; intervalo >=20ms
      * entre flips garante latch do vblank anterior antes de reusar
@@ -732,6 +737,7 @@ void gfx2d_present(void) {
                 flip_last_tick = now;
                 flip_count++;
                 if (irongfx_begin() == 0) {
+                    bcs_tried = 1;
                     irongfx_emit_copy(flip_ggtt[flip_draw], front.pitch, 0, 0,
                                       flip_ggtt[flip_disp], front.pitch, 0, 0,
                                       (int)front.width, (int)front.height);
@@ -749,6 +755,7 @@ void gfx2d_present(void) {
         }
     }
     if (!done && blt_back_ggtt != ~0u && irongfx_ready() && irongfx_begin() == 0) {
+        bcs_tried = 1;
         uint32_t bx0 = front.width, by0 = front.height, bx1 = 0, by1 = 0;
         uint32_t fboff = flip_ggtt[flip_disp]; /* destino = buffer exibido atual */
         if (dirty_full) {
@@ -771,7 +778,16 @@ void gfx2d_present(void) {
             }
         }
         irongfx_end();
+        if (blt_present_verified && ((++present_frames & 2047u) == 0)) {
+            /* Degrau A: reamostrar periodicamente — a verificacao unica
+             * confiava para sempre; divergencia silenciosa deve virar
+             * fallback CPU, nao tela corrompida eterna. */
+            blt_present_verified = 0;
+            present_rechecks++;
+            serial_write("[KLOG] gfx2d: reamostragem periodica do present BCS\n");
+        }
         if (irongfx_wait_idle()) {
+            gpu_batches++;
             if (blt_present_verified) {
                 done = 1;
             } else if (bx1 > bx0 && by1 > by0 && (bx1-bx0) >= 64u && (by1-by0) >= 64u) {
@@ -833,6 +849,7 @@ void gfx2d_present(void) {
         }
     }
     if (!done) {
+        if (bcs_tried) gpu_fallbacks++;
         if (dirty_full) {
             gfx_present_rect(0,0,front.width,front.height);
         } else {
@@ -976,11 +993,18 @@ int gfx2d_render_enqueue_putpx(int x,int y,uint32_t rgb){
     rq_ensure_init(); if (!rq_active) return 0;
     return rq_push(RQ_OP_PUTPX,x,y,0,0,rgb,0,0,0,0);
 }
+static void gfx2d_bmp_warm(const char *path,int dw,int dh); /* def. junto aos caches BMP */
 int gfx2d_render_enqueue_bmp(const char *path,int x,int y,int w,int h,int radius){
     rq_ensure_init(); if (!rq_active) return 0;
     char buf[RQ_TEXT]; int i = 0;
     if (path) for (; i < RQ_TEXT - 1 && path[i]; i++) buf[i] = path[i];
     buf[i] = 0;
+    /* Aquece caches (IO de arquivo) AQUI, em contexto de processo:
+     * o dreno roda em IRQ na CPU de render e NUNCA pode tocar o disco
+     * segurando gfx_lock/vfs_lock (deadlock SMP observado no QEMU:
+     * CPU de render em HLT com IRQ perdido, servidor girando no
+     * vfs_lock). Apos aquecido, a op do dreno e so memoria. */
+    gfx2d_bmp_warm(buf,w,h);
     return rq_push(RQ_OP_BMP,x,y,w,h,0,(uint32_t)radius,0,buf,0);
 }
 
@@ -1156,6 +1180,9 @@ void gfx2d_render_stats(gfx_render_stats_t *o){
     o->flips = flip_count;
     o->flip_on = flip_enabled ? 1u : 0u;
     o->pad = 0;
+    o->gpu_batches = gpu_batches;
+    o->gpu_fallbacks = gpu_fallbacks;
+    o->present_rechecks = present_rechecks;
     { uint32_t hh = __atomic_load_n(&rq_head, __ATOMIC_ACQUIRE);
       uint32_t tt = __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE);
       o->backlog = (uint64_t)(hh - tt); }
@@ -1392,28 +1419,17 @@ int gfx2d_draw_bmp_file(const char *path, int x, int y) {
 /* Desenho escalado com cache em RAM + mascara de cantos arredondados.
  * O escalonamento bilinear e calculado uma vez por (path,w,h) e o
  * resultado fica em RAM; por frame so o blit com alpha (rapido). */
-int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh, int radius){
-    if(!rt_buf || !path) return -1;
-    bmp_cache_t *c = bmp_cache_get(path);
-    if(!c) return -1;
-    int outw=(dw>0)?dw:c->w, outh=(dh>0)?dh:c->h;
-    /* Cache tambem p/ imagens grandes (wallpaper/tema): o limite antigo
-     * de 256px fazia o caminho sem cache recalcular bilinear por pixel
-     * a CADA frame (principal custo de CPU do gfx2d com o tema ativo).
-     * Tamanho exato tambem passa pelo cache (blit packed por linha). */
-    if(outw<=0 || outh<=0 || (uint64_t)(uint32_t)outw*(uint32_t)outh > 4194304u)
-        return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
+/* Garante a entrada escalada em cache (pre: gfx_lock adquirido).
+ * O primeiro uso faz IO: ver gfx2d_bmp_warm. */
+static bmp_scaled_cache_t *bmp_scaled_ensure(const char *path, bmp_cache_t *c, int outw, int outh){
     for(int i=0;i<16;++i){
         bmp_scaled_cache_t *e=&bmp_scaled_cache[i];
-        if(e->rgba && e->tw==outw && e->th==outh && strcmp(e->path,path)==0){
-            bmp_blit_cached(e,x,y,radius);
-            return 0;
-        }
+        if(e->rgba && e->tw==outw && e->th==outh && strcmp(e->path,path)==0) return e;
     }
     bmp_scaled_cache_t *e=&bmp_scaled_cache[bmp_scaled_slot_next++ & 15];
     if(e->rgba){ kfree(e->rgba); e->rgba=0; }
     e->rgba=bmp_render_scaled(c,outw,outh);
-    if(!e->rgba) return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
+    if(!e->rgba) return 0;
     strncpy(e->path,path,63); e->path[63]=0; e->tw=outw; e->th=outh;
     /* Opcional: converte p/ packed (BGRA na memoria, formato padrao)
      * p/ o blit virar copia por linha. So quando 100% opaca. */
@@ -1428,11 +1444,41 @@ int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh,
           e->packed=1;
       }
     }
-    bmp_blit_cached(e,x,y,radius);
-    return 0;
+    return e;
+}
+/* Aquece os caches de um BMP (decodifica + escala) em contexto de
+ * processo, para o dreno de IRQ so fazer blit de memoria. */
+static void gfx2d_bmp_warm(const char *path,int dw,int dh){
+    if(!path || !path[0]) return;
+    gfx2d_lock();
+    bmp_cache_t *c = bmp_cache_get(path);
+    if(c){
+        int outw=(dw>0)?dw:c->w, outh=(dh>0)?dh:c->h;
+        if(outw>0 && outh>0 && (uint64_t)(uint32_t)outw*(uint32_t)outh<=4194304u)
+            bmp_scaled_ensure(path,c,outw,outh);
+    }
+    gfx2d_unlock();
+}
+
+int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh, int radius){
+    if(!rt_buf || !path) return -1;
+    bmp_cache_t *c = bmp_cache_get(path);
+    if(!c) return -1;
+    int outw=(dw>0)?dw:c->w, outh=(dh>0)?dh:c->h;
+    /* Cache tambem p/ imagens grandes (wallpaper/tema): o limite antigo
+     * de 256px fazia o caminho sem cache recalcular bilinear por pixel
+     * a CADA frame (principal custo de CPU do gfx2d com o tema ativo).
+     * Tamanho exato tambem passa pelo cache (blit packed por linha). */
+    if(outw<=0 || outh<=0 || (uint64_t)(uint32_t)outw*(uint32_t)outh > 4194304u)
+        return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
+    { bmp_scaled_cache_t *e = bmp_scaled_ensure(path,c,outw,outh);
+      if(!e) return gfx2d_draw_bmp_file_scaled(path,x,y,dw,dh);
+      bmp_blit_cached(e,x,y,radius);
+      return 0; }
 }
 
 static uint64_t winbuf_va_next = 0x0000000180000000ULL; /* 6GB, kernel VA for winbufs */
+static gfx2d_winbuf_t *winbuf_zombies; /* destruidos mas ainda mapeados em VA de usuario */
 /* Freelist de faixas de VA ja mapeadas (reuso ao fechar/redimensionar) */
 typedef struct { uint64_t va; uint32_t pages; } winbuf_va_range_t;
 static winbuf_va_range_t winbuf_va_free[32];
@@ -1485,11 +1531,16 @@ gfx2d_winbuf_t *gfx2d_winbuf_create(uint32_t w, uint32_t h) {
     wb->buf = winbuf_alloc_pmm(sz, &wb->pages);
     if (!wb->buf) { kfree(wb); return 0; }
     wb->pmm_backed = 1;
-    wb->display_buf = winbuf_alloc_pmm(sz, &wb->display_pages);
-    if (!wb->display_buf) wb->display_buf = wb->buf; /* fallback: no double buffer */
-    else wb->display_pmm_backed = 1;
+    /* Superficie UNICA (IronGFX): buf == display_buf, as mesmas paginas
+     * fisicas servem ao desenho (kernel e VA de usuario mapeado) e ao
+     * blit GPU/CPU. Acaba a copia buf->display do present e metade da
+     * memoria por janela. Os caminhos antigos testam display!=buf e
+     * viram no-op automaticamente. */
+    wb->display_buf = wb->buf;
+    wb->display_pages = wb->pages;
+    wb->display_pmm_backed = 0;
     memset(wb->buf, 0, sz);
-    if (wb->display_buf != wb->buf) memset(wb->display_buf, 0, sz);
+    { static uint32_t winbuf_gen_ctr; wb->gen = ++winbuf_gen_ctr; if(!wb->gen) wb->gen = ++winbuf_gen_ctr; }
     /* Degrau 2d: mapeia a display_buf na GGTT p/ blit via BCS.
      * Paginas >=4GB ou falta de espaco -> ggtt_off ~0u (CPU). */
     wb->ggtt_off = ~0u;
@@ -1510,8 +1561,7 @@ gfx2d_winbuf_t *gfx2d_winbuf_create(uint32_t w, uint32_t h) {
     wb->w=w; wb->h=h; wb->pitch=w*bppb; wb->dirty=1;
     return wb;
 }
-void gfx2d_winbuf_destroy(gfx2d_winbuf_t *wb) {
-    if (!wb) return;
+static void winbuf_destroy_real(gfx2d_winbuf_t *wb) {
     if (cur_wb == wb) gfx2d_winbuf_unbind();
     if (wb->ggtt_off != ~0u) {
         uint32_t gp = (wb->display_buf && wb->display_buf != wb->buf && wb->display_pages) ? wb->display_pages : wb->pages;
@@ -1526,6 +1576,31 @@ void gfx2d_winbuf_destroy(gfx2d_winbuf_t *wb) {
         winbuf_release_range(wb->buf, wb->pages);
     kfree(wb);
 }
+void gfx2d_winbuf_destroy(gfx2d_winbuf_t *wb) {
+    if (!wb) return;
+    if (wb->user_mapped) {
+        /* O VA de usuario do dono ainda aponta para estas paginas:
+         * liberar agora deixaria o app escrevendo em pagina reusada.
+         * Vira zumbi ate fx_map remapear (free_zombies_for do dono)
+         * ou o dono morrer (varredura da syscall 60). */
+        wb->znext = winbuf_zombies; winbuf_zombies = wb;
+        return;
+    }
+    winbuf_destroy_real(wb);
+}
+void gfx2d_winbuf_free_zombies_for(int owner_tid) {
+    gfx2d_winbuf_t **pp = &winbuf_zombies;
+    while (*pp) {
+        gfx2d_winbuf_t *z = *pp;
+        if (z->owner_tid == owner_tid) {
+            *pp = z->znext;
+            z->znext = 0; z->user_mapped = 0;
+            winbuf_destroy_real(z);
+        } else pp = &z->znext;
+    }
+}
+uint32_t gfx2d_back_ggtt(void){ return blt_back_ggtt; }
+uint32_t gfx2d_back_pitch(void){ return front.pitch; }
 void gfx2d_winbuf_bind(gfx2d_winbuf_t *wb) {
     if (!wb || !wb->buf) return;
     cur_wb = wb;

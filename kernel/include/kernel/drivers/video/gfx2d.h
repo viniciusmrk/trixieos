@@ -19,6 +19,10 @@ typedef struct gfx2d_winbuf {
     int display_pmm_backed;
     uint32_t display_pages;
     uint32_t ggtt_off; /* offset GGTT da display_buf (~0u = blit via CPU) */
+    uint32_t gen;          /* geracao: muda a cada create (lib detecta resize) */
+    int user_mapped;       /* mapeado no VA de usuario (IronGFX fx_map) */
+    int owner_tid;         /* dono do mapeamento (limpeza de zumbis) */
+    struct gfx2d_winbuf *znext; /* fila de zumbis (destruido mas mapeado) */
 } gfx2d_winbuf_t;
 
 void gfx2d_init(const gfx_fb_t *fb);
@@ -62,7 +66,12 @@ void gfx2d_render_set_clip(int x,int y,int w,int h);
 void gfx2d_render_reset_clip(void);
 int  gfx2d_render_clip_state(int *x0,int *y0,int *x1,int *y1);
 void gfx2d_winbuf_blit_clip(gfx2d_winbuf_t *wb,int x,int y,int cx0,int cy0,int cx1,int cy1);
-typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; } gfx_render_stats_t;
+typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; uint64_t gpu_batches; uint64_t gpu_fallbacks; uint64_t present_rechecks; } gfx_render_stats_t;
+/* IronGFX: libera winbufs zumbis (destruidos com mapeamento de usuario
+ * ainda vivo) do dono; back_ggtt = GGTT do backbuffer p/ fx_copy_gpu. */
+void gfx2d_winbuf_free_zombies_for(int owner_tid);
+uint32_t gfx2d_back_ggtt(void);
+uint32_t gfx2d_back_pitch(void);
 void gfx2d_render_stats(gfx_render_stats_t *o);
 void gfx2d_sync_from_front(void);
 uint32_t gfx2d_width(void);
