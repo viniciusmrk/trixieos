@@ -1,4 +1,6 @@
 #include "sys.h"
+#include "libirongfx.h"
+static fx_surface_t fxs; /* IronGFX: superficie mapeada da janela */
 #define K_UP 0x80
 #define K_DOWN 0x81
 #define K_LEFT 0x82
@@ -94,16 +96,16 @@ static void del_char(void){
 
 static int inr(int x,int y,int rx,int ry,int rw,int rh){ return x>=rx&&x<rx+rw&&y>=ry&&y<ry+rh; }
 static void draw_folder_icon(int x,int y){
-    sys_fill(x,y+3,16,11,0xE0B44C);
-    sys_fill(x,y+1,7,3,0xE8C45C);
-    sys_fill(x+1,y+5,14,8,0xF2CC66);
+    fx_fill(&fxs,x,y+3,16,11,0xE0B44C);
+    fx_fill(&fxs,x,y+1,7,3,0xE8C45C);
+    fx_fill(&fxs,x+1,y+5,14,8,0xF2CC66);
 }
 static void draw_file_icon(int x,int y){
-    sys_fill(x+2,y,11,15,0xE6EDF3);
-    sys_fill(x+10,y,3,3,0x242A36);
-    sys_fill(x+9,y,1,4,0xB8C2CC);
-    sys_fill(x+2,y,11,1,0xB8C2CC); sys_fill(x+2,y+14,11,1,0xB8C2CC);
-    sys_fill(x+2,y,1,15,0xB8C2CC); sys_fill(x+12,y+3,1,12,0xB8C2CC);
+    fx_fill(&fxs,x+2,y,11,15,0xE6EDF3);
+    fx_fill(&fxs,x+10,y,3,3,0x242A36);
+    fx_fill(&fxs,x+9,y,1,4,0xB8C2CC);
+    fx_fill(&fxs,x+2,y,11,1,0xB8C2CC); fx_fill(&fxs,x+2,y+14,11,1,0xB8C2CC);
+    fx_fill(&fxs,x+2,y,1,15,0xB8C2CC); fx_fill(&fxs,x+12,y+3,1,12,0xB8C2CC);
 }
 
 enum { M_NONE=0, M_OPEN=1, M_SAVE=2 };
@@ -202,14 +204,14 @@ static unsigned ed_hash_mix(unsigned h, unsigned v){ h ^= v; h *= 16777619u; ret
 static unsigned ed_hash_str(unsigned h, const char*s){ if(s) for(int i=0;s[i];i++) h=ed_hash_mix(h,(unsigned char)s[i]); return ed_hash_mix(h,0xffu); }
 
 void _start(void){
-    fb_info_t fb; sys_fb_info(&fb);
+    fb_info_t fb; sys_fb_info(&fb); fx_check(&fxs);
     clear_buf();
     set_status("Novo arquivo - Ctrl+S salva, Ctrl+O abre");
 
     int last_mb=0;
     unsigned last_draw_hash=0; int have_draw_hash=0; /* pular redesenho ocioso */
     for(;;){
-        sys_fb_info(&fb);
+        sys_fb_info(&fb); fx_check(&fxs);
         int W=(int)fb.w, H=(int)fb.h;
         app_event_t ev; int key=0,mx=0,my=0,mb=0;
         /* do-while: idem Arquivos (estado do mouse vem mesmo com retorno 0) */
@@ -301,19 +303,19 @@ void _start(void){
         }
 
         uint32_t bg=0x1A1C21, bar=0x232730, border=0x353B47;
-        sys_fill(0,0,W,H,bg);
-        sys_fill(0,0,W,36,bar);
+        fx_fill(&fxs,0,0,W,H,bg);
+        fx_fill(&fxs,0,0,W,36,bar);
         int bx[3]={10,86,162}; int bw[3]={70,70,100}; const char*bl[3]={"Abrir","Salvar","Salvar como"};
         for(int i=0;i<3;i++){
             int hov=inr(mx,my,bx[i],4,bw[i],28);
-            sys_fill(bx[i],4,bw[i],28,hov?0x3A4252:0x2D3442);
-            sys_fill(bx[i],4,bw[i],1,0x4A5568); sys_fill(bx[i],31,bw[i],1,0x4A5568);
-            sys_fill(bx[i],4,1,28,0x4A5568); sys_fill(bx[i]+bw[i]-1,4,1,28,0x4A5568);
-            sys_text(bx[i]+8,10,bl[i],0xE6EDF3,hov?0x3A4252:0x2D3442);
+            fx_fill(&fxs,bx[i],4,bw[i],28,hov?0x3A4252:0x2D3442);
+            fx_fill(&fxs,bx[i],4,bw[i],1,0x4A5568); fx_fill(&fxs,bx[i],31,bw[i],1,0x4A5568);
+            fx_fill(&fxs,bx[i],4,1,28,0x4A5568); fx_fill(&fxs,bx[i]+bw[i]-1,4,1,28,0x4A5568);
+            fx_text(&fxs,bx[i]+8,10,bl[i],0xE6EDF3,hov?0x3A4252:0x2D3442);
         }
         char title[160]; title[0]=0; scat(title, fpath[0]?fpath:"Sem titulo"); if(dirty) scat(title," *");
-        sys_text(275,10,title,0xAAB4C0,bar);
-        sys_fill(0,36,W,1,border);
+        fx_text(&fxs,275,10,title,0xAAB4C0,bar);
+        fx_fill(&fxs,0,36,W,1,border);
 
         int textTop=42, textBot=H-26, lineH=18;
         int maxv=(textBot-textTop)/lineH; if(maxv<1) maxv=1;
@@ -323,79 +325,79 @@ void _start(void){
         for(int i=0;i<maxv && scrollY+i<nlines;i++){
             int li=scrollY+i; int yy=textTop+i*lineH;
             char ln[12]; i2s(li+1,ln);
-            sys_text(6,yy,ln,0x5C6675,bg);
-            sys_fill(40,textTop,1,textBot-textTop,0x2A303C);
-            sys_text(48,yy,lines[li],0xD7DEE9,bg);
-            if(li==curL && modal==M_NONE){ int cx=48+curC*8; if(((sys_ticks()/30)%2)==0) sys_fill(cx,yy,8,16,0xE0E6F0); }
+            fx_text(&fxs,6,yy,ln,0x5C6675,bg);
+            fx_fill(&fxs,40,textTop,1,textBot-textTop,0x2A303C);
+            fx_text(&fxs,48,yy,lines[li],0xD7DEE9,bg);
+            if(li==curL && modal==M_NONE){ int cx=48+curC*8; if(((sys_ticks()/30)%2)==0) fx_fill(&fxs,cx,yy,8,16,0xE0E6F0); }
         }
-        sys_fill(0,H-26,W,26,bar); sys_fill(0,H-26,W,1,border);
+        fx_fill(&fxs,0,H-26,W,26,bar); fx_fill(&fxs,0,H-26,W,1,border);
         char pos[48]; pos[0]=0; scat(pos,"Ln "); char n1[12],n2[12]; i2s(curL+1,n1); i2s(curC+1,n2); scat(pos,n1); scat(pos,", Col "); scat(pos,n2);
-        sys_text(10,H-18,pos,0x97A3B6,bar); sys_text(170,H-18,status,0x7AA2F7,bar);
+        fx_text(&fxs,10,H-18,pos,0x97A3B6,bar); fx_text(&fxs,170,H-18,status,0x7AA2F7,bar);
 
         if(modal!=M_NONE){
             int mw=W-60, mh=H-100, mx0=30, my0=50;
-            sys_fill(mx0+4,my0+6,mw,mh,0x000000);
-            sys_fill(mx0,my0,mw,mh,0x242A36);
-            sys_fill(mx0,my0,mw,1,0x55607A); sys_fill(mx0,my0+mh-1,mw,1,0x55607A);
-            sys_fill(mx0,my0,1,mh,0x55607A); sys_fill(mx0+mw-1,my0,1,mh,0x55607A);
-            sys_text(mx0+12,my0+10, modal==M_OPEN?"Abrir arquivo":"Salvar como",0xE6EDF3,0x242A36);
+            fx_fill(&fxs,mx0+4,my0+6,mw,mh,0x000000);
+            fx_fill(&fxs,mx0,my0,mw,mh,0x242A36);
+            fx_fill(&fxs,mx0,my0,mw,1,0x55607A); fx_fill(&fxs,mx0,my0+mh-1,mw,1,0x55607A);
+            fx_fill(&fxs,mx0,my0,1,mh,0x55607A); fx_fill(&fxs,mx0+mw-1,my0,1,mh,0x55607A);
+            fx_text(&fxs,mx0+12,my0+10, modal==M_OPEN?"Abrir arquivo":"Salvar como",0xE6EDF3,0x242A36);
             /* back / forward */
             int hovB=inr(mx,my,mx0+12,my0+34,44,30), hovF=inr(mx,my,mx0+62,my0+34,44,30);
             int canB=(bhpos>0) || !(browse_dir[0]=='/' && browse_dir[1]==0);
             int canF=(bhpos<bhcount-1);
             uint32_t bcB = canB?(hovB?0x5AA0E8:0x2E5A88):0x2A303C;
             uint32_t bcF = canF?(hovF?0x5AA0E8:0x2E5A88):0x2A303C;
-            sys_fill(mx0+12,my0+34,44,30,bcB); sys_fill(mx0+62,my0+34,44,30,bcF);
-            sys_fill(mx0+12,my0+34,44,1,canB?0x8BC0FF:0x3A4452); sys_fill(mx0+12,my0+63,44,1,canB?0x8BC0FF:0x3A4452);
-            sys_fill(mx0+12,my0+34,1,30,canB?0x8BC0FF:0x3A4452); sys_fill(mx0+55,my0+34,1,30,canB?0x8BC0FF:0x3A4452);
-            sys_fill(mx0+62,my0+34,44,1,canF?0x8BC0FF:0x3A4452); sys_fill(mx0+62,my0+63,44,1,canF?0x8BC0FF:0x3A4452);
-            sys_fill(mx0+62,my0+34,1,30,canF?0x8BC0FF:0x3A4452); sys_fill(mx0+105,my0+34,1,30,canF?0x8BC0FF:0x3A4452);
-            sys_text(mx0+28,my0+41,"<",canB?0xFFFFFF:0x6A7482,bcB);
-            sys_text(mx0+78,my0+41,">",canF?0xFFFFFF:0x6A7482,bcF);
-            sys_text(mx0+116,my0+40,"Pasta:",0x97A3B6,0x242A36);
-            sys_text(mx0+172,my0+40,browse_dir,0x7DCFFF,0x242A36);
+            fx_fill(&fxs,mx0+12,my0+34,44,30,bcB); fx_fill(&fxs,mx0+62,my0+34,44,30,bcF);
+            fx_fill(&fxs,mx0+12,my0+34,44,1,canB?0x8BC0FF:0x3A4452); fx_fill(&fxs,mx0+12,my0+63,44,1,canB?0x8BC0FF:0x3A4452);
+            fx_fill(&fxs,mx0+12,my0+34,1,30,canB?0x8BC0FF:0x3A4452); fx_fill(&fxs,mx0+55,my0+34,1,30,canB?0x8BC0FF:0x3A4452);
+            fx_fill(&fxs,mx0+62,my0+34,44,1,canF?0x8BC0FF:0x3A4452); fx_fill(&fxs,mx0+62,my0+63,44,1,canF?0x8BC0FF:0x3A4452);
+            fx_fill(&fxs,mx0+62,my0+34,1,30,canF?0x8BC0FF:0x3A4452); fx_fill(&fxs,mx0+105,my0+34,1,30,canF?0x8BC0FF:0x3A4452);
+            fx_text(&fxs,mx0+28,my0+41,"<",canB?0xFFFFFF:0x6A7482,bcB);
+            fx_text(&fxs,mx0+78,my0+41,">",canF?0xFFFFFF:0x6A7482,bcF);
+            fx_text(&fxs,mx0+116,my0+40,"Pasta:",0x97A3B6,0x242A36);
+            fx_text(&fxs,mx0+172,my0+40,browse_dir,0x7DCFFF,0x242A36);
 
             int listY=my0+90, listH=mh-150, lH=22;
             int maxe=listH/lH; if(maxe<1) maxe=1;
             if(sel<bscroll) bscroll=sel;
             if(sel>=bscroll+maxe) bscroll=sel-maxe+1;
             int listW=mw-36;
-            sys_fill(mx0+12,listY,listW,listH,0x1A1F28);
-            sys_fill(mx0+12+listW,listY,12,listH,0x202633);
+            fx_fill(&fxs,mx0+12,listY,listW,listH,0x1A1F28);
+            fx_fill(&fxs,mx0+12+listW,listY,12,listH,0x202633);
             /* scrollbar */
             if(entc>maxe){
                 int sbH=listH-24;
                 int thumbH=sbH*maxe/entc; if(thumbH<18) thumbH=18;
                 int maxScroll=entc-maxe; if(maxScroll<1) maxScroll=1;
                 int thumbY=listY+12 + (sbH-thumbH)*bscroll/maxScroll;
-                sys_fill(mx0+12+listW+2,listY+12,8,sbH,0x2A3140);
-                sys_fill(mx0+12+listW+2,thumbY,8,thumbH,0x6B7FA3);
+                fx_fill(&fxs,mx0+12+listW+2,listY+12,8,sbH,0x2A3140);
+                fx_fill(&fxs,mx0+12+listW+2,thumbY,8,thumbH,0x6B7FA3);
                 /* up/down arrows */
-                sys_fill(mx0+12+listW,listY,12,12,0x2D3442); sys_text(mx0+12+listW+2,listY+1,"^",0xE6EDF3,0x2D3442);
-                sys_fill(mx0+12+listW,listY+listH-12,12,12,0x2D3442); sys_text(mx0+12+listW+2,listY+listH-11,"v",0xE6EDF3,0x2D3442);
+                fx_fill(&fxs,mx0+12+listW,listY,12,12,0x2D3442); fx_text(&fxs,mx0+12+listW+2,listY+1,"^",0xE6EDF3,0x2D3442);
+                fx_fill(&fxs,mx0+12+listW,listY+listH-12,12,12,0x2D3442); fx_text(&fxs,mx0+12+listW+2,listY+listH-11,"v",0xE6EDF3,0x2D3442);
             }
             for(int i=0;i<maxe && bscroll+i<entc;i++){
                 int ei=bscroll+i; int yy=listY+i*lH;
                 int isSel=(ei==sel);
                 uint32_t rowBg=isSel?0x2E5A88:0x1A1F28;
-                if(isSel) sys_fill(mx0+12,yy,listW,lH,rowBg);
+                if(isSel) fx_fill(&fxs,mx0+12,yy,listW,lH,rowBg);
                 if(ents[ei].type==2) draw_folder_icon(mx0+18,yy+3); else draw_file_icon(mx0+18,yy+3);
-                sys_text(mx0+40,yy+3,ents[ei].name,isSel?0xFFFFFF:(ents[ei].type==2?0xF2CC66:0xD7DEE9),rowBg);
+                fx_text(&fxs,mx0+40,yy+3,ents[ei].name,isSel?0xFFFFFF:(ents[ei].type==2?0xF2CC66:0xD7DEE9),rowBg);
             }
 
             /* filename input */
-            sys_text(mx0+12,my0+mh-64,"Nome:",0x97A3B6,0x242A36);
-            sys_fill(mx0+60,my0+mh-68,mw-220,26,0x1A1C21);
-            sys_text(mx0+64,my0+mh-62,fname,0xD7DEE9,0x1A1C21);
-            int cx=mx0+64+fcur*8; if(((sys_ticks()/30)%2)==0) sys_fill(cx,my0+mh-62,8,16,0xE0E6F0);
+            fx_text(&fxs,mx0+12,my0+mh-64,"Nome:",0x97A3B6,0x242A36);
+            fx_fill(&fxs,mx0+60,my0+mh-68,mw-220,26,0x1A1C21);
+            fx_text(&fxs,mx0+64,my0+mh-62,fname,0xD7DEE9,0x1A1C21);
+            int cx=mx0+64+fcur*8; if(((sys_ticks()/30)%2)==0) fx_fill(&fxs,cx,my0+mh-62,8,16,0xE0E6F0);
 
             int hovC=inr(mx,my,mx0+mw-170,my0+mh-36,70,28);
             int hovO=inr(mx,my,mx0+mw-90,my0+mh-36,78,28);
-            sys_fill(mx0+mw-170,my0+mh-36,70,28,hovC?0x3A4252:0x2D3442); sys_text(mx0+mw-154,my0+mh-28,"Cancelar",0xE6EDF3,hovC?0x3A4252:0x2D3442);
-            sys_fill(mx0+mw-90,my0+mh-36,78,28,hovO?0x4A90D9:0x2E5A88); sys_text(mx0+mw-78,my0+mh-28,modal==M_OPEN?"Abrir":"Salvar",0xFFFFFF,hovO?0x4A90D9:0x2E5A88);
+            fx_fill(&fxs,mx0+mw-170,my0+mh-36,70,28,hovC?0x3A4252:0x2D3442); fx_text(&fxs,mx0+mw-154,my0+mh-28,"Cancelar",0xE6EDF3,hovC?0x3A4252:0x2D3442);
+            fx_fill(&fxs,mx0+mw-90,my0+mh-36,78,28,hovO?0x4A90D9:0x2E5A88); fx_text(&fxs,mx0+mw-78,my0+mh-28,modal==M_OPEN?"Abrir":"Salvar",0xFFFFFF,hovO?0x4A90D9:0x2E5A88);
         }
 
-        sys_present();
+        fx_present(&fxs);
         sys_sleep(33);
     }
 }

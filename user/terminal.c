@@ -1,4 +1,6 @@
 #include "sys.h"
+#include "libirongfx.h"
+static fx_surface_t fxs; /* IronGFX: superficie mapeada da janela */
 #define K_UP 0x80
 #define K_DOWN 0x81
 #define K_LEFT 0x82
@@ -342,7 +344,7 @@ static void draw(fb_info_t *fb, char*inp,int ip,int cur,const char*cwd){
     (void)ip;
     int W=(int)fb->w, H=(int)fb->h;
     uint32_t bg=0x1A1D24;
-    sys_fill(0,0,W,H,bg);
+    fx_fill(&fxs,0,0,W,H,bg);
 
     /* Estilo terminal Linux: sem painel de entrada embaixo nem cabecalho
      * interno. O prompt corrente e a ultima linha do fluxo de saida e a
@@ -373,19 +375,19 @@ static void draw(fb_info_t *fb, char*inp,int ip,int cur,const char*cwd){
         if(idx>=total) break;
         int y=outTop+i*lineH;
         if(idx<lcount){
-            sys_text(10,y,lbuf[idx],lfg[idx],bg);
+            fx_text(&fxs,10,y,lbuf[idx],lfg[idx],bg);
         } else {
-            sys_text(10,y,shown,0x9ECE6A,bg);
+            fx_text(&fxs,10,y,shown,0x9ECE6A,bg);
             int cx=10 + (cursorCol-startCol)*8;
-            if(((sys_ticks()/40)%2)==0) sys_fill(cx,y-1,8,18,0xC3E88D);
+            if(((sys_ticks()/40)%2)==0) fx_fill(&fxs,cx,y-1,8,18,0xC3E88D);
         }
     }
     /* scrollbar */
     if(total>maxv){
         int sbH=outBot-outTop; int thumbH=sbH*maxv/total; if(thumbH<20) thumbH=20;
         int thumbY=outTop + (sbH-thumbH)*start/(maxView?maxView:1);
-        sys_fill(W-6,outTop,4,sbH,0x2A3140);
-        sys_fill(W-6,thumbY,4,thumbH,0x55607A);
+        fx_fill(&fxs,W-6,outTop,4,sbH,0x2A3140);
+        fx_fill(&fxs,W-6,thumbY,4,thumbH,0x55607A);
     }
 }
 
@@ -393,7 +395,7 @@ static unsigned term_hash_mix(unsigned h, unsigned v){ h ^= v; h *= 16777619u; r
 static unsigned term_hash_str(unsigned h, const char*s){ if(s) for(int i=0;s[i];i++) h=term_hash_mix(h,(unsigned char)s[i]); return term_hash_mix(h,0xffu); }
 
 void _start(void){
-    fb_info_t fb; sys_fb_info(&fb);
+    fb_info_t fb; sys_fb_info(&fb); fx_check(&fxs);
     char inp[128]; inp[0]=0; int ip=0, cur=0;
     unsigned last_draw_hash=0; int have_draw_hash=0; /* pular redesenho ocioso */
     char cwd[128]; scpy(cwd,"/");
@@ -406,7 +408,7 @@ void _start(void){
 
     for(;;){
         /* refresh fb size in case window resized */
-        sys_fb_info(&fb);
+        sys_fb_info(&fb); fx_check(&fxs);
         app_event_t ev;
         while(sys_get_event(&ev)){
             if(ev.type==1){
@@ -481,7 +483,7 @@ void _start(void){
             last_draw_hash=hh; have_draw_hash=1;
         }
         draw(&fb,inp,ip,cur,cwd);
-        sys_present();
+        fx_present(&fxs);
         sys_sleep(33);
     }
 }

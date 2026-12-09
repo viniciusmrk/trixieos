@@ -28,7 +28,7 @@ objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 USER_CFLAGS="-std=c11 -ffreestanding -nostdlib -static -m64 -mcmodel=small -mno-red-zone -Os -Iuser -Wl,-e,_start -Wl,-Ttext-segment=0x400000"
 build_app() { # src dst
   mkdir -p "$(dirname "$2")"
-  gcc $USER_CFLAGS -o "$2" "$1"
+  gcc $USER_CFLAGS -o "$2" "$1" user/libirongfx.c
 }
 build_app user/arquivos.c    "$STAGE/aplicativos/Arquivos/bin/arquivos"
 build_app user/calculadora.c "$STAGE/aplicativos/Calculadora/bin/calculadora"

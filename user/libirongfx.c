@@ -1,0 +1,392 @@
+/* libirongfx: implementacao userspace da API grafica 2D do TrixieOS.
+ * Rasterizacao (fill/texto/BMP) em userspace sobre a superficie
+ * mapeada; modo fila delega as syscalls fb_* (servidor grafico). */
+#include <stddef.h>
+#include "libirongfx.h"
+
+/* mem* proprios: apps sao linkados sem libc; o compilador pode emitir
+ * chamadas para estes simbolos ao sintetizar copias. */
+void *memcpy(void *d, const void *s, unsigned long n){ uint8_t *dd=d; const uint8_t *ss=s; while(n--) *dd++=*ss++; return d; }
+void *memmove(void *d, const void *s, unsigned long n){ uint8_t *dd=d; const uint8_t *ss=s; if(dd<ss){ while(n--) *dd++=*ss++; } else { dd+=n; ss+=n; while(n--) *--dd=*--ss; } return d; }
+void *memset(void *d, int v, unsigned long n){ uint8_t *dd=d; while(n--) *dd++=(uint8_t)v; return d; }
+static int fx_seq(const char *a, const char *b){ if(!a||!b) return 0; while(*a&&*b){ if(*a!=*b) return 0; a++; b++; } return *a==*b; }
+
+/* ---------- superficie ---------- */
+
+static void fx_set_from_info(fx_surface_t *s, const fx_info_t *info){
+    s->base = (uint8_t *)(uintptr_t)info->va;
+    s->w = info->w; s->h = info->h; s->pitch = info->pitch;
+    s->bpp = info->bpp ? info->bpp : 4;
+    s->gen = info->gen; s->gpu = info->gpu ? 1 : 0; s->mapped = 1;
+}
+
+int fx_init(fx_surface_t *s){
+    if(!s) return 0;
+    s->base = 0; s->w = 0; s->h = 0; s->pitch = 0; s->bpp = 4;
+    s->gen = 0; s->mapped = 0; s->gpu = 0;
+    fx_info_t info;
+    if(sys_fx_map(&info)==0 && info.va && info.w && info.h){
+        fx_set_from_info(s, &info);
+        sys_write("[fx] superficie mapeada gen=");
+        { char nb[12]; int i=0; uint32_t g=info.gen; if(!g) nb[i++]='0'; else { char t[12]; int j=0; while(g){ t[j++]='0'+g%10; g/=10; } while(j) nb[i++]=t[--j]; } nb[i]=0; sys_write(nb); }
+        sys_write("\n");
+        return 1;
+    }
+    fb_info_t fb;
+    if(sys_fb_info(&fb)==0){ s->w = fb.w; s->h = fb.h; s->pitch = fb.w*4; }
+    return 0;
+}
+
+int fx_check(fx_surface_t *s){
+    if(!s) return 0;
+    /* Init preguicoso: superficie zerada (estatica) ainda nao foi ligada. */
+    if(!s->mapped && !s->base && !s->w && !s->gen) fx_init(s);
+    fb_info_t fb;
+    if(sys_fb_info(&fb)!=0) return 0;
+    if(s->mapped){
+        if(fb.w==s->w && fb.h==s->h) return 0;
+        fx_info_t info;
+        if(sys_fx_map(&info)==0 && info.va && info.w && info.h){
+            fx_set_from_info(s, &info);
+            return 1;
+        }
+        s->mapped = 0; s->base = 0; s->gpu = 0; /* janela sumiu: modo fila */
+    }
+    s->w = fb.w; s->h = fb.h; s->pitch = fb.w*4;
+    return 0;
+}
+
+fx_caps_t fx_caps(const fx_surface_t *s){
+    fx_caps_t c;
+    c.mapped = s && s->mapped;
+    c.gpu_surface = s && s->mapped && s->gpu;
+    c.gpu_copy = c.mapped ? 1 : 0;
+    for(int i=0;i<5;i++) c.reserved[i]=0;
+    return c;
+}
+
+/* ---------- pixels (superficie mapeada) ---------- */
+
+static inline void fx_px(fx_surface_t *s, int x, int y, uint32_t rgb){
+    if(s->bpp==3){
+        uint8_t *p = s->base + (size_t)y*s->pitch + (size_t)x*3;
+        p[0]=(uint8_t)rgb; p[1]=(uint8_t)(rgb>>8); p[2]=(uint8_t)(rgb>>16);
+    } else {
+        *(uint32_t*)(s->base + (size_t)y*s->pitch + (size_t)x*4) = rgb & 0xFFFFFFu;
+    }
+}
+static inline uint32_t fx_px_get(fx_surface_t *s, int x, int y){
+    if(s->bpp==3){
+        uint8_t *p = s->base + (size_t)y*s->pitch + (size_t)x*3;
+        return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16);
+    }
+    return *(uint32_t*)(s->base + (size_t)y*s->pitch + (size_t)x*4) & 0xFFFFFFu;
+}
+
+void fx_fill(fx_surface_t *s, int x, int y, int w, int h, uint32_t rgb){
+    if(!s) return;
+    if(!s->mapped){ sys_fill(x,y,w,h,rgb); return; }
+    if(x<0){ w+=x; x=0; } if(y<0){ h+=y; y=0; }
+    if(x>=(int)s->w || y>=(int)s->h || w<=0 || h<=0) return;
+    if(x+w>(int)s->w) w=(int)s->w-x;
+    if(y+h>(int)s->h) h=(int)s->h-y;
+    rgb &= 0xFFFFFFu;
+    if(s->bpp==4){
+        for(int r=0;r<h;r++){
+            uint32_t *row = (uint32_t*)(s->base + (size_t)(y+r)*s->pitch) + x;
+            for(int cx=0;cx<w;cx++) row[cx]=rgb;
+        }
+    } else {
+        uint8_t b0=(uint8_t)rgb, b1=(uint8_t)(rgb>>8), b2=(uint8_t)(rgb>>16);
+        for(int r=0;r<h;r++){
+            uint8_t *row = s->base + (size_t)(y+r)*s->pitch + (size_t)x*3;
+            for(int cx=0;cx<w;cx++){ row[cx*3]=b0; row[cx*3+1]=b1; row[cx*3+2]=b2; }
+        }
+    }
+}
+void fx_clear(fx_surface_t *s, uint32_t rgb){
+    if(!s) return;
+    if(!s->mapped){ sys_fb_clear(rgb); return; }
+    fx_fill(s, 0, 0, (int)s->w, (int)s->h, rgb);
+}
+void fx_rect(fx_surface_t *s, int x, int y, int w, int h, uint32_t rgb){
+    if(!s) return;
+    if(!s->mapped){ sys_rect(x,y,w,h,rgb); return; }
+    if(w<=0||h<=0) return;
+    fx_fill(s,x,y,w,1,rgb); fx_fill(s,x,y+h-1,w,1,rgb);
+    fx_fill(s,x,y,1,h,rgb); fx_fill(s,x+w-1,y,1,h,rgb);
+}
+static int fx_isqrt(int v){ int r=0; while((r+1)*(r+1)<=v) r++; return r; }
+void fx_fill_rounded(fx_surface_t *s, int x, int y, int w, int h, int r, uint32_t rgb){
+    if(!s) return;
+    if(!s->mapped){
+        /* fila: mesmo desenho por bandas via syscalls (como o servidor fazia) */
+        if(r>w/2) r=w/2; if(r>h/2) r=h/2; if(r<0) r=0;
+        if(h-2*r>0) sys_fill(x,y+r,w,h-2*r,rgb);
+        for(int i=0;i<r;i++){
+            int dy=r-i; int inset=r-fx_isqrt(r*r-dy*dy);
+            if(w-2*inset>0){ sys_fill(x+inset,y+i,w-2*inset,1,rgb); sys_fill(x+inset,y+h-1-i,w-2*inset,1,rgb); }
+        }
+        return;
+    }
+    if(w<=0||h<=0) return;
+    if(r<0) r=0; if(r*2>w) r=w/2; if(r*2>h) r=h/2;
+    if(r==0){ fx_fill(s,x,y,w,h,rgb); return; }
+    fx_fill(s,x,y+r,w,h-2*r,rgb);
+    for(int dy=0;dy<r;dy++){
+        int inset = r - fx_isqrt(r*r - (r-dy)*(r-dy));
+        int rw = w - inset*2;
+        if(rw<=0) continue;
+        fx_fill(s,x+inset,y+dy,rw,1,rgb);
+        fx_fill(s,x+inset,y+h-1-dy,rw,1,rgb);
+    }
+}
+void fx_put_pixel(fx_surface_t *s, int x, int y, uint32_t rgb){
+    if(!s) return;
+    if(!s->mapped){ sys_put_pixel(x,y,rgb); return; }
+    if(x<0||y<0||x>=(int)s->w||y>=(int)s->h) return;
+    fx_px(s,x,y,rgb);
+}
+
+/* ---------- texto (PSF2 do disco; fallback font8x16) ---------- */
+
+#include "font8x16.inc"
+
+typedef struct { uint32_t magic,version,headersize,flags,length,charsize,height,width; } fx_psf2_hdr_t;
+static uint8_t fx_glyphs[512][32];
+static uint16_t fx_psf_map[256];
+static uint32_t fx_gw, fx_gh;
+static int fx_font_ready; /* 1=PSF2, 2=font8x16 fallback */
+
+static void fx_font_load(void){
+    if(fx_font_ready) return;
+    fx_font_ready = 2; fx_gw = 8; fx_gh = 16;
+    const char *paths[2] = { "/system/fonts/font.psf", "/boot/font.psf" };
+    static uint8_t buf[128*1024];
+    for(int pi=0; pi<2; pi++){
+        int rd = sys_vfs_read(paths[pi], buf, sizeof(buf));
+        if(rd < (int)sizeof(fx_psf2_hdr_t)) continue;
+        fx_psf2_hdr_t *hd = (fx_psf2_hdr_t*)buf;
+        if(hd->magic!=0x864ab572u || hd->headersize<sizeof(*hd)) continue;
+        if(hd->height==0||hd->height>32||hd->width==0||hd->width>8) continue;
+        if(hd->charsize<hd->height||hd->charsize>32||hd->length==0||hd->length>512) continue;
+        uint32_t needed = hd->headersize + hd->length*hd->charsize;
+        if(needed > (uint32_t)rd) continue;
+        for(int i=0;i<256;i++) fx_psf_map[i]=0xFFFF;
+        fx_gw = hd->width; fx_gh = hd->height;
+        for(uint32_t i=0;i<hd->length && i<512;i++)
+            memcpy(fx_glyphs[i], buf+hd->headersize+i*hd->charsize, hd->charsize);
+        if(hd->flags & 1){
+            uint32_t off = needed, gi = 0;
+            while(off+1 < (uint32_t)rd && gi < hd->length){
+                uint16_t uc = (uint16_t)buf[off] | ((uint16_t)buf[off+1]<<8); off+=2;
+                if(uc==0xFFFF){ gi++; continue; }
+                if(uc==0xFFFE) continue;
+                if(uc<256 && fx_psf_map[uc]==0xFFFF) fx_psf_map[uc]=(uint16_t)gi;
+            }
+        } else {
+            for(uint32_t i=0;i<256 && i<hd->length;i++) fx_psf_map[i]=(uint16_t)i;
+        }
+        fx_font_ready = 1;
+        return;
+    }
+}
+
+static void fx_draw_char(fx_surface_t *s, int x, int y, uint32_t cp, uint32_t fg, uint32_t bg){
+    const uint8_t *glyph; uint32_t gw, gh;
+    if(fx_font_ready==1){
+        uint16_t gi = 0xFFFF;
+        if(cp<256) gi = fx_psf_map[cp];
+        if(gi==0xFFFF && cp<256) gi = fx_psf_map['?'];
+        if(gi==0xFFFF) gi = 0;
+        glyph = fx_glyphs[gi]; gw = fx_gw; gh = fx_gh;
+    } else {
+        if(cp>255) cp = '?';
+        if(cp<32||(cp>=127&&cp<160)) cp = '?';
+        glyph = font8x16[cp&0xFF]; gw = 8; gh = 16;
+    }
+    for(uint32_t row=0;row<gh;row++){
+        int yy = y+(int)row;
+        if(yy<0||yy>=(int)s->h) continue;
+        uint8_t bits = glyph[row];
+        for(uint32_t col=0;col<gw;col++){
+            int xx = x+(int)col;
+            if(xx<0||xx>=(int)s->w) continue;
+            fx_px(s,xx,yy,(bits & (0x80u>>col))?fg:bg);
+        }
+    }
+}
+
+void fx_text(fx_surface_t *s, int x, int y, const char *str, uint32_t fg, uint32_t bg){
+    if(!s||!str) return;
+    if(!s->mapped){ sys_text(x,y,str,fg,bg); return; }
+    fx_font_load();
+    int cx = x;
+    const unsigned char *p = (const unsigned char*)str;
+    while(*p){
+        uint32_t cp;
+        if(*p=='\n'){ cx=x; y+=16; p++; continue; }
+        if(*p<0x80){ cp=*p++; }
+        else if((*p&0xE0)==0xC0 && (p[1]&0xC0)==0x80){ cp=((uint32_t)(p[0]&0x1F)<<6)|(p[1]&0x3F); p+=2; }
+        else if((*p&0xF0)==0xE0 && (p[1]&0xC0)==0x80 && (p[2]&0xC0)==0x80){ cp=((uint32_t)(p[0]&0x0F)<<12)|((uint32_t)(p[1]&0x3F)<<6)|(p[2]&0x3F); p+=3; }
+        else if((*p&0xF8)==0xF0 && (p[1]&0xC0)==0x80 && (p[2]&0xC0)==0x80 && (p[3]&0xC0)==0x80){ cp=((uint32_t)(p[0]&0x07)<<18)|((uint32_t)(p[1]&0x3F)<<12)|((uint32_t)(p[2]&0x3F)<<6)|((uint32_t)p[3]&0x3F); p+=4; }
+        else { cp=*p; p++; }
+        fx_draw_char(s,cx,y,cp,fg,bg);
+        cx += 8;
+    }
+}
+
+/* ---------- BMP (decode + bilinear em userspace) ---------- */
+
+static uint8_t fx_filebuf[2*1024*1024];
+static uint8_t fx_rgba_pool[2][4*1024*1024];
+typedef struct { char path[64]; int w,h; uint8_t *rgba; } fx_bmp_ent_t;
+static fx_bmp_ent_t fx_bmp_cache[2];
+static int fx_bmp_next;
+
+static fx_bmp_ent_t *fx_bmp_get(const char *path){
+    for(int i=0;i<2;i++)
+        if(fx_bmp_cache[i].rgba && fx_seq(fx_bmp_cache[i].path,path)) return &fx_bmp_cache[i];
+    int rd = sys_vfs_read(path, fx_filebuf, sizeof(fx_filebuf));
+    if(rd<54) return 0;
+    if(fx_filebuf[0]!='B'||fx_filebuf[1]!='M') return 0;
+    uint32_t data_off = *(uint32_t*)(fx_filebuf+10);
+    uint32_t dib = *(uint32_t*)(fx_filebuf+14);
+    if(dib<40||data_off>=(uint32_t)rd) return 0;
+    int32_t bw=*(int32_t*)(fx_filebuf+18), bh=*(int32_t*)(fx_filebuf+22);
+    uint16_t bpp=*(uint16_t*)(fx_filebuf+28); uint32_t comp=*(uint32_t*)(fx_filebuf+30);
+    if(bw<=0||bh==0||comp!=0||(bpp!=32&&bpp!=24)) return 0;
+    int top_down=0; if(bh<0){ bh=-bh; top_down=1; }
+    if((uint64_t)(uint32_t)bw*(uint32_t)bh*4ull > sizeof(fx_rgba_pool[0])) return 0;
+    int slot = fx_bmp_next++ & 1;
+    fx_bmp_ent_t *e = &fx_bmp_cache[slot];
+    uint8_t *rgba = fx_rgba_pool[slot];
+    uint32_t row_bytes=((uint32_t)bw*(bpp/8)+3u)&~3u;
+    if(data_off + row_bytes*(uint32_t)bh > (uint32_t)rd) return 0;
+    int has_alpha=0;
+    if(bpp==32){
+        for(int32_t ry=0;ry<bh&&!has_alpha;ry++){
+            uint8_t *row=fx_filebuf+data_off+(uint32_t)ry*row_bytes;
+            for(int32_t rx=0;rx<bw;rx++) if(row[rx*4+3]!=0){ has_alpha=1; break; }
+        }
+    }
+    for(int32_t syi=0;syi<bh;syi++){
+        int32_t ry = top_down ? syi : (bh-1-syi);
+        uint8_t *row = fx_filebuf+data_off+(uint32_t)ry*row_bytes;
+        for(int32_t sxi=0;sxi<bw;sxi++){
+            uint8_t b,g,r,a;
+            if(bpp==32){ b=row[sxi*4]; g=row[sxi*4+1]; r=row[sxi*4+2]; a=row[sxi*4+3]; if(!has_alpha) a=255; }
+            else { b=row[sxi*3]; g=row[sxi*3+1]; r=row[sxi*3+2]; a=255; }
+            uint32_t o=((uint32_t)syi*(uint32_t)bw+(uint32_t)sxi)*4u;
+            rgba[o]=r; rgba[o+1]=g; rgba[o+2]=b; rgba[o+3]=a;
+        }
+    }
+    int i=0; for(; path[i] && i<63; i++) e->path[i]=path[i]; e->path[i]=0;
+    e->w=bw; e->h=bh; e->rgba=rgba;
+    return e;
+}
+
+static int fx_in_round(int x,int y,int w,int h,int r){
+    if(r<=0) return 1;
+    int cx=0, cy=0;
+    if(x<r) cx=(r-1)-x; else if(x>=w-r) cx=x-(w-r);
+    if(y<r) cy=(r-1)-y; else if(y>=h-r) cy=y-(h-r);
+    if(cx&&cy) return (cx*cx+cy*cy) < r*r;
+    return 1;
+}
+
+int fx_draw_bmp_scaled(fx_surface_t *s, const char *path, int x, int y, int w, int h, int radius){
+    if(!s||!path) return -1;
+    if(!s->mapped) return (int)sys_draw_bmp_scaled(path,x,y,w,h,radius)==0?0:-1;
+    fx_bmp_ent_t *c = fx_bmp_get(path);
+    if(!c) return -1;
+    int outw = w>0?w:c->w, outh = h>0?h:c->h;
+    if(outw<=0||outh<=0) return -1;
+    for(int syi=0;syi<outh;syi++){
+        int dy = y+syi;
+        if(dy<0||dy>=(int)s->h) continue;
+        uint32_t fy = ((uint32_t)syi*(uint32_t)c->h*256u)/(uint32_t)outh;
+        uint32_t y0=fy>>8, y1=y0+1; if(y1>=(uint32_t)c->h) y1=(uint32_t)c->h-1;
+        uint32_t wy=fy&0xFF;
+        for(int sxi=0;sxi<outw;sxi++){
+            int dx = x+sxi;
+            if(dx<0||dx>=(int)s->w) continue;
+            if(radius>0 && !fx_in_round(sxi,syi,outw,outh,radius)) continue;
+            uint32_t fx = ((uint32_t)sxi*(uint32_t)c->w*256u)/(uint32_t)outw;
+            uint32_t x0=fx>>8, x1=x0+1; if(x1>=(uint32_t)c->w) x1=(uint32_t)c->w-1;
+            uint32_t wx=fx&0xFF;
+            uint32_t o00=((uint32_t)y0*(uint32_t)c->w+x0)*4u;
+            uint32_t o10=((uint32_t)y0*(uint32_t)c->w+x1)*4u;
+            uint32_t o01=((uint32_t)y1*(uint32_t)c->w+x0)*4u;
+            uint32_t o11=((uint32_t)y1*(uint32_t)c->w+x1)*4u;
+            uint32_t w00=(256-wx)*(256-wy), w10=wx*(256-wy), w01=(256-wx)*wy, w11=wx*wy;
+            uint8_t *rgba=c->rgba;
+            uint32_t a=(uint32_t)((rgba[o00+3]*w00+rgba[o10+3]*w10+rgba[o01+3]*w01+rgba[o11+3]*w11)>>16);
+            if(!a) continue;
+            uint32_t r=(uint32_t)((rgba[o00]*w00+rgba[o10]*w10+rgba[o01]*w01+rgba[o11]*w11)>>16);
+            uint32_t g=(uint32_t)((rgba[o00+1]*w00+rgba[o10+1]*w10+rgba[o01+1]*w01+rgba[o11+1]*w11)>>16);
+            uint32_t b=(uint32_t)((rgba[o00+2]*w00+rgba[o10+2]*w10+rgba[o01+2]*w01+rgba[o11+2]*w11)>>16);
+            if(a==255){ fx_px(s,dx,dy,(r<<16)|(g<<8)|b); }
+            else {
+                uint32_t dst=fx_px_get(s,dx,dy);
+                uint32_t dr=(dst>>16)&0xFF, dg=(dst>>8)&0xFF, db=dst&0xFF, ia=255-a;
+                uint32_t nr=(r*a+dr*ia)/255, ng=(g*a+dg*ia)/255, nb=(b*a+db*ia)/255;
+                fx_px(s,dx,dy,(nr<<16)|(ng<<8)|nb);
+            }
+        }
+    }
+    return 0;
+}
+
+int fx_draw_bmp(fx_surface_t *s, const char *path, int x, int y){
+    if(!s||!path) return -1;
+    if(!s->mapped) return (int)sys_draw_bmp(path,x,y)==0?0:-1;
+    return fx_draw_bmp_scaled(s,path,x,y,0,0,0);
+}
+
+/* ---------- fila / present / GPU ---------- */
+
+void fx_set_clip(fx_surface_t *s, int x, int y, int w, int h){
+    (void)s; sys_fb_set_clip(x,y,w,h);
+}
+void fx_reset_clip(fx_surface_t *s){ (void)s; sys_fb_reset_clip(); }
+
+void fx_present(fx_surface_t *s){
+    (void)s;
+    sys_present();
+}
+void fx_present_rect(fx_surface_t *s, int x, int y, int w, int h){
+    if(s && s->mapped){ sys_fx_damage(x,y,w,h); return; }
+    sys_present();
+}
+
+int fx_copy_gpu(int dst_tid, int dx, int dy, int src_tid, int sx, int sy, int w, int h){
+    fx_copy_desc_t d;
+    d.dst_tid=dst_tid; d.dx=dx; d.dy=dy; d.src_tid=src_tid;
+    d.sx=sx; d.sy=sy; d.w=w; d.h=h;
+    return sys_fx_copy_gpu(&d)==0 ? 0 : -1;
+}
+
+int fx_copy_within(fx_surface_t *s, int dx, int dy, int sx, int sy, int w, int h){
+    if(!s||!s->mapped||w<=0||h<=0) return -1;
+    if(fx_copy_gpu(0,dx,dy,0,sx,sy,w,h)==0) return 0;
+    if(dx<0||dy<0||sx<0||sy<0) return -1;
+    if(dx+w>(int)s->w) w=(int)s->w-dx;
+    if(dy+h>(int)s->h) h=(int)s->h-dy;
+    if(sx+w>(int)s->w) w=(int)s->w-sx;
+    if(sy+h>(int)s->h) h=(int)s->h-sy;
+    if(w<=0||h<=0) return 0;
+    uint32_t rowb = (uint32_t)w*s->bpp;
+    if(dy<=sy){
+        for(int r=0;r<h;r++)
+            memmove(s->base+(size_t)(dy+r)*s->pitch+(size_t)dx*s->bpp,
+                    s->base+(size_t)(sy+r)*s->pitch+(size_t)sx*s->bpp, rowb);
+    } else {
+        for(int r=h-1;r>=0;r--)
+            memmove(s->base+(size_t)(dy+r)*s->pitch+(size_t)dx*s->bpp,
+                    s->base+(size_t)(sy+r)*s->pitch+(size_t)sx*s->bpp, rowb);
+    }
+    return 0;
+}
+
+void fx_commit_window(int tid){ sys_win_blit(tid); }

@@ -1,4 +1,6 @@
 #include "sys.h"
+#include "libirongfx.h"
+static fx_surface_t fxs; /* IronGFX: superficie mapeada da janela */
 static int slen(const char*s){int n=0;while(s[n])n++;return n;}
 static void scpy(char*d,const char*s){while(*s)*d++=*s++;*d=0;}
 static void scat(char*d,const char*s){while(*d)d++;while(*s)*d++=*s++;*d=0;}
@@ -15,7 +17,7 @@ static void path_join(char*out,int outsz,const char*dir,const char*name){
 }
 static const char* base_name(const char*p){ const char*b=p; for(int i=0;p[i];i++) if(p[i]=='/') b=p+i+1; return b; }
 
-static void draw_folder_icon(int x,int y,uint32_t c){ sys_fill(x+1,y+5,22,14,c); sys_fill(x+1,y+3,10,4,c); sys_rect(x+1,y+3,22,16,0x3A404A); }
+static void draw_folder_icon(int x,int y,uint32_t c){ fx_fill(&fxs,x+1,y+5,22,14,c); fx_fill(&fxs,x+1,y+3,10,4,c); fx_rect(&fxs,x+1,y+3,22,16,0x3A404A); }
 
 static const char* file_ext(const char*name){
     const char*dot=0; for(int i=0;name[i];i++) if(name[i]=='.') dot=name+i;
@@ -92,8 +94,8 @@ static void open_file(const char*fullpath, const char*name, char*status){
     /* unknown extension: try launch directly */
     sys_launch_gui(fullpath,name);
 }
-static void draw_file_icon(int x,int y,uint32_t c){ sys_fill(x+4,y+1,14,18,c); sys_fill(x+14,y+1,4,4,0x20242C); sys_rect(x+4,y+1,14,18,0x5A6270); }
-static void draw_disk_icon(int x,int y,uint32_t c){ sys_fill(x+2,y+4,20,12,0x2A303A); sys_rect(x+2,y+4,20,12,c); sys_fill(x+4,y+12,16,2,c); }
+static void draw_file_icon(int x,int y,uint32_t c){ fx_fill(&fxs,x+4,y+1,14,18,c); fx_fill(&fxs,x+14,y+1,4,4,0x20242C); fx_rect(&fxs,x+4,y+1,14,18,0x5A6270); }
+static void draw_disk_icon(int x,int y,uint32_t c){ fx_fill(&fxs,x+2,y+4,20,12,0x2A303A); fx_rect(&fxs,x+2,y+4,20,12,c); fx_fill(&fxs,x+4,y+12,16,2,c); }
 
 typedef struct { const char*name; const char*path; int special; } shortcut_t; /* special 1=computer */
 static void push_hist(char hist[16][128], int *hcount, int *hpos, const char*path){
@@ -195,12 +197,12 @@ static void draw_ctx_menu(int x,int y,const char*items[],int n,int mx,int my,int
     if(y+h > H-4) y=H-h-4;
     if(x<4) x=4;
     if(y<4) y=4;
-    sys_fill(x+3,y+4,w,h,0x000000);
-    sys_fill(x,y,w,h,0x2A2F38); sys_rect(x,y,w,h,0x5A6270);
+    fx_fill(&fxs,x+3,y+4,w,h,0x000000);
+    fx_fill(&fxs,x,y,w,h,0x2A2F38); fx_rect(&fxs,x,y,w,h,0x5A6270);
     for(int i=0;i<n;i++){
         int iy=y+5+i*ih; int hov=inr(mx,my,x+4,iy,w-8,ih-2);
-        if(hov) sys_fill(x+4,iy,w-8,ih-2,0x0A84FF);
-        sys_text(x+14,iy+6,items[i], hov?0xFFFFFF:0xE6EBF2, hov?0x0A84FF:0x2A2F38);
+        if(hov) fx_fill(&fxs,x+4,iy,w-8,ih-2,0x0A84FF);
+        fx_text(&fxs,x+14,iy+6,items[i], hov?0xFFFFFF:0xE6EBF2, hov?0x0A84FF:0x2A2F38);
     }
 }
 static int ctx_hit(int x,int y,int n,int mx,int my,int W,int H){
@@ -214,25 +216,25 @@ static int ctx_hit(int x,int y,int n,int mx,int my,int W,int H){
 }
 static void draw_modal(int W,int H,const char*title,const char*body,const char*input,int input_mode){
     int mw=420,mh=input_mode?150:170; int x=(W-mw)/2, y=(H-mh)/2;
-    sys_fill(x+4,y+5,mw,mh,0x000000);
-    sys_fill(x,y,mw,mh,0x232831); sys_rect(x,y,mw,mh,0x5A6270);
-    sys_fill(x,y,mw,30,0x2D3440); sys_text(x+12,y+8,title,0xF2F5F8,0x2D3440);
+    fx_fill(&fxs,x+4,y+5,mw,mh,0x000000);
+    fx_fill(&fxs,x,y,mw,mh,0x232831); fx_rect(&fxs,x,y,mw,mh,0x5A6270);
+    fx_fill(&fxs,x,y,mw,30,0x2D3440); fx_text(&fxs,x+12,y+8,title,0xF2F5F8,0x2D3440);
     /* body (single line/simple) */
-    sys_text(x+14,y+48,body,0xDCE3EC,0x232831);
+    fx_text(&fxs,x+14,y+48,body,0xDCE3EC,0x232831);
     if(input_mode){
-        sys_fill(x+14,y+78,mw-28,28,0x171B22); sys_rect(x+14,y+78,mw-28,28,0x4A5565);
-        sys_text(x+20,y+85,input,0xF2F5F8,0x171B22);
-        sys_text(x+20+slen(input)*8,y+85,"_",0xAAB4C2,0x171B22);
-        sys_text(x+14,y+118,"Enter=ok  Esc=cancelar",0x8B95A5,0x232831);
+        fx_fill(&fxs,x+14,y+78,mw-28,28,0x171B22); fx_rect(&fxs,x+14,y+78,mw-28,28,0x4A5565);
+        fx_text(&fxs,x+20,y+85,input,0xF2F5F8,0x171B22);
+        fx_text(&fxs,x+20+slen(input)*8,y+85,"_",0xAAB4C2,0x171B22);
+        fx_text(&fxs,x+14,y+118,"Enter=ok  Esc=cancelar",0x8B95A5,0x232831);
     } else {
-        sys_text(x+14,y+122,"Clique/Enter/Esc para fechar",0x8B95A5,0x232831);
+        fx_text(&fxs,x+14,y+122,"Clique/Enter/Esc para fechar",0x8B95A5,0x232831);
     }
 }
 static unsigned arq_hash_mix(unsigned h, unsigned v){ h ^= v; h *= 16777619u; return h; }
 static unsigned arq_hash_str(unsigned h, const char*s){ if(s) for(int i=0;s[i];i++) h=arq_hash_mix(h,(unsigned char)s[i]); return arq_hash_mix(h,0xffu); }
 
 void _start(void){
-    fb_info_t fb; sys_fb_info(&fb);
+    fb_info_t fb; sys_fb_info(&fb); fx_check(&fxs);
     int W=(int)fb.w, H=(int)fb.h;
     char path[128]="/";
     char hist[16][128]; int hcount=1, hpos=0; scpy(hist[0],"/");
@@ -251,7 +253,7 @@ void _start(void){
     int last_list_comp=-1, have_list=0, prev_input=0; long last_list_tick=0;
 
     for(;;){
-        sys_fb_info(&fb); W=(int)fb.w; H=(int)fb.h;
+        sys_fb_info(&fb); fx_check(&fxs); W=(int)fb.w; H=(int)fb.h;
         /* Listar o disco a cada frame era o maior gasto de CPU do app:
          * relista so apos entrada do usuario, troca de pasta ou 1s. */
         int want_list = !have_list || prev_input || in_computer!=last_list_comp ||
@@ -511,53 +513,53 @@ render:
             last_draw_hash=hh; have_draw_hash=1;
         }
         /* render */
-        sys_fill(0,0,W,H,0x1B1E24);
-        sys_fill(0,0,W,topH,0x232730);
-        sys_fill(0,topH-1,W,1,0x353B45);
+        fx_fill(&fxs,0,0,W,H,0x1B1E24);
+        fx_fill(&fxs,0,0,W,topH,0x232730);
+        fx_fill(&fxs,0,topH-1,W,1,0x353B45);
 
         uint32_t nb=0x2D3340, nbh=0x3A4252;
-        sys_fill(12,10,30,28,inr(mx,my,12,10,30,28)?nbh:nb); sys_rect(12,10,30,28,0x4A5565); sys_text(21,16,"<",0xE6EBF2,inr(mx,my,12,10,30,28)?nbh:nb);
-        sys_fill(46,10,30,28,inr(mx,my,46,10,30,28)?nbh:nb); sys_rect(46,10,30,28,0x4A5565); sys_text(55,16,">",0xE6EBF2,inr(mx,my,46,10,30,28)?nbh:nb);
-        sys_fill(80,10,30,28,inr(mx,my,80,10,30,28)?nbh:nb); sys_rect(80,10,30,28,0x4A5565); sys_text(89,16,"^",0xE6EBF2,inr(mx,my,80,10,30,28)?nbh:nb);
-        sys_fill(122,10,W-134,28,0x1A1E26); sys_rect(122,10,W-134,28,0x3E4755);
-        sys_text(132,16,in_computer?"Computador":path,0xC8D3E0,0x1A1E26);
+        fx_fill(&fxs,12,10,30,28,inr(mx,my,12,10,30,28)?nbh:nb); fx_rect(&fxs,12,10,30,28,0x4A5565); fx_text(&fxs,21,16,"<",0xE6EBF2,inr(mx,my,12,10,30,28)?nbh:nb);
+        fx_fill(&fxs,46,10,30,28,inr(mx,my,46,10,30,28)?nbh:nb); fx_rect(&fxs,46,10,30,28,0x4A5565); fx_text(&fxs,55,16,">",0xE6EBF2,inr(mx,my,46,10,30,28)?nbh:nb);
+        fx_fill(&fxs,80,10,30,28,inr(mx,my,80,10,30,28)?nbh:nb); fx_rect(&fxs,80,10,30,28,0x4A5565); fx_text(&fxs,89,16,"^",0xE6EBF2,inr(mx,my,80,10,30,28)?nbh:nb);
+        fx_fill(&fxs,122,10,W-134,28,0x1A1E26); fx_rect(&fxs,122,10,W-134,28,0x3E4755);
+        fx_text(&fxs,132,16,in_computer?"Computador":path,0xC8D3E0,0x1A1E26);
 
-        sys_fill(0,topH,sideW,H-topH,0x20242C);
-        sys_fill(sideW-1,topH,1,H-topH,0x343B47);
-        sys_text(16,topH+14,"Locais",0x8B95A5,0x20242C);
+        fx_fill(&fxs,0,topH,sideW,H-topH,0x20242C);
+        fx_fill(&fxs,sideW-1,topH,1,H-topH,0x343B47);
+        fx_text(&fxs,16,topH+14,"Locais",0x8B95A5,0x20242C);
         for(int i=0;i<scn;i++){
             int iy=topH+36+i*34;
             int active = seqs(path,sc[i].path);
             int hov=inr(mx,my,8,iy,sideW-16,30);
             uint32_t bg=active?0x2B5EA8:(hov?0x2A303A:0x20242C);
-            if(active||hov) sys_fill(8,iy,sideW-16,30,bg);
+            if(active||hov) fx_fill(&fxs,8,iy,sideW-16,30,bg);
             if(sc[i].special) draw_disk_icon(16,iy+6,active?0xFFFFFF:0x8AB4F8);
             else draw_folder_icon(16,iy+5,active?0xFFFFFF:0x7DCFFF);
-            sys_text(44,iy+8,sc[i].name,active?0xFFFFFF:0xDCE3EC,bg);
+            fx_text(&fxs,44,iy+8,sc[i].name,active?0xFFFFFF:0xDCE3EC,bg);
         }
 
-        sys_fill(listX-4,listY-4,listW+8,listH+8,0x181B21);
-        sys_rect(listX-4,listY-4,listW+8,listH+8,0x343B47);
-        sys_text(listX,listY,"Nome",0x8893A2,0x181B21);
-        sys_fill(listX,listY+20,listW,1,0x343B47);
+        fx_fill(&fxs,listX-4,listY-4,listW+8,listH+8,0x181B21);
+        fx_rect(&fxs,listX-4,listY-4,listW+8,listH+8,0x343B47);
+        fx_text(&fxs,listX,listY,"Nome",0x8893A2,0x181B21);
+        fx_fill(&fxs,listX,listY+20,listW,1,0x343B47);
 
-        if(n==0){ sys_text(listX+10,y0+10,"Pasta vazia",0x7C8796,0x181B21); }
+        if(n==0){ fx_text(&fxs,listX+10,y0+10,"Pasta vazia",0x7C8796,0x181B21); }
         for(int i=scroll;i<n && i<scroll+mshow;i++){
             int ry=y0+(i-scroll)*rowH;
             int isSel=(i==sel);
             int hov=inr(mx,my,listX,ry,listW,rowH-2);
             uint32_t bg=isSel?0x2C5FA8:(hov?0x242933:0x181B21);
-            if(isSel||hov) sys_fill(listX,ry,listW,rowH-2,bg);
+            if(isSel||hov) fx_fill(&fxs,listX,ry,listW,rowH-2,bg);
             if(in_computer) draw_disk_icon(listX+8,ry+5,isSel?0xFFFFFF:0x8AB4F8);
             else if(nodes[i].type==2) draw_folder_icon(listX+8,ry+4,isSel?0xFFFFFF:0x7DCFFF);
             else draw_file_icon(listX+8,ry+3,isSel?0xFFFFFF:0xD6DEE8);
-            sys_text(listX+38,ry+7,nodes[i].name,isSel?0xFFFFFF:0xDCE3EC,bg);
+            fx_text(&fxs,listX+38,ry+7,nodes[i].name,isSel?0xFFFFFF:0xDCE3EC,bg);
         }
 
         /* status bar */
-        sys_fill(0,H-22,W,22,0x20242C); sys_rect(0,H-22,W,1,0x343B47);
-        if(status[0]) sys_text(10,H-15,status,0xAAB4C2,0x20242C);
-        else sys_text(10,H-15,"Clique direito: menu de contexto",0x6F7A8A,0x20242C);
+        fx_fill(&fxs,0,H-22,W,22,0x20242C); fx_rect(&fxs,0,H-22,W,1,0x343B47);
+        if(status[0]) fx_text(&fxs,10,H-15,status,0xAAB4C2,0x20242C);
+        else fx_text(&fxs,10,H-15,"Clique direito: menu de contexto",0x6F7A8A,0x20242C);
         { /* uso do disco (statfs) no canto direito da barra de status */
             vfs_statfs_t sf;
             if(sys_statfs(&sf)==0 && sf.total_bytes){
@@ -565,7 +567,7 @@ render:
                 char db[32]; db[0]=0; scat(db,"Disco ");
                 { char t[16]; int ti=0; unsigned long v=pct; if(!v)t[ti++]='0'; while(v>0){t[ti++]='0'+(v%10);v/=10;} int di=slen(db); while(ti>0)db[di++]=t[--ti]; db[di]=0; }
                 scat(db,"% usado");
-                sys_text(W-10-slen(db)*8,H-15,db,0x8893A2,0x20242C);
+                fx_text(&fxs,W-10-slen(db)*8,H-15,db,0x8893A2,0x20242C);
             }
         }
 
@@ -593,7 +595,7 @@ render:
         else if(modal==2) draw_modal(W,H,modal_title,modal_body,"",0);
 
         last_mb=mb;
-        sys_present();
+        fx_present(&fxs);
         sys_sleep(33); /* teto ~30fps */
     }
 }

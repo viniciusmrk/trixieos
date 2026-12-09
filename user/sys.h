@@ -24,7 +24,13 @@ static inline long sys_fb_reset_clip(void){ return _sc(72,0,0,0,0,0,0); }
 static inline long sys_cursor_set(int x,int y){ return _sc(76,x,y,0,0,0,0); }
 typedef struct { char name[16]; uint64_t sectors; uint32_t sector_size; uint32_t removable; uint32_t online; uint32_t pad; } blk_info_t;
 static inline long sys_blk_list(blk_info_t*o,int max){ return _sc(77,(long)o,max,0,0,0,0); }
-typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; } render_stats_t;
+typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; uint64_t gpu_batches; uint64_t gpu_fallbacks; uint64_t present_rechecks; } render_stats_t;
+/* IronGFX (libirongfx): superficie mapeada + copia GPU */
+typedef struct { uint64_t va; uint32_t w,h,pitch; uint32_t gpu; uint32_t gen; uint32_t bpp; } fx_info_t;
+static inline long sys_fx_map(fx_info_t*o){ return _sc(81,(long)o,0,0,0,0,0); }
+static inline long sys_fx_damage(int x,int y,int w,int h){ return _sc(83,x,y,w,h,0,0); }
+typedef struct { int32_t dst_tid,dx,dy,src_tid,sx,sy,w,h; } fx_copy_desc_t;
+static inline long sys_fx_copy_gpu(fx_copy_desc_t*d){ return _sc(84,(long)d,0,0,0,0,0); }
 static inline long sys_render_stats(render_stats_t*st){ return _sc(73,(long)st,0,0,0,0,0); }
 static inline long sys_app_install(const char*path){ return _sc(74,(long)path,0,0,0,0,0); }
 static inline long sys_get_event(app_event_t*e){ return _sc(16,(long)e,0,0,0,0,0); }

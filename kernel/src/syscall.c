@@ -568,7 +568,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             gfx2d_winbuf_free_zombies_for(wb->owner_tid);
             o->va=FX_ARENA_VA; o->w=wb->w; o->h=wb->h; o->pitch=wb->pitch;
             o->gpu=(wb->ggtt_off!=~0u && irongfx_ready())?1u:0u;
-            o->gen=wb->gen; o->pad=0;
+            o->gen=wb->gen; o->pad=wb->w?(wb->pitch/wb->w):4u; /* bpp (3 ou 4) */
             gfx2d_unlock();
             return 0;
         }

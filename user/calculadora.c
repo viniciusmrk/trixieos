@@ -1,4 +1,6 @@
 #include "sys.h"
+#include "libirongfx.h"
+static fx_surface_t fxs; /* IronGFX: superficie mapeada da janela */
 static int slen(const char*s){int n=0;while(s[n])n++;return n;}
 static void scpy(char*d,const char*s){while(*s)*d++=*s++;*d=0;}
 static void scat(char*d,const char*s){while(*d)d++;while(*s)*d++=*s++;*d=0;}
@@ -9,15 +11,15 @@ static int inr(int mx,int my,int x,int y,int w,int h){return mx>=x&&mx<x+w&&my>=
 
 static void draw_btn(int x,int y,int w,int h,const char*lbl,uint32_t bg,uint32_t fg,int hot){
     if(hot) bg = (bg==0x2D2F36)?0x3A3D45:(bg==0xFF9F0A?0xFFB340:0x50545E);
-    sys_fill(x+2,y+2,w-4,h-4,bg);
-    sys_rect(x+2,y+2,w-4,h-4,hot?0x7A7F88:0x454850);
+    fx_fill(&fxs,x+2,y+2,w-4,h-4,bg);
+    fx_rect(&fxs,x+2,y+2,w-4,h-4,hot?0x7A7F88:0x454850);
     int tx=x+(w-slen(lbl)*8)/2;
     int ty=y+(h-16)/2;
-    sys_text(tx,ty,lbl,fg,bg);
+    fx_text(&fxs,tx,ty,lbl,fg,bg);
 }
 
 void _start(void){
-    fb_info_t fb; sys_fb_info(&fb);
+    fb_info_t fb; sys_fb_info(&fb); fx_check(&fxs);
     int W=(int)fb.w, H=(int)fb.h;
     char disp[32]="0"; int acc=0; char op=0; int newnum=1;
     const char *rows[5][4]={{"C","+/-","%","/"},{"7","8","9","*"},{ "4","5","6","-"},{"1","2","3","+"},{"0",".","=","="}};
@@ -29,7 +31,7 @@ void _start(void){
     char last_disp[32]=""; int last_acc=0, have_draw=0, last_newnum=-1, last_mx=0, last_my=0, last_W=0, last_H=0;
     char last_op=0;
     for(;;){
-        sys_fb_info(&fb); W=(int)fb.w; H=(int)fb.h; /* refresh: 1a chamada pode vir antes do bind da janela */
+        sys_fb_info(&fb); fx_check(&fxs); W=(int)fb.w; H=(int)fb.h; /* refresh: 1a chamada pode vir antes do bind da janela */
         /* geometria + eventos ANTES de desenhar (permite pular o frame) */
         int pad=8;
         int cx=pad, cy=pad, cw=W-pad*2, ch=H-pad*2;
@@ -100,18 +102,18 @@ void _start(void){
             last_mb=mb; sys_sleep(33); continue;
         }
 
-        sys_fill(0,0,W,H,0x1C1E22);
-        sys_fill(cx,cy,cw,ch,0x23262C);
-        sys_rect(cx,cy,cw,ch,0x3A3F48);
+        fx_fill(&fxs,0,0,W,H,0x1C1E22);
+        fx_fill(&fxs,cx,cy,cw,ch,0x23262C);
+        fx_rect(&fxs,cx,cy,cw,ch,0x3A3F48);
         /* display */
         int dx=cx+16, dy=cy+20, dw=cw-32, dh=72;
-        sys_fill(dx,dy,dw,dh,0x15171B);
-        sys_rect(dx,dy,dw,dh,0x40454F);
+        fx_fill(&fxs,dx,dy,dw,dh,0x15171B);
+        fx_rect(&fxs,dx,dy,dw,dh,0x40454F);
         char opbuf[2]={op?op:0,0};
-        if(op) sys_text(dx+10,dy+8,opbuf,0xFF9F0A,0x15171B);
+        if(op) fx_text(&fxs,dx+10,dy+8,opbuf,0xFF9F0A,0x15171B);
         int dlen=slen(disp);
         int tx=dx+dw-12-dlen*8; if(tx<dx+8) tx=dx+8;
-        sys_text(tx,dy+30,disp,0xF5F5F7,0x15171B);
+        fx_text(&fxs,tx,dy+30,disp,0xF5F5F7,0x15171B);
         /* buttons */
         for(int r=0;r<5;r++){
             for(int c=0;c<4;c++){
@@ -130,7 +132,7 @@ void _start(void){
         last_mx=mx; last_my=my; last_W=W; last_H=H; have_draw=1;
 
         last_mb=mb;
-        sys_present();
+        fx_present(&fxs);
         sys_sleep(33); /* teto ~30fps */
     }
 }

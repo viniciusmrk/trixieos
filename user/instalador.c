@@ -3,6 +3,8 @@
  * Mostra nome/versao/autor/descricao/deps do pacote e instala via
  * syscall 74 (kernel confere deps de novo e extrai). */
 #include "sys.h"
+#include "libirongfx.h"
+static fx_surface_t fxs; /* IronGFX: superficie mapeada da janela */
 
 static int slen(const char*s){int n=0;while(s&&s[n])n++;return n;}
 static void scpy(char*d,const char*s){if(!d)return;if(!s){d[0]=0;return;}int i=0;while(s[i]&&i<250){d[i]=s[i];i++;}d[i]=0;}
@@ -103,10 +105,10 @@ static void scan_package(void){
 
 static void button(int x,int y,int w,int h,const char *label,int hot,int enabled){
     uint32_t bg = !enabled ? 0x2A2F38 : (hot ? 0x0A84FF : 0x2D6CDF);
-    sys_fill(x,y,w,h,bg);
-    sys_rect(x,y,w,h,enabled?0x7AA2F7:0x3A4150);
+    fx_fill(&fxs,x,y,w,h,bg);
+    fx_rect(&fxs,x,y,w,h,enabled?0x7AA2F7:0x3A4150);
     int tx = x + (w - slen(label)*8)/2;
-    sys_text(tx, y+10, label, enabled?0xFFFFFF:0x6B7686, bg);
+    fx_text(&fxs,tx, y+10, label, enabled?0xFFFFFF:0x6B7686, bg);
 }
 
 void _start(void){
@@ -120,7 +122,7 @@ void _start(void){
 
     int last_hover=-1, last_state=-1, last_W=0, last_H=0, last_mb=0;
     for(;;){
-        fb_info_t fb; sys_fb_info(&fb);
+        fb_info_t fb; sys_fb_info(&fb); fx_check(&fxs);
         int W=(int)fb.w, H=(int)fb.h;
         if(W<=0||H<=0){ W=800; H=600; }
         app_event_t ev; int key=0,mx=0,my=0,mb=0; long eret;
@@ -137,9 +139,9 @@ void _start(void){
         if(click && hov==2) sys_exit();
         if(click && hov==1 && can_install){
             state=1;
-            sys_fill(0,0,W,H,0x1B1E24);
-            sys_text(16,16,"Instalando...",0xE8EDF3,0x1B1E24);
-            sys_present();
+            fx_fill(&fxs,0,0,W,H,0x1B1E24);
+            fx_text(&fxs,16,16,"Instalando...",0xE8EDF3,0x1B1E24);
+            fx_present(&fxs);
             install_rc = sys_app_install(pkgpath);
             state = (install_rc==0)?2:3;
         }
@@ -148,39 +150,39 @@ void _start(void){
         last_hover=hov; last_state=state; last_W=W; last_H=H;
 
         uint32_t bg=0x1B1E24;
-        sys_fill(0,0,W,H,bg);
-        sys_text(16,14,"Instalador de pacotes",0x7DCFFF,bg);
+        fx_fill(&fxs,0,0,W,H,bg);
+        fx_text(&fxs,16,14,"Instalador de pacotes",0x7DCFFF,bg);
         int y=44;
         if(!pkgpath[0]){
-            sys_text(16,y,"Nenhum pacote selecionado.",0xFF9F0A,bg);
+            fx_text(&fxs,16,y,"Nenhum pacote selecionado.",0xFF9F0A,bg);
         } else if(state==4 || !have_manifest){
             char ln[200]; ln[0]=0; scat(ln,"Pacote: "); scat(ln,pkgpath);
-            sys_text(16,y,ln,0xE8EDF3,bg); y+=22;
-            sys_text(16,y,"manifest.txpk nao encontrado no pacote.",0xFF5F57,bg);
+            fx_text(&fxs,16,y,ln,0xE8EDF3,bg); y+=22;
+            fx_text(&fxs,16,y,"manifest.txpk nao encontrado no pacote.",0xFF5F57,bg);
         } else {
             char ln[200];
-            ln[0]=0; scat(ln,"Pacote: "); scat(ln,pkgpath); sys_text(16,y,ln,0x8892A0,bg); y+=22;
-            ln[0]=0; scat(ln,"Nome: "); scat(ln,f_name[0]?f_name:"?"); sys_text(16,y,ln,0xE8EDF3,bg); y+=20;
+            ln[0]=0; scat(ln,"Pacote: "); scat(ln,pkgpath); fx_text(&fxs,16,y,ln,0x8892A0,bg); y+=22;
+            ln[0]=0; scat(ln,"Nome: "); scat(ln,f_name[0]?f_name:"?"); fx_text(&fxs,16,y,ln,0xE8EDF3,bg); y+=20;
             ln[0]=0; scat(ln,"Versao: "); scat(ln,f_ver[0]?f_ver:"?");
-            scat(ln,"    Autor: "); scat(ln,f_auth[0]?f_auth:"?"); sys_text(16,y,ln,0xC8D3E0,bg); y+=20;
-            if(f_desc[0]){ ln[0]=0; scat(ln,f_desc); sys_text(16,y,ln,0x8892A0,bg); y+=20; }
-            if(f_exec[0]){ ln[0]=0; scat(ln,"Exec: "); scat(ln,f_exec); sys_text(16,y,ln,0x8892A0,bg); y+=20; }
-            ln[0]=0; scat(ln,"Dependencias: "); scat(ln,f_deps[0]?f_deps:"(nenhuma)"); sys_text(16,y,ln,0xC8D3E0,bg); y+=24;
-            if(missing_dep[0]){ ln[0]=0; scat(ln,"Dependencia ausente: "); scat(ln,missing_dep); sys_text(16,y,ln,0xFF5F57,bg); }
-            else sys_text(16,y,"Dependencias OK - pronto para instalar",0x7EE787,bg);
+            scat(ln,"    Autor: "); scat(ln,f_auth[0]?f_auth:"?"); fx_text(&fxs,16,y,ln,0xC8D3E0,bg); y+=20;
+            if(f_desc[0]){ ln[0]=0; scat(ln,f_desc); fx_text(&fxs,16,y,ln,0x8892A0,bg); y+=20; }
+            if(f_exec[0]){ ln[0]=0; scat(ln,"Exec: "); scat(ln,f_exec); fx_text(&fxs,16,y,ln,0x8892A0,bg); y+=20; }
+            ln[0]=0; scat(ln,"Dependencias: "); scat(ln,f_deps[0]?f_deps:"(nenhuma)"); fx_text(&fxs,16,y,ln,0xC8D3E0,bg); y+=24;
+            if(missing_dep[0]){ ln[0]=0; scat(ln,"Dependencia ausente: "); scat(ln,missing_dep); fx_text(&fxs,16,y,ln,0xFF5F57,bg); }
+            else fx_text(&fxs,16,y,"Dependencias OK - pronto para instalar",0x7EE787,bg);
             y+=22;
-            if(state==1) sys_text(16,y,"Instalando...",0xE8EDF3,bg);
-            else if(state==2) sys_text(16,y,"Instalado com sucesso! O app ja esta na dock.",0x7EE787,bg);
+            if(state==1) fx_text(&fxs,16,y,"Instalando...",0xE8EDF3,bg);
+            else if(state==2) fx_text(&fxs,16,y,"Instalado com sucesso! O app ja esta na dock.",0x7EE787,bg);
             else if(state==3){
                 const char *m = install_rc==-2 ? "Erro: pacote sem manifest.txpk" :
                                 install_rc==-3 ? "Erro: dependencia ausente" :
                                 install_rc==-4 ? "Erro: falha ao extrair o pacote" : "Erro ao instalar";
-                sys_text(16,y,m,0xFF5F57,bg);
+                fx_text(&fxs,16,y,m,0xFF5F57,bg);
             }
         }
         button(bx1,by,bw,bh, state==2?"Instalado":"Instalar", hov==1, can_install);
         button(bx2,by,bw,bh, state==2?"Fechar":"Cancelar", hov==2, 1);
-        sys_present();
+        fx_present(&fxs);
         sys_sleep(16);
     }
 }

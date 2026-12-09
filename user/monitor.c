@@ -5,6 +5,8 @@
  * - tabela de processos ordenada por CPU: PID, nome, %CPU, memoria
  *   (paginas privadas), estado e tempo acumulado de CPU */
 #include "sys.h"
+#include "libirongfx.h"
+static fx_surface_t fxs; /* IronGFX: superficie mapeada da janela */
 
 static int slen(const char*s){int n=0;while(s&&s[n])n++;return n;}
 static void scat(char*d,const char*s){if(!d||!s)return;while(*d)d++;while(*s)*d++=*s++;*d=0;}
@@ -29,21 +31,21 @@ static uint32_t pct_color(int pct){
 }
 static void bar(int x,int y,int w,int pct){
     if(pct<0)pct=0; if(pct>100)pct=100;
-    sys_fill(x-1,y-1,w+2,14,0x3A4352);
-    sys_fill(x,y,w,12,0x232936);
+    fx_fill(&fxs,x-1,y-1,w+2,14,0x3A4352);
+    fx_fill(&fxs,x,y,w,12,0x232936);
     int fw=(w*pct)/100;
-    if(fw>0) sys_fill(x,y,fw,12,pct_color(pct));
+    if(fw>0) fx_fill(&fxs,x,y,fw,12,pct_color(pct));
 }
 static void text_pct(int x,int y,int pct,uint32_t bg){
     char nb[24]; nb[0]=0; u2s((unsigned int)pct,nb); scat(nb,"%");
-    sys_fill(x,y-2,slen(nb)*8+4,16,bg);
-    sys_text(x,y,nb,0xE8EDF3,bg);
+    fx_fill(&fxs,x,y-2,slen(nb)*8+4,16,bg);
+    fx_text(&fxs,x,y,nb,0xE8EDF3,bg);
 }
 static void graph(int x,int y,int w,int h,int *hist,int n,uint32_t color){
-    sys_fill(x,y,w,h,0x10131A);
+    fx_fill(&fxs,x,y,w,h,0x10131A);
     for(int g=1;g<4;g++){
         int gy=y+h-(h*g)/4;
-        sys_fill(x,gy,w,1,0x1E242E);
+        fx_fill(&fxs,x,gy,w,1,0x1E242E);
     }
     if(n>1){
         for(int i=1;i<n;i++){
@@ -55,10 +57,10 @@ static void graph(int x,int y,int w,int h,int *hist,int n,uint32_t color){
             int y0=y+h-1-(v0*(h-1))/100;
             int y1=y+h-1-(v1*(h-1))/100;
             int lo=y1<y0?y1:y0, hi=y1>y0?y1:y0;
-            sys_fill(px,lo,1,hi-lo+1,color);
+            fx_fill(&fxs,px,lo,1,hi-lo+1,color);
         }
     }
-    sys_rect(x,y,w,h,0x3A4352);
+    fx_rect(&fxs,x,y,w,h,0x3A4352);
 }
 static void fmt_mem(uint64_t bytes,char*out){
     out[0]=0;
@@ -85,16 +87,16 @@ static const char* state_str(int s){
 typedef struct { int id; int state; char name[32]; int pct; uint64_t mem; uint64_t ticks; } proc_t;
 
 void _start(void){
-    fb_info_t fb; sys_fb_info(&fb);
+    fb_info_t fb; sys_fb_info(&fb); fx_check(&fxs);
     uint64_t prev_ticks[16], prev_idle[16];
     int pcts[16];
     int have_prev=0;
     long last_sample=0;
     int ncpus=0, total_pct=0;
     unsigned long mem_total_p=0, mem_free_p=0;
-    uint64_t r_backlog=0, r_timeouts=0, r_maxbacklog=0, r_flips=0;
+    uint64_t r_backlog=0, r_timeouts=0, r_maxbacklog=0, r_flips=0, r_gpub=0, r_gpuf=0;
     uint32_t r_flipon=0;
-    uint64_t drawn_rbacklog=(uint64_t)-1, drawn_rtimeouts=0, drawn_rflips=(uint64_t)-1;
+    uint64_t drawn_rbacklog=(uint64_t)-1, drawn_rtimeouts=0, drawn_rflips=(uint64_t)-1, drawn_rgpub=(uint64_t)-1, drawn_rgpuf=0;
     uint32_t in_usb=0, in_ps2=0, drawn_inusb=0xFFFFFFFFu, drawn_inps2=0xFFFFFFFFu;
     uint64_t prev_task_ticks[128];
     proc_t procs[32]; int nproc=0;
@@ -106,7 +108,7 @@ void _start(void){
     proc_t drawn_procs[32];
 
     for(;;){
-        sys_fb_info(&fb);
+        sys_fb_info(&fb); fx_check(&fxs);
         int W=(int)fb.w, H=(int)fb.h;
         if(W<=0||H<=0){ W=800; H=600; }
 
@@ -139,7 +141,7 @@ void _start(void){
                 ncpus=n;
             }
             { unsigned long mi=sys_meminfo(); mem_total_p=mi&0xffffffffUL; mem_free_p=(mi>>32)&0xffffffffUL; }
-            { render_stats_t rs; if(sys_render_stats(&rs)==0){ r_backlog=rs.backlog; r_timeouts=rs.timeouts; r_maxbacklog=rs.max_backlog; r_flips=rs.flips; r_flipon=rs.flip_on; } }
+            { render_stats_t rs; if(sys_render_stats(&rs)==0){ r_backlog=rs.backlog; r_timeouts=rs.timeouts; r_maxbacklog=rs.max_backlog; r_flips=rs.flips; r_flipon=rs.flip_on; r_gpub=rs.gpu_batches; r_gpuf=rs.gpu_fallbacks; } }
             { long ic = sys_input_counts(); in_usb=(uint32_t)ic; in_ps2=(uint32_t)((uint64_t)ic>>32); }
             /* processos */
             {
@@ -182,6 +184,7 @@ void _start(void){
             int changed = !drawn_valid || mem_total_p!=drawn_totp || mem_free_p!=drawn_frep ||
                           ncpus!=drawn_ncpus || total_pct!=drawn_total || nproc!=drawn_nproc ||
                           r_backlog!=drawn_rbacklog || r_timeouts!=drawn_rtimeouts || r_flips!=drawn_rflips ||
+                          r_gpub!=drawn_rgpub || r_gpuf!=drawn_rgpuf ||
                           in_usb!=drawn_inusb || in_ps2!=drawn_inps2;
             if(!changed) for(int i=0;i<ncpus;i++) if(pcts[i]!=drawn_pcts[i]) changed=1;
             if(!changed) for(int i=0;i<nproc;i++)
@@ -193,8 +196,8 @@ void _start(void){
         }
 
         uint32_t bg=0x141821;
-        sys_fill(0,0,W,H,bg);
-        sys_text(12,8,"Monitor do Sistema",0x7DCFFF,bg);
+        fx_fill(&fxs,0,0,W,H,bg);
+        fx_text(&fxs,12,8,"Monitor do Sistema",0x7DCFFF,bg);
 
         unsigned long tot_mb=(mem_total_p*4096UL)/(1024*1024);
         unsigned long fre_mb=(mem_free_p*4096UL)/(1024*1024);
@@ -204,10 +207,10 @@ void _start(void){
         /* graficos lado a lado */
         int gw=(W-36)/2;
         { char lb[48]; lb[0]=0; scat(lb,"CPU total "); { char nb[16]; u2s((unsigned int)total_pct,nb); scat(lb,nb); scat(lb,"%"); }
-          sys_text(12,28,lb,0xE8EDF3,bg); }
+          fx_text(&fxs,12,28,lb,0xE8EDF3,bg); }
         graph(12,46,gw,52,hist_cpu,hist_n,0x7EE787);
         { char lb[48]; lb[0]=0; scat(lb,"Memoria "); { unsigned long pt10=tot_mb?(used_mb*1000)/tot_mb:0; char nb[16]; u2s((unsigned int)(pt10/10),nb); scat(lb,nb); scat(lb,"."); nb[0]=(char)('0'+(pt10%10)); nb[1]=0; scat(lb,nb); scat(lb,"%"); }
-          sys_text(24+gw,28,lb,0xE8EDF3,bg); }
+          fx_text(&fxs,24+gw,28,lb,0xE8EDF3,bg); }
         graph(24+gw,46,gw,52,hist_mem,hist_n,0x6CB6FF);
 
         /* memoria (numeros) */
@@ -223,65 +226,67 @@ void _start(void){
           u2s((unsigned int)kern_mb,nb); scat(ln,nb); scat(ln,")  livre ");
           u2s((unsigned int)fre_mb,nb); scat(ln,nb); scat(ln," MiB  total ");
           u2s((unsigned int)tot_mb,nb); scat(ln,nb); scat(ln," MiB");
-          sys_text(12,104,ln,0x8892A0,bg); }
+          fx_text(&fxs,12,104,ln,0x8892A0,bg); }
 
         /* CPU por nucleo (barras compactas) */
         int y=126;
-        sys_text(12,y,"CPU por nucleo",0xE8EDF3,bg); y+=20;
+        fx_text(&fxs,12,y,"CPU por nucleo",0xE8EDF3,bg); y+=20;
         int show_cores = ncpus<6?ncpus:6;
         for(int i=0;i<show_cores;i++){
             char lb[32]; lb[0]=0; scat(lb,"Nucleo "); { char nb[12]; u2s((unsigned int)i,nb); scat(lb,nb); }
-            sys_text(12,y+1,lb,0xC8D3E0,bg);
+            fx_text(&fxs,12,y+1,lb,0xC8D3E0,bg);
             bar(110,y,W-240,pcts[i]);
             text_pct(W-118,y-1,pcts[i],bg);
             y+=20;
         }
-        if(ncpus>6){ char lb[32]; lb[0]=0; scat(lb,"+"); { char nb[12]; u2s((unsigned int)(ncpus-6),nb); scat(lb,nb); scat(lb," nucleos"); } sys_text(12,y+1,lb,0x8892A0,bg); y+=20; }
+        if(ncpus>6){ char lb[32]; lb[0]=0; scat(lb,"+"); { char nb[12]; u2s((unsigned int)(ncpus-6),nb); scat(lb,nb); scat(lb," nucleos"); } fx_text(&fxs,12,y+1,lb,0x8892A0,bg); y+=20; }
 
         /* tabela de processos */
         y+=4;
-        sys_text(12,y,sort_mem?"Processos (por memoria) [m]":"Processos (por CPU) [m]",0xE8EDF3,bg); y+=18;
-        sys_text(12,y,"PID",0x7DCFFF,bg);
-        sys_text(64,y,"Processo",0x7DCFFF,bg);
-        sys_text(330,y,"CPU%",0x7DCFFF,bg);
-        sys_text(410,y,"Memoria",0x7DCFFF,bg);
-        sys_text(520,y,"Estado",0x7DCFFF,bg);
-        sys_text(580,y,"Tempo",0x7DCFFF,bg);
+        fx_text(&fxs,12,y,sort_mem?"Processos (por memoria) [m]":"Processos (por CPU) [m]",0xE8EDF3,bg); y+=18;
+        fx_text(&fxs,12,y,"PID",0x7DCFFF,bg);
+        fx_text(&fxs,64,y,"Processo",0x7DCFFF,bg);
+        fx_text(&fxs,330,y,"CPU%",0x7DCFFF,bg);
+        fx_text(&fxs,410,y,"Memoria",0x7DCFFF,bg);
+        fx_text(&fxs,520,y,"Estado",0x7DCFFF,bg);
+        fx_text(&fxs,580,y,"Tempo",0x7DCFFF,bg);
         y+=16;
-        sys_fill(12,y,W-24,1,0x3A4352); y+=4;
+        fx_fill(&fxs,12,y,W-24,1,0x3A4352); y+=4;
         int maxrows=(H-28-y)/16; if(maxrows<0)maxrows=0;
         int rows=nproc<maxrows?nproc:maxrows;
         for(int i=0;i<rows;i++){
             proc_t *pr=&procs[i];
             char nb[24], mb[24], tb[16];
-            u2s((unsigned int)pr->id,nb); sys_text(12,y,nb,0xC8D3E0,bg);
-            { const char *nm=pr->name; for(const char *p=pr->name;*p;p++) if(*p=='/') nm=p+1; sys_text(64,y,nm,0xE8EDF3,bg); }
-            u2s((unsigned int)pr->pct,nb); scat(nb,"%"); sys_text(330,y,nb,0xE8EDF3,bg);
-            fmt_mem(pr->mem,mb); sys_text(410,y,mb,0xC8D3E0,bg);
-            sys_text(520,y,state_str(pr->state),0x8892A0,bg);
-            fmt_time(pr->ticks,tb); sys_text(580,y,tb,0x8892A0,bg);
+            u2s((unsigned int)pr->id,nb); fx_text(&fxs,12,y,nb,0xC8D3E0,bg);
+            { const char *nm=pr->name; for(const char *p=pr->name;*p;p++) if(*p=='/') nm=p+1; fx_text(&fxs,64,y,nm,0xE8EDF3,bg); }
+            u2s((unsigned int)pr->pct,nb); scat(nb,"%"); fx_text(&fxs,330,y,nb,0xE8EDF3,bg);
+            fmt_mem(pr->mem,mb); fx_text(&fxs,410,y,mb,0xC8D3E0,bg);
+            fx_text(&fxs,520,y,state_str(pr->state),0x8892A0,bg);
+            fmt_time(pr->ticks,tb); fx_text(&fxs,580,y,tb,0x8892A0,bg);
             y+=16;
         }
         if(nproc>rows){
             char ln[48]; ln[0]=0; scat(ln,"+"); { char nb[12]; u2s((unsigned int)(nproc-rows),nb); scat(ln,nb); scat(ln," processos"); }
-            sys_text(12,y,ln,0x8892A0,bg);
+            fx_text(&fxs,12,y,ln,0x8892A0,bg);
         }
         { char ln[128], nb[24]; ln[0]=0; scat(ln,"Render: fila "); u2s((unsigned int)r_backlog,nb); scat(ln,nb);
           scat(ln,"  max "); u2s((unsigned int)r_maxbacklog,nb); scat(ln,nb);
           scat(ln,"  timeouts "); u2s((unsigned int)r_timeouts,nb); scat(ln,nb);
           scat(ln,"  flip "); scat(ln, r_flipon?"on ":"off "); u2s((unsigned int)r_flips,nb); scat(ln,nb);
           scat(ln,"  inp "); u2s(in_usb,nb); scat(ln,nb); scat(ln,"/"); u2s(in_ps2,nb); scat(ln,nb);
-          sys_text(12,y+16,ln,0x8892A0,bg); }
+          scat(ln,"  gpu "); u2s((unsigned int)r_gpub,nb); scat(ln,nb); scat(ln,"/"); u2s((unsigned int)r_gpuf,nb); scat(ln,nb);
+          fx_text(&fxs,12,y+16,ln,0x8892A0,bg); }
 
         /* salva snapshot do que foi desenhado */
         drawn_valid=1; drawn_ncpus=ncpus; drawn_total=total_pct; drawn_nproc=nproc;
         drawn_totp=mem_total_p; drawn_frep=mem_free_p;
         drawn_rbacklog=r_backlog; drawn_rtimeouts=r_timeouts; drawn_rflips=r_flips;
+        drawn_rgpub=r_gpub; drawn_rgpuf=r_gpuf;
         drawn_inusb=in_usb; drawn_inps2=in_ps2;
         for(int i=0;i<16;i++) drawn_pcts[i]=i<ncpus?pcts[i]:0;
         for(int i=0;i<nproc;i++) drawn_procs[i]=procs[i];
 
-        sys_present();
+        fx_present(&fxs);
         sys_sleep(33);
     }
 }

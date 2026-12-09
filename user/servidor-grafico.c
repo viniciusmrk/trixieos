@@ -10,10 +10,12 @@
  * Kernel fornece apenas drivers + syscalls de framebuffer/input/janelas.
  */
 #include "sys.h"
+#include "libirongfx.h"
+static fx_surface_t desk; /* IronGFX modo fila (composicao ordenada) */
 
 static int slen2(const char *s){ int n=0; while(s && s[n]) n++; return n; }
 static int seqs2(const char *a, const char *b){ if(!a||!b) return 0; int i=0; while(a[i]&&b[i]){ if(a[i]!=b[i]) return 0; i++; } return a[i]==b[i]; }
-static void put_str(int x,int y,const char*s,uint32_t fg,uint32_t bg){ sys_text(x,y,s,fg,bg); }
+static void put_str(int x,int y,const char*s,uint32_t fg,uint32_t bg){ fx_text(&desk,x,y,s,fg,bg); }
 
 static int isqrt_int(int v){ int r=0; while((r+1)*(r+1)<=v) r++; return r; }
 
@@ -23,13 +25,13 @@ static void fill_rounded(int x,int y,int w,int h,int r,uint32_t col){
     if (r > h/2) r = h/2;
     /* Banda central cheia (1 op) + linhas dos cantos (2r ops):
      * antes era 1 sys_fill por linha (~450 ops por janela!). */
-    if (h - 2*r > 0) sys_fill(x, y+r, w, h-2*r, col);
+    if (h - 2*r > 0) fx_fill(&desk,x, y+r, w, h-2*r, col);
     for (int row = 0; row < r; row++) {
         int dy = r - row;
         int inset = r - isqrt_int(r*r - dy*dy);
         if (w - 2*inset > 0) {
-            sys_fill(x+inset, y+row, w-2*inset, 1, col);
-            sys_fill(x+inset, y+h-1-row, w-2*inset, 1, col);
+            fx_fill(&desk,x+inset, y+row, w-2*inset, 1, col);
+            fx_fill(&desk,x+inset, y+h-1-row, w-2*inset, 1, col);
         }
     }
 }
@@ -49,7 +51,7 @@ static void draw_cursor(int mx,int my){
             unsigned char c = CURSOR_COV[y][x];
             if (!c) continue;
             uint32_t col = c > 200 ? 0x05070A : c > 100 ? 0x141C28 : 0x1C2736;
-            sys_put_pixel(mx+2+x, my+2+y, col);
+            fx_put_pixel(&desk,mx+2+x, my+2+y, col);
         }
     /* Seta: contorno preto / interior branco, AA pela cobertura */
     for (int y = 0; y < CUR_H; y++)
@@ -61,7 +63,7 @@ static void draw_cursor(int mx,int my){
                 col = c > 200 ? 0x000000 : c > 100 ? 0x3A3A3A : 0x707070;
             else
                 col = c > 200 ? 0xFFFFFF : c > 100 ? 0xC8C8C8 : 0x909090;
-            sys_put_pixel(mx+x, my+y, col);
+            fx_put_pixel(&desk,mx+x, my+y, col);
         }
 }
 
@@ -167,35 +169,35 @@ static void draw_drive_icon(int i, int W){
  * fallback: tile procedural colorido com glifo */
 static void draw_app_icon(int idx, int x, int y, int hov){
     if (idx >= 0 && idx < dyn_n && dyn[idx].icon[0] &&
-        sys_draw_bmp_scaled(dyn[idx].icon, x, y, 44, 44, 10) == 0) return;
+        fx_draw_bmp_scaled(&desk,dyn[idx].icon, x, y, 44, 44, 10) == 0) return;
     static const uint32_t tile[4] = {0x2B7FFF, 0x34C759, 0xFF6B4A, 0x1E1E24};
     uint32_t base = hov ? 0x3A3F4A : tile[idx&3];
     fill_rounded(x, y, 44, 44, 11, base);
     if (idx == 0) {
-        sys_fill(x+8,  y+13, 14, 5, 0xFFFFFF);
-        sys_fill(x+7,  y+17, 30, 21, 0xFFFFFF);
-        sys_fill(x+12, y+22, 20, 11, 0xBFE0FF);
+        fx_fill(&desk,x+8,  y+13, 14, 5, 0xFFFFFF);
+        fx_fill(&desk,x+7,  y+17, 30, 21, 0xFFFFFF);
+        fx_fill(&desk,x+12, y+22, 20, 11, 0xBFE0FF);
     } else if (idx == 1) {
-        sys_fill(x+9,  y+8,  26, 10, 0xFFFFFF);
-        sys_fill(x+12, y+11, 17, 4, 0x1E1E24);
+        fx_fill(&desk,x+9,  y+8,  26, 10, 0xFFFFFF);
+        fx_fill(&desk,x+12, y+11, 17, 4, 0x1E1E24);
         for (int r = 0; r < 3; r++)
             for (int c = 0; c < 3; c++)
-                sys_fill(x+10+c*9, y+23+r*7, 6, 5, 0xFFFFFF);
+                fx_fill(&desk,x+10+c*9, y+23+r*7, 6, 5, 0xFFFFFF);
     } else if (idx == 2) {
         fill_rounded(x+12, y+6, 21, 33, 3, 0xFFFFFF);
-        sys_fill(x+16, y+6, 2, 33, 0xFF6B4A);
-        sys_fill(x+20, y+12, 10, 2, 0x9AA0A6);
-        sys_fill(x+20, y+18, 10, 2, 0x9AA0A6);
-        sys_fill(x+20, y+24, 10, 2, 0x9AA0A6);
-        sys_fill(x+20, y+30, 8, 2, 0x9AA0A6);
+        fx_fill(&desk,x+16, y+6, 2, 33, 0xFF6B4A);
+        fx_fill(&desk,x+20, y+12, 10, 2, 0x9AA0A6);
+        fx_fill(&desk,x+20, y+18, 10, 2, 0x9AA0A6);
+        fx_fill(&desk,x+20, y+24, 10, 2, 0x9AA0A6);
+        fx_fill(&desk,x+20, y+30, 8, 2, 0x9AA0A6);
     } else {
         for (int k = 0; k < 7; k++) {
-            sys_put_pixel(x+11+k, y+15+k, 0x7EE787);
-            sys_put_pixel(x+12+k, y+15+k, 0x7EE787);
-            sys_put_pixel(x+11+k, y+29-k, 0x7EE787);
-            sys_put_pixel(x+12+k, y+29-k, 0x7EE787);
+            fx_put_pixel(&desk,x+11+k, y+15+k, 0x7EE787);
+            fx_put_pixel(&desk,x+12+k, y+15+k, 0x7EE787);
+            fx_put_pixel(&desk,x+11+k, y+29-k, 0x7EE787);
+            fx_put_pixel(&desk,x+12+k, y+29-k, 0x7EE787);
         }
-        sys_fill(x+22, y+28, 13, 3, 0x7EE787);
+        fx_fill(&desk,x+22, y+28, 13, 3, 0x7EE787);
     }
 }
 
@@ -291,7 +293,7 @@ static int launch_app(int i){
 }
 
 void _start(void){
-    fb_info_t fb; sys_fb_info(&fb);
+    fb_info_t fb; sys_fb_info(&fb); fx_check(&desk);
     int W = (int)fb.w, H = (int)fb.h;
     if (W <= 0 || H <= 0) { W = 800; H = 600; }
 
@@ -565,7 +567,7 @@ void _start(void){
 
         /* Papel de parede: arte do mascote (tema) ou gradiente */
         if (wall_ok) {
-            sys_draw_bmp_scaled(THEME_WALLPAPER, 0, 0, W, H, 0);
+            fx_draw_bmp_scaled(&desk,THEME_WALLPAPER, 0, 0, W, H, 0);
         } else {
             for (int y = 0; y < H; y += 8) {
                 int t = H ? (y * 255 / H) : 0;
@@ -575,15 +577,15 @@ void _start(void){
                 uint32_t col = (r<<16) | (g<<8) | b;
                 int bh = H - y < 8 ? H - y : 8;
                 if (damage_only && (y+8<=dry || y>=dry+drh)) continue; /* banda fora do damage */
-                sys_fill(0, y, W, bh, col);
+                fx_fill(&desk,0, y, W, bh, col);
             }
         }
 
         /* Barra superior (fina): tema do HD ou fills vetoriais */
-        if (theme_bar) sys_draw_bmp_scaled(THEME_TOPBAR, 0, 0, W, TOPBAR_H, 0);
+        if (theme_bar) fx_draw_bmp_scaled(&desk,THEME_TOPBAR, 0, 0, W, TOPBAR_H, 0);
         else {
-            sys_fill(0, 0, W, TOPBAR_H, 0x101216);
-            sys_fill(0, TOPBAR_H-1, W, 1, 0x2E3440);
+            fx_fill(&desk,0, 0, W, TOPBAR_H, 0x101216);
+            fx_fill(&desk,0, TOPBAR_H-1, W, 1, 0x2E3440);
         }
         put_str(14, 4, "TrixieOS", 0xF2F5F8, 0x101216);
         char clk[6]; { long ws = sys_wall_seconds(); fmt_clock(clk, ws > 0 ? (uint32_t)ws : (uint32_t)(sys_ticks()/100)); }
@@ -606,9 +608,9 @@ void _start(void){
             if (damage_only && (wn->wx+wn->ww+1<=drx || wn->wx-1>=drx+drw || wn->wy+wn->wh+1<=dry || wn->wy-1>=dry+drh)) continue; /* fora do damage: nem decoracao nem blit */
             if (theme_ok) {
                 /* Tema do HD: fundo+borda e titlebar de BMP cacheado */
-                sys_draw_bmp_scaled(foc ? THEME_WINBG_A : THEME_WINBG_I,
+                fx_draw_bmp_scaled(&desk,foc ? THEME_WINBG_A : THEME_WINBG_I,
                                     wn->wx-1, wn->wy-1, wn->ww+2, wn->wh+2, 0);
-                sys_draw_bmp_scaled(foc ? THEME_TITLE_A : THEME_TITLE_I,
+                fx_draw_bmp_scaled(&desk,foc ? THEME_TITLE_A : THEME_TITLE_I,
                                     wn->wx, wn->wy, wn->ww, 34, 0);
             } else {
                 /* Moldura completa atras do conteudo */
@@ -617,7 +619,7 @@ void _start(void){
                 fill_rounded(wn->wx, wn->wy, wn->ww, wn->wh, 9, foc ? 0x1F2125 : 0x1A1D24);
                 /* Barra de titulo (topo arredondado, base reta) */
                 fill_rounded(wn->wx, wn->wy, wn->ww, 34, 9, foc ? 0x2B3444 : 0x20242C);
-                sys_fill(wn->wx, wn->wy+9, wn->ww, 25, foc ? 0x2B3444 : 0x20242C);
+                fx_fill(&desk,wn->wx, wn->wy+9, wn->ww, 25, foc ? 0x2B3444 : 0x20242C);
             }
             /* Botoes de janela (fechar/minimizar/maximizar) */
             fill_rounded(wn->wx+10, wn->wy+9, 14, 14, 7, 0xFF5F57);
@@ -625,11 +627,11 @@ void _start(void){
             fill_rounded(wn->wx+46, wn->wy+9, 14, 14, 7, 0x28C840);
             put_str(wn->wx+68, wn->wy+9, wn->title, foc ? 0xFFFFFF : 0x9AA6B5, foc ? 0x2B3444 : 0x20242C);
             /* Conteudo do app */
-            sys_win_blit(wn->tid);
+            fx_commit_window(wn->tid);
         }
 
         /* Dock menor com cantos arredondados + borda: tema ou vetorial */
-        if (theme_bar) sys_draw_bmp_scaled(THEME_DOCK, dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 0);
+        if (theme_bar) fx_draw_bmp_scaled(&desk,THEME_DOCK, dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 0);
         else {
             fill_rounded(dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 15, 0x3A4352);
             fill_rounded(dock_x, dock_y, dock_w, DOCK_H, 14, 0x141821);
@@ -660,7 +662,7 @@ void _start(void){
                 if (mx >= 8 && mx < 228 && my >= iy && my < iy+34)
                     fill_rounded(12, iy+2, 212, 30, 8, 0x232936);
                 if (i < dyn_n) {
-                    if (!(dyn[i].icon[0] && sys_draw_bmp_scaled(dyn[i].icon, 16, iy+3, 28, 28, 7) == 0)) {
+                    if (!(dyn[i].icon[0] && fx_draw_bmp_scaled(&desk,dyn[i].icon, 16, iy+3, 28, 28, 7) == 0)) {
                         fill_rounded(16, iy+3, 28, 28, 8, mtile[i&3]);
                         char ini[2]; ini[0]=label[0]; ini[1]=0;
                         put_str(26, iy+9, ini, 0xFFFFFF, mtile[i&3]);
@@ -675,7 +677,7 @@ void _start(void){
 
         if (!hw_cursor) draw_cursor(mx, my); /* HW: CUR_POS ja atualizado acima */
         drv_changed = 0;
-        sys_present();
+        fx_present(&desk);
         sys_sleep(damage_only ? 8 : 33); /* damage: cursor fluido; full: teto ~30fps */
     }
 }
