@@ -549,14 +549,20 @@ static int usb_msc_init_device(uint8_t slot, uint8_t port, uint8_t dci_in, uint8
 
 static int xhci_cmd_reset_ep(uint8_t slot, uint8_t dci){
     uint32_t cc=0;
-    int r = xhci_cmd_submit(0,0,0, TRB_TYPE(14) | ((uint32_t)slot<<24) | ((uint32_t)dci<<16), &cc, 0);
+    int r = xhci_cmd_submit(0,0,0, TRB_TYPE(15) | ((uint32_t)slot<<24) | ((uint32_t)dci<<16), &cc, 0); /* 15=Reset EP */
     serial_write("[KLOG] USB: ResetEP slot="); putdec(slot); serial_write(" dci="); putdec(dci); serial_write(" cc="); putdec(cc); serial_write(r==0?" ok\n":" fail\n");
+    return r;
+}
+static int xhci_cmd_stop_ep(uint8_t slot, uint8_t dci){
+    uint32_t cc=0;
+    int r = xhci_cmd_submit(0,0,0, TRB_TYPE(16) | ((uint32_t)slot<<24) | ((uint32_t)dci<<16), &cc, 0); /* 16=Stop EP */
+    serial_write("[KLOG] USB: StopEP slot="); putdec(slot); serial_write(" dci="); putdec(dci); serial_write(" cc="); putdec(cc); serial_write(r==0?" ok\n":" fail\n");
     return r;
 }
 static int xhci_cmd_set_tr_dequeue(uint8_t slot, uint8_t dci, uint64_t deq, uint8_t cycle){
     uint32_t cc=0;
     uint64_t ptr = deq | cycle;
-    int r = xhci_cmd_submit((uint32_t)ptr, (uint32_t)(ptr>>32), 0, TRB_TYPE(16) | ((uint32_t)slot<<24) | ((uint32_t)dci<<16), &cc, 0);
+    int r = xhci_cmd_submit((uint32_t)ptr, (uint32_t)(ptr>>32), 0, TRB_TYPE(17) | ((uint32_t)slot<<24) | ((uint32_t)dci<<16), &cc, 0); /* 17=Set TR Dequeue */
     serial_write("[KLOG] USB: SetTRDeq cc="); putdec(cc); serial_write(r==0?" ok\n":" fail\n");
     return r;
 }
@@ -1533,7 +1539,9 @@ static void ms_rearm(void) {
 
 static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc){
     if(!ring) return;
-    /* Best-effort: Reset Endpoint then Set TR Dequeue to current ring position */
+    /* Sequencia xHCI: Stop (Running->Stopped) -> Reset -> Set TR Dequeue.
+     * Reset direto em EP Running falha com cc=19 (context state). */
+    (void)xhci_cmd_stop_ep(slot, dci);
     (void)xhci_cmd_reset_ep(slot, dci);
     uint64_t deq = (uint64_t)(uintptr_t)&ring[idx];
     (void)xhci_cmd_set_tr_dequeue(slot, dci, deq, cyc);
