@@ -7,7 +7,7 @@ static uint32_t rtc_base_sec; /* segundos do dia lidos do CMOS no boot */
 
 /* RTC MC146818 via CMOS (portas 0x70/0x71): espera UIP limpar,
  * le hora/min/seg e o Registro B (BCD/binario, 12/24h). */
-static uint8_t cmos_rd(uint8_t reg){ outb(0x70, reg); return inb(0x71); }
+static uint8_t cmos_rd(uint8_t reg){ outb(0x70, (uint8_t)(reg | 0x80u)); io_wait(); return inb(0x71); }
 static uint32_t rtc_read_base(void){
     for (int attempt=0; attempt<10; ++attempt) {
         for (int i=0;i<100000 && (cmos_rd(0x0A) & 0x80); ++i) __asm__ volatile("pause");
@@ -57,6 +57,21 @@ void timer_tick(void) {
 
 uint64_t timer_get_ticks(void) {
     return ticks;
+}
+
+/* Rele o RTC depois que o PCI subiu: em alguns firmwares o decode
+ * do LPC/eSPI para 0x70/0x71 so esta estavel mais tarde no boot
+ * (leitura no PIT init no HW voltou 00:00:05). Ajusta a base pelo
+ * uptime ja decorrido para o relogio nao pular. */
+void timer_rtc_resync(void){
+    uint32_t cand = rtc_read_base();
+    if (!cand) return;
+    uint32_t up = (uint32_t)(__atomic_load_n(&ticks, __ATOMIC_RELAXED) / 100u);
+    rtc_base_sec = cand > up ? cand - up : cand;
+    serial_write("[KLOG] RTC resync: ");
+    rtc_put2(cand/3600u); serial_write(":");
+    rtc_put2((cand/60u)%60u); serial_write(":");
+    rtc_put2(cand%60u); serial_write("\n");
 }
 
 uint32_t timer_wall_seconds(void) {
