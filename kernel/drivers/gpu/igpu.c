@@ -568,14 +568,22 @@ static spinlock_t ggtt_lock;
 static void ggtt_alloc_init_locked(volatile uint32_t *gtt){
     ggtt_max_entries = (uint32_t)((mmio_size - 0x200000u) / 4u);
     if (ggtt_max_entries > GGTT_MAX_ENTRIES) ggtt_max_entries = GGTT_MAX_ENTRIES;
-    for (uint32_t w=0;w<GGTT_BITMAP_WORDS;++w) ggtt_bitmap[w] = ~0ull; /* tudo ocupado */
-    uint32_t free_slots = 0;
-    for (uint32_t i=GGTT_FIRST_SLOT;i<ggtt_max_entries;++i){
-        if (!(gtt[i]&1u)){
-            ggtt_bitmap[i>>6] &= ~(1ull<<(i&63));
-            free_slots++;
-        }
+    /* Ocupado: tudo abaixo de 64K entries com PTE valido (stolen e'
+     * <8K; cursor/ring/firmware baixo vivem em [8K,64K)). Acima de
+     * 64K: entradas do firmware sao stale pos-ExitBootServices e sao
+     * reclamaveis (mesma politica do antigo top-claim) — respeita-las
+     * fragmenta a GGTT inteira (visto no HW: 258K livres, nenhum run
+     * de 1032). Tudo comeca livre; marca-se so o ocupado explicito. */
+    for (uint32_t w=0;w<GGTT_BITMAP_WORDS;++w) ggtt_bitmap[w] = 0ull;
+    for (uint32_t i=0;i<GGTT_FIRST_SLOT && i<ggtt_max_entries;++i)
+        ggtt_bitmap[i>>6] |= (1ull<<(i&63));
+    uint32_t low_end = ggtt_max_entries < 65536u ? ggtt_max_entries : 65536u;
+    for (uint32_t i=GGTT_FIRST_SLOT;i<low_end;++i){
+        if (gtt[i]&1u) ggtt_bitmap[i>>6] |= (1ull<<(i&63));
     }
+    uint32_t free_slots = 0;
+    for (uint32_t i=GGTT_FIRST_SLOT;i<ggtt_max_entries;++i)
+        if (!(ggtt_bitmap[i>>6] & (1ull<<(i&63)))) free_slots++;
     ggtt_alloc_ready = 1;
     serial_write("[KLOG] IGPU: GGTT alocador bitmap: "); putdec32(free_slots);
     serial_write(" slots livres de "); putdec32(ggtt_max_entries-GGTT_FIRST_SLOT); serial_write("\n");

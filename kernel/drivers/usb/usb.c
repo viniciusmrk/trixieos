@@ -269,6 +269,7 @@ static void ms_handle_report(const uint8_t *r);
 static void hid_rearm(void);
 static void ms_rearm(void);
 static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc);
+static uint32_t usb_ep_state(uint8_t slot, uint8_t dci);
 static uint32_t kbd_stall_ticks, ms_stall_ticks;
 /* Recovery do mouse (modelo Linux, pos-fix): cooldown por tempo +
  * deferral p/ contexto do poll; contadores p/ diagnostico no HW. */
@@ -323,7 +324,16 @@ static void xhci_handle_transfer(uint32_t slot,uint32_t epid,uint32_t cc,int fro
         else if (cc==13) { dbg_ms_cc13++; ms_handle_report(ms_buf); ms_cc4_streak=0; ms_recover_due=0; }
         else if (cc==6) { dbg_ms_cc6++; ms_recover_due=1; rearme=0; }
         else if (cc==4) { dbg_ms_cc4++; if(++ms_cc4_streak>=8){ ms_recover_due=1; rearme=0; } }
-        else { dbg_ms_ccother++; rearme=0; ms_recover_due=1; }
+        else {
+            dbg_ms_ccother++; rearme=0; ms_recover_due=1;
+            static uint64_t last_cc_log;
+            uint64_t nt2 = timer_get_ticks();
+            if (nt2 - last_cc_log > 1000) {
+                last_cc_log = nt2;
+                serial_write("[KLOG] USB mouse: completion cc="); putdec(cc);
+                serial_write(" (outro) epstate="); putdec(usb_ep_state(slot, epid)); serial_write("\n");
+            }
+        }
         if (rearme) ms_rearm();
     }
     /* SEM rearm aqui: rearmer a cada evento de OUTRO dispositivo
@@ -1570,20 +1580,36 @@ static void ms_rearm(void) {
     xhci_ring_doorbell(ms_slot, ms_dci);
 }
 
+static uint32_t usb_ep_state(uint8_t slot, uint8_t dci){
+    if (!dcbaa) return 0xFF;
+    uint8_t *devctx = (uint8_t*)dcbaa[slot];
+    if (!devctx) return 0xFF;
+    return ((uint32_t*)(devctx + xhci_ctx_size * dci))[0] & 0x7;
+}
+
 static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc){
     if(!ring) return;
-    /* Sequencia xHCI (estilo Linux p/ halted): ResetEP direto quando
-     * halted/stopped; StopEP antes apenas se Running (StopEP em ep
-     * nao-Running retorna cc=19 Context State e so polui o log). */
-    uint32_t epstate = 0xFF;
-    if (dcbaa) {
-        uint8_t *devctx = (uint8_t*)dcbaa[slot];
-        if (devctx) epstate = ((uint32_t*)(devctx + xhci_ctx_size * dci))[0] & 0x7;
+    /* Dirigido por estado (spec xHCI): ResetEP so vale de Halted/Error;
+     * SetTRDequeue so de Stopped/Error. Running: Stop primeiro.
+     * Stopped: so SetTR. Disabled: nada adianta (log p/ diagnostico).
+     * Se o Reset falhar cc19 (estado lido stale), tenta Stop+Reset. */
+    uint32_t epstate = usb_ep_state(slot, dci);
+    serial_write("[KLOG] USB: recover epstate="); putdec(epstate); serial_write("\n");
+    if (epstate==4) {
+        /* Stopped: direto p/ SetTR abaixo */
+    } else if (epstate==2 || epstate==3) {
+        if (xhci_cmd_reset_ep(slot, dci)!=0) { (void)xhci_cmd_stop_ep(slot, dci); (void)xhci_cmd_reset_ep(slot, dci); }
+    } else if (epstate==1) {
+        (void)xhci_cmd_stop_ep(slot, dci);
+        if (xhci_cmd_reset_ep(slot, dci)!=0) (void)xhci_cmd_reset_ep(slot, dci);
+    } else {
+        serial_write("[KLOG] USB: recover epstate invalido p/ recovery — ignorando\n");
+        return;
     }
-    if (epstate==1) (void)xhci_cmd_stop_ep(slot, dci);
-    (void)xhci_cmd_reset_ep(slot, dci);
     uint64_t deq = (uint64_t)(uintptr_t)&ring[idx];
     (void)xhci_cmd_set_tr_dequeue(slot, dci, deq, cyc);
+    { uint32_t st2 = usb_ep_state(slot, dci);
+      if (st2 != 1) { serial_write("[KLOG] USB: recover pos-SetTR epstate="); putdec(st2); serial_write("\n"); } }
 }
 
 static uint32_t kbd_stall_ticks;
