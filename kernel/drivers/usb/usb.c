@@ -270,8 +270,6 @@ static void hid_rearm(void);
 static void ms_rearm(void);
 static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc);
 static uint32_t kbd_stall_ticks, ms_stall_ticks;
-static int ms_recover_pending, ms_cc4_streak;
-static uint64_t ms_last_ms_tick;
 
 /* Portas com evento PSC (tipo 34) pendente, bit p-1 = porta p.
  * Preenchido por xhci_next_event (qualquer consumidor do ring),
@@ -308,20 +306,9 @@ static void xhci_handle_transfer(uint32_t slot,uint32_t epid,uint32_t cc,int fro
         else if ((cc==6 || cc==4) && !from_submit) { usb_recover_ep(hid_slot,hid_dci,hid_ring,hid_idx,hid_cycle); }
         hid_rearm();
     } else if (ms_ready && slot==ms_slot && epid==ms_dci) {
-        /* Modelo Linux (xhci-ring.c): completion codes mandam.
-         * cc1/cc13 (ok/short): reporta, limpa recovery. cc6 (Stall):
-         * ResetEP+SetTRDeq UMA vez (dedupe estilo EP_HALTED).
-         * cc4 (Transaction Error): NAO reseta de imediato — resubmete;
-         * so recupera apos rajada (laço de reset por erro transiente
-         * era a fonte de travamentos em outros drivers tb). */
-        xhci_got_ms=1; ms_last_ms_tick = timer_get_ticks();
-        if (cc==1||cc==13) { ms_handle_report(ms_buf); ms_recover_pending=0; ms_cc4_streak=0; }
-        else if (cc==6 && !from_submit) {
-            if (!ms_recover_pending) { ms_recover_pending=1; usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); }
-        }
-        else if (cc==4 && !from_submit) {
-            if (++ms_cc4_streak >= 8 && !ms_recover_pending) { ms_recover_pending=1; ms_cc4_streak=0; usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); }
-        }
+        xhci_got_ms=1; ms_stall_ticks=0;
+        if (cc==1||cc==13) ms_handle_report(ms_buf);
+        else if ((cc==6 || cc==4) && !from_submit) { usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); }
         ms_rearm();
     }
     /* SEM rearm aqui: rearmer a cada evento de OUTRO dispositivo
@@ -678,7 +665,7 @@ static int xhci_enumerate_port_raw(uint8_t p) {
             ep_ring[CMD_RING_SIZE-1].lo=(uint32_t)ering; ep_ring[CMD_RING_SIZE-1].hi=(uint32_t)(ering>>32);
             ep_ring[CMD_RING_SIZE-1].control=TRB_TYPE(6)|(1<<1)|1;
             if (heps[e].prot==1 && !hid_ready) { hid_slot=slot; hid_dci=(uint8_t)dci; hid_ring=ep_ring; hid_idx=0; hid_cycle=1; hid_ready=1; new_kbd=1; }
-            else if (heps[e].prot==2 && !ms_ready) { ms_slot=slot; ms_dci=(uint8_t)dci; ms_port=p; ms_ring=ep_ring; ms_idx=0; ms_cycle=1; ms_ready=1; new_ms=1; ms_recover_pending=0; ms_cc4_streak=0; ms_stall_ticks=0; ms_last_ms_tick=timer_get_ticks(); }
+            else if (heps[e].prot==2 && !ms_ready) { ms_slot=slot; ms_dci=(uint8_t)dci; ms_port=p; ms_ring=ep_ring; ms_idx=0; ms_cycle=1; ms_ready=1; new_ms=1; }
             serial_write("[KLOG] USB: HID prot="); putdec(heps[e].prot); serial_write(" ep="); puthex32(heps[e].addr); serial_write(" dci="); putdec(dci); serial_write("\n");
         }
         /* MSC bulk endpoints */
@@ -1567,6 +1554,7 @@ static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx,
 }
 
 static uint32_t kbd_stall_ticks;
+static uint32_t ms_stall_ticks;
 
 /* Auto-detect: scan all ports and try to enumerate unenumerated devices */
 static uint32_t auto_detect_ticks = 0;
@@ -1598,7 +1586,7 @@ static void xhci_port_check(uint8_t p){
     uint32_t ccs = sc & 1u;
     wr32(xhci_op, off, (sc & 0x0E01C3E0u) | (1u<<17)|(1u<<18)|(1u<<20)|(1u<<21)|(1u<<22)|(1u<<23));
     serial_write("[KLOG] USB: hotplug port "); putdec(p); serial_write(ccs?" connect\n":" disconnect\n");
-    if (!ccs && ms_ready && ms_port == p) { ms_ready = 0; ms_port = 0; ms_recover_pending=0; ms_cc4_streak=0; serial_write("[KLOG] USB: mouse desconectado\n"); }
+    if (!ccs && ms_ready && ms_port == p) { ms_ready = 0; ms_port = 0; serial_write("[KLOG] USB: mouse desconectado\n"); }
     if (!ccs && msc_ready && msc_port == p) { msc_ready = 0; msc_blk.online = 0; serial_write("[KLOG] USB: MSC desconectado\n"); }
     if (!ccs) xhci_port_enumerated[p] = 0; /* proxima conexao enumera de novo */
     if (ccs) {
@@ -1653,31 +1641,20 @@ void usb_poll(void) {
             else kbd_stall_ticks=0;
         }
     }
-    /* Sem deteccao por dequeue (o Linux nao tem): quem manda sao os
-     * completion codes em xhci_handle_transfer. Aqui so um watchdog
-     * conservador p/ evento de conclusao PERDIDO: 5s sem nenhuma
-     * conclusao do mouse (tick=10ms) -> recupera uma vez e rearme. */
     if (ms_ready && !got_ms && dcbaa) {
-        static uint64_t ms_rec_last;
-        uint64_t nt = timer_get_ticks();
-        /* Mouse parado NAO gera conclusoes (interrupt IN ocioso) — por
-         * isso o tempo sozinho nao basta: exige tambem dequeue do HW
-         * travado longe do TRB pendente (evento perdido/HW engasgado).
-         * Parado saudavel: dq == TRB pendente -> nao dispara. */
-        if (ms_last_ms_tick && nt - ms_last_ms_tick > 500 && nt - ms_rec_last > 500) {
-            uint8_t *devctx = (uint8_t*)dcbaa[ms_slot];
-            if (devctx) {
-                uint32_t *epctx = (uint32_t*)(devctx + xhci_ctx_size * ms_dci);
-                uint32_t epstate = epctx[0] & 0x7;
-                uint64_t dq = ((uint64_t)epctx[3]<<32) | (epctx[2] & ~0xFu);
-                uint64_t expected = (uint64_t)(uintptr_t)ms_ring + (uint64_t)(ms_idx>0?ms_idx-1:CMD_RING_SIZE-2)*16;
-                if (epstate==1 && dq != expected) {
-                    ms_rec_last = nt; ms_last_ms_tick = nt; /* nao repetir no proximo poll */
-                    serial_write("[KLOG] USB mouse: watchdog sem conclusao — recuperando endpoint\n");
-                    if (!ms_recover_pending) { ms_recover_pending=1; usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); }
-                    ms_rearm();
-                }
-            }
+        uint8_t *devctx = (uint8_t*)dcbaa[ms_slot];
+        if (devctx) {
+            uint32_t *epctx = (uint32_t*)(devctx + xhci_ctx_size * ms_dci);
+            uint32_t epstate = epctx[0] & 0x7;
+            uint64_t dq = ((uint64_t)epctx[3]<<32) | (epctx[2] & ~0xFu);
+            uint64_t ring = (uint64_t)(uintptr_t)ms_ring;
+            uint64_t expected = ring + (uint64_t)(ms_idx>0?ms_idx-1:CMD_RING_SIZE-2)*16;
+            /* So recupera mismatch em Running. Ampliar p/ state!=1 causou
+             * spam de ResetEP cc=19 no HW (boot 344: endpoint nao estava
+             * no estado adequado p/ o comando e a porta caiu). */
+            int bad = (epstate==1) && (dq != expected);
+            if (bad) { ms_stall_ticks++; if (ms_stall_ticks>100) { ms_stall_ticks=0; static uint64_t rec_last; uint64_t nt=timer_get_ticks(); if(nt-rec_last>1000){rec_last=nt; serial_write("[KLOG] USB mouse: recuperando endpoint state="); putdec(epstate); serial_write("\n");} usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); ms_rearm(); } }
+            else ms_stall_ticks=0;
         }
     }
     /* Hotplug xHCI somente por evento PSC (tipo 34): o controlador ja
