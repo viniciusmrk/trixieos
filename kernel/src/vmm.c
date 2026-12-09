@@ -93,7 +93,7 @@ void vmm_init(void) {
     serial_write("[KLOG] VMM inicializado (PAT WC)\n");
 }
 
-int vmm_map_page_in(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags) {
+static int vmm_map_page_in_raw(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags) {
     if (!pml4) return -1;
     uint16_t pml4_i = (virt >> 39) & 0x1FF;
     uint16_t pdpt_i = (virt >> 30) & 0x1FF;
@@ -126,7 +126,25 @@ int vmm_map_page_in(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags
     if (!pt) return -1;
 
     pt[pt_i] = (phys & PTE_ADDR_MASK) | (flags & (VMM_FLAG_PRESENT | VMM_FLAG_WRITE | VMM_FLAG_USER | VMM_FLAG_PWT | VMM_FLAG_PCD | VMM_FLAG_PAT | VMM_FLAG_NX));
+    return 0;
+}
+
+int vmm_map_page_in(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags) {
+    if (vmm_map_page_in_raw(pml4, virt, phys, flags) != 0) return -1;
     invlpg(virt);
+    smp_tlb_shootdown();
+    return 0;
+}
+
+/* Mapeia n paginas consecutivas com UM shootdown no fim (fx_map de
+ * superficie: centenas de paginas nao podem ser centenas de waits
+ * de ACK — segurando gfx_lock isso virava freeze de segundos). */
+int vmm_map_range_in(uint64_t *pml4, uint64_t virt, const uint64_t *phys, uint32_t npages, uint64_t flags) {
+    if (!pml4 || !phys || !npages) return -1;
+    for (uint32_t i = 0; i < npages; ++i) {
+        if (vmm_map_page_in_raw(pml4, virt + (uint64_t)i*4096ull, phys[i], flags) != 0) return -1;
+    }
+    for (uint32_t i = 0; i < npages; ++i) invlpg(virt + (uint64_t)i*4096ull);
     smp_tlb_shootdown();
     return 0;
 }

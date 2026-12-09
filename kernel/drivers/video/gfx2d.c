@@ -708,11 +708,13 @@ static void gfx_present_rect(uint32_t x0,uint32_t y0,uint32_t x1,uint32_t y1){
         gfx_copy_row(dst,src,bytes);
     }
 }
-void gfx2d_present(void) {
+/* Corpo do present com gfx_lock JA adquirido (dreno em IRQ usa
+ * try-acquire — girar num lock cuja tarefa interrompida e a dona
+ * era deadlock infinito). O wrapper abaixo mantem a semantica
+ * antiga para contexto de processo. */
+static void gfx2d_present_locked(void) {
     if (rt_is_winbuf) { winbuf_dirty = 1; return; }
-    uint64_t f; __asm__ volatile("pushfq; pop %0; cli":"=r"(f)::"memory");
-    spinlock_acquire(&gfx_lock);
-    if (!back || (dirty_count==0 && !dirty_full)) { spinlock_release(&gfx_lock); __asm__ volatile("push %0; popfq"::"r"(f):"memory","cc"); return; }
+    if (!back || (dirty_count==0 && !dirty_full)) return;
     /* Degrau 2b em batch: 1 begin/end (1 wbinvd + 1 doorbell) e
      * 1 wait p/ todos os retangulos do frame (API igpu_blt_*).
      * Verificacao por amostragem 1x; falha desliga e CPU assume. */
@@ -862,6 +864,11 @@ void gfx2d_present(void) {
         }
     }
     dirty_count=0; dirty_full=0;
+}
+void gfx2d_present(void) {
+    uint64_t f; __asm__ volatile("pushfq; pop %0; cli":"=r"(f)::"memory");
+    spinlock_acquire(&gfx_lock);
+    gfx2d_present_locked();
     spinlock_release(&gfx_lock);
     __asm__ volatile("push %0; popfq"::"r"(f):"memory","cc");
 }
@@ -1042,6 +1049,7 @@ void gfx2d_render_flush_wait(void){
     }
     for (int i = 0; i < 200; i++) {
         if (__atomic_load_n(&rq_done_seq, __ATOMIC_ACQUIRE) >= seq) return;
+        rq_kick(); /* dreno pode ter devolvido op ocupada (try-acquire) */
         sched_sleep_ms(1);
     }
     rq_flush_timeouts++;
@@ -1099,15 +1107,21 @@ void gfx2d_render_drain(void){
         uint8_t has_clip = c->has_clip;
         char text[RQ_TEXT];
         for (int i = 0; i < RQ_TEXT; i++) text[i] = c->text[i];
+        /* IRQ NUNCA gira no gfx_lock: se a tarefa interrompida nesta
+         * CPU e a dona, girar aqui e' deadlock eterno (render 100%,
+         * sistema travado). Try-acquire: ocupado -> devolve a op
+         * (nao despopa) e sai; flush_wait rechuta a cada 1ms. */
+        uint64_t lfl;
+        if (!spinlock_try_acquire_irqsave(&gfx_lock, &lfl)) { drain_blt_barrier(); break; }
         __atomic_store_n(&rq_tail, tail + 1, __ATOMIC_RELEASE);
         rq_ops_done++;
         if (op == RQ_OP_FLUSH) {
             drain_blt_barrier();
-            gfx2d_present();
+            gfx2d_present_locked();
+            spinlock_release_irqrestore(&gfx_lock, lfl);
             __atomic_store_n(&rq_done_seq, seq, __ATOMIC_RELEASE);
             continue;
         }
-        spinlock_acquire(&gfx_lock);
         gfx2d_winbuf_unbind();
         if (has_clip) gfx2d_set_clip((uint32_t)ccx0,(uint32_t)ccy0,(uint32_t)(ccx1-ccx0),(uint32_t)(ccy1-ccy0));
         int blit_gpu = (op == RQ_OP_BLIT && wb && ((gfx2d_winbuf_t*)wb)->ggtt_off != ~0u && irongfx_ready());
@@ -1154,7 +1168,7 @@ void gfx2d_render_drain(void){
                 break;
             }
         }
-        spinlock_release(&gfx_lock);
+        spinlock_release_irqrestore(&gfx_lock, lfl);
     }
     { uint64_t cyc = rq_rdtsc() - t0; rq_drain_cycles += cyc; }
     if (tsc_hz) {
@@ -1494,11 +1508,17 @@ static uint8_t *winbuf_alloc_pmm(uint32_t sz, uint32_t *out_pages){
         }
     }
     if (!va) { va = winbuf_va_next; winbuf_va_next += (uint64_t)pages * 4096u; }
+    /* Mapeamento em lote (1 shootdown): pagina a pagina segurando
+     * cli no launch/resize travava com ACKs atrasados do dreno. */
+    uint64_t *phys = (uint64_t*)kmalloc((size_t)pages*sizeof(uint64_t));
+    if (!phys) return 0;
     for (uint32_t i=0;i<pages;++i) {
         void *pg = pmm_alloc_page();
-        if (!pg) return 0;
-        if (vmm_map_page(va + (uint64_t)i*4096u, (uint64_t)(uintptr_t)pg, VMM_FLAG_PRESENT|VMM_FLAG_WRITE) != 0) return 0;
+        if (!pg) { kfree(phys); return 0; }
+        phys[i] = (uint64_t)(uintptr_t)pg;
     }
+    if (vmm_map_range_in(vmm_kernel_pml4(), va, phys, pages, VMM_FLAG_PRESENT|VMM_FLAG_WRITE) != 0) { kfree(phys); return 0; }
+    kfree(phys);
     if(out_pages) *out_pages = pages;
     return (uint8_t*)(uintptr_t)va;
 }

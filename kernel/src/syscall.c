@@ -14,6 +14,7 @@
 #include <kernel/vfs.h>
 #include <kernel/app.h>
 #include <kernel/blk.h>
+#include <kernel/heap.h>
 
 extern void syscall_entry(void);
 
@@ -553,23 +554,39 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             app_win_t *wn=win_current();
             if(!wn||!wn->wb||!wn->wb->buf){ gfx2d_unlock(); return (uint64_t)-1; }
             gfx2d_winbuf_t *wb=wn->wb;
-            uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
             uint32_t npages=(uint32_t)(((uint64_t)wb->pitch*wb->h + 4095ull)/4096ull);
             if(npages==0||npages>FX_ARENA_PAGES){ gfx2d_unlock(); return (uint64_t)-1; }
-            vmm_unmap_range_in(pml4, FX_ARENA_VA, FX_ARENA_PAGES);
+            /* Marca ANTES de soltar o lock: destroy vira zumbi e as
+             * paginas ficam vivas durante o mapeamento. O loop roda
+             * FORA do gfx_lock — segura-lo atraves de shootdowns de
+             * TLB travava o sistema (dreno em IRQ, IF=0, girando no
+             * mesmo lock enquanto o ACK do shootdown nao vinha). */
+            wb->user_mapped=1; wb->owner_tid=sched_current_id();
+            uint8_t *sbuf=wb->buf;
+            uint32_t sw=wb->w, sh=wb->h, spitch=wb->pitch, sgen=wb->gen;
+            uint32_t sgpu=(wb->ggtt_off!=~0u && irongfx_ready())?1u:0u;
+            int owner=wb->owner_tid;
+            gfx2d_unlock();
+            uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
+            uint64_t *phys=(uint64_t*)kmalloc((size_t)npages*sizeof(uint64_t));
+            if(!phys) return (uint64_t)-1;
             int ok=1;
             for(uint32_t i=0;i<npages;i++){
-                uint64_t phys=vmm_virt_to_phys((uint64_t)(uintptr_t)(wb->buf + (size_t)i*4096u));
-                if(!phys || vmm_map_page_in(pml4, FX_ARENA_VA + (uint64_t)i*4096ull, phys,
-                        VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER)!=0){ ok=0; break; }
+                phys[i]=vmm_virt_to_phys((uint64_t)(uintptr_t)(sbuf + (size_t)i*4096u));
+                if(!phys[i]){ ok=0; break; }
             }
-            if(!ok){ gfx2d_unlock(); return (uint64_t)-1; }
-            wb->user_mapped=1; wb->owner_tid=sched_current_id();
-            gfx2d_winbuf_free_zombies_for(wb->owner_tid);
-            o->va=FX_ARENA_VA; o->w=wb->w; o->h=wb->h; o->pitch=wb->pitch;
-            o->gpu=(wb->ggtt_off!=~0u && irongfx_ready())?1u:0u;
-            o->gen=wb->gen; o->pad=wb->w?(wb->pitch/wb->w):4u; /* bpp (3 ou 4) */
+            if(ok){
+                vmm_unmap_range_in(pml4, FX_ARENA_VA, FX_ARENA_PAGES);
+                ok = vmm_map_range_in(pml4, FX_ARENA_VA, phys, npages,
+                        VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER)==0;
+            }
+            kfree(phys);
+            if(!ok) return (uint64_t)-1;
+            gfx2d_lock();
+            gfx2d_winbuf_free_zombies_for(owner);
             gfx2d_unlock();
+            o->va=FX_ARENA_VA; o->w=sw; o->h=sh; o->pitch=spitch;
+            o->gpu=sgpu; o->gen=sgen; o->pad=sw?(spitch/sw):4u; /* bpp (3 ou 4) */
             return 0;
         }
         case 83: { /* fx_damage(x,y,w,h): flush das linhas tocadas pela
