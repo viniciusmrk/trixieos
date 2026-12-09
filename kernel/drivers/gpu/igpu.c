@@ -57,6 +57,14 @@ static uint32_t mmio_rd(uint32_t reg){
 static void mmio_wr(uint32_t reg, uint32_t val){
     *(volatile uint32_t*)(mmio_base + reg) = val;
 }
+/* Flush por faixa (padrao drm_clflush_virt_range do DRM core):
+ * muito mais barato que wbinvd global nos caminhos de batch. */
+static void clflush_range(const void *p, size_t len){
+    uintptr_t a = (uintptr_t)p & ~(uintptr_t)63u;
+    uintptr_t e = (uintptr_t)p + len;
+    for (; a < e; a += 64u) __asm__ volatile("clflush (%0)" :: "r"(a) : "memory");
+    __asm__ volatile("sfence");
+}
 
 /* --- Degrau 0: dumps read-only --- */
 
@@ -247,7 +255,7 @@ static void igpu_cursor_init(void){
     }
     __asm__ volatile("sfence");
     __sync_synchronize();
-    __asm__ volatile("wbinvd");  /* GPU le a RAM, nao o cache da CPU */
+    for (int k=0;k<4;++k) clflush_range(cur_pg[k], 4096); /* GPU le a RAM */
 
     for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(uintptr_t)cur_pg[k] | 0x1u;
     __asm__ volatile("sfence");
@@ -367,14 +375,15 @@ static int blt_end(void){
     emit_src_copy_blt(blt_fence_dst_ggtt, 64, 0, 0, blt_fence_src_ggtt, 64, 0, 0, 1, 1);
     blt_tail_off = (uint32_t)(blt_cs - blt_ring);
     __sync_synchronize();
-    __asm__ volatile("wbinvd");
+    clflush_range(blt_ring, blt_tail_off*4u);
+    clflush_range(&blt_fence[0], 8);
     gt_wr32(BCS_TAIL, blt_tail_off*4u);
     return 0;
 }
 static int blt_wait_idle(void){
     if (!blt_wait(blt_tail_off*4u)) return 0;
     for (int i=0;i<5000000;++i){
-        if ((i & 31) == 0) __asm__ volatile("wbinvd");
+        if ((i & 31) == 0) clflush_range(&blt_fence[1], 4);
         if (blt_fence[1] == blt_fence_seq) return 1;
         __asm__ volatile("pause");
     }
@@ -412,7 +421,7 @@ static int blt_fill(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,u
     emit_color_blt(dst_ggtt, pitch, x, y, w, h, cor);
     blt_end();
     if (!blt_wait_idle()) return -1;
-    __asm__ volatile("wbinvd");
+    clflush_range(blt_scratch, sizeof(blt_scratch));
     return 0;
 }
 
@@ -422,7 +431,7 @@ static int blt_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
     emit_src_copy_blt(dst_ggtt, dst_pitch, dx, dy, src_ggtt, src_pitch, sx, sy, w, h);
     blt_end();
     if (!blt_wait_idle()) return -1;
-    __asm__ volatile("wbinvd");
+    clflush_range(blt_scratch, sizeof(blt_scratch));
     return 0;
 }
 
@@ -595,7 +604,7 @@ static int blt_verify_region(int x0, uint32_t val){
      * quando a regiao nao batia — e o flush do bootlog e depois
      * do igpu_init, entao nem log salvava. */
     for (int t=0;t<3000;++t){
-        if ((t & 31) == 0) __asm__ volatile("wbinvd");
+        if ((t & 31) == 0) clflush_range(blt_scratch, sizeof(blt_scratch));
         int bad = 0;
         for (int y=0;y<16 && !bad;++y)
             for (int x=0;x<16;++x)
@@ -608,7 +617,7 @@ static int blt_verify_region(int x0, uint32_t val){
 
 /* Diagnostico de falha: quantos e onde os pixels divergem */
 static void blt_diag_region(int x0, uint32_t val){
-    __asm__ volatile("wbinvd");
+    clflush_range(blt_scratch, sizeof(blt_scratch));
     int cnt = 0, fx = -1, fy = -1; uint32_t fv = 0;
     for (int y=0;y<16;++y) for (int x=0;x<16;++x){
         uint32_t got = blt_scratch[y*16+x0+x];
@@ -629,7 +638,7 @@ static int blt_self_test(void){
     serial_write("[KLOG] IGPU: blitter: fill ok\n");
     for (int i=256;i<1024;++i) if (blt_scratch[i]) return -3;
     for (int i=0;i<1024;++i) blt_scratch[i]=0;
-    __asm__ volatile("sfence"); __asm__ volatile("wbinvd");
+    __asm__ volatile("sfence"); clflush_range(blt_scratch, sizeof(blt_scratch));
     /* Padrao por linha (cor distinta por linha): torna o stride
      * da FONTE observavel — fill uniforme escondia a unidade
      * do DW6 e o copy passava vacuamente. */
@@ -638,7 +647,7 @@ static int blt_self_test(void){
     if (blt_copy(blt_scratch_ggtt+1024u,64,0,0, blt_scratch_ggtt,64,0,0,16,16)!=0) return -4; /* dst = linhas 16..31 (sem sobrepor a fonte) */
     { int ok=0;
       for (int t=0;t<3000 && !ok;++t){
-        if ((t&31)==0) __asm__ volatile("wbinvd");
+        if ((t&31)==0) clflush_range(blt_scratch, sizeof(blt_scratch));
         ok=1;
         for (int y=0;y<16 && ok;++y)
             for (int x=0;x<16;++x)
@@ -646,7 +655,7 @@ static int blt_self_test(void){
         if (!ok) __asm__ volatile("pause");
       }
       if (!ok){
-          __asm__ volatile("wbinvd");
+          clflush_range(blt_scratch, sizeof(blt_scratch));
           int cnt=0, fx=-1, fy=-1; uint32_t fv=0;
           for (int y=0;y<16;++y) for (int x=0;x<16;++x){
               uint32_t want = 0x11010000u + (uint32_t)y*0x00010101u;
@@ -702,7 +711,7 @@ static void igpu_blt_init(void){
     gt_wr32(BCS_CTL, 0);
     gt_wr32(BCS_HEAD, 0); gt_wr32(BCS_TAIL, 0);
     memset(blt_ring, 0, sizeof(blt_ring));
-    __asm__ volatile("wbinvd"); __asm__ volatile("sfence");
+    clflush_range(blt_ring, sizeof(blt_ring)); __asm__ volatile("sfence");
 
     gt_wr32(BCS_BASE, ring_ggtt);
     int ok = 0;

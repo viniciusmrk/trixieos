@@ -124,6 +124,15 @@ static inline void wrmsr(uint32_t msr, uint64_t val){ uint32_t lo=(uint32_t)val,
 static inline uint64_t rdmsr(uint32_t msr){ uint32_t lo,hi; __asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(msr)); return ((uint64_t)hi<<32)|lo; }
 
 
+/* Flush por faixa (padrao drm_clflush_virt_range): so as linhas do
+ * buffer que a GPU vai ler, em vez de wbinvd global. */
+static void clflush_range(const void *p, unsigned long len){
+    uintptr_t a = (uintptr_t)p & ~(uintptr_t)63u;
+    uintptr_t e = (uintptr_t)p + len;
+    for (; a < e; a += 64u) __asm__ volatile("clflush (%0)" :: "r"(a) : "memory");
+    __asm__ volatile("sfence");
+}
+
 uint64_t syscall_handler_c(syscall_frame_t *f) {
     switch (f->rax) {
         case 0: /* exit */
@@ -200,7 +209,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                      * e coerente e nao precisa de wbinvd (caro). O
                      * wbinvd do batch roda no nucleo de render e nao
                      * limpa os caches desta CPU. */
-                    if (wb->ggtt_off != ~0u && irongfx_ready()) __asm__ volatile("wbinvd");
+                    if (wb->ggtt_off != ~0u && irongfx_ready()) clflush_range(wb->display_buf, sz);
                 }
                 wb->dirty=1;
                 gfx2d_unlock();
@@ -431,7 +440,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                         memcpy(nwb->buf + (size_t)row*nwb->pitch, wn->wb->buf + (size_t)row*wn->wb->pitch, (size_t)copy_w*4);
                     if(nwb->display_buf && nwb->display_buf!=nwb->buf){
                         memcpy(nwb->display_buf, nwb->buf, (size_t)nwb->pitch*(uint32_t)ch);
-                        if (nwb->ggtt_off != ~0u && irongfx_ready()) __asm__ volatile("wbinvd"); /* flush p/ leitura da GPU */
+                        if (nwb->ggtt_off != ~0u && irongfx_ready()) clflush_range(nwb->display_buf, (unsigned long)nwb->pitch * (unsigned long)ch);
                     }
                     gfx2d_winbuf_t *old=wn->wb;
                     wn->wb=nwb; wn->w=cw; wn->h=ch; wn->wb->dirty=1;
