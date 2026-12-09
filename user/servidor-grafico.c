@@ -586,7 +586,7 @@ void _start(void){
             sys_fill(0, TOPBAR_H-1, W, 1, 0x2E3440);
         }
         put_str(14, 4, "TrixieOS", 0xF2F5F8, 0x101216);
-        char clk[6]; fmt_clock(clk, (uint32_t)(sys_ticks()/100));
+        char clk[6]; { long ws = sys_wall_seconds(); fmt_clock(clk, ws > 0 ? (uint32_t)ws : (uint32_t)(sys_ticks()/100)); }
         fill_rounded(W-62, 3, 54, TOPBAR_H-6, 6, 0x1A1E26);
         put_str((int)W-52, 4, clk, 0xECECEC, 0x1A1E26);
 

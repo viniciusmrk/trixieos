@@ -3,6 +3,36 @@
 #include <kernel/serial.h>
 
 static volatile uint64_t ticks;
+static uint32_t rtc_base_sec; /* segundos do dia lidos do CMOS no boot */
+
+/* RTC MC146818 via CMOS (portas 0x70/0x71): espera UIP limpar,
+ * le hora/min/seg e o Registro B (BCD/binario, 12/24h). */
+static uint8_t cmos_rd(uint8_t reg){ outb(0x70, reg); return inb(0x71); }
+static uint32_t rtc_read_base(void){
+    for (int attempt=0; attempt<10; ++attempt) {
+        for (int i=0;i<100000 && (cmos_rd(0x0A) & 0x80); ++i) __asm__ volatile("pause");
+        uint8_t s = cmos_rd(0x00), m = cmos_rd(0x02), h = cmos_rd(0x04), rb = cmos_rd(0x0B);
+        if (cmos_rd(0x0A) & 0x80) continue; /* atualizou no meio: rele */
+        int binary = (rb & 0x04) != 0;
+        int h24 = (rb & 0x02) != 0;
+        int pm = 0;
+        if (!h24) { pm = (h & 0x80) != 0; h &= 0x7F; }
+        uint32_t sv = binary ? s : ((s>>4)*10 + (s&15));
+        uint32_t mv = binary ? m : ((m>>4)*10 + (m&15));
+        uint32_t hv = binary ? h : ((h>>4)*10 + (h&15));
+        if (!h24) {
+            if (pm && hv < 12) hv += 12;
+            else if (!pm && hv == 12) hv = 0;
+        }
+        if (hv > 23 || mv > 59 || sv > 59) return 0;
+        return hv*3600u + mv*60u + sv;
+    }
+    return 0;
+}
+static void rtc_put2(uint32_t v){
+    char b[3] = { (char)('0' + (v/10)%10), (char)('0' + v%10), 0 };
+    serial_write(b);
+}
 
 void timer_init(uint32_t hz) {
     if (hz == 0) hz = 100;
@@ -11,7 +41,14 @@ void timer_init(uint32_t hz) {
     outb(0x40, (uint8_t)(divisor & 0xFF));
     outb(0x40, (uint8_t)((divisor >> 8) & 0xFF));
     ticks = 0;
+    rtc_base_sec = rtc_read_base();
     serial_write("[KLOG] PIT inicializado\n");
+    if (rtc_base_sec) {
+        serial_write("[KLOG] RTC: ");
+        rtc_put2(rtc_base_sec/3600u); serial_write(":");
+        rtc_put2((rtc_base_sec/60u)%60u); serial_write(":");
+        rtc_put2(rtc_base_sec%60u); serial_write("\n");
+    }
 }
 
 void timer_tick(void) {
@@ -20,6 +57,11 @@ void timer_tick(void) {
 
 uint64_t timer_get_ticks(void) {
     return ticks;
+}
+
+uint32_t timer_wall_seconds(void) {
+    uint64_t up = __atomic_load_n(&ticks, __ATOMIC_RELAXED) / 100u; /* PIT/LAPIC 100Hz */
+    return rtc_base_sec + (uint32_t)up;
 }
 
 void sleep_ms(uint32_t ms) {

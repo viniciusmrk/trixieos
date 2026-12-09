@@ -6,6 +6,7 @@
 void timer_init(uint32_t hz);
 void timer_tick(void);
 uint64_t timer_get_ticks(void);
+uint32_t timer_wall_seconds(void); /* RTC (CMOS) na base + uptime, em segundos */
 void sleep_ms(uint32_t ms);
 
 #endif /* TRIXIEOS_TIMER_H */
