@@ -19,6 +19,7 @@
 #include <kernel/module.h>
 #include <kernel/console.h>
 #include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/video/bochs.h>
 #include <kernel/acpi.h>
 #include <kernel/lapic.h>
 #include <kernel/ioapic.h>
@@ -397,6 +398,11 @@ void kmain(uint32_t magic, uint32_t info_addr) {
      * com timeouts+fallback); igpu_blt=0 na cmdline desliga. */
     igpu_init(!cmdline_has_token(find_cmdline((void *)(uint64_t)g_mb_info), "igpu_blt=0"));
                             boot_step("iGPU probe: OK", 0x007CFC00);
+    /* Fila de render: render_offload=off/on forca (padrao: off se BCS ok) */
+    { const char *cl = find_cmdline((void *)(uint64_t)g_mb_info);
+      if (cmdline_has_token(cl, "render_offload=off")) gfx2d_set_render_offload_override(0);
+      else if (cmdline_has_token(cl, "render_offload=on")) gfx2d_set_render_offload_override(1); }
+    bochs_gpu_init(); /* GPU virtual QEMU (Bochs): mesmo papel do igpu na fila */
     lapic_init(acpi_lapic_addr()); boot_step("LAPIC: OK", 0x007CFC00);
     ioapic_init(acpi_ioapic_addr()); boot_step("IOAPIC: OK", 0x007CFC00);
     ioapic_set_irq(1, 33, (uint8_t)lapic_id());

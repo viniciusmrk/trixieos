@@ -4,6 +4,7 @@
 #include <kernel/string.h>
 #include <kernel/spinlock.h>
 #include <kernel/drivers/gpu/igpu.h>
+#include <kernel/drivers/video/bochs.h>
 #include <kernel/pmm.h>
 #include <kernel/vmm.h>
 #include <kernel/vfs.h>
@@ -907,6 +908,8 @@ static spinlock_t rq_lock;
 static volatile uint64_t rq_done_seq, rq_flush_seq;
 static volatile uint64_t rq_ops_done, rq_flush_timeouts, rq_max_backlog, rq_drain_cycles;
 static int rq_active, rq_init_done, rq_render_cpu;
+static int rq_override = -1; /* -1 auto, 0 off, 1 on (cmdline render_offload=) */
+void gfx2d_set_render_offload_override(int v){ rq_override = v; }
 static uint64_t tsc_hz;
 
 static uint64_t rq_rdtsc(void){ uint32_t lo, hi; __asm__ volatile("rdtsc":"=a"(lo),"=d"(hi)); return ((uint64_t)hi << 32) | lo; }
@@ -916,6 +919,16 @@ static void rq_ensure_init(void){
     rq_init_done = 1;
     int n = acpi_cpu_count();
     if (n < 2) return;
+    /* GPU reconhecida e BCS validado: NAO reserva a ultima CPU para
+     * a fila — composicao roda local na CPU de quem chamou (AVX2) e
+     * present/flip seguem no BCS via gfx2d_present. Todas as CPUs
+     * livres para o scheduler. Sem BCS (igpu_blt=0 ou falha), a fila
+     * continua ativa como caminho de performance. */
+    if (rq_override==0 || (rq_override<0 && (irongfx_ready() || bochs_gpu_ready()))) {
+        if (rq_override==0) serial_write("[KLOG] render: fila DESATIVADA via cmdline (render_offload=off)\n");
+        else serial_write("[KLOG] render: fila desativada (GPU ok Intel BCS/Bochs — todas as CPUs livres p/ o sistema)\n");
+        return;
+    }
     rq_render_cpu = n - 1;
     spinlock_init(&rq_lock);
     uint64_t t0 = rq_rdtsc();
