@@ -16,6 +16,7 @@ void igpu_mmio_write32(uint32_t reg, uint32_t val);
 /* Cursor HW (degrau 1): 1 se o plane CUR esta ativo; move via CUR_POS_A */
 int igpu_cursor_active(void);
 int irongfx_ready(void); /* 1 se o self-test do blitter BCS passou */
+int irongfx_recover(void); /* reset+reinit do ring BCS apos wedge; 1 se voltou */
 uint32_t igpu_fb_ggtt_offset(void); /* offset GGTT do framebuffer (DSPSURF) */
 int igpu_plane_set_surf(uint32_t ggtt_off); /* flip: PRI_SURF_A = offset GGTT (arma no vblank) */
 int igpu_primary_plane_adopted(void); /* 1 apos o Degrau 4a reaplicar PRI_CTL/STRIDE/OFFSET/SURF do GOP */

@@ -307,6 +307,8 @@ static uint32_t blt_fence_src_ggtt, blt_fence_dst_ggtt, blt_fence_seq;
 static int blt_ok, blt_dead;
 static uint32_t blt_tail_off;
 static uint32_t blt_scratch_ggtt;
+static uint32_t blt_ring_ggtt;
+static int blt_recovering;
 
 static void gt_forcewake(void){
     volatile uint32_t *fw = (volatile uint32_t*)(mmio_base + 0xA188u);
@@ -315,6 +317,8 @@ static void gt_forcewake(void){
     (void)*fw;
     for (int i=0;i<1000000;++i){ if ((*ack & 1u)==1u) break; __asm__ volatile("pause"); }
 }
+
+static void blt_try_recover(void); /* def. apos self-test: reset i915-style */
 
 static int blt_wait(uint32_t target){
     /* MMIO poll: ~0.5-1us/iteracao => 300k ~= 150-300ms no pior caso.
@@ -327,6 +331,7 @@ static int blt_wait(uint32_t target){
         __asm__ volatile("pause");
     }
     blt_dead = 1;
+    blt_try_recover(); /* wedge nao e mais fatal: reset+reinit+self-test */
     return 0;
 }
 
@@ -402,6 +407,7 @@ static int blt_wait_idle(void){
         __asm__ volatile("pause");
     }
     blt_dead = 1;
+    blt_try_recover();
     return 0;
 }
 
@@ -684,29 +690,9 @@ static int blt_self_test(void){
     return 0;
 }
 
-static void igpu_blt_init(void){
-    blt_ok = 0; blt_dead = 0; blt_tail_off = 0;
-    serial_write("[KLOG] IGPU: blitter BCS: init (self-test)\n");
-    volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
-    uint32_t slot = 0;
-    for (uint32_t i=8192u;i+5u<65536u;++i){
-        int livres = 1;
-        for (int k=0;k<6;++k) if (gtt[i+(uint32_t)k]&1u){ livres=0; break; }
-        if (livres){ slot=i; break; }
-    }
-    if (!slot){ serial_write("[KLOG] IGPU: blitter: sem 6 slots GGTT livres\n"); return; }
-    uint64_t ring_phys = (uint64_t)(uintptr_t)blt_ring;
-    for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(ring_phys + (uint64_t)k*4096u) | 1u;
-    gtt[slot+4] = (uint32_t)(uintptr_t)blt_scratch | 1u;
-    gtt[slot+5] = (uint32_t)(uintptr_t)blt_fence | 1u;
-    __asm__ volatile("sfence");
-    ggtt_invalidate();
-    uint32_t ring_ggtt = slot<<12;
-    blt_scratch_ggtt = (slot+4u)<<12;
-    blt_fence_src_ggtt = (slot+5u)<<12;
-    blt_fence_dst_ggtt = blt_fence_src_ggtt + 4u;
-    blt_fence_seq = 0; blt_fence[0] = 0; blt_fence[1] = 0;
-
+/* Programa o ring BCS (GGTT) do zero — usado no init e na recuperacao
+ * pos-reset. Retorna 0 ok, -1 timeout/estado inesperado. */
+static int blt_ring_start(void){
     gt_forcewake(); /* ANTES de qualquer reg GT: escrita sem forcewake e ignorada */
     volatile uint32_t *gm = (volatile uint32_t*)(mmio_base + 0x229Cu); /* GFX_MODE (RCS) */
     gt_wr32(0x229Cu, 0x02000000u);  /* masked write: bit9 (PPGTT) = 0 -> GGTT */
@@ -727,22 +713,99 @@ static void igpu_blt_init(void){
     memset(blt_ring, 0, sizeof(blt_ring));
     clflush_range(blt_ring, sizeof(blt_ring)); __asm__ volatile("sfence");
 
-    gt_wr32(BCS_BASE, ring_ggtt);
+    gt_wr32(BCS_BASE, blt_ring_ggtt);
     int ok = 0;
-    for (int i=0;i<1000000;++i){ gt_wr32(BCS_HEAD, 0); if (r[BCS_HEAD/4u]==0){ ok=1; break; } __asm__ volatile("pause"); }
-    if (!ok) goto fail;
+    for (int i=0;i<200000;++i){ gt_wr32(BCS_HEAD, 0); if (r[BCS_HEAD/4u]==0){ ok=1; break; } __asm__ volatile("pause"); }
+    if (!ok) return -1;
     gt_wr32(BCS_TAIL, 0);
-    if (r[BCS_HEAD/4u] != r[BCS_TAIL/4u]) goto fail;
+    if (r[BCS_HEAD/4u] != r[BCS_TAIL/4u]) return -1;
     gt_wr32(BCS_CTL, ((4u-1u)<<12) | 1u);  /* 4 paginas | RING_VALID */
     ok = 0;
-    for (int i=0;i<5000000;++i){ if ((r[BCS_CTL/4u]&1u)==1u){ ok=1; break; } __asm__ volatile("pause"); }
-    if (!ok) goto fail;
+    for (int i=0;i<500000;++i){ if ((r[BCS_CTL/4u]&1u)==1u){ ok=1; break; } __asm__ volatile("pause"); }
+    if (!ok) return -1;
     gt_wr32(BCS_MI_MODE, (1u<<24)); /* limpa STOP_RING (masked write) */
 
     serial_write("[KLOG] IGPU: blitter: ring ok BASE="); puthex32(r[BCS_BASE/4u]);
     serial_write(" HEAD="); puthex32(r[BCS_HEAD/4u]);
     serial_write(" TAIL="); puthex32(r[BCS_TAIL/4u]);
     serial_write(" CTL="); puthex32(r[BCS_CTL/4u]); serial_write("\n");
+    return 0;
+}
+
+/* Recuperacao de wedge do BCS (padrao i915 gen6_hw_domain_reset):
+ * stop best-effort -> GEN6_GDRST (0x941C) bit3 (BLT), poll ate zerar
+ * + settle, 2 voltas -> reprograma o ring -> self-test. A operacao
+ * que estourou o timeout aborta (fallback CPU naquele frame); se o
+ * self-test passar, os proximos lotes voltam para a GPU sem reboot.
+ * Chamado dos timeouts de blt_wait/blt_wait_idle; guarda anti-reentra
+ * (o self-test interno tambem passa pelos waits). */
+static void blt_try_recover(void){
+    if (blt_recovering || !blt_ring_ggtt) return;
+    blt_recovering = 1;
+    blt_ok = 0; blt_dead = 0;
+    serial_write("[KLOG] IronGFX: ring BCS travado — reset+reinit\n");
+    gt_forcewake();
+    volatile uint32_t *r = (volatile uint32_t*)mmio_base;
+    gt_wr32(BCS_TAIL, r[BCS_HEAD/4u] & ~7u);
+    for (int i=0;i<200000;i++){
+        if ((r[BCS_HEAD/4u] & ~7u) == (r[BCS_TAIL/4u] & ~7u)) break;
+        __asm__ volatile("pause");
+    }
+    gt_wr32(BCS_CTL, 0);
+    (void)r[BCS_CTL/4u];
+    int rst_ok = 0;
+    for (int lap=0; lap<2 && !rst_ok; lap++){
+        gt_wr32(0x941Cu, 1u<<3); /* GEN6_GRDOM_BLT */
+        int done = 0;
+        for (int i=0;i<200000;i++){
+            if ((mmio_rd(0x941Cu) & (1u<<3)) == 0){ done=1; break; }
+            __asm__ volatile("pause");
+        }
+        for (volatile int d=0; d<20000; d++) __asm__ volatile("pause"); /* settle ~50us */
+        rst_ok = done;
+    }
+    blt_tail_off = 0; blt_fence_seq = 0; blt_fence[0] = 0; blt_fence[1] = 0;
+    int ok = rst_ok && (blt_ring_start() == 0);
+    if (ok){
+        int st = blt_self_test();
+        if (st==0){ blt_ok = 1; blt_dead = 0; }
+        else ok = 0;
+    }
+    if (!ok){
+        blt_ok = 0; blt_dead = 1;
+        serial_write("[KLOG] IronGFX: recuperacao do ring FALHOU — fallback CPU ate reboot\n");
+    } else {
+        serial_write("[KLOG] IronGFX: ring BCS recuperado (GPU ativa de novo)\n");
+    }
+    blt_recovering = 0;
+}
+
+int irongfx_recover(void){ blt_try_recover(); return irongfx_ready(); }
+
+static void igpu_blt_init(void){
+    blt_ok = 0; blt_dead = 0; blt_tail_off = 0;
+    serial_write("[KLOG] IGPU: blitter BCS: init (self-test)\n");
+    volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
+    uint32_t slot = 0;
+    for (uint32_t i=8192u;i+5u<65536u;++i){
+        int livres = 1;
+        for (int k=0;k<6;++k) if (gtt[i+(uint32_t)k]&1u){ livres=0; break; }
+        if (livres){ slot=i; break; }
+    }
+    if (!slot){ serial_write("[KLOG] IGPU: blitter: sem 6 slots GGTT livres\n"); return; }
+    uint64_t ring_phys = (uint64_t)(uintptr_t)blt_ring;
+    for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(ring_phys + (uint64_t)k*4096u) | 1u;
+    gtt[slot+4] = (uint32_t)(uintptr_t)blt_scratch | 1u;
+    gtt[slot+5] = (uint32_t)(uintptr_t)blt_fence | 1u;
+    __asm__ volatile("sfence");
+    ggtt_invalidate();
+    blt_ring_ggtt = slot<<12;
+    blt_scratch_ggtt = (slot+4u)<<12;
+    blt_fence_src_ggtt = (slot+5u)<<12;
+    blt_fence_dst_ggtt = blt_fence_src_ggtt + 4u;
+    blt_fence_seq = 0; blt_fence[0] = 0; blt_fence[1] = 0;
+
+    if (blt_ring_start() != 0) goto fail;
 
     { int st = blt_self_test();
       if (st==0){
