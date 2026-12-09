@@ -1497,7 +1497,7 @@ static void ms_handle_report(const uint8_t *r) {
     int dx = (int8_t)r[1];
     int dy = (int8_t)r[2];
     /* input evidence: prove USB mouse events actually arrive (first + moves) */
-    if (ms_reports_logged < 4 || dx || dy || ms_btn) {
+    if (ms_reports_logged < 4) { /* log por evento travava o servico USB na UART real */
         serial_write("[KLOG] USB mouse event dx="); putdec(dx); serial_write(" dy="); putdec(dy);
         serial_write(" btn="); putdec(ms_btn); serial_write(" ready="); putdec(ms_ready); serial_write("\n");
         ++ms_reports_logged;

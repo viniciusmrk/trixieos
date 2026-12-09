@@ -95,6 +95,11 @@ $(BUILD)/%.o: kernel/src/%.c | dirs $(BUILD)/buildnum.h
 $(BUILD)/initramfs_%.o: kernel/initramfs/%.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# gfx2d: o hotspot de pixels do sistema compila com -O2 (o resto fica
+# em -O0 conservador; SSE segue desligado no codigo geral via CFLAGS).
+$(BUILD)/drv_gfx2d.o: kernel/drivers/video/gfx2d.c | dirs $(BUILD)/buildnum.h
+	$(CC) $(CFLAGS) -O2 -c $< -o $@
+
 $(BUILD)/drv_%.o: %.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -c $< -o $@
 

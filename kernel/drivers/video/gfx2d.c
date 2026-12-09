@@ -355,6 +355,15 @@ static inline void gfx_copy_row_avx2(uint8_t *dst, const uint8_t *src, uint32_t 
     for (; i < bytes; i++) dst[i] = src[i];
     __asm__ volatile("vzeroupper");
 }
+__attribute__((target("sse2")))
+static void gfx_fill_row_sse2(uint32_t *row, uint32_t n, uint32_t p) {
+    __asm__ volatile("movd %0, %%xmm0; pshufd $0, %%xmm0, %%xmm0"::"r"(p):"xmm0");
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __asm__ volatile("movdqu %%xmm0, (%0)"::"r"(row+i):"memory");
+    }
+    for (; i < n; i++) row[i] = p;
+}
 __attribute__((target("avx2")))
 static void gfx_fill_row_avx2(uint32_t *row, uint32_t n, uint32_t p) {
     __asm__ volatile("vmovd %0, %%xmm0; vpbroadcastd %%xmm0, %%ymm0"::"r"(p):"xmm0","ymm0");
@@ -372,11 +381,13 @@ void gfx2d_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rg
     if (!clip_rect(&x,&y,&w,&h)) return;
     uint32_t p = pack(rgb);
     int use_avx = (bppb == 4 && w >= 8 && gfx_avx2_ready());
+    int use_sse = (bppb == 4 && w >= 4);
     for (uint32_t yy = 0; yy < h; ++yy) {
         uint8_t *row = rt_buf + (uint64_t)(y + yy) * rt_pitch + x*bppb;
         if (bppb == 4) {
             uint32_t *r32 = (uint32_t*)row;
             if (use_avx) gfx_fill_row_avx2(r32, w, p);
+            else if (use_sse) gfx_fill_row_sse2(r32, w, p);
             else for (uint32_t xx = 0; xx < w; ++xx) r32[xx] = p;
         } else {
             uint8_t b0=p&0xFF,b1=(p>>8)&0xFF,b2=(p>>16)&0xFF;
