@@ -54,12 +54,17 @@ int elf_load_user(const char *path, uint64_t *entry_out, uint64_t *pml4_out, uin
             memset(pg, 0, 4096);
             if (vmm_map_page_in(pml4, va, (uint64_t)(uintptr_t)pg, flags) != 0) { kfree(buf); return -1; }
         }
-        /* copy file data */
-        for (uint64_t off=0; off<ph->p_filesz; ++off) {
+        /* copy file data (por pagina: 1 walk/pagina em vez de 1/byte —
+         * o loop byte a byte com walk a cada byte custava dezenas de
+         * ms por app aberto) */
+        for (uint64_t off=0; off<ph->p_filesz; ) {
             uint64_t va = ph->p_vaddr + off;
             uint64_t pa = vmm_virt_to_phys_in(pml4, va);
-            if (!pa) continue;
-            *(uint8_t*)(uintptr_t)pa = buf[ph->p_offset + off];
+            if (!pa) { off += 0x1000ull; continue; }
+            uint64_t chunk = 0x1000ull - (va & 0xFFFull);
+            if (chunk > ph->p_filesz - off) chunk = ph->p_filesz - off;
+            memcpy((void*)(uintptr_t)pa, buf + ph->p_offset + off, (size_t)chunk);
+            off += chunk;
         }
     }
 

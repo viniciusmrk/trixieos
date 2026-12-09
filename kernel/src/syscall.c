@@ -352,7 +352,19 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch);
             if(!wb){ if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3); __asm__ volatile("sti"); return (uint64_t)-1; }
             syscall_win_register(-1,cx,cy,cw,ch,wx,wy,ww,wh,tbuf,wb);
-            if(proc_exec(pbuf,0)!=0){ syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb); if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3); __asm__ volatile("sti"); return (uint64_t)-1; }
+            /* Load do ELF (IO de disco) FORA do cli: com interrupts
+             * desligados segurava a CPU por dezenas de ms e travava o
+             * sistema ao abrir app. Apos o sti a preempcao pode trocar
+             * o CR3 — o caminho de falha volta ao CR3 do kernel antes
+             * de destruir o winbuf (VA dele so existe la). */
+            __asm__ volatile("sti");
+            if(proc_exec(pbuf,0)!=0){
+                __asm__ volatile("cli");
+                if(saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
+                syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb);
+                if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
+                __asm__ volatile("sti"); return (uint64_t)-1;
+            }
             syscall_win_attach_pending(proc_last_task_id());
             if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
             __asm__ volatile("sti");
@@ -642,6 +654,13 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             }
             gfx2d_unlock();
             return rc==0?0:(uint64_t)-1;
+        }
+        case 86: { /* fx_warm_bmp(path,w,h): aquece cache de BMP fora do lock */
+            const char *p=(const char*)(uintptr_t)f->rdi;
+            if(!p) return (uint64_t)-1;
+            char pbuf[160]; int pi=0; for(; pi<159 && p[pi]; pi++) pbuf[pi]=p[pi]; pbuf[pi]=0;
+            gfx2d_warm_bmp_file(pbuf,(int)f->rsi,(int)f->rdx);
+            return 0;
         }
         default:
             serial_write("[KLOG] unknown syscall\n");

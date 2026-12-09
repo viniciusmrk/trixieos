@@ -511,6 +511,30 @@ void _start(void){
             theme_bar = (bmp_present(THEME_TOPBAR) && bmp_present(THEME_DOCK)) ? 1 : 0;
         if (wall_ok < 0)
             wall_ok = bmp_present(THEME_WALLPAPER) ? 1 : 0;
+        /* Pre-aquece os caches de BMP do tema UMA vez: sem isso a
+         * primeira abertura de janela paga decode+escala dentro do
+         * desenho (sob gfx_lock) e o sistema engasga justo ao abrir. */
+        static int prewarmed = 0;
+        if (!prewarmed) {
+            prewarmed = 1;
+            if (wall_ok) fx_warm_bmp(THEME_WALLPAPER, W, H);
+            if (theme_bar) {
+                fx_warm_bmp(THEME_TOPBAR, W, TOPBAR_H);
+                fx_warm_bmp(THEME_DOCK, dock_w + 2, DOCK_H + 2);
+            }
+            if (theme_ok) {
+                fx_warm_bmp(THEME_WINBG_A, 902, 622);
+                fx_warm_bmp(THEME_WINBG_I, 902, 622);
+                fx_warm_bmp(THEME_TITLE_A, 900, 34);
+                fx_warm_bmp(THEME_TITLE_I, 900, 34);
+                fx_warm_bmp(THEME_WINBG_A, 342, 482);
+                fx_warm_bmp(THEME_WINBG_I, 342, 482);
+                fx_warm_bmp(THEME_TITLE_A, 340, 34);
+                fx_warm_bmp(THEME_TITLE_I, 340, 34);
+            }
+            for (int i = 0; i < dyn_n; i++)
+                if (dyn[i].icon[0]) fx_warm_bmp(dyn[i].icon, 44, 44);
+        }
 
         int dmg_rects[20][4]; int ndmg = 1; int damage_only = 0;
         {

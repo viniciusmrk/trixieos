@@ -73,6 +73,7 @@ void gfx2d_winbuf_free_zombies_for(int owner_tid);
 uint32_t gfx2d_back_ggtt(void);
 uint32_t gfx2d_back_pitch(void);
 void gfx2d_render_stats(gfx_render_stats_t *o);
+void gfx2d_warm_bmp_file(const char *path,int dw,int dh); /* syscall 86: cacheia BMP sem segurar o lock no 1o uso */
 /* render_offload da cmdline: -1 auto (padrao), 0 força fila off, 1 força on */
 void gfx2d_set_render_offload_override(int v);
 void gfx2d_sync_from_front(void);

@@ -1227,10 +1227,15 @@ void gfx2d_get_fb(gfx_fb_t *out){ if(out) *out = front; }
 typedef struct { char path[64]; int32_t w,h; uint8_t *rgba; } bmp_cache_t;
 static bmp_cache_t bmp_cache[16];
 
-static bmp_cache_t *bmp_cache_get(const char *path) {
+static bmp_cache_t *bmp_cache_find(const char *path) {
     for (int i=0;i<16;++i) if (bmp_cache[i].rgba && strcmp(bmp_cache[i].path,path)==0) return &bmp_cache[i];
-    for (int i=0;i<16;++i) {
-        if (bmp_cache[i].rgba) continue;
+    return 0;
+}
+/* Decodifica p/ buffer LOCAL (sem tocar os caches): permite IO+decode
+ * fora do gfx_lock (warm), instalando so o resultado sob lock. */
+static int bmp_decode_local(const char *path, uint8_t **out_rgba, int32_t *out_w, int32_t *out_h) {
+    {
+        if (bmp_cache_find(path)) return 0; /* chamador usa o hit */
         vfs_stat_t st;
         if (vfs_stat(path, &st) != 0 || st.size < 54 || st.size > 16*1024*1024) { serial_write("[KLOG] BMP: stat fail "); serial_write(path); serial_write("\n"); return 0; }
         uint8_t *buf = (uint8_t*)kmalloc(st.size);
@@ -1265,12 +1270,32 @@ static bmp_cache_t *bmp_cache_get(const char *path) {
             }
         }
         kfree(buf);
+        *out_rgba = rgba; *out_w = bw; *out_h = bh;
+        return 1;
+    }
+}
+/* Instala buffer decodificado (pre: gfx_lock). Dono do buffer em todos
+ * os casos: duplicata/sem slot libera e devolve a entrada existente. */
+static bmp_cache_t *bmp_cache_install(const char *path, uint8_t *rgba, int32_t bw, int32_t bh) {
+    bmp_cache_t *hit = bmp_cache_find(path);
+    if (hit) { kfree(rgba); return hit; }
+    for (int i=0;i<16;++i) {
+        if (bmp_cache[i].rgba) continue;
         strncpy(bmp_cache[i].path,path,63); bmp_cache[i].path[63]=0;
         bmp_cache[i].w=bw; bmp_cache[i].h=bh; bmp_cache[i].rgba=rgba;
         serial_write("[KLOG] BMP: cached "); serial_write(path); serial_write("\n");
         return &bmp_cache[i];
     }
+    kfree(rgba);
     return 0;
+}
+/* Versao sob lock (desenhos): hit ou decode+instala. */
+static bmp_cache_t *bmp_cache_get(const char *path) {
+    bmp_cache_t *hit = bmp_cache_find(path);
+    if (hit) return hit;
+    uint8_t *rgba; int32_t bw, bh;
+    if (!bmp_decode_local(path, &rgba, &bw, &bh)) return 0;
+    return bmp_cache_install(path, rgba, bw, bh);
 }
 
 /* Cache do escalonamento: renderiza 1x para um buffer RGBA e depois
@@ -1446,46 +1471,93 @@ int gfx2d_draw_bmp_file(const char *path, int x, int y) {
 /* Desenho escalado com cache em RAM + mascara de cantos arredondados.
  * O escalonamento bilinear e calculado uma vez por (path,w,h) e o
  * resultado fica em RAM; por frame so o blit com alpha (rapido). */
-/* Garante a entrada escalada em cache (pre: gfx_lock adquirido).
- * O primeiro uso faz IO: ver gfx2d_bmp_warm. */
-static bmp_scaled_cache_t *bmp_scaled_ensure(const char *path, bmp_cache_t *c, int outw, int outh){
+static bmp_scaled_cache_t *bmp_scaled_find(const char *path, int outw, int outh){
     for(int i=0;i<16;++i){
         bmp_scaled_cache_t *e=&bmp_scaled_cache[i];
         if(e->rgba && e->tw==outw && e->th==outh && strcmp(e->path,path)==0) return e;
     }
-    bmp_scaled_cache_t *e=&bmp_scaled_cache[bmp_scaled_slot_next++ & 15];
-    if(e->rgba){ kfree(e->rgba); e->rgba=0; }
-    e->rgba=bmp_render_scaled(c,outw,outh);
-    if(!e->rgba) return 0;
-    strncpy(e->path,path,63); e->path[63]=0; e->tw=outw; e->th=outh;
-    /* Opcional: converte p/ packed (BGRA na memoria, formato padrao)
-     * p/ o blit virar copia por linha. So quando 100% opaca. */
-    e->opaque=1; e->packed=0;
+    return 0;
+}
+/* Renderiza a versao escalada em buffer LOCAL (sem lock): o custo
+ * (bilinear por pixel) roda fora do gfx_lock no warm. */
+static uint8_t *bmp_scaled_render_new(bmp_cache_t *c, int outw, int outh, int *out_packed, int *out_opaque){
+    uint8_t *rgba = bmp_render_scaled(c,outw,outh);
+    if(!rgba) return 0;
+    int opaque=1, packed=0;
+    /* Converte p/ packed (BGRA na memoria, formato padrao) quando
+     * 100% opaca: blit vira copia por linha. */
     { size_t np=(size_t)(uint32_t)outw*(uint32_t)outh;
-      for(size_t i=0;i<np;++i) if(e->rgba[i*4+3]!=255){ e->opaque=0; break; }
-      if(e->opaque && front_std32){
+      for(size_t i=0;i<np;++i) if(rgba[i*4+3]!=255){ opaque=0; break; }
+      if(opaque && front_std32){
           for(size_t i=0;i<np;++i){
-              uint8_t r=e->rgba[i*4], g=e->rgba[i*4+1], b=e->rgba[i*4+2];
-              e->rgba[i*4]=b; e->rgba[i*4+1]=g; e->rgba[i*4+2]=r; e->rgba[i*4+3]=0;
+              uint8_t r=rgba[i*4], g=rgba[i*4+1], b=rgba[i*4+2];
+              rgba[i*4]=b; rgba[i*4+1]=g; rgba[i*4+2]=r; rgba[i*4+3]=0;
           }
-          e->packed=1;
+          packed=1;
       }
     }
+    *out_packed=packed; *out_opaque=opaque;
+    return rgba;
+}
+/* Instala buffer escalado (pre: gfx_lock). Dono do buffer em todos
+ * os casos (duplicata libera e devolve a existente). */
+static bmp_scaled_cache_t *bmp_scaled_install(const char *path, uint8_t *rgba, int outw, int outh, int packed, int opaque){
+    bmp_scaled_cache_t *hit = bmp_scaled_find(path,outw,outh);
+    if (hit) { kfree(rgba); return hit; }
+    bmp_scaled_cache_t *e=&bmp_scaled_cache[bmp_scaled_slot_next++ & 15];
+    if(e->rgba){ kfree(e->rgba); e->rgba=0; }
+    e->rgba=rgba;
+    strncpy(e->path,path,63); e->path[63]=0; e->tw=outw; e->th=outh;
+    e->packed=(uint8_t)packed; e->opaque=(uint8_t)opaque;
     return e;
 }
-/* Aquece os caches de um BMP (decodifica + escala) em contexto de
- * processo, para o dreno de IRQ so fazer blit de memoria. */
+/* Garante a entrada escalada em cache (pre: gfx_lock adquirido). */
+static bmp_scaled_cache_t *bmp_scaled_ensure(const char *path, bmp_cache_t *c, int outw, int outh){
+    bmp_scaled_cache_t *hit = bmp_scaled_find(path,outw,outh);
+    if (hit) return hit;
+    int packed=0, opaque=0;
+    uint8_t *rgba = bmp_scaled_render_new(c,outw,outh,&packed,&opaque);
+    if(!rgba) return 0;
+    return bmp_scaled_install(path,rgba,outw,outh,packed,opaque);
+}
+/* Aquece os caches de um BMP SEM segurar o gfx_lock durante IO/escala
+ * (o custo roda solto; so a instalacao toma o lock por instantes).
+ * Antes, a primeira janela pagava decode+scale com o lock travado
+ * e o sistema inteiro engasgava na abertura do app. */
 static void gfx2d_bmp_warm(const char *path,int dw,int dh){
     if(!path || !path[0]) return;
     gfx2d_lock();
-    bmp_cache_t *c = bmp_cache_get(path);
-    if(c){
-        int outw=(dw>0)?dw:c->w, outh=(dh>0)?dh:c->h;
-        if(outw>0 && outh>0 && (uint64_t)(uint32_t)outw*(uint32_t)outh<=4194304u)
-            bmp_scaled_ensure(path,c,outw,outh);
+    bmp_cache_t *hit = bmp_cache_find(path);
+    if (!hit) {
+        gfx2d_unlock();
+        uint8_t *local_rgba; int32_t bw=0, bh=0;
+        if (!bmp_decode_local(path,&local_rgba,&bw,&bh)) return;
+        bmp_cache_t localc; localc.w=bw; localc.h=bh; localc.rgba=local_rgba; localc.path[0]=0;
+        int ow=(dw>0)?dw:bw, oh=(dh>0)?dh:bh;
+        uint8_t *scaled=0; int packed=0, opaque=0;
+        if (ow>0 && oh>0 && (uint64_t)(uint32_t)ow*(uint32_t)oh<=4194304u)
+            scaled = bmp_scaled_render_new(&localc,ow,oh,&packed,&opaque);
+        gfx2d_lock();
+        bmp_cache_install(path,local_rgba,bw,bh); /* consome local_rgba */
+        if (scaled) bmp_scaled_install(path,scaled,ow,oh,packed,opaque);
+        gfx2d_unlock();
+        return;
     }
+    int ow=(dw>0)?dw:hit->w, oh=(dh>0)?dh:hit->h;
+    int have_scaled = (ow>0 && oh>0 && bmp_scaled_find(path,ow,oh)!=0);
     gfx2d_unlock();
+    if (have_scaled) return;
+    if (ow>0 && oh>0 && (uint64_t)(uint32_t)ow*(uint32_t)oh<=4194304u) {
+        int packed=0, opaque=0;
+        uint8_t *scaled = bmp_scaled_render_new(hit,ow,oh,&packed,&opaque);
+        if (scaled) {
+            gfx2d_lock();
+            bmp_scaled_install(path,scaled,ow,oh,packed,opaque);
+            gfx2d_unlock();
+        }
+    }
 }
+void gfx2d_warm_bmp_file(const char *path,int dw,int dh){ gfx2d_bmp_warm(path,dw,dh); }
 
 int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh, int radius){
     if(!rt_buf || !path) return -1;

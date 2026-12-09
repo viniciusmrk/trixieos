@@ -63,5 +63,8 @@ int fx_copy_gpu(int dst_tid, int dx, int dy, int src_tid, int sx, int sy, int w,
 int fx_copy_within(fx_surface_t *s, int dx, int dy, int sx, int sy, int w, int h);
 /* Servidor: compoe a janela tid no backbuffer (fila/BCS). */
 void fx_commit_window(int tid);
+/* Pre-aquece o cache kernel de um BMP (decode+escala fora do lock);
+ * chamar no startup p/ a 1a janela nao pagar IO+bilinear no frame. */
+void fx_warm_bmp(const char *path, int w, int h);
 
 #endif

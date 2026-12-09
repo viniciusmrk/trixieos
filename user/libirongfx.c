@@ -390,3 +390,4 @@ int fx_copy_within(fx_surface_t *s, int dx, int dy, int sx, int sy, int w, int h
 }
 
 void fx_commit_window(int tid){ sys_win_blit(tid); }
+void fx_warm_bmp(const char *path, int w, int h){ sys_fx_warm_bmp(path,w,h); }
