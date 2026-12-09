@@ -4,6 +4,7 @@
 #include <kernel/vmm.h>
 #include <kernel/pmm.h>
 #include <kernel/string.h>
+#include <kernel/spinlock.h>
 
 /* Driver Intel iGPU (Gen7/7.5 Haswell) — retomada em degraus:
  *   Degrau 0: probe PCI + dump de MMIO do estado que BIOS/GOP deixou.
@@ -550,58 +551,94 @@ static void ggtt_invalidate(void){
     *r = 1u; (void)*r;
 }
 
+/* Alocador GGTT por bitmap (substitui scan+top-claim que se
+ * sobrescreviam: scan achava run em qualquer lugar e o claim
+ * descendente do topo pisava em runs ja alocados pelo scan).
+ * Bitmap de 524288 bits; init unico a partir dos PTEs vivos
+ * (stolen/firmware/cursor/ring ja mapeados entram como ocupados).
+ * Busca first-fit por words — sem varrer MMIO a cada alloc. */
+#define GGTT_MAX_ENTRIES 524288u
+#define GGTT_BITMAP_WORDS (GGTT_MAX_ENTRIES/64u)
+#define GGTT_FIRST_SLOT 8192u
+static uint64_t ggtt_bitmap[GGTT_BITMAP_WORDS];
+static uint32_t ggtt_max_entries;
+static int ggtt_alloc_ready;
+static spinlock_t ggtt_lock;
+
+static void ggtt_alloc_init_locked(volatile uint32_t *gtt){
+    ggtt_max_entries = (uint32_t)((mmio_size - 0x200000u) / 4u);
+    if (ggtt_max_entries > GGTT_MAX_ENTRIES) ggtt_max_entries = GGTT_MAX_ENTRIES;
+    for (uint32_t w=0;w<GGTT_BITMAP_WORDS;++w) ggtt_bitmap[w] = ~0ull; /* tudo ocupado */
+    uint32_t free_slots = 0;
+    for (uint32_t i=GGTT_FIRST_SLOT;i<ggtt_max_entries;++i){
+        if (!(gtt[i]&1u)){
+            ggtt_bitmap[i>>6] &= ~(1ull<<(i&63));
+            free_slots++;
+        }
+    }
+    ggtt_alloc_ready = 1;
+    serial_write("[KLOG] IGPU: GGTT alocador bitmap: "); putdec32(free_slots);
+    serial_write(" slots livres de "); putdec32(ggtt_max_entries-GGTT_FIRST_SLOT); serial_write("\n");
+}
+
 uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
     if (!mmio_base || !phys || !npages) return ~0u;
     if (mmio_size <= 0x200000u) return ~0u;
     volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
-    /* GGTT inteira: 2MB de tabela = 512K entries (2GB de VA).
-     * Nos primeiros 64K entries o firmware salpica mapeamentos
-     * e nao ha run contiguo p/ o backbuffer (visto no HW: 2b
-     * ficava inativo em silencio). Busca o primeiro run livre. */
-    uint32_t max_entries = (uint32_t)((mmio_size - 0x200000u) / 4u);
-    if (max_entries > 524288u) max_entries = 524288u;
+    uint64_t fl = spinlock_acquire_irqsave(&ggtt_lock);
+    if (!ggtt_alloc_ready) ggtt_alloc_init_locked(gtt);
+    /* first-fit por words: run de npages bits zerados consecutivos */
+    uint32_t found = ~0u;
     uint32_t run_start = 0, run_len = 0;
-    for (uint32_t i=8192u;i<max_entries;++i){
-        if (!(gtt[i]&1u)){
-            if (!run_len) run_start = i;
-            if (++run_len >= npages) break;
-        } else run_len = 0;
+    for (uint32_t wi=GGTT_FIRST_SLOT/64u; wi<GGTT_BITMAP_WORDS && found==~0u; ++wi){
+        uint64_t word = ggtt_bitmap[wi];
+        uint32_t base = wi*64u;
+        if (base >= ggtt_max_entries) break;
+        if (word == ~0ull) { run_len = 0; continue; }
+        if (word == 0ull) {
+            if (!run_len) run_start = base;
+            run_len += 64u;
+            if (run_len >= npages && run_start + npages <= ggtt_max_entries) found = run_start;
+            continue;
+        }
+        for (uint32_t b=0;b<64u;++b){
+            uint32_t idx = base + b;
+            if (idx >= ggtt_max_entries) break;
+            if (word & (1ull<<b)) { run_len = 0; continue; }
+            if (!run_len) run_start = idx;
+            if (++run_len >= npages) { found = run_start; break; }
+        }
     }
-    if (run_len >= npages) {
-        for (uint32_t k=0;k<npages;++k)
-            gtt[run_start+k] = (uint32_t)phys[k] | 1u;
-        __asm__ volatile("sfence");
-        ggtt_invalidate();
-        return run_start << 12;
+    if (found == ~0u || found + npages > ggtt_max_entries) {
+        spinlock_release_irqrestore(&ggtt_lock, fl);
+        serial_write("[KLOG] IGPU: GGTT: sem run contiguo de "); putdec32(npages); serial_write(" slots\n");
+        return ~0u;
     }
-    /* Sem run livre em 512K entries (firmware mapeia denso):
-     * reivindica a janela do topo da GGTT, como o i915 faz com
-     * o ring (0x7FFA0000). Apos ExitBootServices, entries do
-     * firmware fora da stolen nao sao servicos de runtime;
-     * a regiao baixa (<16K entries: stolen+cursor+anel) fica
-     * intocada e o scanout (offset 0) nao e afetado. */
-    /* Cursor do claim: cada reivindicacao desce a partir da
-     * anterior (backbuffer + janelas nao se sobrepoem). */
-    static uint32_t claim_cursor;
-    if (!claim_cursor) claim_cursor = max_entries;
-    if (claim_cursor < 16384u + npages) return ~0u;
-    uint32_t top = claim_cursor - npages;
-    claim_cursor = top;
-    serial_write("[KLOG] IGPU: GGTT: reivindicando topo slots="); putdec32(top); serial_write("\n");
-    for (uint32_t k=0;k<npages;++k)
-        gtt[top+k] = (uint32_t)phys[k] | 1u;
+    for (uint32_t k=0;k<npages;++k){
+        uint32_t idx = found + k;
+        ggtt_bitmap[idx>>6] |= (1ull<<(idx&63));
+        gtt[idx] = (uint32_t)phys[k] | 1u;
+    }
     __asm__ volatile("sfence");
-    ggtt_invalidate(); /* topo tinha traducoes vivas do firmware na TLB */
-    return top << 12;
+    ggtt_invalidate();
+    spinlock_release_irqrestore(&ggtt_lock, fl);
+    return found << 12;
 }
 
 void igpu_ggtt_unmap(uint32_t ggtt_off, uint32_t npages){
     if (!mmio_base || ggtt_off == ~0u || !npages) return;
     uint32_t first = ggtt_off >> 12;
     volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
-    for (uint32_t k=0;k<npages;++k) gtt[first+k] = 0;
+    uint64_t fl = spinlock_acquire_irqsave(&ggtt_lock);
+    for (uint32_t k=0;k<npages;++k){
+        uint32_t idx = first + k;
+        gtt[idx] = 0;
+        if (idx >= GGTT_FIRST_SLOT && idx < GGTT_MAX_ENTRIES)
+            ggtt_bitmap[idx>>6] &= ~(1ull<<(idx&63));
+    }
     __asm__ volatile("sfence");
     ggtt_invalidate();
+    spinlock_release_irqrestore(&ggtt_lock, fl);
 }
 
 int irongfx_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
