@@ -761,24 +761,41 @@ void gfx2d_present(void) {
                 done = 1;
             } else if (bx1 > bx0 && by1 > by0 && (bx1-bx0) >= 64u && (by1-by0) >= 64u) {
                 blt_present_verified = 1;
-                __asm__ volatile("wbinvd");
+                /* Poll ate as escritas drenarem (HEAD==TAIL so prova o
+                 * fetch) e amostragem DENTRO dos retangulos emitidos
+                 * (a bounding box inclui regioes nao copiadas). */
                 const uint32_t *fb32 = (const uint32_t *)flip_cpu[flip_disp];
                 const uint32_t *bk32 = (const uint32_t *)flip_cpu[flip_draw];
                 uint32_t rowpx = front.pitch / 4u;
-                uint32_t bw = bx1-bx0, bh = by1-by0;
-                uint32_t rng = 0x1234567u; int mism = 0;
+                int mism = 64;
                 uint32_t fx = 0, fy = 0, fgot = 0, fwant = 0;
-                for (int t=0;t<64;++t) {
-                    rng = rng*1664525u + 1013904223u;
-                    uint32_t px = (rng>>16) % bw;
-                    rng = rng*1664525u + 1013904223u;
-                    uint32_t py = (rng>>16) % bh;
-                    uint32_t got = fb32[(by0+py)*rowpx + (bx0+px)];
-                    uint32_t want = bk32[(by0+py)*rowpx + (bx0+px)];
-                    if (got != want) {
-                        if (!mism) { fx = bx0+px; fy = by0+py; fgot = got; fwant = want; }
-                        mism++;
+                for (int attempt=0; attempt<3000 && mism; ++attempt) {
+                    if ((attempt & 31) == 0) __asm__ volatile("wbinvd");
+                    mism = 0; fx = fy = fgot = fwant = 0;
+                    uint32_t rng = 0x1234567u + (uint32_t)attempt*7919u;
+                    for (int t=0;t<64;++t) {
+                        uint32_t x0, y0, x1, y1;
+                        if (dirty_full) { x0=0; y0=0; x1=front.width; y1=front.height; }
+                        else {
+                            rng = rng*1664525u + 1013904223u;
+                            dirty_rect_t *r = &dirty_rects[(rng>>16) % (uint32_t)dirty_count];
+                            x0=r->x0; y0=r->y0;
+                            x1=r->x1>front.width?front.width:r->x1;
+                            y1=r->y1>front.height?front.height:r->y1;
+                            if (x1<=x0 || y1<=y0) continue;
+                        }
+                        rng = rng*1664525u + 1013904223u;
+                        uint32_t px = (rng>>16) % (x1-x0);
+                        rng = rng*1664525u + 1013904223u;
+                        uint32_t py = (rng>>16) % (y1-y0);
+                        uint32_t got = fb32[(y0+py)*rowpx + (x0+px)];
+                        uint32_t want = bk32[(y0+py)*rowpx + (x0+px)];
+                        if (got != want) {
+                            if (!mism) { fx = x0+px; fy = y0+py; fgot = got; fwant = want; }
+                            mism++;
+                        }
                     }
+                    if (mism) __asm__ volatile("pause");
                 }
                 if (!mism) {
                     serial_write("[KLOG] gfx2d: present BCS verificado ok\n");

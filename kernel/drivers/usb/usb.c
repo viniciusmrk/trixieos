@@ -1635,10 +1635,10 @@ void usb_poll(void) {
             uint64_t dq = ((uint64_t)epctx[3]<<32) | (epctx[2] & ~0xFu);
             uint64_t ring = (uint64_t)(uintptr_t)ms_ring;
             uint64_t expected = ring + (uint64_t)(ms_idx>0?ms_idx-1:CMD_RING_SIZE-2)*16;
-            /* Recupera tambem endpoint parado/halted/error (state!=1):
-             * antes so o estado Running era checado e um EP parado
-             * nunca voltava (cursor USB morto ate o reboot). */
-            int bad = (epstate==1) ? (dq != expected) : (epstate!=0);
+            /* So recupera mismatch em Running. Ampliar p/ state!=1 causou
+             * spam de ResetEP cc=19 no HW (boot 344: endpoint nao estava
+             * no estado adequado p/ o comando e a porta caiu). */
+            int bad = (epstate==1) && (dq != expected);
             if (bad) { ms_stall_ticks++; if (ms_stall_ticks>100) { ms_stall_ticks=0; static uint64_t rec_last; uint64_t nt=timer_get_ticks(); if(nt-rec_last>1000){rec_last=nt; serial_write("[KLOG] USB mouse: recuperando endpoint state="); putdec(epstate); serial_write("\n");} usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle); ms_rearm(); } }
             else ms_stall_ticks=0;
         }
