@@ -427,6 +427,16 @@ static uint32_t fb_ggtt_off;
 
 uint32_t igpu_fb_ggtt_offset(void){ return fb_ggtt_off; }
 
+/* Flip do plane primario: escreve PRI_SURF_A (double-buffered, vale
+ * no proximo vblank). Offset GGTT mascarado em bits31:12 + readback. */
+int igpu_plane_set_surf(uint32_t ggtt_off){
+    if (!mmio_base) return -1;
+    uint32_t v = ggtt_off & 0xFFFFF000u;
+    mmio_wr(0x7019Cu, v);
+    (void)mmio_rd(0x7019Cu);
+    return (mmio_rd(0x7019Cu) & 0xFFFFF000u) == v ? 0 : -1;
+}
+
 /* Degrau 4a: adocao do plane primario A.
  * Reaplica exatamente os valores herdados do GOP (nada muda visualmente),
  * na ordem do i915 (stride -> offset -> ctl -> surf). Validacoes:

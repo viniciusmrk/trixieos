@@ -137,6 +137,17 @@ static uint32_t um_rm,um_gm,um_bm;
  * (~0u = present via CPU). Paginas fisicas coletadas no init. */
 static uint32_t blt_back_ggtt = ~0u;
 static uint64_t blt_pgphys[4096];
+/* Flip triple-buffer: [0]=fb do GOP, [1]=back, [2]=back2.
+ * Present vira troca de DSPSURF (sem copia p/ a tela escaneada,
+ * sem tearing) depois que a copia BCS e verificada; o buffer de
+ * desenho seguinte recebe precopia completa do exibido para o
+ * damage tracking continuar valido. */
+static uint8_t *back2;
+static uint32_t blt_back2_ggtt = ~0u;
+static uint8_t *flip_cpu[3];
+static uint32_t flip_ggtt[3];
+static int flip_disp, flip_draw = 1, flip_free = 2, flip_ready, flip_enabled;
+static uint64_t flip_last_tick;
 static inline void gfx2d_cache_unpack(void){
     um_rm=(1u<<front.rsz)-1u; um_gm=(1u<<front.gsz)-1u; um_bm=(1u<<front.bsz)-1u;
 }
@@ -194,7 +205,31 @@ void gfx2d_init(const gfx_fb_t *fb) {
             }
             if (!ok) serial_write("[KLOG] gfx2d: backbuffer >=4GB, present via CPU\n");
         }
+        /* Segundo backbuffer p/ flip (buffer 2); falha = segue com copia */
+        if (back && blt_back_ggtt != ~0u && bppb == 4) {
+            back2 = (uint8_t *)kmalloc(back_size_bytes);
+            if (back2) {
+                memset(back2, 0, back_size_bytes);
+                int ok = 1;
+                for (uint32_t i=0;i<npages;++i) {
+                    uint64_t ph = (uint64_t)(uintptr_t)(back2 + (size_t)i*4096u);
+                    blt_pgphys[i] = ph;
+                    if (ph >= 0x100000000ull) { ok = 0; break; }
+                }
+                uint32_t off2 = ok ? igpu_ggtt_map_pages(blt_pgphys, npages) : ~0u;
+                if (off2 != ~0u) {
+                    blt_back2_ggtt = off2;
+                    serial_write("[KLOG] gfx2d: backbuffer2 p/ flip ativo\n");
+                }
+            }
+            if (blt_back2_ggtt == ~0u) serial_write("[KLOG] gfx2d: sem backbuffer2, flip indisponivel\n");
+        }
     }
+    flip_cpu[0] = (uint8_t *)(uintptr_t)front.addr; flip_ggtt[0] = igpu_fb_ggtt_offset();
+    flip_cpu[1] = back;                            flip_ggtt[1] = blt_back_ggtt;
+    flip_cpu[2] = back2;                           flip_ggtt[2] = blt_back2_ggtt;
+    flip_disp = 0; flip_draw = 1; flip_free = 2; flip_enabled = 0; flip_last_tick = 0;
+    flip_ready = (back && back2 && blt_back_ggtt != ~0u && blt_back2_ggtt != ~0u);
     clip_x = 0; clip_y = 0; clip_w = front.width; clip_h = front.height;
     dirty_count=0; dirty_full=0;
     spinlock_init(&gfx_lock);
@@ -645,9 +680,11 @@ static void blt_putdec(uint32_t v){
 
 static void gfx_present_rect(uint32_t x0,uint32_t y0,uint32_t x1,uint32_t y1){
     uint32_t bytes = (x1-x0)*bppb;
+    uint8_t *sbuf = flip_cpu[flip_draw] ? flip_cpu[flip_draw] : back;
+    uint8_t *dbuf = flip_cpu[flip_disp] ? flip_cpu[flip_disp] : (uint8_t*)(uintptr_t)front.addr;
     for (uint32_t y=y0; y<y1; ++y) {
-        uint8_t *src = back + (uint64_t)y*front.pitch + x0*bppb;
-        uint8_t *dst = (uint8_t*)front.addr + (uint64_t)y*front.pitch + x0*bppb;
+        uint8_t *src = sbuf + (uint64_t)y*front.pitch + x0*bppb;
+        uint8_t *dst = dbuf + (uint64_t)y*front.pitch + x0*bppb;
         gfx_copy_row(dst,src,bytes);
     }
 }
@@ -660,9 +697,43 @@ void gfx2d_present(void) {
      * 1 wait p/ todos os retangulos do frame (API igpu_blt_*).
      * Verificacao por amostragem 1x; falha desliga e CPU assume. */
     int done = 0;
-    if (blt_back_ggtt != ~0u && irongfx_ready() && irongfx_begin() == 0) {
+    /* Flip: troca o SURF em vez de copiar p/ a tela escaneada (sem
+     * tearing). So apos a copia BCS verificada; intervalo >=20ms
+     * entre flips garante latch do vblank anterior antes de reusar
+     * o buffer. Apos flipar, precopia o exibido p/ o proximo buffer
+     * de desenho (damage tracking continua valido). */
+    if (flip_enabled && flip_ready && irongfx_ready()) {
+        uint64_t now = timer_get_ticks();
+        if (flip_last_tick == 0 || now - flip_last_tick >= 2) {
+            if (igpu_plane_set_surf(flip_ggtt[flip_draw]) == 0) {
+                int old_disp = flip_disp;
+                flip_disp = flip_draw;
+                flip_draw = flip_free;
+                flip_free = old_disp;
+                back = flip_cpu[flip_draw];
+                blt_back_ggtt = flip_ggtt[flip_draw];
+                if (!rt_is_winbuf) rt_buf = back;
+                flip_last_tick = now;
+                if (irongfx_begin() == 0) {
+                    irongfx_emit_copy(flip_ggtt[flip_draw], front.pitch, 0, 0,
+                                      flip_ggtt[flip_disp], front.pitch, 0, 0,
+                                      (int)front.width, (int)front.height);
+                    irongfx_end();
+                    if (!irongfx_wait_idle()) {
+                        flip_enabled = 0;
+                        serial_write("[KLOG] gfx2d: precopia do flip falhou, copia assume\n");
+                    }
+                } else flip_enabled = 0;
+                done = 1;
+            } else {
+                flip_enabled = 0;
+                serial_write("[KLOG] gfx2d: flip falhou no SURF, copia assume\n");
+            }
+        }
+    }
+    if (!done && blt_back_ggtt != ~0u && irongfx_ready() && irongfx_begin() == 0) {
         uint32_t bx0 = front.width, by0 = front.height, bx1 = 0, by1 = 0;
-        uint32_t fboff = igpu_fb_ggtt_offset();
+        uint32_t fboff = flip_ggtt[flip_disp]; /* destino = buffer exibido atual */
         if (dirty_full) {
             irongfx_emit_copy(fboff, front.pitch, 0, 0,
                                blt_back_ggtt, front.pitch, 0, 0,
@@ -689,8 +760,8 @@ void gfx2d_present(void) {
             } else if (bx1 > bx0 && by1 > by0 && (bx1-bx0) >= 64u && (by1-by0) >= 64u) {
                 blt_present_verified = 1;
                 __asm__ volatile("wbinvd");
-                const uint32_t *fb32 = (const uint32_t *)(uintptr_t)front.addr;
-                const uint32_t *bk32 = (const uint32_t *)back;
+                const uint32_t *fb32 = (const uint32_t *)flip_cpu[flip_disp];
+                const uint32_t *bk32 = (const uint32_t *)flip_cpu[flip_draw];
                 uint32_t rowpx = front.pitch / 4u;
                 uint32_t bw = bx1-bx0, bh = by1-by0;
                 uint32_t rng = 0x1234567u; int mism = 0;
@@ -709,6 +780,10 @@ void gfx2d_present(void) {
                 }
                 if (!mism) {
                     serial_write("[KLOG] gfx2d: present BCS verificado ok\n");
+                    if (flip_ready && !flip_enabled) {
+                        flip_enabled = 1;
+                        serial_write("[KLOG] gfx2d: flip double-buffer ativo\n");
+                    }
                     done = 1;
                 } else {
                     serial_write("[KLOG] gfx2d: present BCS REPROVADO mismatches=");
@@ -716,7 +791,7 @@ void gfx2d_present(void) {
                     serial_write(" first=("); blt_putdec(fx); serial_write(","); blt_putdec(fy);
                     serial_write(") got="); blt_putdec(fgot); serial_write(" want="); blt_putdec(fwant);
                     serial_write("; CPU assume\n");
-                    blt_back_ggtt = ~0u;
+                    blt_back_ggtt = ~0u; flip_enabled = 0;
                 }
             } else {
                 done = 1; /* retangulos pequenos: aceita sem verificar ainda */
