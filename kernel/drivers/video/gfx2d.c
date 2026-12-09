@@ -159,6 +159,13 @@ static inline uint32_t unpack_to_rgb(uint32_t p) {
     return (r<<16)|(g<<8)|b;
 }
 
+static void gfx_puthex32(uint32_t v){
+    char b[11]; static const char *hx="0123456789ABCDEF";
+    b[0]='0'; b[1]='x';
+    for(int i=7;i>=0;--i) b[2+(7-i)]=hx[(v>>(i*4))&15u];
+    b[10]=0; serial_write(b);
+}
+
 void gfx2d_init(const gfx_fb_t *fb) {
     front = *fb;
     bppb = front.bpp / 8; if (bppb != 3 && bppb != 4) bppb = 4;
@@ -173,7 +180,10 @@ void gfx2d_init(const gfx_fb_t *fb) {
         uint32_t npages = (back_size_bytes + 4095u) / 4096u;
         int want_blit = (bppb == 4 && npages <= 4096u && irongfx_ready());
         if (back_size_bytes > 0 && back_size_bytes <= GFX2D_MAX_BACKBUF) {
-            back = (uint8_t *)kmalloc(back_size_bytes);
+            /* Com BCS: forca caminho PMM (fisicos explicitos p/ GGTT);
+             * a premissa VA==fisico do kmalloc grande e suspeita no
+             * present reprovado (64/64 amostras erradas no HW). */
+            back = want_blit ? 0 : (uint8_t *)kmalloc(back_size_bytes);
             if (!back) {
                 /* fallback: allocate pages from PMM and map contiguously */
                 uint64_t va = gfx_back_va_base;
@@ -199,28 +209,33 @@ void gfx2d_init(const gfx_fb_t *fb) {
                 uint32_t off = igpu_ggtt_map_pages(blt_pgphys, npages);
                 if (off != ~0u) {
                     blt_back_ggtt = off;
-                    serial_write("[KLOG] gfx2d: present via BCS blitter ativo\n");
+                    serial_write("[KLOG] gfx2d: present via BCS blitter ativo phys0="); gfx_puthex32((uint32_t)blt_pgphys[0]);
+                    serial_write(" ggtt="); gfx_puthex32(off); serial_write("\n");
                 } else {
                     serial_write("[KLOG] gfx2d: sem run GGTT p/ backbuffer, present via CPU\n");
                 }
             }
             if (!ok) serial_write("[KLOG] gfx2d: backbuffer >=4GB, present via CPU\n");
         }
-        /* Segundo backbuffer p/ flip (buffer 2); falha = segue com copia */
+        /* Segundo backbuffer p/ flip (buffer 2) via PMM com fisicos
+         * explicitos (mesma razao do backbuffer); falha = segue com copia */
         if (back && blt_back_ggtt != ~0u && bppb == 4) {
-            back2 = (uint8_t *)kmalloc(back_size_bytes);
-            if (back2) {
+            uint64_t va2 = gfx_back_va_base + (uint64_t)npages * 4096u;
+            int ok = 1;
+            for (uint32_t i=0;i<npages;++i) {
+                void *pg = pmm_alloc_page();
+                if (!pg) { ok = 0; break; }
+                blt_pgphys[i] = (uint64_t)(uintptr_t)pg;
+                if (vmm_map_page(va2 + (uint64_t)i*4096u, (uint64_t)(uintptr_t)pg, VMM_FLAG_PRESENT|VMM_FLAG_WRITE) != 0) { ok = 0; break; }
+            }
+            if (ok) {
+                back2 = (uint8_t *)(uintptr_t)va2;
                 memset(back2, 0, back_size_bytes);
-                int ok = 1;
-                for (uint32_t i=0;i<npages;++i) {
-                    uint64_t ph = (uint64_t)(uintptr_t)(back2 + (size_t)i*4096u);
-                    blt_pgphys[i] = ph;
-                    if (ph >= 0x100000000ull) { ok = 0; break; }
-                }
-                uint32_t off2 = ok ? igpu_ggtt_map_pages(blt_pgphys, npages) : ~0u;
+                uint32_t off2 = igpu_ggtt_map_pages(blt_pgphys, npages);
                 if (off2 != ~0u) {
                     blt_back2_ggtt = off2;
-                    serial_write("[KLOG] gfx2d: backbuffer2 p/ flip ativo\n");
+                    serial_write("[KLOG] gfx2d: backbuffer2 p/ flip ativo phys0="); gfx_puthex32((uint32_t)blt_pgphys[0]);
+                    serial_write(" ggtt="); gfx_puthex32(off2); serial_write("\n");
                 }
             }
             if (blt_back2_ggtt == ~0u) serial_write("[KLOG] gfx2d: sem backbuffer2, flip indisponivel\n");
