@@ -294,6 +294,8 @@ void igpu_cursor_set_pos(int x,int y){
 #define BCS_MI_MODE 0x2209Cu
 static uint32_t blt_ring[4096] __attribute__((aligned(4096)));
 static uint32_t blt_scratch[1024] __attribute__((aligned(4096)));
+static uint32_t blt_fence[1024] __attribute__((aligned(4096))); /* [0]=src seq, [1]=dst mailbox */
+static uint32_t blt_fence_src_ggtt, blt_fence_dst_ggtt, blt_fence_seq;
 static int blt_ok, blt_dead;
 static uint32_t blt_tail_off;
 static uint32_t blt_scratch_ggtt;
@@ -352,14 +354,33 @@ static void gt_wr32(uint32_t off, uint32_t v){
     *(volatile uint32_t*)(mmio_base + off) = v;
 }
 
+static void emit_src_copy_blt(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
+                              uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h);
 static int blt_end(void){
+    /* Cerca de conclusao: copia-sentinela 1x1 no fim do lote. O
+     * wait_idle so retorna quando o valor é visivel para a CPU,
+     * o que garante todas as escritas anteriores drenadas
+     * (HEAD==TAIL sozinho prova apenas o fetch dos comandos). */
+    blt_fence_seq++;
+    if (!blt_fence_seq) blt_fence_seq = 1;
+    blt_fence[0] = blt_fence_seq;
+    emit_src_copy_blt(blt_fence_dst_ggtt, 64, 0, 0, blt_fence_src_ggtt, 64, 0, 0, 1, 1);
     blt_tail_off = (uint32_t)(blt_cs - blt_ring);
     __sync_synchronize();
     __asm__ volatile("wbinvd");
     gt_wr32(BCS_TAIL, blt_tail_off*4u);
     return 0;
 }
-static int blt_wait_idle(void){ return blt_wait(blt_tail_off*4u); }
+static int blt_wait_idle(void){
+    if (!blt_wait(blt_tail_off*4u)) return 0;
+    for (int i=0;i<5000000;++i){
+        if ((i & 31) == 0) __asm__ volatile("wbinvd");
+        if (blt_fence[1] == blt_fence_seq) return 1;
+        __asm__ volatile("pause");
+    }
+    blt_dead = 1;
+    return 0;
+}
 
 static void emit_color_blt(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,uint32_t cor){
     uint32_t d[6];
@@ -645,19 +666,23 @@ static void igpu_blt_init(void){
     serial_write("[KLOG] IGPU: blitter BCS: init (self-test)\n");
     volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
     uint32_t slot = 0;
-    for (uint32_t i=8192u;i+4u<65536u;++i){
+    for (uint32_t i=8192u;i+5u<65536u;++i){
         int livres = 1;
-        for (int k=0;k<5;++k) if (gtt[i+(uint32_t)k]&1u){ livres=0; break; }
+        for (int k=0;k<6;++k) if (gtt[i+(uint32_t)k]&1u){ livres=0; break; }
         if (livres){ slot=i; break; }
     }
-    if (!slot){ serial_write("[KLOG] IGPU: blitter: sem 5 slots GGTT livres\n"); return; }
+    if (!slot){ serial_write("[KLOG] IGPU: blitter: sem 6 slots GGTT livres\n"); return; }
     uint64_t ring_phys = (uint64_t)(uintptr_t)blt_ring;
     for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(ring_phys + (uint64_t)k*4096u) | 1u;
     gtt[slot+4] = (uint32_t)(uintptr_t)blt_scratch | 1u;
+    gtt[slot+5] = (uint32_t)(uintptr_t)blt_fence | 1u;
     __asm__ volatile("sfence");
     ggtt_invalidate();
     uint32_t ring_ggtt = slot<<12;
     blt_scratch_ggtt = (slot+4u)<<12;
+    blt_fence_src_ggtt = (slot+5u)<<12;
+    blt_fence_dst_ggtt = blt_fence_src_ggtt + 4u;
+    blt_fence_seq = 0; blt_fence[0] = 0; blt_fence[1] = 0;
 
     gt_forcewake(); /* ANTES de qualquer reg GT: escrita sem forcewake e ignorada */
     volatile uint32_t *gm = (volatile uint32_t*)(mmio_base + 0x229Cu); /* GFX_MODE (RCS) */
