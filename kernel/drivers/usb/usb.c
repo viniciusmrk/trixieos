@@ -1226,6 +1226,7 @@ static int ehci_reset_port(uint8_t p){
 static void ehci_hotplug_scan(void){
     if(!ehci_ready) return;
     static uint64_t port_try_tick[16];
+    static uint8_t port_prev_ccs[16]; /* borda de subida de CCS por porta */
     for(uint8_t p=0;p<ehci_ports && p<16;++p){
         uint32_t off = 0x44u + (uint32_t)p*4u;
         uint32_t ps = ehci_rd32(off);
@@ -1233,16 +1234,21 @@ static void ehci_hotplug_scan(void){
         (void)csc;
         if(csc) /* CSC: limpa so esse bit RW1C */
             ehci_wr32(off, (ps & ~((1u<<1)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<8)|(1u<<17)|(1u<<18))) | (1u<<16));
-        if(!(ps & 1u)){
+        int ccs = (ps & 1u) != 0;
+        int rising = ccs && !port_prev_ccs[p];
+        port_prev_ccs[p] = ccs ? 1 : 0;
+        if(!ccs){
             if(ehci_ms_ready && ehci_ms_port==(uint8_t)(p+1)){ ehci_ms_ready=0; ehci_ms_port=0; serial_write("[KLOG] USB: EHCI mouse desconectado\n"); }
             continue;
         }
         if(ps & (1u<<2)) continue;              /* PED: ja habilitada */
         if(ehci_msc_ready && ehci_ms_ready) continue;
-        /* Nivel (CCS && !PED) + backoff 10s por porta: o CSC nem
-         * sempre e levantado (QEMU nao o faz no attach); a porta
-         * roteada ao xHCI aparece conectada-mas-nunca-habilita e
-         * nao pode ficar retentando reset a cada scan. */
+        if(!csc && !rising) continue;
+        /* So tenta em CSC ou na borda de subida do CCS. O CSC nem
+         * sempre e levantado (QEMU nao o faz no attach); tentar por
+         * nivel a cada scan faria reset repetido em porta roteada ao
+         * xHCI (conectada mas nunca habilitada no EHCI). Backoff de
+         * 10s por porta cobre CSC repetido. */
         uint64_t nowt = timer_get_ticks();
         if(nowt - port_try_tick[p] < 1000) continue;
         port_try_tick[p] = nowt;
@@ -1590,7 +1596,13 @@ void usb_poll(void) {
     last_poll_tick = now_tick;
     if (!usb_enabled) return;
     if (ehci_ms_ready && !ms_ready) ehci_ms_poll();
-    { static uint32_t ehci_hp_cnt; if(++ehci_hp_cnt>=200){ ehci_hp_cnt=0; ehci_hotplug_scan(); } } /* xHCI tem preferencia */
+    /* EHCI orientado a evento: sem scan periodico de portas. O servico
+     * so olha o bit Port Change Detect do USBSTS (bit2, RW1C) a cada poll;
+     * havendo mudanca, limpa o bit e roda o handler de hotplug. */
+    if (ehci_ready) {
+        uint32_t sts = ehci_rd32(0x04);
+        if (sts & (1u<<2)) { ehci_wr32(0x04, 1u<<2); ehci_hotplug_scan(); }
+    }
     if (!xhci_found || !evt_ring || !xhci_rt) return;
     xhci_got_kbd=0; xhci_got_ms=0;
     for (int n=0;n<64;++n) {
@@ -1625,15 +1637,13 @@ void usb_poll(void) {
             else ms_stall_ticks=0;
         }
     }
-    /* Hotplug: evento PSC (tipo 34) checa a porta na hora; o scan de
-     * todas as portas (~2s) continua como rede de seguranca. */
+    /* Hotplug xHCI somente por evento PSC (tipo 34): o controlador ja
+     * avisa a porta que mudou. Sem scan periodico de todas as portas
+     * (evita enumeracoes repetidas de portas fantasmas bloqueando o
+     * servico e travando o mouse). A varredura inicial continua no boot. */
     { uint32_t pm = xhci_psc_take();
       for (uint8_t p=1; p<=xhci_ports && p<=32; ++p)
           if (pm & (1u<<(p-1))) xhci_port_check(p); }
-    static uint32_t hp_ticks;
-    if (++hp_ticks >= 200) { hp_ticks = 0;
-        for (uint8_t p=1; p<=xhci_ports && p<=32; ++p) xhci_port_check(p);
-    }
 }
 
 /* Servico USB: poll + hotplug + enumeracao rodam aqui, fora do
