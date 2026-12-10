@@ -626,7 +626,7 @@ void _start(void){
                         int hsx = dock_x + 6 + sidx*SLOT_W;
                         int hix = hsx + (SLOT_W - 44)/2;
                         int hiy = dock_y + (DOCK_H - 44)/2;
-                        int hx = hix, hy = hiy, hw2 = 44, hh2 = 44;
+                        int hx = hix - 6, hy = hiy - 6, hw2 = 56, hh2 = 56; /* anel 56x56 */
                         if (hx < 0) hx = 0; if (hy < 0) hy = 0;
                         if (hx+hw2 > W) hw2 = W-hx; if (hy+hh2 > H) hh2 = H-hy;
                         if (hw2 > 0 && hh2 > 0) { dmg_rects[ndmg][0]=hx; dmg_rects[ndmg][1]=hy; dmg_rects[ndmg][2]=hw2; dmg_rects[ndmg][3]=hh2; ndmg++; }
@@ -718,12 +718,13 @@ void _start(void){
             int ix = sx + (SLOT_W - 44)/2;
             int iy = dock_y + (DOCK_H - 44)/2;
             int hov = (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H);
-            /* Hover exatamente no contorno do ícone (44x44, raio 10
-             * igual ao BMP): fundo desenhado antes do ícone, contido
-             * nos mesmos pixels — nada vaza para fora. (Medido: os
-             * icon.bmp sao 48x48 cheios, escalados a 44x44.) */
+            /* Hover = ANEL em volta do ícone (como dock de macOS):
+             * fundo 56x56 centrado no mesmo centro do ícone 44x44,
+             * desenhado antes — o ícone fica no meio e sobra respiro
+             * nos 4 lados. (Fundo do mesmo tamanho ficava sob o BMP
+             * opaco e so aparecia nos cantos = "so de um lado".) */
             if (hov) {
-                fill_rounded(ix, iy, 44, 44, 10, 0x232936);
+                fill_rounded(ix-6, iy-6, 56, 56, 14, 0x232936);
                 static int last_hov_log = -2;
                 if (last_hov_log != i) {
                     last_hov_log = i;
