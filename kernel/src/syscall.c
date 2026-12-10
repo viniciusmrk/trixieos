@@ -586,7 +586,11 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             app_win_t *wn=win_current();
             if(!wn||!wn->wb||!wn->wb->buf){ gfx2d_unlock(); return (uint64_t)-1; }
             gfx2d_winbuf_t *wb=wn->wb;
-            uint32_t npages=(uint32_t)(((uint64_t)wb->pitch*wb->h + 4095ull)/4096ull);
+            /* Offset intra-pagina do buffer (defensivo: winbuf PMM e'
+             * alinhado, mas o mesmo furo do desktop nao pode voltar). */
+            uint64_t sbase81=(uint64_t)(uintptr_t)wb->buf;
+            uint32_t soff81=(uint32_t)(sbase81 & 4095ull);
+            uint32_t npages=(uint32_t)(((uint64_t)soff81 + (uint64_t)wb->pitch*wb->h + 4095ull)/4096ull);
             if(npages==0||npages>FX_ARENA_PAGES){ gfx2d_unlock(); return (uint64_t)-1; }
             /* Marca ANTES de soltar o lock: destroy vira zumbi e as
              * paginas ficam vivas durante o mapeamento. O loop roda
@@ -604,7 +608,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(!phys) return (uint64_t)-1;
             int ok=1;
             for(uint32_t i=0;i<npages;i++){
-                phys[i]=vmm_virt_to_phys((uint64_t)(uintptr_t)(sbuf + (size_t)i*4096u));
+                phys[i]=vmm_virt_to_phys((sbase81 & ~4095ull) + (uint64_t)i*4096ull);
                 if(!phys[i]){ ok=0; break; }
             }
             if(ok){
@@ -617,7 +621,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             gfx2d_lock();
             gfx2d_winbuf_free_zombies_for(owner);
             gfx2d_unlock();
-            o->va=FX_ARENA_VA; o->w=sw; o->h=sh; o->pitch=spitch;
+            o->va=FX_ARENA_VA+soff81; o->w=sw; o->h=sh; o->pitch=spitch;
             o->gpu=sgpu; o->gen=sgen; o->pad=sw?(spitch/sw):4u; /* bpp (3 ou 4) */
             return 0;
         }
@@ -692,14 +696,23 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             uint32_t sw=gfx2d_width(), sh=gfx2d_height(), spitch=gfx2d_back_pitch();
             uint32_t sgpu=(gfx2d_back_ggtt()!=~0u && irongfx_ready())?1u:0u;
             gfx2d_unlock();
-            uint32_t npages=(uint32_t)(((uint64_t)spitch*sh + 4095ull)/4096ull);
+            /* Coleta a partir da PAGINA alinhada do backbuffer: o
+             * back pode vir de kmalloc (offset intra-pagina != 0);
+             * coletar sbuf+i*4096 preservava o offset na pagina 0 e
+             * o mascaramento do PTE perdia-o — o mapa do usuario
+             * nascia deslocado (no QEMU -24B = -8px em tudo que a
+             * lib desenha: hover/texto/relogio tortos, icone kernel ok). */
+            uint64_t sbase=(uint64_t)(uintptr_t)sbuf;
+            uint32_t soff=(uint32_t)(sbase & 4095ull);
+            uint64_t sadd=sbase & ~4095ull;
+            uint32_t npages=(uint32_t)(((uint64_t)soff + (uint64_t)spitch*sh + 4095ull)/4096ull);
             if(!npages || npages>FX_ARENA_PAGES) return (uint64_t)-1;
             uint64_t *phys=(uint64_t*)kmalloc((size_t)npages*sizeof(uint64_t));
             if(!phys) return (uint64_t)-1;
             uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
             int ok=1;
             for(uint32_t i=0;i<npages;i++){
-                phys[i]=vmm_virt_to_phys((uint64_t)(uintptr_t)(sbuf + (size_t)i*4096u));
+                phys[i]=vmm_virt_to_phys(sadd + (uint64_t)i*4096ull);
                 if(!phys[i]){ ok=0; break; }
             }
             if(ok){
@@ -709,7 +722,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             }
             kfree(phys);
             if(!ok) return (uint64_t)-1;
-            o->va=FX_ARENA_VA; o->w=sw; o->h=sh; o->pitch=spitch;
+            o->va=FX_ARENA_VA+soff; o->w=sw; o->h=sh; o->pitch=spitch;
             o->gpu=sgpu; o->gen=ctx->gen; o->pad=sw?(spitch/sw):4u;
             return 0;
         }
