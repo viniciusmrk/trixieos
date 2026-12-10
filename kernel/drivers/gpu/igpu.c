@@ -355,11 +355,26 @@ static uint32_t blt_prev_fence;
 static int blt_wait_fence_fwd(uint32_t seq);
 static int blt_begin(void){
     if (blt_dead) return -1;
-    /* Drena o batch anterior antes de escrever de novo no ring. */
-    if (blt_prev_fence && !blt_wait_fence_fwd(blt_prev_fence)) return -1;
+    /* Async de verdade (modelo GL): NAO drena o batch anterior.
+     * Escreve a partir do tail corrente; se o batch cruzar o fim
+     * do ring, o wrap nao pode pisar em comandos em voo — nesse
+     * caso (e so nele) espera a fence anterior, com teto curto.
+     * O freeze anterior vinha de drenar SEMPRE sob gfx_lock+cli:
+     * ring lento virava segundos de spin sem timer nem log. */
     uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & ~7u;
     blt_head_off = head / 4u;
     if (blt_tail_off >= 4096u) blt_tail_off = 0;
+    /* Espaco livre ate o HEAD (com wrap): se < 512 dwords, drena. */
+    {
+        uint32_t free_dw = (blt_head_off >= blt_tail_off)
+            ? (4096u - (blt_head_off - blt_tail_off))
+            : (blt_tail_off - blt_head_off);
+        if (free_dw < 512u && blt_prev_fence) {
+            if (!blt_wait_fence_fwd(blt_prev_fence)) return -1;
+            head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & ~7u;
+            blt_head_off = head / 4u;
+        }
+    }
     blt_batch_start = blt_tail_off;
     blt_cs = &blt_ring[blt_tail_off];
     return 0;
