@@ -337,28 +337,28 @@ static int blt_wait(uint32_t target){
 }
 
 /* API de batch BCS (padrao intel_ring_begin/advance do i915):
- * v2 ASSINCRONO: begin NAO espera esvaziar — so aplica
- * backpressure quando o espaco livre do ring nao comporta o
- * batch (a espera e' na fence de quem chamou, nao no submit).
  * end devolve a fence do batch; wait na fence e' por seq.
  * Emits anexam comandos (wrap = padding NOOP ate o fim, como
- * o need_wrap do i915); end faz 1 flush + 1 doorbell. */
+ * o need_wrap do i915); end faz 1 flush + 1 doorbell.
+ *
+ * SEGURANCA (fix do freeze/artefato no HW): o begin assincrono
+ * SEM esperar esvaziar escrevia sobre comandos em voo quando o
+ * batch cruzava o wrap — comandos misturados = artefato + ring
+ * travado ao executar lixo. O begin volta a drenar o batch
+ * anterior (espera a fence dele) antes de reutilizar o ring:
+ * a assincronia fica na CONFIRMACAO (fence p/ quem chamou),
+ * nao na reutilizacao do buffer do anel. */
 static uint32_t *blt_cs;
 static uint32_t blt_batch_start;
 static uint32_t blt_head_off; /* espelho do HEAD do HW (lido no begin) */
+static uint32_t blt_prev_fence;
+static int blt_wait_fence_fwd(uint32_t seq);
 static int blt_begin(void){
     if (blt_dead) return -1;
-    /* Backpressure: espera so o suficiente p/ caber o batch medio
-     * (256 dwords); nunca serializa a fila inteira como o v1. */
-    for (int tries = 0; tries < 200; ++tries) {
-        uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & ~7u;
-        blt_head_off = head / 4u;
-        uint32_t tail = blt_tail_off;
-        uint32_t used = (tail >= blt_head_off) ? (tail - blt_head_off) : (4096u - (blt_head_off - tail));
-        if (used <= 4096u - 256u) break;
-        if (tries == 199) return -1;
-        __asm__ volatile("pause");
-    }
+    /* Drena o batch anterior antes de escrever de novo no ring. */
+    if (blt_prev_fence && !blt_wait_fence_fwd(blt_prev_fence)) return -1;
+    uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & ~7u;
+    blt_head_off = head / 4u;
     if (blt_tail_off >= 4096u) blt_tail_off = 0;
     blt_batch_start = blt_tail_off;
     blt_cs = &blt_ring[blt_tail_off];
@@ -399,6 +399,7 @@ static int blt_end(void){
     blt_fence_seq++;
     if (!blt_fence_seq) blt_fence_seq = 1;
     blt_last_fence = blt_fence_seq;
+    blt_prev_fence = blt_last_fence;
     blt_fence[0] = blt_fence_seq;
     emit_src_copy_blt(blt_fence_dst_ggtt, 64, 0, 0, blt_fence_src_ggtt, 64, 0, 0, 1, 1);
     blt_tail_off = (uint32_t)(blt_cs - blt_ring);
@@ -434,6 +435,8 @@ static int blt_wait_fence(uint32_t seq){
     return 0;
 }
 static int blt_wait_idle(void){ return blt_wait_fence(0); }
+/* Forward usado pelo begin (definido apos blt_wait_fence). */
+static int blt_wait_fence_fwd(uint32_t seq){ return blt_wait_fence(seq); }
 
 static void emit_color_blt(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,uint32_t cor){
     uint32_t d[6];

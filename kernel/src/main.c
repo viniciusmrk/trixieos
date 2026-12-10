@@ -533,8 +533,11 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         sched_init(); boot_step("Scheduler: OK", 0x007CFC00);
         smp_init();   boot_step("SMP: OK", 0x007CFC00);
         usb_service_start(); /* poll/hotplug USB fora do caminho dos apps */
-        /* log-flush saiu do kernel: servico logsvc em disco (spawn
-         * logo apos o mount, abaixo) persiste /var/log/boot.log. */
+        /* Rede de seguranca de log: task do kernel persiste o delta
+         * a cada 2s (comeca DEPOIS do servidor, abaixo). O logsvc
+         * em userspace continua dono primario via syscall 90, mas
+         * se o sistema travar, o kernel ainda grava o que houve —
+         * sem isto, travamento no HW perdia o log inteiro. */
     }
 
     {
@@ -590,6 +593,9 @@ void kmain(uint32_t magic, uint32_t info_addr) {
          * load do ELF (era a causa do 'desktop nao entrou'). */
         if (proc_exec("/sistema/servidor-grafico/bin/logsvc", 0) == 0)
             serial_write("[KLOG] logsvc iniciado (disco)\n");
+        /* Rede de seguranca do kernel entra SO agora (pos-servidor):
+         * flush de delta de 2s sem competir com os loads do boot. */
+        log_service_start();
     }
 
     /* Simple early shell (Fase 0 debug) */
