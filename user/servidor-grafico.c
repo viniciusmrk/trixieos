@@ -573,7 +573,15 @@ void _start(void){
              * frame completo (geometria/estado de fundo mudou). */
             int ndirty = 0;
             for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) ndirty++;
-            if (drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6) {
+            /* Cursor software andou: frame SEMPRE completo. Os rects
+             * parciais clipam por rect e a area do sprite antigo pode
+             * ficar fora de todos (rastro reproduzido em captura:
+             * fantasmas a cada passo, mesmo com rect reservado —
+             * o clip por rect nao restaura onde o sprite passou).
+             * Completo redesenha wallpaper+decoracoes antes do sprite. */
+            int cur_jump = 0;
+            if (!hw_cursor && cur_drawn_x >= 0 && (mx != cur_drawn_x || my != cur_drawn_y)) cur_jump = 1;
+            if (!cur_jump && drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6) {
                 damage_only = 1;
                 ndmg = 0;
                 /* Rect do cursor PRIMEIRO: se ndmg estourar (muitas
