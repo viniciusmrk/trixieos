@@ -83,8 +83,16 @@ static void fmt_time(uint64_t ticks,char*out){ /* cpu_ticks ~200/s (PIT+LAPIC) -
 static const char* state_str(int s){
     switch(s){ case 0: return "Pronto"; case 1: return "Exec"; case 3: return "Bloq"; case 4: return "Zumbi"; default: return "?"; }
 }
+/* STAT estilo Linux p/ kernel threads: I=idle por CPU, R=pronta/
+ * executando, S=dormindo/bloqueada. Usuario mantem o rotulo longo. */
+static const char* state_str_k(int state, uint32_t flags){
+    if (!(flags & SCHED_FLAG_KERNEL)) return state_str(state);
+    if (flags & SCHED_FLAG_IDLE) return "I";
+    switch(state){ case 0: case 1: return "R"; case 3: return "S"; case 4: return "Z"; default: return "?"; }
+}
 
-typedef struct { int id; int state; char name[32]; int pct; uint64_t mem; uint64_t ticks; } proc_t;
+typedef struct { int id; int state; char name[32]; int pct; uint64_t mem; uint64_t ticks; int parent_id; uint32_t flags; } proc_t;
+static int proc_is_kernel(const proc_t *p){ return (p->flags & SCHED_FLAG_KERNEL) != 0; }
 
 void _start(void){
     fb_info_t fb; sys_fb_info(&fb); fx_check(&fxs);
@@ -103,6 +111,8 @@ void _start(void){
     /* snapshot do ultimo frame desenhado (pular redesenho ocioso) */
     int drawn_valid=0, drawn_ncpus=-1, drawn_total=-99, drawn_nproc=-1;
     int sort_mem=0; /* 0=ordena por CPU, 1=por memoria (tecla m) */
+    int show_kernel=0; /* estilo htop ('K'): kernel oculto por padrao,
+                          tecla k mostra [kthreads] entre colchetes */
     unsigned long drawn_totp=0, drawn_frep=0;
     int drawn_pcts[16];
     proc_t drawn_procs[32];
@@ -119,6 +129,7 @@ void _start(void){
         } while(eret==1);
         if(key==27) sys_exit();
         if(key=='m'||key=='M'){ sort_mem=!sort_mem; drawn_valid=0; }
+        if(key=='k'||key=='K'){ show_kernel=!show_kernel; drawn_valid=0; }
 
         long now = sys_ticks();
         if(!have_prev || now-last_sample >= 50){
@@ -153,6 +164,7 @@ void _start(void){
                     /* servicos do kernel e idle aparecem com rotulo sintetizado pelo kernel (sched_list) */
                     proc_t *pr=&procs[nproc];
                     pr->id=ti[i].id; pr->state=ti[i].state;
+                    pr->parent_id=ti[i].parent_id; pr->flags=ti[i].flags;
                     scpy(pr->name,ti[i].name);
                     pr->mem=ti[i].mem_bytes; pr->ticks=ti[i].cpu_ticks;
                     int p=0;
@@ -241,9 +253,25 @@ void _start(void){
         }
         if(ncpus>6){ char lb[32]; lb[0]=0; scat(lb,"+"); { char nb[12]; u2s((unsigned int)(ncpus-6),nb); scat(lb,nb); scat(lb," nucleos"); } fx_text(&fxs,12,y+1,lb,0x8892A0,bg); y+=20; }
 
-        /* tabela de processos */
+        /* tabela de processos — organizacao estilo Linux (top/htop):
+         * tarefas separadas por tipo (usuario primeiro; kernel num
+         * grupo proprio, entre colchetes, STAT I/S/R), kernel oculto
+         * por padrao com toggle 'k' (como o 'K' do htop). */
+        int nuser=0, nkern=0;
+        for(int i=0;i<nproc;i++){ if(proc_is_kernel(&procs[i])) nkern++; else nuser++; }
+        /* ordem de exibicao: usuarios (ja ordenados) + kernel */
+        int disp[32]; int ndisp=0;
+        for(int i=0;i<nproc;i++) if(!proc_is_kernel(&procs[i])) disp[ndisp++]=i;
+        if(show_kernel) for(int i=0;i<nproc;i++) if(proc_is_kernel(&procs[i])) disp[ndisp++]=i;
         y+=4;
-        fx_text(&fxs,12,y,sort_mem?"Processos (por memoria) [m]":"Processos (por CPU) [m]",0xE8EDF3,bg); y+=18;
+        { char lb[96]; lb[0]=0; char nb[16];
+          scat(lb,sort_mem?"Tarefas por memoria":"Tarefas por CPU");
+          scat(lb,"  [m]ordem [k]kernel:"); scat(lb,show_kernel?"mostrando":"oculto");
+          scat(lb,"  total "); u2s((unsigned int)nproc,nb); scat(lb,nb);
+          scat(lb," ("); u2s((unsigned int)nuser,nb); scat(lb,nb); scat(lb," usr + ");
+          u2s((unsigned int)nkern,nb); scat(lb,nb); scat(lb," kernel)");
+          fx_text(&fxs,12,y,lb,0xE8EDF3,bg); }
+        y+=18;
         fx_text(&fxs,12,y,"PID",0x7DCFFF,bg);
         fx_text(&fxs,64,y,"Processo",0x7DCFFF,bg);
         fx_text(&fxs,330,y,"CPU%",0x7DCFFF,bg);
@@ -253,21 +281,42 @@ void _start(void){
         y+=16;
         fx_fill(&fxs,12,y,W-24,1,0x3A4352); y+=4;
         int maxrows=(H-28-y)/16; if(maxrows<0)maxrows=0;
-        int rows=nproc<maxrows?nproc:maxrows;
-        for(int i=0;i<rows;i++){
-            proc_t *pr=&procs[i];
+        int budget=maxrows, shown=0, in_kernel=0;
+        for(int di=0;di<ndisp;di++){
+            proc_t *pr=&procs[disp[di]];
+            int kern=proc_is_kernel(pr);
+            if(kern && !in_kernel){
+                if(budget<=0) break;
+                fx_text(&fxs,12,y,"Kernel",0x8892A0,bg); y+=16; budget--;
+                in_kernel=1;
+            }
+            if(budget<=0) break;
             char nb[24], mb[24], tb[16];
-            u2s((unsigned int)pr->id,nb); fx_text(&fxs,12,y,nb,0xC8D3E0,bg);
-            { const char *nm=pr->name; for(const char *p=pr->name;*p;p++) if(*p=='/') nm=p+1; fx_text(&fxs,64,y,nm,0xE8EDF3,bg); }
+            uint32_t idcol = kern?0x8892A0:0xC8D3E0;
+            u2s((unsigned int)pr->id,nb); fx_text(&fxs,12,y,nb,idcol,bg);
+            if(kern){
+                /* kernel thread estilo Linux: [nome] entre colchetes */
+                char nm[40]; int j=0; nm[j++]='[';
+                for(int q=0;pr->name[q]&&j<37;q++) nm[j++]=pr->name[q];
+                nm[j++]=']'; nm[j]=0;
+                fx_text(&fxs,64,y,nm,0x8892A0,bg);
+            } else {
+                const char *nm=pr->name; for(const char *p=pr->name;*p;p++) if(*p=='/') nm=p+1; fx_text(&fxs,64,y,nm,0xE8EDF3,bg);
+            }
             u2s((unsigned int)pr->pct,nb); scat(nb,"%"); fx_text(&fxs,330,y,nb,0xE8EDF3,bg);
             fmt_mem(pr->mem,mb); fx_text(&fxs,410,y,mb,0xC8D3E0,bg);
-            fx_text(&fxs,520,y,state_str(pr->state),0x8892A0,bg);
+            fx_text(&fxs,520,y,state_str_k(pr->state,pr->flags),0x8892A0,bg);
             fmt_time(pr->ticks,tb); fx_text(&fxs,580,y,tb,0x8892A0,bg);
-            y+=16;
+            y+=16; budget--; shown++;
         }
-        if(nproc>rows){
-            char ln[48]; ln[0]=0; scat(ln,"+"); { char nb[12]; u2s((unsigned int)(nproc-rows),nb); scat(ln,nb); scat(ln," processos"); }
-            fx_text(&fxs,12,y,ln,0x8892A0,bg);
+        if(ndisp>shown){
+            char ln[64]; ln[0]=0; scat(ln,"+"); { char nb[12]; u2s((unsigned int)(ndisp-shown),nb); scat(ln,nb); scat(ln," tarefas"); }
+            fx_text(&fxs,12,y,ln,0x8892A0,bg); y+=16;
+        }
+        if(!show_kernel && nkern>0){
+            char ln[64]; ln[0]=0; scat(ln,"+"); { char nb[12]; u2s((unsigned int)nkern,nb); scat(ln,nb); }
+            scat(ln," kernel ocultas [k] mostrar");
+            fx_text(&fxs,12,y,ln,0x8892A0,bg); y+=16;
         }
         { char ln[128], nb[24]; ln[0]=0; scat(ln,"Render: fila "); u2s((unsigned int)r_backlog,nb); scat(ln,nb);
           scat(ln,"  max "); u2s((unsigned int)r_maxbacklog,nb); scat(ln,nb);

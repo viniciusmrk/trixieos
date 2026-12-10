@@ -65,7 +65,12 @@ int sched_task_alive(int id);
 int sched_task_state(int id);
 void sched_reap_task(int id);
 
-typedef struct { int id; int state; char name[32]; uint64_t cpu_ticks; uint64_t mem_bytes; } sched_task_info_t;
+/* flags de sched_list (organizacao estilo Linux ps/top/htop):
+ * KERNEL = tarefa do kernel (entry_cs 0x08, como kthread do Linux —
+ * exibida entre colchetes); IDLE = idle por CPU (STAT 'I'). */
+#define SCHED_FLAG_KERNEL 1u
+#define SCHED_FLAG_IDLE   2u
+typedef struct { int id; int state; char name[32]; uint64_t cpu_ticks; uint64_t mem_bytes; int parent_id; uint32_t flags; } sched_task_info_t;
 int sched_list(sched_task_info_t *out, int max);
 int sched_waitpid(int pid, int *status);
 uint64_t sched_sbrk(int64_t inc);

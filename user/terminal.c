@@ -298,8 +298,15 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
         pushc("ID  STATE  NAME",0x7DCFFF);
         for(int i=0;i<n;i++){
             char ln[80],idb[12]; ln[0]=0; i2s(ti[i].id,idb); scat(ln,idb); scat(ln,"  ");
-            const char *st = ti[i].state==0?"READY":ti[i].state==1?"RUN ":"BLK "; scat(ln,st); scat(ln,"  ");
-            scat(ln,ti[i].name[0]?ti[i].name:"?");
+            /* kernel thread estilo Linux: STAT I/S/R + [nome] entre colchetes */
+            const char *st;
+            if(ti[i].flags & SCHED_FLAG_KERNEL)
+                st = (ti[i].flags & SCHED_FLAG_IDLE) ? "I     " : (ti[i].state==3?"S     ":"R     ");
+            else
+                st = ti[i].state==0?"READY ":ti[i].state==1?"RUN   ":"BLK   ";
+            scat(ln,st); scat(ln,"  ");
+            if(ti[i].flags & SCHED_FLAG_KERNEL){ scat(ln,"["); scat(ln,ti[i].name[0]?ti[i].name:"?"); scat(ln,"]"); }
+            else scat(ln,ti[i].name[0]?ti[i].name:"?");
             push(ln);
         }
     } else if(sstarts(cmd,"kill ")){

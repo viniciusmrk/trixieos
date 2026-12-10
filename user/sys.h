@@ -59,7 +59,10 @@ static inline long sys_vfs_mkdir(const char*path){ return _sc(34,(long)path,0,0,
 static inline long sys_vfs_create(const char*path){ return _sc(35,(long)path,0,0,0,0,0); }
 static inline long sys_vfs_unlink(const char*path){ return _sc(36,(long)path,0,0,0,0,0); }
 static inline long sys_vfs_rename(const char*oldp,const char*newp){ return _sc(37,(long)oldp,(long)newp,0,0,0,0); }
-typedef struct { int id; int state; char name[32]; uint64_t cpu_ticks; uint64_t mem_bytes; } task_info_t;
+/* flags de sys_ps espelhando SCHED_FLAG_* do kernel (ps estilo Linux) */
+#define SCHED_FLAG_KERNEL 1u
+#define SCHED_FLAG_IDLE   2u
+typedef struct { int id; int state; char name[32]; uint64_t cpu_ticks; uint64_t mem_bytes; int parent_id; uint32_t flags; } task_info_t;
 static inline long sys_ps(task_info_t*buf,int max){ return _sc(42,(long)buf,max,0,0,0,0); }
 static inline long sys_kill(int id){ return _sc(43,id,0,0,0,0,0); }
 static inline long sys_getpid(void){ return _sc(44,0,0,0,0,0,0); }

@@ -131,6 +131,7 @@ void sched_init(void) {
     task_t *bsp = &tasks[0];
     { const char *kp = "kernel-main"; int n=0; for(; kp[n]; n++) bsp->name[n]=kp[n]; bsp->name[n]=0; }
     bsp->id = next_id++; bsp->state = TASK_RUNNING; bsp->rsp = 0;
+    bsp->entry_cs = 0x08; bsp->entry_ss = 0x10; /* kernel-main: tarefa do kernel (kthread) */
     bsp->priority = 0; bsp->quantum = DEFAULT_QUANTUM;
     current_cpu[0]=bsp; task_count=1;
     int ncpu = acpi_cpu_count(); if(ncpu<=0) ncpu=1;
@@ -647,6 +648,14 @@ int sched_list(sched_task_info_t *out, int max) {
         }
         out[n].cpu_ticks = tasks[i].cpu_ticks;
         out[n].mem_bytes = task_mem_bytes(&tasks[i]);
+        /* Organizacao estilo Linux: pai (arvore) + tipo da tarefa.
+         * Kernel = entry_cs 0x08 (sched_spawn/setup_idle, as
+         * kthreads); usuario = 0x23. Idle por CPU detectado pelo
+         * entry point -> STAT 'I' no monitor. */
+        out[n].parent_id = tasks[i].parent_id;
+        out[n].flags = 0;
+        if (tasks[i].entry_cs == 0x08 || tasks[i].entry_cs == 0) out[n].flags |= SCHED_FLAG_KERNEL;
+        if (tasks[i].entry_rip == (uint64_t)(uintptr_t)idle_fn) out[n].flags |= SCHED_FLAG_IDLE|SCHED_FLAG_KERNEL;
         n++;
     }
     sched_lock_release(__slf11);
