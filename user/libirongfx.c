@@ -21,12 +21,13 @@ static void fx_set_from_info(fx_surface_t *s, const fx_info_t *info, int kind){
     s->kind = kind; s->clip_on = 0; s->dmg_on = 0; s->cur_on = 0;
     s->handle = (kind==1) ? info->gen : 0;
 }
-/* Damage double-buffered (modelo wl_surface): escritas acumulam
- * em PENDING; o present promove pending->current e limpa o
- * current ao apresentar. Sem isto, desenho durante a leitura do
- * damage podia ser perdido (rastro) ou duplicado (flicker). */
+/* Damage double-buffered (modelo wl_surface) em TODA superficie
+ * mapeada: escritas acumulam em PENDING; o present promove
+ * pending->current e limpa o current ao apresentar. Sem isto,
+ * desenho durante a leitura do damage podia ser perdido (rastro)
+ * ou duplicado (flicker) — e janela mapeada nem acumulava. */
 static void fx_dmg_add(fx_surface_t *s, int x, int y, int w, int h){
-    if (!s || s->kind != 1 || w <= 0 || h <= 0) return;
+    if (!s || !s->mapped || w <= 0 || h <= 0) return;
     if (!s->dmg_on) { s->dmg_on = 1; s->dx0 = x; s->dy0 = y; s->dx1 = x + w; s->dy1 = y + h; return; }
     if (x < s->dx0) s->dx0 = x;
     if (y < s->dy0) s->dy0 = y;
@@ -34,7 +35,7 @@ static void fx_dmg_add(fx_surface_t *s, int x, int y, int w, int h){
     if (y + h > s->dy1) s->dy1 = y + h;
 }
 static void fx_commit(fx_surface_t *s){
-    if (!s || s->kind != 1) return;
+    if (!s || !s->mapped) return;
     if (s->dmg_on) {
         if (!s->cur_on) { s->cur_on=1; s->ux0=s->dx0; s->uy0=s->dy0; s->ux1=s->dx1; s->uy1=s->dy1; }
         else {
@@ -356,9 +357,14 @@ static int fx_in_round(int x,int y,int w,int h,int r){
 
 int fx_draw_bmp_scaled(fx_surface_t *s, const char *path, int x, int y, int w, int h, int radius){
     if(!s||!path) return -1;
-    if(s->kind==1){
-        /* Desktop: BMP do tema continua no cache do kernel (arquivos
-         * grandes p/ o pool da lib); clip do produtor vai junto. */
+    if(s->kind==1 && s->mapped){
+        /* Desktop: BMPs do tema/icones seguem pelo cache do KERNEL
+         * (pre-aquecidos no startup, bilinear uma vez em RAM do
+         * kernel). Pela lib, wallpaper 800x600 estourou o pool BSS
+         * do processo (frame preto) e icone 44x44 saiu cortado —
+         * o caminho do kernel e' o provado para a superficie
+         * desktop. Janelas de app (kind=0) usam a lib, que e' onde
+         * o modelo GL se aplica por processo. */
         if(s->clip_on) sys_fb_set_clip(s->cx,s->cy,s->cw,s->ch);
         long r = sys_draw_bmp_scaled(path,x,y,w,h,radius);
         if(s->clip_on) sys_fb_reset_clip();
@@ -409,11 +415,6 @@ int fx_draw_bmp_scaled(fx_surface_t *s, const char *path, int x, int y, int w, i
 
 int fx_draw_bmp(fx_surface_t *s, const char *path, int x, int y){
     if(!s||!path) return -1;
-    if(s->kind==1){
-        long r = sys_draw_bmp(path,x,y);
-        fx_dmg_add(s,x,y,(int)s->w,(int)s->h); /* tamanho natural desconhecido: conservador */
-        return r==0?0:-1;
-    }
     if(!s->mapped) return (int)sys_draw_bmp(path,x,y)==0?0:-1;
     return fx_draw_bmp_scaled(s,path,x,y,0,0,0);
 }
@@ -432,19 +433,30 @@ void fx_reset_clip(fx_surface_t *s){
 void fx_damage(fx_surface_t *s, int x, int y, int w, int h){ fx_dmg_add(s,x,y,w,h); }
 
 void fx_present(fx_surface_t *s){
-    if(s && s->kind==1){
+    if(s && s->mapped){
         fx_commit(s); /* pending -> current (wl_surface.commit) */
         if(s->cur_on){
-            sys_fx_desktop_present(s->handle,s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
-            s->cur_on=0; /* servidor limpa o current ao repintar */
+            if(s->kind==1)
+                sys_fx_desktop_present(s->handle,s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
+            else
+                sys_fx_damage(s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
+            s->cur_on=0; /* limpa o current ao apresentar */
         }
         return;
     }
     sys_present();
 }
 void fx_present_rect(fx_surface_t *s, int x, int y, int w, int h){
-    if(s && s->kind==1){ sys_fx_desktop_present(s->handle,x,y,w,h); s->dmg_on=0; s->cur_on=0; return; }
-    if(s && s->mapped){ sys_fx_damage(x,y,w,h); return; }
+    if(s && s->mapped){
+        fx_dmg_add(s,x,y,w,h); /* rect entra como pending... */
+        fx_commit(s);          /* ...e o commit promove tudo */
+        if(s->cur_on){
+            if(s->kind==1) sys_fx_desktop_present(s->handle,s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
+            else sys_fx_damage(s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
+            s->cur_on=0;
+        }
+        return;
+    }
     sys_present();
 }
 
