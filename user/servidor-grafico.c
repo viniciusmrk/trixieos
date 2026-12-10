@@ -749,6 +749,16 @@ void _start(void){
         } /* fim dos passes de damage */
 
         if (!hw_cursor) {
+            /* Cursor no contrato de damage (modelo GL): a uniao
+             * velho->novo entra no PENDING antes de desenhar — assim
+             * nenhum frame (completo ou parcial) deixa fantasma. */
+            if (cur_drawn_x >= 0) {
+                int ux0 = mx < cur_drawn_x ? mx : cur_drawn_x;
+                int uy0 = my < cur_drawn_y ? my : cur_drawn_y;
+                int ux1 = (mx > cur_drawn_x ? mx : cur_drawn_x) + CUR_W + 4;
+                int uy1 = (my > cur_drawn_y ? my : cur_drawn_y) + CUR_H + 4;
+                fx_damage(&desk, ux0, uy0, ux1-ux0, uy1-uy0);
+            }
             draw_cursor(mx, my); /* HW: CUR_POS ja atualizado acima */
             cur_drawn_x = mx; cur_drawn_y = my;
         }

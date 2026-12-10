@@ -18,9 +18,13 @@ static void fx_set_from_info(fx_surface_t *s, const fx_info_t *info, int kind){
     s->w = info->w; s->h = info->h; s->pitch = info->pitch;
     s->bpp = info->bpp ? info->bpp : 4;
     s->gen = info->gen; s->gpu = info->gpu ? 1 : 0; s->mapped = 1;
-    s->kind = kind; s->clip_on = 0; s->dmg_on = 0;
+    s->kind = kind; s->clip_on = 0; s->dmg_on = 0; s->cur_on = 0;
+    s->handle = (kind==1) ? info->gen : 0;
 }
-/* Damage acumulado (kind=1): bbox do que foi desenhado desde o ultimo present */
+/* Damage double-buffered (modelo wl_surface): escritas acumulam
+ * em PENDING; o present promove pending->current e limpa o
+ * current ao apresentar. Sem isto, desenho durante a leitura do
+ * damage podia ser perdido (rastro) ou duplicado (flicker). */
 static void fx_dmg_add(fx_surface_t *s, int x, int y, int w, int h){
     if (!s || s->kind != 1 || w <= 0 || h <= 0) return;
     if (!s->dmg_on) { s->dmg_on = 1; s->dx0 = x; s->dy0 = y; s->dx1 = x + w; s->dy1 = y + h; return; }
@@ -28,6 +32,19 @@ static void fx_dmg_add(fx_surface_t *s, int x, int y, int w, int h){
     if (y < s->dy0) s->dy0 = y;
     if (x + w > s->dx1) s->dx1 = x + w;
     if (y + h > s->dy1) s->dy1 = y + h;
+}
+static void fx_commit(fx_surface_t *s){
+    if (!s || s->kind != 1) return;
+    if (s->dmg_on) {
+        if (!s->cur_on) { s->cur_on=1; s->ux0=s->dx0; s->uy0=s->dy0; s->ux1=s->dx1; s->uy1=s->dy1; }
+        else {
+            if (s->dx0 < s->ux0) s->ux0 = s->dx0;
+            if (s->dy0 < s->uy0) s->uy0 = s->dy0;
+            if (s->dx1 > s->ux1) s->ux1 = s->dx1;
+            if (s->dy1 > s->uy1) s->uy1 = s->dy1;
+        }
+        s->dmg_on = 0;
+    }
 }
 
 int fx_init(fx_surface_t *s){
@@ -402,20 +419,21 @@ void fx_reset_clip(fx_surface_t *s){
     sys_fb_reset_clip();
 }
 
+void fx_damage(fx_surface_t *s, int x, int y, int w, int h){ fx_dmg_add(s,x,y,w,h); }
+
 void fx_present(fx_surface_t *s){
     if(s && s->kind==1){
-        /* Desktop mapeado: kernel nao viu as escritas — present BCS
-         * so do bbox acumulado desde o ultimo present. */
-        if(s->dmg_on){
-            sys_fx_desktop_present(s->dx0,s->dy0,s->dx1-s->dx0,s->dy1-s->dy0);
-            s->dmg_on=0;
+        fx_commit(s); /* pending -> current (wl_surface.commit) */
+        if(s->cur_on){
+            sys_fx_desktop_present(s->handle,s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
+            s->cur_on=0; /* servidor limpa o current ao repintar */
         }
         return;
     }
     sys_present();
 }
 void fx_present_rect(fx_surface_t *s, int x, int y, int w, int h){
-    if(s && s->kind==1){ sys_fx_desktop_present(x,y,w,h); s->dmg_on=0; return; }
+    if(s && s->kind==1){ sys_fx_desktop_present(s->handle,x,y,w,h); s->dmg_on=0; s->cur_on=0; return; }
     if(s && s->mapped){ sys_fx_damage(x,y,w,h); return; }
     sys_present();
 }

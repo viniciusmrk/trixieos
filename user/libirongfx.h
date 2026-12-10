@@ -3,14 +3,19 @@
 /* libirongfx: API grafica 2D do TrixieOS (o "OpenGL" do sistema,
  * escopo 2D sobre o blitter BCS via syscalls do kernel).
  *
- * Dois backends transparentes para o chamador:
- *  - SUPERFICIE MAPEADA: app desenha direto na memoria do proprio
- *    winbuf (syscall 81); fill/texto/BMP rasterizados pela lib em
- *    userspace; present = flush+dirty no kernel (83/15).
- *  - FILA (servidor grafico): sem janela propria, delega para as
- *    syscalls fb_* existentes (fila de render na ultima CPU),
- *    preservando a ordem de composicao com os win_blit.
- * A ABI usa handles/tids — nunca enderecos fisicos/GGTT do usuario —
+ * Modelo (mesmo do Linux GL/Wayland): cada processo desenha na
+ * PROPRIA superficie mapeada; primitivas (fill/texto/BMP) sao da
+ * lib em userspace; o present e' um commit com damage double-
+ * buffered (pending->current, estilo wl_surface.commit) e so
+ * entao o kernel copia/flippa via BCS. O compositor (servidor)
+ * e' mais um cliente com a superficie desktop; janelas de apps
+ * entram como superficies-blit na composicao.
+ *
+ * Tres backends transparentes para o chamador:
+ *  - JANELA MAPEADA (81): winbuf do processo.
+ *  - DESKTOP MAPEADO (88/89): backbuffer, handle de contexto.
+ *  - FILA (legado): delega as syscalls fb_* quando nao ha mapa.
+ * A ABI usa handles — nunca enderecos fisicos/GGTT do usuario —
  * e fx_caps anuncia o que e GPU/CPU: um backend 3D futuro (RCS)
  * senta nesta mesma ABI sem quebra-la. */
 #include <stdint.h>
@@ -25,8 +30,10 @@ typedef struct {
     int mapped;         /* 1 = mapeada, 0 = fila (servidor) */
     int gpu;            /* superficie mapeada na GGTT (blit GPU) */
     int kind;           /* 0=janela mapeada, 1=desktop mapeada (servidor), 2=fila */
+    uint32_t handle;    /* contexto grafico (modelo drm_file): dono=quem mapeou */
     int clip_on, cx, cy, cw, ch;      /* clip do produtor (damage passes) */
-    int dmg_on, dx0, dy0, dx1, dy1;   /* bbox de damage acumulado (kind=1) */
+    int dmg_on, dx0, dy0, dx1, dy1;         /* pending damage (pre-commit) */
+    int cur_on, ux0, uy0, ux1, uy1;         /* current damage (pos-commit) */
 } fx_surface_t;
 
 typedef struct {
@@ -55,11 +62,15 @@ int fx_draw_bmp_scaled(fx_surface_t *s, const char *path, int x, int y, int w, i
 /* Clip do produtor (modo fila; no mapeado a lib clipa na superficie). */
 void fx_set_clip(fx_surface_t *s, int x, int y, int w, int h);
 void fx_reset_clip(fx_surface_t *s);
-/* Present: mapeado = syscall 15 (clflush se GPU + dirty);
+/* Present = commit (pending damage -> current) + flush:
+ * janela mapeada = syscall 15/83; desktop = 89 com handle;
  * fila = flush da fila de render + present BCS/CPU. */
 void fx_present(fx_surface_t *s);
-/* Damage parcial (mapeado): flush+dirty so do retangulo. */
+/* Present parcial: promove o retangulo a current e apresenta so ele. */
 void fx_present_rect(fx_surface_t *s, int x, int y, int w, int h);
+/* Registra damage explicito (pending) sem desenhar — p/ quem
+ * escreveu direto em s->base ou sujou fora das primitivas. */
+void fx_damage(fx_surface_t *s, int x, int y, int w, int h);
 /* Copia via BCS (tid 0=propria janela, -2=backbuffer); -1 = sem GPU. */
 int fx_copy_gpu(int dst_tid, int dx, int dy, int src_tid, int sx, int sy, int w, int h);
 /* Copia dentro da propria superficie (GPU se possivel, senao linhas). */

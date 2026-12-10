@@ -45,6 +45,24 @@ typedef struct { uint64_t va; uint32_t w,h,pitch; uint32_t gpu; uint32_t gen; ui
 static char pending_app[32];
 static int gfx_server_tid;
 void syscall_set_gfx_server_tid(int tid){ gfx_server_tid = tid; }
+/* Contexto grafico por processo (modelo drm_file): handle criado na
+ * chamada que chama, dono = quem chamou. Substitui a dependencia de
+ * "ultimo spawn" global — o present valida o HANDLE (+dono), nao um
+ * tid lido depois. */
+typedef struct { int used; int owner_tid; uint32_t gen; } fx_ctx_t;
+#define FX_CTX_MAX 8
+static fx_ctx_t fx_ctxs[FX_CTX_MAX];
+static fx_ctx_t *fx_ctx_alloc(int owner){
+    for(int i=0;i<FX_CTX_MAX;i++) if(!fx_ctxs[i].used){ fx_ctxs[i].used=1; fx_ctxs[i].owner_tid=owner; fx_ctxs[i].gen=0xC7A10000u+(uint32_t)i; return &fx_ctxs[i]; }
+    return 0;
+}
+static fx_ctx_t *fx_ctx_find(uint32_t gen){
+    for(int i=0;i<FX_CTX_MAX;i++) if(fx_ctxs[i].used && fx_ctxs[i].gen==gen) return &fx_ctxs[i];
+    return 0;
+}
+static void fx_ctx_free_owner(int owner){
+    for(int i=0;i<FX_CTX_MAX;i++) if(fx_ctxs[i].used && fx_ctxs[i].owner_tid==owner) fx_ctxs[i].used=0;
+}
 
 #define MAX_APP_WINS 16
 static app_win_t app_wins[MAX_APP_WINS];
@@ -657,10 +675,13 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             gfx2d_unlock();
             return rc==0?0:(uint64_t)-1;
         }
-        case 88: { /* fx_map_desktop(out*): so o servidor grafico mapeia o
-                       backbuffer (composicao em userspace, estilo OpenGL) */
+        case 88: { /* fx_map_desktop(out*): servidor mapeia o backbuffer e
+                       recebe um HANDLE de contexto (modelo drm_file) */
             fx_info_t *o=(fx_info_t*)(uintptr_t)f->rdi;
+            /* compat: sem handle ainda, so o servidor registrado mapeia */
             if(!o || !gfx_server_tid || sched_current_id()!=gfx_server_tid) return (uint64_t)-1;
+            fx_ctx_t *ctx = fx_ctx_alloc(sched_current_id());
+            if(!ctx) return (uint64_t)-1;
             touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
             uint64_t cr3=sched_current_cr3();
             if(!cr3) return (uint64_t)-1;
@@ -689,17 +710,20 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             kfree(phys);
             if(!ok) return (uint64_t)-1;
             o->va=FX_ARENA_VA; o->w=sw; o->h=sh; o->pitch=spitch;
-            o->gpu=sgpu; o->gen=0xD35B0001u; o->pad=sw?(spitch/sw):4u;
+            o->gpu=sgpu; o->gen=ctx->gen; o->pad=sw?(spitch/sw):4u;
             return 0;
         }
-        case 89: { /* fx_desktop_present(x,y,w,h): present BCS com damage */
-            if(!gfx_server_tid || sched_current_id()!=gfx_server_tid) {
-                static uint64_t last_bad_log;
-                uint64_t nt = 0; __asm__ volatile("rdtsc":"=a"(*(uint32_t*)&nt));
-                if (!last_bad_log) { last_bad_log = 1; serial_write("[KLOG] fx_desktop_present recusado: tid registrado nao bate com o chamador\n"); }
+        case 89: { /* fx_desktop_present(handle,x,y,w,h): valida handle+dono (drm_file) */
+            uint32_t hnd=(uint32_t)f->rdi;
+            fx_ctx_t *ctx = hnd ? fx_ctx_find(hnd) : 0;
+            int ok = ctx && ctx->owner_tid==sched_current_id();
+            if(!ok && gfx_server_tid && sched_current_id()==gfx_server_tid) ok=1; /* compat pre-handle */
+            if(!ok) {
+                static int bad_logged;
+                if (!bad_logged) { bad_logged = 1; serial_write("[KLOG] fx_desktop_present recusado: handle/dono invalido\n"); }
                 return (uint64_t)-1;
             }
-            gfx2d_present_rect((int)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10);
+            gfx2d_present_rect((int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8);
             return 0;
         }
         case 91: { /* vfs_write_at(path,buf,len,off): escrita com offset (logsvc) */
