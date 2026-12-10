@@ -110,6 +110,13 @@ void keyboard_handle_irq(void) {
 
 void keyboard_push(char c) { if (c && buf_push(c)) waitqueue_wake_one(&kbd_wq); }
 
+/* Wakeup de entrada p/ get_event bloqueante (syscall 16): qualquer
+ * fonte de entrada acorda quem espera evento — mesmo padrao do
+ * teclado (waitqueue), sem polling no servidor. */
+void input_wake_all(void){ waitqueue_wake_all(&kbd_wq); }
+void input_waitqueue_add(int id){ waitqueue_add(&kbd_wq, id); }
+void input_waitqueue_remove(int id){ waitqueue_remove(&kbd_wq, id); }
+
 int keyboard_getchar(void) {
     int id = sched_current_id();
     for (;;) {

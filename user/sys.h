@@ -41,6 +41,8 @@ static inline long sys_fx_surf_destroy(unsigned int hnd){ return _sc(93,(long)hn
 static inline long sys_render_stats(render_stats_t*st){ return _sc(73,(long)st,0,0,0,0,0); }
 static inline long sys_app_install(const char*path){ return _sc(74,(long)path,0,0,0,0,0); }
 static inline long sys_get_event(app_event_t*e){ return _sc(16,(long)e,0,0,0,0,0); }
+/* Bloqueante: dorme ate evento ou timeout_ms (0 = nao-bloqueante). */
+static inline long sys_get_event_to(app_event_t*e,long timeout_ms){ return _sc(16,(long)e,timeout_ms,0,0,0,0); }
 static inline long sys_sleep(uint32_t ms){ return _sc(17,ms,0,0,0,0,0); }
 static inline long sys_ticks(void){ return _sc(18,0,0,0,0,0,0); }
 static inline long sys_wall_seconds(void){ return _sc(79,0,0,0,0,0,0); }

@@ -1,4 +1,5 @@
 #include <kernel/drivers/input/ps2mouse.h>
+#include <kernel/drivers/input/keyboard.h> /* input_wake_all (get_event bloqueante) */
 #include <kernel/port.h>
 #include <kernel/serial.h>
 #include <kernel/drivers/video/gfx2d.h>
@@ -64,6 +65,7 @@ void ps2mouse_handle_irq(void){
     if(pkt[0]&0x20) dy |= ~0xFF;
     pdx += dx; pdy -= dy;
     mx += dx; my -= dy; /* PS/2 Y is inverted */
+    input_wake_all(); /* acorda get_event bloqueante (servidor) */
     if(mx<0) mx=0; if(my<0) my=0;
     uint32_t w=gfx2d_width(), h=gfx2d_height();
     if(w && (uint32_t)mx >= w) mx = (int)w-1;

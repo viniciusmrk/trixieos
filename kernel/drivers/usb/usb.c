@@ -1564,6 +1564,7 @@ static void ms_handle_report(const uint8_t *r) {
       dx = adx; dy = ady; }
     ms_x += dx; ms_y += dy;
     ms_pdx += dx; ms_pdy += dy;
+    input_wake_all(); /* acorda get_event bloqueante (servidor) */
     gfx_fb_t fb; gfx2d_get_fb(&fb);
     int maxx = fb.width ? (int)fb.width-1 : 32767;
     int maxy = fb.height ? (int)fb.height-1 : 32767;

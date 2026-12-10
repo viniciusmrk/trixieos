@@ -157,6 +157,7 @@ void syscall_win_push_event(int tid, int type, int key, int mx, int my, int mb){
     if(wn->qc >= 32){ wn->qh = (wn->qh+1)%32; wn->qc--; }
     app_event_t *e=&wn->q[wn->qt]; e->type=type; e->key=key; e->mx=mx; e->my=my; e->mb=mb;
     wn->qt=(wn->qt+1)%32; wn->qc++;
+    input_wake_all(); /* acorda get_event bloqueante do destino */
 }
 void syscall_win_attach_pending(int tid){
     if(pending_win_slot>=0 && app_wins[pending_win_slot].used && app_wins[pending_win_slot].tid==-1){
@@ -275,10 +276,53 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             } else gfx2d_present();
             return 0;
         }
-        case 16: { /* get_event(out*) -> 1 if event */
-            /* poll USB roda no servico dedicado; aqui so consome deltas */
+        case 16: { /* get_event(out*, timeout_ms) -> 1 se evento, 0 se timeout */
+            /* Bloqueante (1.0): dorme na waitqueue de entrada ate
+             * evento (teclado/mouse/push de janela) ou timeout.
+             * timeout_ms em rsi (0 = nao bloqueia, legado). O
+             * servidor usa ~250ms p/ relogio/rescan sem sondagem
+             * continua — fim do polling de 8/33ms. */
             app_event_t *e = (app_event_t*)(uintptr_t)f->rdi;
+            uint32_t timeout_ms = (uint32_t)f->rsi;
             if (!e) return 0;
+            {
+                int me = sched_current_id();
+                uint64_t t0 = timer_get_ticks();
+                uint32_t tout_ticks = (timeout_ms + 9) / 10;
+                for (;;) {
+                    /* recheca condicao ANTES de dormir (anti-perda) */
+                    app_win_t *w0 = win_current();
+                    int has = (w0 && w0->qc > 0);
+                    if (!has) {
+                        int udx0 = 0, udy0 = 0, pdx0 = 0, pdy0 = 0;
+                        /* peek sem consumir: contadores de relatorio/pacote */
+                        if (usb_mouse_report_count() || ps2mouse_packet_count()) {
+                            /* havendo relatorio/pacote novo, sai e consome abaixo */
+                            has = 1;
+                            (void)udx0; (void)udy0; (void)pdx0; (void)pdy0;
+                        }
+                    }
+                    if (!has && !w0) {
+                        /* teclado bufferizado? try nao consome se vazio */
+                        int k0 = keyboard_try_getchar();
+                        if (k0 != -1) { /* devolve via caminho normal abaixo */
+                            /* recoloca nao existe: consome aqui direto */
+                            e->type = 1; e->key = k0;
+                            e->mx = 0; e->my = 0; e->mb = 0;
+                            return 1;
+                        }
+                    }
+                    if (has) break;
+                    if (!timeout_ms) break;
+                    if (timer_get_ticks() - t0 >= tout_ticks) break;
+                    input_waitqueue_add(me);
+                    /* recheca apos registrar (anti-perda de wakeup) */
+                    app_win_t *w1 = win_current();
+                    if (w1 && w1->qc > 0) { input_waitqueue_remove(me); break; }
+                    sched_sleep_ms(10);
+                    input_waitqueue_remove(me);
+                }
+            }
             app_win_t *wn = win_current();
             /* Cursor unificado: soma os deltas de TODOS os mouses
              * (USB xHCI/EHCI + PS/2/touchpad) num so cursor. Antes o

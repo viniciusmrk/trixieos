@@ -366,6 +366,14 @@ void _start(void){
          * o kernel reporta (0,0): mantem o centro ate mexer de verdade. */
         app_event_t ev; int keys[32]; int nkeys = 0; long eret;
         static int have_pos = 0;
+        /* Bloqueante ate evento (ou 250ms p/ relogio/rescan):
+         * fim do polling de 8/33ms em repouso — o servidor dorme
+         * na waitqueue de entrada do kernel, como um compositor
+         * Wayland dormindo em epoll_wait(-1). */
+        eret = sys_get_event_to(&ev, 250);
+        if (have_pos || ev.mx != 0 || ev.my != 0) { mx = ev.mx; my = ev.my; have_pos = 1; }
+        mb = ev.mb;
+        if (ev.type == 1 && nkeys < 32) keys[nkeys++] = ev.key;
         do {
             eret = sys_get_event(&ev);
             if (have_pos || ev.mx != 0 || ev.my != 0) { mx = ev.mx; my = ev.my; have_pos = 1; }
@@ -631,8 +639,7 @@ void _start(void){
             int sec_changed = (cur_sec != last_sec);
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
                 !mouse_changed && !sec_changed && !drv_changed) {
-                sys_sleep(33); /* polling a ~30fps: mouse/relogio nao pedem mais */
-                continue;
+                continue; /* dorme no proximo get_event bloqueante (topo do loop) */
             }
             /* Damage tambem p/ janelas sujas: recompõe so os retangulos
              * das janelas dirty (+mouse/relogio) em vez da tela inteira.
@@ -870,6 +877,7 @@ void _start(void){
         }
         drv_changed = 0;
         fx_present(&desk);
-        sys_sleep(damage_only ? 8 : 33); /* damage: cursor fluido; full: teto ~30fps */
+        /* Sem sleep: o proximo ciclo bloqueia em sys_get_event_to
+         * (evento ou 250ms). Ritmo de frame vem dos eventos. */
     }
 }
