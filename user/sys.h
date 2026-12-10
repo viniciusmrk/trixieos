@@ -36,6 +36,8 @@ static inline long sys_bootlog_read(void*buf,unsigned long len,unsigned long off
 static inline long sys_vfs_write_at(const char*path,const void*buf,unsigned long len,unsigned long off){ return _sc(91,(long)path,(long)buf,(long)len,(long)off,0,0); }
 static inline long sys_fx_map_desktop(fx_info_t*o){ return _sc(88,(long)o,0,0,0,0,0); }
 static inline long sys_fx_desktop_present(unsigned int hnd,int x,int y,int w,int h){ return _sc(89,(long)hnd,x,y,w,h,0); }
+static inline long sys_fx_surf_create(int w,int h,fx_info_t*o){ return _sc(92,w,h,0,(long)o,0,0); }
+static inline long sys_fx_surf_destroy(unsigned int hnd){ return _sc(93,(long)hnd,0,0,0,0,0); }
 static inline long sys_render_stats(render_stats_t*st){ return _sc(73,(long)st,0,0,0,0,0); }
 static inline long sys_app_install(const char*path){ return _sc(74,(long)path,0,0,0,0,0); }
 static inline long sys_get_event(app_event_t*e){ return _sc(16,(long)e,0,0,0,0,0); }

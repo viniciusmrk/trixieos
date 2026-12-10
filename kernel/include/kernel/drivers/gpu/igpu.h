@@ -24,14 +24,17 @@ uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages); /* ~0u se f
 void igpu_ggtt_unmap(uint32_t ggtt_off, uint32_t npages);
 int irongfx_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
                        uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h);
-/* IronGFX batch: begin esvazia e abre o cursor; emits anexam
- * comandos; end faz flush+doorbell uma unica vez; wait_idle
- * espera HEAD==TAIL. */
+/* IronGFX batch ASSINCRONO (1.0): begin so aplica backpressure
+ * se a fila encher; emits anexam comandos; end_fence submete e
+ * devolve a fence do batch (0 = falha); wait_fence espera NA
+ * fence, nao no submit. end/wait_idle seguem como compat. */
 int irongfx_begin(void);
 void irongfx_emit_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
                         uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h);
 void irongfx_emit_fill(uint32_t dst_ggtt, uint32_t dst_pitch, int x, int y, int w, int h, uint32_t color_packed);
+uint32_t irongfx_end_fence(void);
 int irongfx_end(void);
 int irongfx_wait_idle(void);
+int irongfx_wait_fence(uint32_t seq); /* 0 = espera o ultimo batch */
 void igpu_cursor_set_pos(int x, int y);
 #endif

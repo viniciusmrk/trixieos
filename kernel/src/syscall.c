@@ -15,6 +15,7 @@
 #include <kernel/app.h>
 #include <kernel/blk.h>
 #include <kernel/heap.h>
+#include <kernel/pmm.h>
 
 extern void syscall_entry(void);
 
@@ -62,6 +63,35 @@ static fx_ctx_t *fx_ctx_find(uint32_t gen){
 }
 static void fx_ctx_free_owner(int owner){
     for(int i=0;i<FX_CTX_MAX;i++) if(fx_ctxs[i].used && fx_ctxs[i].owner_tid==owner) fx_ctxs[i].used=0;
+}
+
+/* Superficies arbitrárias por handle (1.0, modelo FBO/wl_surface):
+ * buffer PMM <4GB mapeado na arena do dono + slot GGTT p/ BCS.
+ * Ciclo: create (92) -> desenha mapeado -> present via 89 com
+ * handle da superficie -> destroy (93). Limpeza por dono na
+ * varredura de zumbis da syscall 60 (owner == tid do processo). */
+#define FX_SURF_MAX 16
+typedef struct {
+    int used; int owner_tid; uint32_t gen;
+    uint32_t w, h, pitch, npages;
+    uint64_t va;          /* VA kernel das paginas PMM */
+    uint32_t ggtt;        /* offset GGTT (~0u = sem GPU) */
+} fx_surf_t;
+static fx_surf_t fx_surfs[FX_SURF_MAX];
+static fx_surf_t *fx_surf_find(uint32_t gen){
+    for(int i=0;i<FX_SURF_MAX;i++) if(fx_surfs[i].used && fx_surfs[i].gen==gen) return &fx_surfs[i];
+    return 0;
+}
+static void fx_surf_destroy_one(fx_surf_t *sf){
+    if (!sf || !sf->used) return;
+    if (sf->ggtt != ~0u) igpu_ggtt_unmap(sf->ggtt, sf->npages);
+    /* paginas PMM contiguas devolvidas uma a uma (pmm_alloc_pages) */
+    for (uint32_t i = 0; i < sf->npages; i++)
+        pmm_free_page((void*)(uintptr_t)(sf->va + (uint64_t)i*4096ull));
+    sf->used = 0; sf->va = 0; sf->ggtt = ~0u;
+}
+static void fx_surf_free_owner(int owner){
+    for(int i=0;i<FX_SURF_MAX;i++) if(fx_surfs[i].used && fx_surfs[i].owner_tid==owner) fx_surf_destroy_one(&fx_surfs[i]);
 }
 
 #define MAX_APP_WINS 16
@@ -409,6 +439,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     syscall_win_unregister(dead_tid);
                     if(wb){ gfx2d_lock(); gfx2d_winbuf_destroy(wb); gfx2d_unlock(); }
                     gfx2d_winbuf_free_zombies_for(dead_tid);
+                    fx_surf_free_owner(dead_tid); fx_ctx_free_owner(dead_tid);
                     sched_reap_task(dead_tid); /* libera stack + paginas do processo */
                     if(focused_app_tid==dead_tid) focused_app_tid=0;
                     continue;
@@ -729,7 +760,9 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 89: { /* fx_desktop_present(handle,x,y,w,h): valida handle+dono (drm_file) */
             uint32_t hnd=(uint32_t)f->rdi;
             fx_ctx_t *ctx = hnd ? fx_ctx_find(hnd) : 0;
-            int ok = ctx && ctx->owner_tid==sched_current_id();
+            fx_surf_t *sf = hnd ? fx_surf_find(hnd) : 0;
+            int ok = (ctx && ctx->owner_tid==sched_current_id()) ||
+                     (sf && sf->owner_tid==sched_current_id());
             if(!ok && gfx_server_tid && sched_current_id()==gfx_server_tid) ok=1; /* compat pre-handle */
             if(!ok) {
                 static int bad_logged;
@@ -737,6 +770,51 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 return (uint64_t)-1;
             }
             gfx2d_present_rect((int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8);
+            return 0;
+        }
+        case 92: { /* fx_surface_create(w,h,out*): superficie arbitrária mapeada */
+            fx_info_t *o=(fx_info_t*)(uintptr_t)f->r12;
+            uint32_t w=(uint32_t)f->rdi, h=(uint32_t)f->rsi;
+            if(!o || !w || !h || w>8192u || h>8192u) return (uint64_t)-1;
+            touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
+            uint64_t cr3=sched_current_cr3();
+            if(!cr3) return (uint64_t)-1;
+            fx_surf_t *sf=0;
+            for(int i=0;i<FX_SURF_MAX;i++) if(!fx_surfs[i].used){ sf=&fx_surfs[i]; break; }
+            if(!sf) return (uint64_t)-1;
+            uint32_t bpp = (gfx2d_width() && gfx2d_back_pitch()/gfx2d_width()==3) ? 3u : 4u;
+            if (gfx2d_back_pitch() && gfx2d_width()) bpp = gfx2d_back_pitch()/gfx2d_width();
+            if (bpp!=3 && bpp!=4) bpp=4;
+            uint32_t pitch = w*bpp;
+            uint32_t npages = (uint32_t)(((uint64_t)pitch*h + 4095ull)/4096ull);
+            if(!npages || npages>FX_ARENA_PAGES) return (uint64_t)-1;
+            void *pg = pmm_alloc_pages(npages);
+            if(!pg) return (uint64_t)-1;
+            uint64_t va=(uint64_t)(uintptr_t)pg;
+            for(uint32_t i=0;i<npages;i++) memset((void*)(uintptr_t)(va+(uint64_t)i*4096ull),0,4096);
+            uint64_t *phys=(uint64_t*)kmalloc((size_t)npages*sizeof(uint64_t));
+            if(!phys){ for(uint32_t i=0;i<npages;i++) pmm_free_page((void*)(uintptr_t)(va+(uint64_t)i*4096ull)); return (uint64_t)-1; }
+            for(uint32_t i=0;i<npages;i++) phys[i]=va+(uint64_t)i*4096ull;
+            uint32_t ggtt=~0u;
+            if (bpp==4 && irongfx_ready()) ggtt = igpu_ggtt_map_pages(phys, npages);
+            uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
+            vmm_unmap_range_in(pml4, FX_ARENA_VA, npages);
+            int ok = vmm_map_range_in(pml4, FX_ARENA_VA, phys, npages,
+                    VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER)==0;
+            kfree(phys);
+            if(!ok){ if(ggtt!=~0u) igpu_ggtt_unmap(ggtt,npages); for(uint32_t i=0;i<npages;i++) pmm_free_page((void*)(uintptr_t)(va+(uint64_t)i*4096ull)); return (uint64_t)-1; }
+            sf->used=1; sf->owner_tid=sched_current_id();
+            sf->gen=0x5F100000u | ((uint32_t)(sf-fx_surfs));
+            sf->w=w; sf->h=h; sf->pitch=pitch; sf->npages=npages; sf->va=va; sf->ggtt=ggtt;
+            o->va=FX_ARENA_VA; o->w=w; o->h=h; o->pitch=pitch;
+            o->gpu=(ggtt!=~0u)?1u:0u; o->gen=sf->gen; o->pad=bpp;
+            return 0;
+        }
+        case 93: { /* fx_surface_destroy(handle): libera superficie arbitrária */
+            fx_surf_t *sf = fx_surf_find((uint32_t)f->rdi);
+            if(!sf) return (uint64_t)-1;
+            if(sf->owner_tid != sched_current_id() && sf->owner_tid != gfx_server_tid) return (uint64_t)-1;
+            fx_surf_destroy_one(sf);
             return 0;
         }
         case 91: { /* vfs_write_at(path,buf,len,off): escrita com offset (logsvc) */

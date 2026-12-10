@@ -337,15 +337,28 @@ static int blt_wait(uint32_t target){
 }
 
 /* API de batch BCS (padrao intel_ring_begin/advance do i915):
- * begin espera esvaziar (v1 sincrono) e posiciona o cursor;
- * emits anexam comandos (wrap = padding NOOP ate o fim, como
- * o need_wrap do i915); end faz 1 flush + 1 doorbell. Antes
- * eram 1 wbinvd + 1 wait POR RETANGULO no present. */
+ * v2 ASSINCRONO: begin NAO espera esvaziar — so aplica
+ * backpressure quando o espaco livre do ring nao comporta o
+ * batch (a espera e' na fence de quem chamou, nao no submit).
+ * end devolve a fence do batch; wait na fence e' por seq.
+ * Emits anexam comandos (wrap = padding NOOP ate o fim, como
+ * o need_wrap do i915); end faz 1 flush + 1 doorbell. */
 static uint32_t *blt_cs;
 static uint32_t blt_batch_start;
+static uint32_t blt_head_off; /* espelho do HEAD do HW (lido no begin) */
 static int blt_begin(void){
     if (blt_dead) return -1;
-    if (!blt_wait(blt_tail_off*4u)) return -1;
+    /* Backpressure: espera so o suficiente p/ caber o batch medio
+     * (256 dwords); nunca serializa a fila inteira como o v1. */
+    for (int tries = 0; tries < 200; ++tries) {
+        uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & ~7u;
+        blt_head_off = head / 4u;
+        uint32_t tail = blt_tail_off;
+        uint32_t used = (tail >= blt_head_off) ? (tail - blt_head_off) : (4096u - (blt_head_off - tail));
+        if (used <= 4096u - 256u) break;
+        if (tries == 199) return -1;
+        __asm__ volatile("pause");
+    }
     if (blt_tail_off >= 4096u) blt_tail_off = 0;
     blt_batch_start = blt_tail_off;
     blt_cs = &blt_ring[blt_tail_off];
@@ -377,13 +390,15 @@ static void gt_wr32(uint32_t off, uint32_t v){
 
 static void emit_src_copy_blt(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
                               uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h);
+static uint32_t blt_last_fence;
 static int blt_end(void){
     /* Cerca de conclusao: copia-sentinela 1x1 no fim do lote. O
-     * wait_idle so retorna quando o valor é visivel para a CPU,
+     * wait so retorna quando o valor é visivel para a CPU,
      * o que garante todas as escritas anteriores drenadas
      * (HEAD==TAIL sozinho prova apenas o fetch dos comandos). */
     blt_fence_seq++;
     if (!blt_fence_seq) blt_fence_seq = 1;
+    blt_last_fence = blt_fence_seq;
     blt_fence[0] = blt_fence_seq;
     emit_src_copy_blt(blt_fence_dst_ggtt, 64, 0, 0, blt_fence_src_ggtt, 64, 0, 0, 1, 1);
     blt_tail_off = (uint32_t)(blt_cs - blt_ring);
@@ -400,17 +415,25 @@ static int blt_end(void){
     gt_wr32(BCS_TAIL, blt_tail_off*4u);
     return 0;
 }
-static int blt_wait_idle(void){
-    if (!blt_wait(blt_tail_off*4u)) return 0;
+/* Espera uma fence especifica (0 = ultima submetida). So a
+ * sentinela prova dreno de escritas; HEAD==TAIL prova fetch. */
+static int blt_wait_fence(uint32_t seq){
+    if (!seq) seq = blt_last_fence;
+    if (!seq) return blt_wait(blt_tail_off*4u);
     for (int i=0;i<1000000;++i){
         if ((i & 31) == 0) clflush_range(&blt_fence[1], 4);
-        if (blt_fence[1] == blt_fence_seq) return 1;
+        uint32_t got = blt_fence[1];
+        if (got == seq) return 1;
+        /* seqs sao monoticas (wrap 2^32 desprezivel aqui): fence
+         * mais nova que a pedida tambem satisfaz. */
+        if ((int32_t)(got - seq) > 0) return 1;
         __asm__ volatile("pause");
     }
     blt_dead = 1;
     blt_try_recover();
     return 0;
 }
+static int blt_wait_idle(void){ return blt_wait_fence(0); }
 
 static void emit_color_blt(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,uint32_t cor){
     uint32_t d[6];
@@ -465,8 +488,12 @@ void irongfx_emit_copy(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
 void irongfx_emit_fill(uint32_t dst_ggtt, uint32_t dst_pitch, int x, int y, int w, int h, uint32_t color_packed){
     emit_color_blt(dst_ggtt, dst_pitch, x, y, w, h, color_packed);
 }
+/* Submit assincrono 1.0: end devolve a fence do batch; quem
+ * chamou espera na fence (irongfx_wait_fence), nao no submit. */
+uint32_t irongfx_end_fence(void){ if (blt_end() != 0) return 0; return blt_last_fence; }
 int irongfx_end(void){ return blt_end(); }
 int irongfx_wait_idle(void){ return irongfx_ready() ? blt_wait_idle() : -1; }
+int irongfx_wait_fence(uint32_t seq){ return irongfx_ready() ? blt_wait_fence(seq) : -1; }
 
 /* --- Degrau 2b: present via BCS ---
  * Mapeia paginas fisicas (<4GB) em slots GGTT consecutivos livres

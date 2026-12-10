@@ -21,6 +21,10 @@
 #include <stdint.h>
 #include "sys.h"
 
+/* Retangulo de damage (1.0: lista, nao so bbox — como wl_region). */
+typedef struct { int32_t x, y, w, h; } fx_rect_t;
+#define FX_DMG_MAX 16
+
 typedef struct {
     uint8_t *base;      /* superficie mapeada (NULL no modo fila) */
     uint32_t w, h;      /* pixels */
@@ -32,20 +36,41 @@ typedef struct {
     int kind;           /* 0=janela mapeada, 1=desktop mapeada (servidor), 2=fila */
     uint32_t handle;    /* contexto grafico (modelo drm_file): dono=quem mapeou */
     int clip_on, cx, cy, cw, ch;      /* clip do produtor (damage passes) */
-    int dmg_on, dx0, dy0, dx1, dy1;         /* pending damage (pre-commit) */
-    int cur_on, ux0, uy0, ux1, uy1;         /* current damage (pos-commit) */
+    fx_rect_t pend[FX_DMG_MAX]; int npend;   /* pending damage (pre-commit) */
+    fx_rect_t cur[FX_DMG_MAX]; int ncur;    /* current damage (pos-commit) */
+    /* compat de leitura (bbox do pending/current) */
+    int dmg_on, dx0, dy0, dx1, dy1;
+    int cur_on, ux0, uy0, ux1, uy1;
 } fx_surface_t;
 
 typedef struct {
     int mapped;         /* ha superficie mapeada neste processo */
     int gpu_surface;    /* superficie legivel pelo BCS (GGTT) */
     int gpu_copy;       /* fx_copy_gpu disponivel (84) */
-    uint32_t reserved[5];
+    int async_submit;   /* 1 = fences disponiveis (submit 1.0) */
+    int max_surf_w, max_surf_h;
+    int surfaces;       /* superficies arbitrarias suportadas */
+    uint32_t formats;   /* bit0=RGB888(3bpp) bit1=ARGB8888(4bpp) */
+    uint32_t reserved[2];
 } fx_caps_t;
+
+/* Erros 1.0 (fx_last_error): 0 ok, <0 codigo. */
+#define FX_OK        0
+#define FX_ERR_INVAL (-1) /* argumento/superficie invalida */
+#define FX_ERR_NOMEM (-2) /* sem memoria/slots */
+#define FX_ERR_GPU   (-3) /* GPU nao pronta/falhou */
+#define FX_ERR_STATE (-4) /* estado (ex.: nao mapeada onde exige) */
+int fx_last_error(void);
 
 /* Inicializa ligando a superficie (mapeada se houver janela).
  * Retorna 1 mapeado, 0 modo fila. */
 int fx_init(fx_surface_t *s);
+/* Superficie arbitrária por handle (1.0, modelo FBO): aloca buffer
+ * proprio mapeado (arena do processo) + slot GGTT p/ BCS.
+ * kind=3 (arbitrária). Present via fx_present (handle+damage). */
+int fx_surface_create(fx_surface_t *s, int w, int h);
+/* Destroi superficie arbitraria (libera paginas + GGTT). */
+int fx_surface_destroy(fx_surface_t *s);
 /* Apos mudanca de tamanho (fb_info): remapeia se preciso.
  * Retorna 1 se remapeou (redesenhe tudo), 0 se igual. */
 int fx_check(fx_surface_t *s);

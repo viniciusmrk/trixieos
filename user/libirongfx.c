@@ -19,32 +19,71 @@ static void fx_set_from_info(fx_surface_t *s, const fx_info_t *info, int kind){
     s->bpp = info->bpp ? info->bpp : 4;
     s->gen = info->gen; s->gpu = info->gpu ? 1 : 0; s->mapped = 1;
     s->kind = kind; s->clip_on = 0; s->dmg_on = 0; s->cur_on = 0;
+    s->npend = 0; s->ncur = 0;
     s->handle = (kind==1) ? info->gen : 0;
 }
-/* Damage double-buffered (modelo wl_surface) em TODA superficie
- * mapeada: escritas acumulam em PENDING; o present promove
- * pending->current e limpa o current ao apresentar. Sem isto,
- * desenho durante a leitura do damage podia ser perdido (rastro)
- * ou duplicado (flicker) — e janela mapeada nem acumulava. */
+/* Damage double-buffered por LISTA de retangulos (1.0, modelo
+ * wl_region): pending acumula; commit promove p/ current
+ * fundindo por uniao quando a lista enche; present entrega a
+ * lista (desktop: syscall 89 por rect via handle; janela: 83
+ * por rect) e limpa o current. Bbox continua nos campos legados
+ * dx0../ux0.. para compat de leitura. */
+static void fx_dmg_bbox(fx_surface_t *s){
+    s->dmg_on = s->npend > 0;
+    if (!s->npend) return;
+    s->dx0 = s->pend[0].x; s->dy0 = s->pend[0].y;
+    s->dx1 = s->pend[0].x + s->pend[0].w; s->dy1 = s->pend[0].y + s->pend[0].h;
+    for (int i = 1; i < s->npend; i++) {
+        if (s->pend[i].x < s->dx0) s->dx0 = s->pend[i].x;
+        if (s->pend[i].y < s->dy0) s->dy0 = s->pend[i].y;
+        if (s->pend[i].x + s->pend[i].w > s->dx1) s->dx1 = s->pend[i].x + s->pend[i].w;
+        if (s->pend[i].y + s->pend[i].h > s->dy1) s->dy1 = s->pend[i].y + s->pend[i].h;
+    }
+}
 static void fx_dmg_add(fx_surface_t *s, int x, int y, int w, int h){
     if (!s || !s->mapped || w <= 0 || h <= 0) return;
-    if (!s->dmg_on) { s->dmg_on = 1; s->dx0 = x; s->dy0 = y; s->dx1 = x + w; s->dy1 = y + h; return; }
-    if (x < s->dx0) s->dx0 = x;
-    if (y < s->dy0) s->dy0 = y;
-    if (x + w > s->dx1) s->dx1 = x + w;
-    if (y + h > s->dy1) s->dy1 = y + h;
+    if (s->npend >= FX_DMG_MAX) {
+        /* lista cheia: funde tudo no bbox (1 retangulo) */
+        fx_dmg_bbox(s);
+        s->pend[0].x = s->dmg_on ? s->dx0 : x;
+        s->pend[0].y = s->dmg_on ? s->dy0 : y;
+        int mx1 = s->dmg_on ? s->dx1 : x + w;
+        int my1 = s->dmg_on ? s->dy1 : y + h;
+        if (x < s->pend[0].x) s->pend[0].x = x;
+        if (y < s->pend[0].y) s->pend[0].y = y;
+        if (x + w > mx1) mx1 = x + w;
+        if (y + h > my1) my1 = y + h;
+        s->pend[0].w = mx1 - s->pend[0].x;
+        s->pend[0].h = my1 - s->pend[0].y;
+        s->npend = 1;
+    } else {
+        s->pend[s->npend].x = x; s->pend[s->npend].y = y;
+        s->pend[s->npend].w = w; s->pend[s->npend].h = h;
+        s->npend++;
+    }
+    fx_dmg_bbox(s);
 }
 static void fx_commit(fx_surface_t *s){
     if (!s || !s->mapped) return;
-    if (s->dmg_on) {
-        if (!s->cur_on) { s->cur_on=1; s->ux0=s->dx0; s->uy0=s->dy0; s->ux1=s->dx1; s->uy1=s->dy1; }
-        else {
+    if (s->npend > 0) {
+        fx_dmg_bbox(s);
+        if (!s->cur_on) {
+            s->cur_on = 1;
+            s->ncur = s->npend;
+            for (int i = 0; i < s->npend; i++) s->cur[i] = s->pend[i];
+            s->ux0 = s->dx0; s->uy0 = s->dy0; s->ux1 = s->dx1; s->uy1 = s->dy1;
+        } else {
+            /* current ja tem rects: funde pending no bbox current
+             * (1 retangulo) — simples e suficiente p/ present. */
             if (s->dx0 < s->ux0) s->ux0 = s->dx0;
             if (s->dy0 < s->uy0) s->uy0 = s->dy0;
             if (s->dx1 > s->ux1) s->ux1 = s->dx1;
             if (s->dy1 > s->uy1) s->uy1 = s->dy1;
+            s->cur[0].x = s->ux0; s->cur[0].y = s->uy0;
+            s->cur[0].w = s->ux1 - s->ux0; s->cur[0].h = s->uy1 - s->uy0;
+            s->ncur = 1;
         }
-        s->dmg_on = 0;
+        s->npend = 0; s->dmg_on = 0;
     }
 }
 
@@ -98,8 +137,40 @@ fx_caps_t fx_caps(const fx_surface_t *s){
     c.mapped = s && s->mapped;
     c.gpu_surface = s && s->mapped && s->gpu;
     c.gpu_copy = c.mapped ? 1 : 0;
-    for(int i=0;i<5;i++) c.reserved[i]=0;
+    c.async_submit = 1; /* submit assincrono com fence (kernel 1.0) */
+    c.max_surf_w = 8192; c.max_surf_h = 8192;
+    c.surfaces = 16;
+    c.formats = 3u; /* RGB888 + ARGB8888 */
+    c.reserved[0] = 0; c.reserved[1] = 0;
     return c;
+}
+
+static int fx_err;
+int fx_last_error(void){ return fx_err; }
+
+int fx_surface_create(fx_surface_t *s, int w, int h){
+    if (!s || w <= 0 || h <= 0) { fx_err = FX_ERR_INVAL; return -1; }
+    s->mapped = 0; s->base = 0; s->kind = 2; s->handle = 0;
+    s->npend = 0; s->ncur = 0; s->dmg_on = 0; s->cur_on = 0; s->clip_on = 0;
+    fx_info_t info;
+    if (sys_fx_surf_create(w, h, &info) != 0 || !info.va || !info.w || !info.h) {
+        fx_err = FX_ERR_NOMEM;
+        return -1;
+    }
+    fx_set_from_info(s, &info, 3);
+    s->handle = info.gen; /* handle da superficie (dono = chamador) */
+    fx_err = FX_OK;
+    return 0;
+}
+
+int fx_surface_destroy(fx_surface_t *s){
+    if (!s || s->kind != 3 || !s->handle) { fx_err = FX_ERR_INVAL; return -1; }
+    if (sys_fx_surf_destroy(s->handle) != 0) { fx_err = FX_ERR_STATE; return -1; }
+    s->mapped = 0; s->base = 0; s->kind = 2; s->handle = 0;
+    s->w = s->h = s->pitch = 0; s->gpu = 0;
+    s->npend = 0; s->ncur = 0; s->dmg_on = 0; s->cur_on = 0;
+    fx_err = FX_OK;
+    return 0;
 }
 
 /* ---------- pixels (superficie mapeada) ---------- */
@@ -432,16 +503,21 @@ void fx_reset_clip(fx_surface_t *s){
 
 void fx_damage(fx_surface_t *s, int x, int y, int w, int h){ fx_dmg_add(s,x,y,w,h); }
 
+static void fx_present_current(fx_surface_t *s){
+    /* Entrega o current rect a rect (1.0: lista, nao so bbox). */
+    for (int i = 0; i < s->ncur; i++) {
+        fx_rect_t *r = &s->cur[i];
+        if (r->w <= 0 || r->h <= 0) continue;
+        if (s->kind==1 || s->kind==3) sys_fx_desktop_present(s->handle, r->x, r->y, r->w, r->h);
+        else sys_fx_damage(r->x, r->y, r->w, r->h);
+    }
+    s->cur_on = 0; s->ncur = 0;
+}
+
 void fx_present(fx_surface_t *s){
     if(s && s->mapped){
         fx_commit(s); /* pending -> current (wl_surface.commit) */
-        if(s->cur_on){
-            if(s->kind==1)
-                sys_fx_desktop_present(s->handle,s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
-            else
-                sys_fx_damage(s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
-            s->cur_on=0; /* limpa o current ao apresentar */
-        }
+        if(s->cur_on) fx_present_current(s);
         return;
     }
     sys_present();
@@ -450,11 +526,7 @@ void fx_present_rect(fx_surface_t *s, int x, int y, int w, int h){
     if(s && s->mapped){
         fx_dmg_add(s,x,y,w,h); /* rect entra como pending... */
         fx_commit(s);          /* ...e o commit promove tudo */
-        if(s->cur_on){
-            if(s->kind==1) sys_fx_desktop_present(s->handle,s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
-            else sys_fx_damage(s->ux0,s->uy0,s->ux1-s->ux0,s->uy1-s->uy0);
-            s->cur_on=0;
-        }
+        if(s->cur_on) fx_present_current(s);
         return;
     }
     sys_present();
