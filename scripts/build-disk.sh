@@ -37,6 +37,7 @@ build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app user/monitor.c     "$STAGE/aplicativos/Monitor/bin/monitor"
 build_app user/instalador.c  "$STAGE/aplicativos/Instalador/bin/instalador"
 build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
+build_app user/logsvc.c         "$STAGE/sistema/servidor-grafico/bin/logsvc"
 
 mkdir -p "$STAGE/system/kernel"
 cp build/kernel.stripped.elf "$STAGE/system/kernel/kernel.elf"

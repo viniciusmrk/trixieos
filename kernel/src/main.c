@@ -532,7 +532,8 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         sched_init(); boot_step("Scheduler: OK", 0x007CFC00);
         smp_init();   boot_step("SMP: OK", 0x007CFC00);
         usb_service_start(); /* poll/hotplug USB fora do caminho dos apps */
-        log_service_start(); /* persiste eventos de runtime em /var/log/boot.log */
+        /* log-flush saiu do kernel: servico logsvc em disco (spawn
+         * logo apos o mount, abaixo) persiste /var/log/boot.log. */
     }
 
     {
@@ -568,8 +569,12 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     /* Auto-start desktop */
     boot_step("Iniciando servidor grafico...", 0x00FFD700);
     timer_rtc_resync(); /* ultima leitura do CMOS antes do desktop (log mostra raw) */
-    /* Grava o log do boot em /var/log/boot.log (AHCI tem timeouts) */
-    serial_bootlog_flush();
+    /* Flush inicial do bootlog agora e' do logsvc (userspace): o
+     * kernel nao escreve mais em disco por conta propria. */
+    if (vfs_is_mounted()) {
+        if (proc_exec("/sistema/servidor-grafico/bin/logsvc", 0) == 0)
+            serial_write("[KLOG] logsvc iniciado (disco)\n");
+    }
     if (boot_fb_ready) {
         fb_fill_rect(0, 0, g_fb.width, g_fb.height, 0x00101828);
     }

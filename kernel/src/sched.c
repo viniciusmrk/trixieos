@@ -406,6 +406,7 @@ int sched_spawn(void (*entry)(void), const char *name) {
     t->quantum = DEFAULT_QUANTUM;
     t->entry_rip=(uint64_t)(uintptr_t)task_trampoline; t->entry_rsp=top+sizeof(struct interrupt_frame); t->entry_arg=(uint64_t)(uintptr_t)entry; t->entry_cs=0x08; t->entry_ss=0x10;
     if(name){ const char *bn=name; for(const char *q=name;*q;q++) if(*q=='/') bn=q+1; int i=0; for(;i<31 && bn[i];i++) t->name[i]=bn[i]; t->name[i]=0; }
+    else { const char *d="kernel-servico"; int i=0; for(;d[i];i++) t->name[i]=d[i]; t->name[i]=0; }
     int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
     int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
     rq_push(target, t);
@@ -625,8 +626,14 @@ int sched_list(sched_task_info_t *out, int max) {
         if(tasks[i].id==0 || tasks[i].state==TASK_DEAD || tasks[i].state==TASK_ZOMBIE) continue;
         out[n].id = tasks[i].id;
         out[n].state = tasks[i].state;
-        for(int j=0;j<31;j++){ out[n].name[j]=tasks[i].name[j]; if(!tasks[i].name[j]) break; }
-        out[n].name[31]=0;
+        if(tasks[i].name[0]){
+            for(int j=0;j<31;j++){ out[n].name[j]=tasks[i].name[j]; if(!tasks[i].name[j]) break; }
+            out[n].name[31]=0;
+        } else {
+            /* servico kernel sem nome (idle/tarefas antigas): rotulo visivel no Monitor em vez de sumir da lista */
+            const char *lbl = (tasks[i].entry_cs==0x23) ? "kernel-servico" : "idle";
+            int j=0; for(; lbl[j] && j<31; j++) out[n].name[j]=lbl[j]; out[n].name[j]=0;
+        }
         out[n].cpu_ticks = tasks[i].cpu_ticks;
         out[n].mem_bytes = task_mem_bytes(&tasks[i]);
         n++;

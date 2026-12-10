@@ -11,7 +11,8 @@
  */
 #include "sys.h"
 #include "libirongfx.h"
-static fx_surface_t desk; /* IronGFX modo fila (composicao ordenada) */
+static fx_surface_t desk; /* IronGFX modo fila/desktop (composicao ordenada) */
+static int cur_drawn_x = -999, cur_drawn_y = -999; /* ultima posicao do cursor desenhada */
 
 static int slen2(const char *s){ int n=0; while(s && s[n]) n++; return n; }
 static int seqs2(const char *a, const char *b){ if(!a||!b) return 0; int i=0; while(a[i]&&b[i]){ if(a[i]!=b[i]) return 0; i++; } return a[i]==b[i]; }
@@ -543,7 +544,17 @@ void _start(void){
             int cur_sec = (int)(sys_ticks()/100);
             int any_dirty = 0;
             for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) any_dirty = 1;
-            int mouse_changed = (mb != last_mb) ||
+            /* Hover da dock: slot sob o mouse agora x anterior. Com
+             * cursor HW, mover o mouse nao suja mais o FB — sem isto
+             * o efeito de hover nunca redesenhava ao entrar/sair. */
+            static int hov_prev = -2;
+            int hov_now = -1;
+            for (int di2 = 0; di2 < dyn_n; di2++) {
+                int hsx = dock_x + 6 + di2*SLOT_W;
+                if (mx >= hsx && mx < hsx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H) { hov_now = di2; break; }
+            }
+            int hov_changed = (hov_prev != -2 && hov_now != hov_prev);
+            int mouse_changed = (mb != last_mb) || hov_changed ||
                                 (!hw_cursor && (mx != last_mx || my != last_my));
             int sec_changed = (cur_sec != last_sec);
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
@@ -560,6 +571,18 @@ void _start(void){
             if (drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6) {
                 damage_only = 1;
                 ndmg = 0;
+                /* Rect do cursor PRIMEIRO: se ndmg estourar (muitas
+                 * janelas sujas + relogio + hover), o cursor nunca e'
+                 * o cortado — trilha/fantasma garantido sem isto. */
+                if (!hw_cursor && (cur_drawn_x < 0 || mx != cur_drawn_x || my != cur_drawn_y)) {
+                    int ox = cur_drawn_x >= 0 ? cur_drawn_x : mx;
+                    int oy = cur_drawn_y >= 0 ? cur_drawn_y : my;
+                    int x0 = mx < ox ? mx : ox; if (x0 < 0) x0 = 0;
+                    int y0 = my < oy ? my : oy; if (y0 < 0) y0 = 0;
+                    int x1 = (mx > ox ? mx : ox) + CUR_W + 4; if (x1 > W) x1 = W;
+                    int y1 = (my > oy ? my : oy) + CUR_H + 4; if (y1 > H) y1 = H;
+                    dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++;
+                }
                 for (int wi = 0; wi < nwin && ndmg < 20; wi++) {
                     win_info_t *wn = &wins[wi];
                     if (wn->minimized || !wn->dirty) continue;
@@ -569,19 +592,29 @@ void _start(void){
                     if (x1 > W) x1 = W; if (y1 > H) y1 = H;
                     if (x1 > x0 && y1 > y0) { dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++; }
                 }
-                if (!hw_cursor && (mx != last_mx || my != last_my)) {
-                    int x0 = mx < last_mx ? mx : last_mx; if (x0 < 0) x0 = 0;
-                    int y0 = my < last_my ? my : last_my; if (y0 < 0) y0 = 0;
-                    int x1 = (mx > last_mx ? mx : last_mx) + CUR_W + 4; if (x1 > W) x1 = W;
-                    int y1 = (my > last_my ? my : last_my) + CUR_H + 4; if (y1 > H) y1 = H;
-                    dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++;
-                }
+                /* (rect do cursor ja reservado no inicio da lista) */
                 if (sec_changed) {
                     dmg_rects[ndmg][0]=W-62; dmg_rects[ndmg][1]=0; dmg_rects[ndmg][2]=62; dmg_rects[ndmg][3]=TOPBAR_H+2; ndmg++;
+                }
+                if (hov_changed) {
+                    /* slots velho+novo entram no damage (desfaz/aplica hover) */
+                    int slots2[2]; slots2[0]=hov_prev; slots2[1]=hov_now;
+                    for (int si2 = 0; si2 < 2; si2++) {
+                        int sidx = slots2[si2];
+                        if (sidx < 0 || sidx >= dyn_n || ndmg >= 20) continue;
+                        int hsx = dock_x + 6 + sidx*SLOT_W;
+                        int hix = hsx + (SLOT_W - 44)/2;
+                        int hiy = dock_y + (DOCK_H - 44)/2;
+                        int hx = hix - 2, hy = hiy - 2, hw2 = 48, hh2 = 48;
+                        if (hx < 0) hx = 0; if (hy < 0) hy = 0;
+                        if (hx+hw2 > W) hw2 = W-hx; if (hy+hh2 > H) hh2 = H-hy;
+                        if (hw2 > 0 && hh2 > 0) { dmg_rects[ndmg][0]=hx; dmg_rects[ndmg][1]=hy; dmg_rects[ndmg][2]=hw2; dmg_rects[ndmg][3]=hh2; ndmg++; }
+                    }
                 }
                 if (!ndmg) damage_only = 0;
             }
             drawn_nwin = nwin;
+            hov_prev = hov_now;
             last_mx = mx; last_my = my; last_mb = mb; last_sec = cur_sec;
         }
 
@@ -665,7 +698,10 @@ void _start(void){
             int ix = sx + (SLOT_W - 44)/2;
             int iy = dock_y + (DOCK_H - 44)/2;
             int hov = (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H);
-            if (hov) fill_rounded(sx+2, dock_y+4, SLOT_W-4, DOCK_H-8, 10, 0x232936);
+            /* Hover CONTIDO no contorno do ícone: mesmo retangulo
+             * 44x44 (raio 10, igual ao do BMP) um pouco maior por
+             * dentro — fundo nunca vaza para fora do ícone. */
+            if (hov) fill_rounded(ix-2, iy-2, 48, 48, 12, 0x232936);
             if (!damage_only || (ix+44>drx && ix<drx+drw && iy+44>dry && iy<dry+drh)) draw_app_icon(i, ix, iy, hov);
             /* Pontinho embaixo do ícone quando o app está aberto */
             int rodando = 0;
@@ -699,7 +735,10 @@ void _start(void){
         if (damage_only) fx_reset_clip(&desk);
         } /* fim dos passes de damage */
 
-        if (!hw_cursor) draw_cursor(mx, my); /* HW: CUR_POS ja atualizado acima */
+        if (!hw_cursor) {
+            draw_cursor(mx, my); /* HW: CUR_POS ja atualizado acima */
+            cur_drawn_x = mx; cur_drawn_y = my;
+        }
         drv_changed = 0;
         fx_present(&desk);
         sys_sleep(damage_only ? 8 : 33); /* damage: cursor fluido; full: teto ~30fps */

@@ -697,6 +697,23 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             gfx2d_present_rect((int)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10);
             return 0;
         }
+        case 91: { /* vfs_write_at(path,buf,len,off): escrita com offset (logsvc) */
+            if(!f->rdi||!f->rsi) return (uint64_t)-1;
+            touch_user_range(f->rsi,(uint64_t)f->rdx);
+            return (uint64_t)(int64_t)vfs_write_at((const char*)(uintptr_t)f->rdi,(void*)(uintptr_t)f->rsi,(size_t)f->rdx,(size_t)f->r10);
+        }
+        case 90: { /* bootlog_read(buf,len,off,total_out): leitura p/ logsvc */
+            char *buf=(char*)(uintptr_t)f->rdi;
+            uint32_t len=(uint32_t)f->rsi, off=(uint32_t)f->rdx;
+            uint32_t *tot=(uint32_t*)(uintptr_t)f->r10;
+            if(!buf || !len) return (uint64_t)-1;
+            touch_user_range((uint64_t)(uintptr_t)buf, len);
+            if(tot) touch_user_range((uint64_t)(uintptr_t)tot, sizeof(uint32_t));
+            uint32_t total=0;
+            uint32_t n=serial_bootlog_read(off, buf, len, &total);
+            if(tot) *tot=total;
+            return (uint64_t)n;
+        }
         case 86: { /* fx_warm_bmp(path,w,h): aquece cache de BMP fora do lock */
             const char *p=(const char*)(uintptr_t)f->rdi;
             if(!p) return (uint64_t)-1;

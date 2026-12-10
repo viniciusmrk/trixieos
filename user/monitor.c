@@ -150,7 +150,7 @@ void _start(void){
                 uint64_t avg_core = (have_prev && ncpus>0 && dtot) ? (dtot/(uint64_t)ncpus) : 0;
                 nproc=0;
                 for(int i=0;i<tn && nproc<32;i++){
-                    if(!ti[i].name[0]) continue; /* idle/kernel sem nome */
+                    /* servicos do kernel e idle aparecem com rotulo sintetizado pelo kernel (sched_list) */
                     proc_t *pr=&procs[nproc];
                     pr->id=ti[i].id; pr->state=ti[i].state;
                     scpy(pr->name,ti[i].name);

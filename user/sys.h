@@ -32,6 +32,8 @@ static inline long sys_fx_damage(int x,int y,int w,int h){ return _sc(83,x,y,w,h
 typedef struct { int32_t dst_tid,dx,dy,src_tid,sx,sy,w,h; } fx_copy_desc_t;
 static inline long sys_fx_copy_gpu(fx_copy_desc_t*d){ return _sc(84,(long)d,0,0,0,0,0); }
 static inline long sys_fx_warm_bmp(const char*path,int w,int h){ return _sc(86,(long)path,w,h,0,0,0); }
+static inline long sys_bootlog_read(void*buf,unsigned long len,unsigned long off,unsigned long*total){ return _sc(90,(long)buf,(long)len,(long)off,(long)total,0,0); }
+static inline long sys_vfs_write_at(const char*path,const void*buf,unsigned long len,unsigned long off){ return _sc(91,(long)path,(long)buf,(long)len,(long)off,0,0); }
 static inline long sys_fx_map_desktop(fx_info_t*o){ return _sc(88,(long)o,0,0,0,0,0); }
 static inline long sys_fx_desktop_present(int x,int y,int w,int h){ return _sc(89,x,y,w,h,0,0); }
 static inline long sys_render_stats(render_stats_t*st){ return _sc(73,(long)st,0,0,0,0,0); }

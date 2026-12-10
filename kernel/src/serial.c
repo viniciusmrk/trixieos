@@ -60,6 +60,17 @@ void serial_write_nolock(const char *s) {
 const char *serial_bootlog_data(void) { return bootlog; }
 uint32_t serial_bootlog_size(void) { return bootlog_len; }
 
+/* Leitura p/ o servico de log em userspace (logsvc, syscall 90):
+ * copia [off, off+len) do buffer; retorna bytes copiados. */
+uint32_t serial_bootlog_read(uint32_t off, char *dst, uint32_t len, uint32_t *total_out){
+    if (total_out) *total_out = bootlog_len;
+    if (!dst || off >= bootlog_len) return 0;
+    uint32_t avail = bootlog_len - off;
+    uint32_t n = len < avail ? len : avail;
+    memcpy(dst, bootlog + off, n);
+    return n;
+}
+
 void serial_bootlog_flush(void) {
     /* write bootlog buffer into /var/log/boot.log on mounted ext2/ext3 */
     if (bootlog_flushing) return;
