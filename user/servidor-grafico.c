@@ -837,10 +837,24 @@ void _start(void){
         } /* fim dos passes de damage */
 
         if (!hw_cursor) {
-            /* Save/restore do fundo sob o sprite (sem redesenhar a
-             * cena): restaura a caixa antiga, salva a nova, desenha.
-             * No HW o cursor e' plane dedicado e nada disto roda. */
-            if (cur_drawn_x >= 0 && (mx != cur_drawn_x || my != cur_drawn_y))
+            /* Save/restore DEPOIS dos passes (ordem do compositor):
+             * os passes ja redesenharam o fundo clipado; restaurar a
+             * caixa antiga por cima deles ressuscitaria fundo velho
+             * (fantasma). Correto: so salvar o fundo NOVO (pos-passes)
+             * e desenhar o sprite; a caixa antiga ja foi redesenhada
+             * pelos passes via rect velho->novo (reservado primeiro).
+             * O restore entra apenas se o rect nao cobriu a antiga. */
+            int rect_cobriu_antiga = 0;
+            if (damage_only && cur_drawn_x >= 0) {
+                for (int ri = 0; ri < ndmg; ri++) {
+                    int rx = dmg_rects[ri][0], ry = dmg_rects[ri][1];
+                    int rw = dmg_rects[ri][2], rh = dmg_rects[ri][3];
+                    if (cur_drawn_x >= rx && cur_drawn_y >= ry &&
+                        cur_drawn_x + CUR_W + 4 <= rx + rw &&
+                        cur_drawn_y + CUR_H + 4 <= ry + rh) { rect_cobriu_antiga = 1; break; }
+                }
+            }
+            if (!rect_cobriu_antiga && cur_drawn_x >= 0 && (mx != cur_drawn_x || my != cur_drawn_y))
                 cursor_restore_under(cur_drawn_x, cur_drawn_y);
             cursor_save_under(mx, my);
             /* Uniao velho->novo no PENDING (present so copia o bbox). */
