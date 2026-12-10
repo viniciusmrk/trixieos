@@ -722,7 +722,24 @@ void _start(void){
              * igual ao BMP): fundo desenhado antes do ícone, contido
              * nos mesmos pixels — nada vaza para fora. (Medido: os
              * icon.bmp sao 48x48 cheios, escalados a 44x44.) */
-            if (hov) fill_rounded(ix, iy, 44, 44, 10, 0x232936);
+            if (hov) {
+                fill_rounded(ix, iy, 44, 44, 10, 0x232936);
+                static int last_hov_log = -2;
+                if (last_hov_log != i) {
+                    last_hov_log = i;
+                    char nb[64]; int p = 0;
+                    const char *pfx = "[fx] hover icone=";
+                    for (const char *q = pfx; *q; q++) nb[p++] = *q;
+                    { char t[8]; int j = 0; int v = i; if (!v) t[j++] = '0'; else { char u[8]; int k = 0; while (v) { u[k++] = '0' + v % 10; v /= 10; } while (k) t[j++] = u[--k]; } t[j] = 0; for (int k2 = 0; t[k2]; k2++) nb[p++] = t[k2]; }
+                    const char *sfx = " rect=";
+                    for (const char *q = sfx; *q; q++) nb[p++] = *q;
+                    { char t[16]; int j = 0; int v = ix; char u[8]; int k = 0; if (!v) u[k++] = '0'; else { while (v) { u[k++] = '0' + v % 10; v /= 10; } } while (k) t[j++] = u[--k]; t[j] = 0; for (int k2 = 0; t[k2]; k2++) nb[p++] = t[k2]; }
+                    nb[p++] = ','; nb[p++] = ' ';
+                    { char t[16]; int j = 0; int v = iy; char u[8]; int k = 0; if (!v) u[k++] = '0'; else { while (v) { u[k++] = '0' + v % 10; v /= 10; } } while (k) t[j++] = u[--k]; t[j] = 0; for (int k2 = 0; t[k2]; k2++) nb[p++] = t[k2]; }
+                    nb[p++] = '\n'; nb[p] = 0;
+                    sys_write(nb);
+                }
+            }
             if (!damage_only || (ix+44>drx && ix<drx+drw && iy+44>dry && iy<dry+drh)) draw_app_icon(i, ix, iy, hov);
             /* Pontinho embaixo do ícone quando o app está aberto */
             int rodando = 0;
