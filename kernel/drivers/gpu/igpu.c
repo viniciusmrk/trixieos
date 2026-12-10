@@ -432,11 +432,13 @@ static int blt_end(void){
     return 0;
 }
 /* Espera uma fence especifica (0 = ultima submetida). So a
- * sentinela prova dreno de escritas; HEAD==TAIL prova fetch. */
+ * sentinela prova dreno de escritas; HEAD==TAIL prova fetch.
+ * Teto CURTO (100k polls ~50-100ms): girar 1M sob cli congela o
+ * sistema sem timer nem log — timeout vira recuperacao+fallback. */
 static int blt_wait_fence(uint32_t seq){
     if (!seq) seq = blt_last_fence;
     if (!seq) return blt_wait(blt_tail_off*4u);
-    for (int i=0;i<1000000;++i){
+    for (int i=0;i<100000;++i){
         if ((i & 31) == 0) clflush_range(&blt_fence[1], 4);
         uint32_t got = blt_fence[1];
         if (got == seq) return 1;

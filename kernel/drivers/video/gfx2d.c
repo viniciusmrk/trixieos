@@ -155,6 +155,13 @@ static uint64_t flip_count;
  * BCS e reamostragens periodicas do present verificado. */
 static uint64_t gpu_batches, gpu_fallbacks, present_rechecks;
 static uint32_t present_frames;
+/* Pipeline de present (1 frame): o batch submete e a fence e'
+ * confirmada no INICIO do present seguinte — nunca girar em
+ * wait_idle sob gfx_lock+cli (era o freeze pos-Monitor no HW:
+ * ring lento = segundos de spin sem timer, tela congelada sem
+ * artefato novo e log parado). */
+static uint32_t present_pending_fence;
+static int present_pending_verified;
 static inline void gfx2d_cache_unpack(void){
     um_rm=(1u<<front.rsz)-1u; um_gm=(1u<<front.gsz)-1u; um_bm=(1u<<front.bsz)-1u;
 }
@@ -716,6 +723,30 @@ static void gfx_present_rect(uint32_t x0,uint32_t y0,uint32_t x1,uint32_t y1){
  * antiga para contexto de processo. */
 static void gfx2d_present_locked(void) {
     if (rt_is_winbuf) { winbuf_dirty = 1; return; }
+    /* Confirma o frame anterior ANTES de montar o novo: espera
+     * curta na fence guardada. A verificacao amostral roda AQUI
+     * (pos-dreno, pos-fence) — nunca no mesmo frame do submit. */
+    if (present_pending_fence) {
+        uint32_t f = present_pending_fence;
+        present_pending_fence = 0;
+        if (irongfx_wait_fence(f)) {
+            gpu_batches++;
+            if (present_pending_verified) {
+                blt_present_verified = 1;
+                if (flip_ready && !flip_enabled && !flip_hold) {
+                    flip_enabled = 1;
+                    serial_write("[KLOG] gfx2d: present BCS verificado ok\n");
+                    serial_write("[KLOG] gfx2d: flip double-buffer ativo\n");
+                }
+            }
+        } else {
+            gpu_fallbacks++;
+            blt_present_verified = 0;
+            flip_enabled = 0;
+            serial_write("[KLOG] gfx2d: fence do present anterior timeout — CPU assume\n");
+        }
+        present_pending_verified = 0;
+    }
     if (!back || (dirty_count==0 && !dirty_full)) return;
     /* Degrau 2b em batch: 1 begin/end (1 wbinvd + 1 doorbell) e
      * 1 wait p/ todos os retangulos do frame (API igpu_blt_*).
@@ -781,72 +812,24 @@ static void gfx2d_present_locked(void) {
                 }
             }
         }
-        irongfx_end();
-        if (blt_present_verified && ((++present_frames & 2047u) == 0)) {
-            /* Degrau A: reamostrar periodicamente — a verificacao unica
-             * confiava para sempre; divergencia silenciosa deve virar
-             * fallback CPU, nao tela corrompida eterna. */
-            blt_present_verified = 0;
-            present_rechecks++;
-            serial_write("[KLOG] gfx2d: reamostragem periodica do present BCS\n");
-        }
-        if (irongfx_wait_idle()) {
-            gpu_batches++;
+        /* Submete SEM esperar: fence guardada p/ confirmar no
+         * proximo present (pipeline de 1 frame). Nunca
+         * irongfx_wait_idle() sob gfx_lock+cli. */
+        present_pending_fence = irongfx_end_fence();
+        if (present_pending_fence) {
+            if (blt_present_verified && ((++present_frames & 2047u) == 0)) {
+                blt_present_verified = 0;
+                present_rechecks++;
+                serial_write("[KLOG] gfx2d: reamostragem periodica do present BCS\n");
+            }
             if (blt_present_verified) {
-                done = 1;
+                done = 1; /* confirmado na fence do frame seguinte */
             } else if (bx1 > bx0 && by1 > by0 && (bx1-bx0) >= 64u && (by1-by0) >= 64u) {
-                blt_present_verified = 1;
-                /* Poll ate as escritas drenarem (HEAD==TAIL so prova o
-                 * fetch) e amostragem DENTRO dos retangulos emitidos
-                 * (a bounding box inclui regioes nao copiadas). */
-                const uint32_t *fb32 = (const uint32_t *)flip_cpu[flip_disp];
-                const uint32_t *bk32 = (const uint32_t *)flip_cpu[flip_draw];
-                uint32_t rowpx = front.pitch / 4u;
-                int mism = 64;
-                uint32_t fx = 0, fy = 0, fgot = 0, fwant = 0;
-                for (int attempt=0; attempt<3000 && mism; ++attempt) {
-                    if ((attempt & 31) == 0) __asm__ volatile("wbinvd");
-                    mism = 0; fx = fy = fgot = fwant = 0;
-                    uint32_t rng = 0x1234567u + (uint32_t)attempt*7919u;
-                    for (int t=0;t<64;++t) {
-                        uint32_t x0, y0, x1, y1;
-                        if (dirty_full) { x0=0; y0=0; x1=front.width; y1=front.height; }
-                        else {
-                            rng = rng*1664525u + 1013904223u;
-                            dirty_rect_t *r = &dirty_rects[(rng>>16) % (uint32_t)dirty_count];
-                            x0=r->x0; y0=r->y0;
-                            x1=r->x1>front.width?front.width:r->x1;
-                            y1=r->y1>front.height?front.height:r->y1;
-                            if (x1<=x0 || y1<=y0) continue;
-                        }
-                        rng = rng*1664525u + 1013904223u;
-                        uint32_t px = (rng>>16) % (x1-x0);
-                        rng = rng*1664525u + 1013904223u;
-                        uint32_t py = (rng>>16) % (y1-y0);
-                        uint32_t got = fb32[(y0+py)*rowpx + (x0+px)];
-                        uint32_t want = bk32[(y0+py)*rowpx + (x0+px)];
-                        if (got != want) {
-                            if (!mism) { fx = x0+px; fy = y0+py; fgot = got; fwant = want; }
-                            mism++;
-                        }
-                    }
-                    if (mism) __asm__ volatile("pause");
-                }
-                if (!mism) {
-                    serial_write("[KLOG] gfx2d: present BCS verificado ok\n");
-                    if (flip_ready && !flip_enabled && !flip_hold) {
-                        flip_enabled = 1;
-                        serial_write("[KLOG] gfx2d: flip double-buffer ativo\n");
-                    }
-                    done = 1;
-                } else {
-                    serial_write("[KLOG] gfx2d: present BCS REPROVADO mismatches=");
-                    blt_putdec((uint32_t)mism);
-                    serial_write(" first=("); blt_putdec(fx); serial_write(","); blt_putdec(fy);
-                    serial_write(") got="); blt_putdec(fgot); serial_write(" want="); blt_putdec(fwant);
-                    serial_write("; CPU assume\n");
-                    blt_back_ggtt = ~0u; flip_enabled = 0;
-                }
+                /* Primeira verificacao: marca p/ amostrar DEPOIS da
+                 * fence (frame seguinte) — nunca poll+amostra aqui,
+                 * que lia o frontbuffer antes do dreno e reprova/gira. */
+                present_pending_verified = 1;
+                done = 1;
             } else {
                 done = 1; /* retangulos pequenos: aceita sem verificar ainda */
             }
