@@ -110,7 +110,7 @@ static void setup_idle(int cpu, int make_current) {
     f->rip=(uint64_t)(uintptr_t)idle_fn; f->cs=0x08; f->rflags=0x202;
     f->rsp=top+sizeof(struct interrupt_frame); f->ss=0x10;
     t->rsp=top; t->id=next_id++; t->stack_base=stack; t->stack_pages=sp;
-    { const char *ip = "idle-cpu"; int n=0; for(; ip[n]; n++) t->name[n]=ip[n]; t->name[n++]='0'+(char)(cpu%10); t->name[n]=0; }
+    { const char *ip = "kernel-idle-cpu"; int n=0; for(; ip[n]; n++) t->name[n]=ip[n]; t->name[n++]='0'+(char)(cpu%10); t->name[n]=0; }
     t->entry_rip=(uint64_t)(uintptr_t)idle_fn; t->entry_rsp=0; t->entry_arg=0; t->entry_cs=0x08; t->entry_ss=0x10;
     t->priority = 0; t->quantum = DEFAULT_QUANTUM;
     idle_task[cpu]=t;
@@ -637,12 +637,12 @@ int sched_list(sched_task_info_t *out, int max) {
             const char *lbl;
             char tmp[20]; int j=0;
             if (tasks[i].entry_rip == (uint64_t)(uintptr_t)idle_fn) {
-                const char *ip = "idle-cpu"; for(; ip[j]; j++) tmp[j]=ip[j];
+                const char *ip = "kernel-idle-cpu"; for(; ip[j]; j++) tmp[j]=ip[j];
                 /* cpu nao guardada na tarefa: usa o id como desempate */
                 int v = tasks[i].id; char u[8]; int k=0; if(!v) u[k++]='0'; else { while(v){ u[k++]='0'+v%10; v/=10; } }
                 while(k>0) tmp[j++]=u[--k];
                 tmp[j]=0; lbl = tmp;
-            } else lbl = (tasks[i].entry_cs==0x23) ? "kernel-servico" : "kernel-tarefa";
+            } else lbl = (tasks[i].entry_cs==0x23) ? "kernel-servico" : "kernel-main";
             j=0; for(; lbl[j] && j<31; j++) out[n].name[j]=lbl[j]; out[n].name[j]=0;
         }
         out[n].cpu_ticks = tasks[i].cpu_ticks;
