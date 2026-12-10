@@ -21,6 +21,9 @@ void _start(void){
     unsigned long total = 0;
     unsigned long flushed = 0; /* bytes do buffer ja persistidos (sem header) */
     int header_ok = 0;
+    /* Espera inicial: nao disputar VFS/AHCI com os loads do boot
+     * (servidor grafico/prewarm). Deltas seguem de 2s em 2s. */
+    sys_sleep(5000);
     mkdir_if_needed();
     for (;;) {
         long n = sys_bootlog_read(buf, sizeof(buf), flushed, &total);

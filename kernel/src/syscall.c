@@ -693,7 +693,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             return 0;
         }
         case 89: { /* fx_desktop_present(x,y,w,h): present BCS com damage */
-            if(!gfx_server_tid || sched_current_id()!=gfx_server_tid) return (uint64_t)-1;
+            if(!gfx_server_tid || sched_current_id()!=gfx_server_tid) {
+                static uint64_t last_bad_log;
+                uint64_t nt = 0; __asm__ volatile("rdtsc":"=a"(*(uint32_t*)&nt));
+                if (!last_bad_log) { last_bad_log = 1; serial_write("[KLOG] fx_desktop_present recusado: tid registrado nao bate com o chamador\n"); }
+                return (uint64_t)-1;
+            }
             gfx2d_present_rect((int)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10);
             return 0;
         }
@@ -791,6 +796,14 @@ int proc_exec(const char *path, char *const argv[]) {
     int tid = sched_spawn_user(entry, rsp, pml4, path, &bss_ranges[0][0], bss_n);
     if (tid < 0) { serial_write("[KLOG] exec: spawn fail\n"); return -1; }
     proc_last_tid = tid;
+    /* Registro do servidor grafico POR CONSTRUCAO: quem spawna pelo
+     * caminho conhecido grava o tid aqui mesmo, sem depender de
+     * leitura posterior de global (outro spawn entre o retorno e a
+     * leitura trocava o tid e desktop mapeado/presente morriam). */
+    { const char *srv_path = "/sistema/servidor-grafico/bin/servidor-grafico";
+      int issrv = 1; const char *a=path, *b=srv_path;
+      while (*b) { if (*a++ != *b++) { issrv=0; break; } }
+      if (issrv && *a==0) syscall_set_gfx_server_tid(tid); }
     serial_write("[KLOG] exec: spawned tid="); /* simple decimal */
     char tb[16]; int ti=0; int tv=tid; if(tv==0) tb[ti++]='0'; else { char tmp[16]; int tj=0; while(tv>0&&tj<15){ tmp[tj++]='0'+(tv%10); tv/=10;} while(tj>0) tb[ti++]=tmp[--tj]; } tb[ti]=0; serial_write(tb); serial_write("\n");
     return 0;

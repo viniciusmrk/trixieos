@@ -283,8 +283,9 @@ static void stress_task(void) { for(int i=0;i<100;++i){ __atomic_fetch_add(&stre
 static int launch_graphics_server(void){
     if (!vfs_is_mounted()) return -1;
     if (proc_exec("/sistema/servidor-grafico/bin/servidor-grafico", 0) != 0) return -1;
+    /* tid do servidor registrado em proc_exec (por construcao);
+     * proc_last_task_id aqui seria leitura tardia de global. */
     int srv = proc_last_task_id();
-    { extern void syscall_set_gfx_server_tid(int); syscall_set_gfx_server_tid(srv); }
     char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)srv);
     serial_write("[KLOG] servidor grafico iniciado do disco tid=");
     serial_write(nb); serial_write("\n");
@@ -570,11 +571,10 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     boot_step("Iniciando servidor grafico...", 0x00FFD700);
     timer_rtc_resync(); /* ultima leitura do CMOS antes do desktop (log mostra raw) */
     /* Flush inicial do bootlog agora e' do logsvc (userspace): o
-     * kernel nao escreve mais em disco por conta propria. */
-    if (vfs_is_mounted()) {
-        if (proc_exec("/sistema/servidor-grafico/bin/logsvc", 0) == 0)
-            serial_write("[KLOG] logsvc iniciado (disco)\n");
-    }
+     * kernel nao escreve mais em disco por conta propria. O spawn
+     * fica DEPOIS do servidor grafico (abaixo): logsvc escrevendo
+     * no boot.log disputava vfs/AHCI com o load do ELF do servidor
+     * e o desktop nao entrava. */
     if (boot_fb_ready) {
         fb_fill_rect(0, 0, g_fb.width, g_fb.height, 0x00101828);
     }
@@ -586,6 +586,10 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         boot_step("start desktop", 0x00FFD700);
         if (launch_graphics_server() != 0)
             serial_write("[KLOG] servidor grafico nao encontrado no disco\n");
+        /* logsvc DEPOIS do servidor: sem disputa de VFS/AHCI com o
+         * load do ELF (era a causa do 'desktop nao entrou'). */
+        if (proc_exec("/sistema/servidor-grafico/bin/logsvc", 0) == 0)
+            serial_write("[KLOG] logsvc iniciado (disco)\n");
     }
 
     /* Simple early shell (Fase 0 debug) */

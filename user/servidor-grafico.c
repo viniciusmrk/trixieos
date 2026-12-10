@@ -307,6 +307,7 @@ void _start(void){
     int drag_tid = 0, drag_dx = 0, drag_dy = 0; /* arrastar janela pela barra de titulo */
     int menu_open = 0; /* menu do botao TrixieOS na barra superior */
     int last_mx = -999, last_my = -999, last_mb = -999, last_sec = -999, last_nwin = -1;
+    int hov_prev = -2; /* slot sob o mouse no ciclo anterior (hover da dock) */
     long last_scan_tick = 0;
     win_info_t wins[16];
 
@@ -546,14 +547,18 @@ void _start(void){
             for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) any_dirty = 1;
             /* Hover da dock: slot sob o mouse agora x anterior. Com
              * cursor HW, mover o mouse nao suja mais o FB — sem isto
-             * o efeito de hover nunca redesenhava ao entrar/sair. */
-            static int hov_prev = -2;
+             * o efeito de hover nunca redesenhava ao entrar/sair.
+             * hov_prev e' do loop e atualiza TODO ciclo (inclusive
+             * nos que dormem): static aninhado so atualizava em frame
+             * desenhado e a 1a entrada era tratada como init. */
             int hov_now = -1;
             for (int di2 = 0; di2 < dyn_n; di2++) {
                 int hsx = dock_x + 6 + di2*SLOT_W;
                 if (mx >= hsx && mx < hsx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H) { hov_now = di2; break; }
             }
-            int hov_changed = (hov_prev != -2 && hov_now != hov_prev);
+            int hov_changed = (hov_now != hov_prev);
+            if (hov_prev == -2) hov_changed = (hov_now >= 0);
+            hov_prev = hov_now;
             int mouse_changed = (mb != last_mb) || hov_changed ||
                                 (!hw_cursor && (mx != last_mx || my != last_my));
             int sec_changed = (cur_sec != last_sec);
@@ -574,14 +579,22 @@ void _start(void){
                 /* Rect do cursor PRIMEIRO: se ndmg estourar (muitas
                  * janelas sujas + relogio + hover), o cursor nunca e'
                  * o cortado — trilha/fantasma garantido sem isto. */
-                if (!hw_cursor && (cur_drawn_x < 0 || mx != cur_drawn_x || my != cur_drawn_y)) {
-                    int ox = cur_drawn_x >= 0 ? cur_drawn_x : mx;
-                    int oy = cur_drawn_y >= 0 ? cur_drawn_y : my;
+                /* Sempre inclui a ultima posicao DESENHADA inteira
+                 * (mesmo se o mouse nao moveu): garante apagar o
+                 * cursor anterior antes de redesenhar — sem isto,
+                 * salto grande entre frames deixa rastro/fantasma. */
+                if (!hw_cursor && cur_drawn_x >= 0 && (mx != cur_drawn_x || my != cur_drawn_y)) {
+                    int ox = cur_drawn_x, oy = cur_drawn_y;
                     int x0 = mx < ox ? mx : ox; if (x0 < 0) x0 = 0;
                     int y0 = my < oy ? my : oy; if (y0 < 0) y0 = 0;
                     int x1 = (mx > ox ? mx : ox) + CUR_W + 4; if (x1 > W) x1 = W;
                     int y1 = (my > oy ? my : oy) + CUR_H + 4; if (y1 > H) y1 = H;
                     dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++;
+                } else if (!hw_cursor && cur_drawn_x < 0) {
+                    /* primeiro frame: posicao atual entra inteira */
+                    int x1 = mx + CUR_W + 4; if (x1 > W) x1 = W;
+                    int y1 = my + CUR_H + 4; if (y1 > H) y1 = H;
+                    if (mx >= 0 && my >= 0) { dmg_rects[ndmg][0]=mx; dmg_rects[ndmg][1]=my; dmg_rects[ndmg][2]=x1-mx; dmg_rects[ndmg][3]=y1-my; ndmg++; }
                 }
                 for (int wi = 0; wi < nwin && ndmg < 20; wi++) {
                     win_info_t *wn = &wins[wi];
@@ -605,7 +618,7 @@ void _start(void){
                         int hsx = dock_x + 6 + sidx*SLOT_W;
                         int hix = hsx + (SLOT_W - 44)/2;
                         int hiy = dock_y + (DOCK_H - 44)/2;
-                        int hx = hix - 2, hy = hiy - 2, hw2 = 48, hh2 = 48;
+                        int hx = hix, hy = hiy, hw2 = 44, hh2 = 44;
                         if (hx < 0) hx = 0; if (hy < 0) hy = 0;
                         if (hx+hw2 > W) hw2 = W-hx; if (hy+hh2 > H) hh2 = H-hy;
                         if (hw2 > 0 && hh2 > 0) { dmg_rects[ndmg][0]=hx; dmg_rects[ndmg][1]=hy; dmg_rects[ndmg][2]=hw2; dmg_rects[ndmg][3]=hh2; ndmg++; }
@@ -614,7 +627,6 @@ void _start(void){
                 if (!ndmg) damage_only = 0;
             }
             drawn_nwin = nwin;
-            hov_prev = hov_now;
             last_mx = mx; last_my = my; last_mb = mb; last_sec = cur_sec;
         }
 
@@ -698,10 +710,11 @@ void _start(void){
             int ix = sx + (SLOT_W - 44)/2;
             int iy = dock_y + (DOCK_H - 44)/2;
             int hov = (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H);
-            /* Hover CONTIDO no contorno do ícone: mesmo retangulo
-             * 44x44 (raio 10, igual ao do BMP) um pouco maior por
-             * dentro — fundo nunca vaza para fora do ícone. */
-            if (hov) fill_rounded(ix-2, iy-2, 48, 48, 12, 0x232936);
+            /* Hover exatamente no contorno do ícone (44x44, raio 10
+             * igual ao BMP): fundo desenhado antes do ícone, contido
+             * nos mesmos pixels — nada vaza para fora. (Medido: os
+             * icon.bmp sao 48x48 cheios, escalados a 44x44.) */
+            if (hov) fill_rounded(ix, iy, 44, 44, 10, 0x232936);
             if (!damage_only || (ix+44>drx && ix<drx+drw && iy+44>dry && iy<dry+drh)) draw_app_icon(i, ix, iy, hov);
             /* Pontinho embaixo do ícone quando o app está aberto */
             int rodando = 0;
