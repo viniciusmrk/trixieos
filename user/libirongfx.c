@@ -137,9 +137,19 @@ void fx_fill(fx_surface_t *s, int x, int y, int w, int h, uint32_t rgb){
     fx_dmg_add(s,x,y,w,h);
     rgb &= 0xFFFFFFu;
     if(s->bpp==4){
+        /* Linha 32bpp em blocos de 4px (SSE2): o compilador dos apps
+         * roda -Os escalar; fills grandes (wallpaper/decorações do
+         * servidor, fundos de app) sao o custo ao desenhar frame. */
         for(int r=0;r<h;r++){
             uint32_t *row = (uint32_t*)(s->base + (size_t)(y+r)*s->pitch) + x;
-            for(int cx=0;cx<w;cx++) row[cx]=rgb;
+            int cx = 0;
+            if (w >= 4) {
+                __asm__ volatile("movd %0, %%xmm0; pshufd $0, %%xmm0, %%xmm0"::"r"(rgb):"xmm0");
+                for (; cx + 4 <= w; cx += 4) {
+                    __asm__ volatile("movdqu %%xmm0, (%0)"::"r"(row+cx):"memory");
+                }
+            }
+            for (; cx < w; cx++) row[cx]=rgb;
         }
     } else {
         uint8_t b0=(uint8_t)rgb, b1=(uint8_t)(rgb>>8), b2=(uint8_t)(rgb>>16);

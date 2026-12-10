@@ -9,6 +9,7 @@
  *
  * Kernel fornece apenas drivers + syscalls de framebuffer/input/janelas.
  */
+#include <stddef.h>
 #include "sys.h"
 #include "libirongfx.h"
 static fx_surface_t desk; /* IronGFX modo fila/desktop (composicao ordenada) */
@@ -44,6 +45,53 @@ static void fill_rounded(int x,int y,int w,int h,int r,uint32_t col){
 #include "cursor_bitmap.h"
 #define CUR_H ((int)(sizeof(CURSOR_COV) / sizeof(CURSOR_COV[0])))
 #define CUR_W ((int)(sizeof(CURSOR_COV[0]) / sizeof(CURSOR_COV[0][0])))
+/* Save/restore do fundo sob o cursor software (modelo compositor):
+ * mover = copiar de volta a caixa salva + salvar a nova. Sem isto,
+ * ou se redesenha a cena inteira por passo (21% CPU medido) ou o
+ * sprite antigo fica (rastro). Caixa com sombra (+2,+2). */
+#define CUR_BOX_W (CUR_W+4)
+#define CUR_BOX_H (CUR_H+4)
+static uint32_t cur_saved[CUR_BOX_W*CUR_BOX_H];
+static int cur_saved_ok;
+static void cursor_save_under(int x,int y){
+    if (!desk.mapped || !desk.base) { cur_saved_ok = 0; return; }
+    cur_saved_ok = 1;
+    for (int r = 0; r < CUR_BOX_H; r++) {
+        int sy = y - 2 + r;
+        for (int c = 0; c < CUR_BOX_W; c++) {
+            int sx = x - 2 + c;
+            uint32_t v = 0;
+            if (sx >= 0 && sy >= 0 && sx < (int)desk.w && sy < (int)desk.h) {
+                if (desk.bpp == 3) {
+                    uint8_t *p = desk.base + (size_t)sy*desk.pitch + (size_t)sx*3;
+                    v = (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16);
+                } else {
+                    v = *(uint32_t*)(desk.base + (size_t)sy*desk.pitch + (size_t)sx*4) & 0xFFFFFFu;
+                }
+            }
+            cur_saved[r*CUR_BOX_W+c] = v;
+        }
+    }
+}
+static void cursor_restore_under(int x,int y){
+    if (!cur_saved_ok || !desk.mapped || !desk.base) return;
+    for (int r = 0; r < CUR_BOX_H; r++) {
+        int sy = y - 2 + r;
+        if (sy < 0 || sy >= (int)desk.h) continue;
+        for (int c = 0; c < CUR_BOX_W; c++) {
+            int sx = x - 2 + c;
+            if (sx < 0 || sx >= (int)desk.w) continue;
+            uint32_t v = cur_saved[r*CUR_BOX_W+c];
+            if (desk.bpp == 3) {
+                uint8_t *p = desk.base + (size_t)sy*desk.pitch + (size_t)sx*3;
+                p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16);
+            } else {
+                *(uint32_t*)(desk.base + (size_t)sy*desk.pitch + (size_t)sx*4) = v;
+            }
+        }
+    }
+    fx_damage(&desk, x-2, y-2, CUR_BOX_W, CUR_BOX_H);
+}
 
 static void draw_cursor(int mx,int my){
     /* Sombra suave deslocada (+2,+2) */
@@ -516,6 +564,7 @@ void _start(void){
                 last_probe_tick = now;
                 if (sys_cursor_set(mx, my) == 1) {
                     if (hw_cursor == 0) sys_write("[fx] cursor HW ativado (probe tardio ok)\n");
+                    else if (hw_cursor < 0) sys_write("[fx] cursor HW ativo (plane CUR)\n");
                     hw_cursor = 1;
                 } else if (hw_cursor < 0) {
                     hw_cursor = 0;
@@ -591,15 +640,10 @@ void _start(void){
              * frame completo (geometria/estado de fundo mudou). */
             int ndirty = 0;
             for (int wi = 0; wi < nwin; wi++) if (!wins[wi].minimized && wins[wi].dirty) ndirty++;
-            /* Cursor software andou: frame SEMPRE completo. Os rects
-             * parciais clipam por rect e a area do sprite antigo pode
-             * ficar fora de todos (rastro reproduzido em captura:
-             * fantasmas a cada passo, mesmo com rect reservado —
-             * o clip por rect nao restaura onde o sprite passou).
-             * Completo redesenha wallpaper+decoracoes antes do sprite. */
-            int cur_jump = 0;
-            if (!hw_cursor && cur_drawn_x >= 0 && (mx != cur_drawn_x || my != cur_drawn_y)) cur_jump = 1;
-            if (!cur_jump && drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6) {
+            /* Cursor software: save/restore do fundo (abaixo) dispensa
+             * frame completo por passo — o custo por movimento volta
+             * a ser so a caixa do sprite (21% medido com completo). */
+            if (drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6) {
                 damage_only = 1;
                 ndmg = 0;
                 /* Rect do cursor PRIMEIRO: se ndmg estourar (muitas
@@ -793,9 +837,13 @@ void _start(void){
         } /* fim dos passes de damage */
 
         if (!hw_cursor) {
-            /* Cursor no contrato de damage (modelo GL): a uniao
-             * velho->novo entra no PENDING antes de desenhar — assim
-             * nenhum frame (completo ou parcial) deixa fantasma. */
+            /* Save/restore do fundo sob o sprite (sem redesenhar a
+             * cena): restaura a caixa antiga, salva a nova, desenha.
+             * No HW o cursor e' plane dedicado e nada disto roda. */
+            if (cur_drawn_x >= 0 && (mx != cur_drawn_x || my != cur_drawn_y))
+                cursor_restore_under(cur_drawn_x, cur_drawn_y);
+            cursor_save_under(mx, my);
+            /* Uniao velho->novo no PENDING (present so copia o bbox). */
             if (cur_drawn_x >= 0) {
                 int ux0 = mx < cur_drawn_x ? mx : cur_drawn_x;
                 int uy0 = my < cur_drawn_y ? my : cur_drawn_y;
