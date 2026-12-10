@@ -505,8 +505,25 @@ void _start(void){
          * Se so o mouse/relogio mudou, redesenha SO os retangulos
          * danificados (cursor velho+novo, relogio) com clip na fila:
          * o nucleo de render nao recompoe a tela inteira por frame. */
-        if (hw_cursor < 0) hw_cursor = (sys_cursor_set(mx, my) == 1) ? 1 : 0;
-        else if (hw_cursor && (mx != last_mx || my != last_my)) sys_cursor_set(mx, my);
+        /* Probe do cursor HW com RETENTATIVA: um retorno 0 no 1o frame
+         * (plane ainda nao pronto/posicao inicial) prendia o servidor
+         * em cursor SOFTWARE para sempre — e o fix anti-rastro forca
+         * frame completo a cada passo nesse modo (>25% CPU ao mover). */
+        if (hw_cursor <= 0) {
+            static long last_probe_tick = 0;
+            long now = sys_ticks();
+            if (hw_cursor < 0 || now - last_probe_tick >= 100) {
+                last_probe_tick = now;
+                if (sys_cursor_set(mx, my) == 1) {
+                    if (hw_cursor == 0) sys_write("[fx] cursor HW ativado (probe tardio ok)\n");
+                    hw_cursor = 1;
+                } else if (hw_cursor < 0) {
+                    hw_cursor = 0;
+                    sys_write("[fx] cursor HW indisponivel na sondagem inicial — software ate ativar\n");
+                }
+            }
+        }
+        if (hw_cursor && (mx != last_mx || my != last_my)) sys_cursor_set(mx, my);
         if (theme_ok < 0)
             theme_ok = (bmp_present(THEME_TITLE_A) && bmp_present(THEME_WINBG_A)) ? 1 : 0;
         if (theme_bar < 0)
@@ -558,6 +575,7 @@ void _start(void){
             }
             int hov_changed = (hov_now != hov_prev);
             if (hov_prev == -2) hov_changed = (hov_now >= 0);
+            int hov_old = hov_prev;
             hov_prev = hov_now;
             int mouse_changed = (mb != last_mb) || hov_changed ||
                                 (!hw_cursor && (mx != last_mx || my != last_my));
@@ -619,14 +637,14 @@ void _start(void){
                 }
                 if (hov_changed) {
                     /* slots velho+novo entram no damage (desfaz/aplica hover) */
-                    int slots2[2]; slots2[0]=hov_prev; slots2[1]=hov_now;
+                    int slots2[2]; slots2[0]=hov_old; slots2[1]=hov_now;
                     for (int si2 = 0; si2 < 2; si2++) {
                         int sidx = slots2[si2];
                         if (sidx < 0 || sidx >= dyn_n || ndmg >= 20) continue;
                         int hsx = dock_x + 6 + sidx*SLOT_W;
-                        int hix = hsx + (SLOT_W - 44)/2;
-                        int hiy = dock_y + (DOCK_H - 44)/2;
-                        int hx = hix - 6, hy = hiy - 6, hw2 = 56, hh2 = 56; /* anel 56x56 */
+                        int hscx = hsx + SLOT_W/2;
+                        int hscy = dock_y + DOCK_H/2;
+                        int hx = hscx - 28, hy = hscy - 28, hw2 = 56, hh2 = 56; /* anel 56x56 centrado */
                         if (hx < 0) hx = 0; if (hy < 0) hy = 0;
                         if (hx+hw2 > W) hw2 = W-hx; if (hy+hh2 > H) hh2 = H-hy;
                         if (hw2 > 0 && hh2 > 0) { dmg_rects[ndmg][0]=hx; dmg_rects[ndmg][1]=hy; dmg_rects[ndmg][2]=hw2; dmg_rects[ndmg][3]=hh2; ndmg++; }
@@ -715,16 +733,16 @@ void _start(void){
         }
         for (int i = 0; i < dyn_n; i++) {
             int sx = dock_x + 6 + i*SLOT_W;
-            int ix = sx + (SLOT_W - 44)/2;
-            int iy = dock_y + (DOCK_H - 44)/2;
+            /* Geometria unica derivada do CENTRO do slot (simetria
+             * exata): centro do slot -> centro do icone e do anel.
+             * Icone 44x44; anel 56x56 (6px de respiro por lado). */
+            int scx = sx + SLOT_W/2;
+            int scy = dock_y + DOCK_H/2;
+            int ix = scx - 22;
+            int iy = scy - 22;
             int hov = (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H);
-            /* Hover = ANEL em volta do ícone (como dock de macOS):
-             * fundo 56x56 centrado no mesmo centro do ícone 44x44,
-             * desenhado antes — o ícone fica no meio e sobra respiro
-             * nos 4 lados. (Fundo do mesmo tamanho ficava sob o BMP
-             * opaco e so aparecia nos cantos = "so de um lado".) */
             if (hov) {
-                fill_rounded(ix-6, iy-6, 56, 56, 14, 0x232936);
+                fill_rounded(scx - 28, scy - 28, 56, 56, 14, 0x232936);
                 static int last_hov_log = -2;
                 if (last_hov_log != i) {
                     last_hov_log = i;
@@ -734,9 +752,9 @@ void _start(void){
                     { char t[8]; int j = 0; int v = i; if (!v) t[j++] = '0'; else { char u[8]; int k = 0; while (v) { u[k++] = '0' + v % 10; v /= 10; } while (k) t[j++] = u[--k]; } t[j] = 0; for (int k2 = 0; t[k2]; k2++) nb[p++] = t[k2]; }
                     const char *sfx = " rect=";
                     for (const char *q = sfx; *q; q++) nb[p++] = *q;
-                    { char t[16]; int j = 0; int v = ix; char u[8]; int k = 0; if (!v) u[k++] = '0'; else { while (v) { u[k++] = '0' + v % 10; v /= 10; } } while (k) t[j++] = u[--k]; t[j] = 0; for (int k2 = 0; t[k2]; k2++) nb[p++] = t[k2]; }
+                    { char t[16]; int j = 0; int v = scx - 28; char u[8]; int k = 0; if (!v) u[k++] = '0'; else { while (v) { u[k++] = '0' + v % 10; v /= 10; } } while (k) t[j++] = u[--k]; t[j] = 0; for (int k2 = 0; t[k2]; k2++) nb[p++] = t[k2]; }
                     nb[p++] = ','; nb[p++] = ' ';
-                    { char t[16]; int j = 0; int v = iy; char u[8]; int k = 0; if (!v) u[k++] = '0'; else { while (v) { u[k++] = '0' + v % 10; v /= 10; } } while (k) t[j++] = u[--k]; t[j] = 0; for (int k2 = 0; t[k2]; k2++) nb[p++] = t[k2]; }
+                    { char t[16]; int j = 0; int v = scy - 28; char u[8]; int k = 0; if (!v) u[k++] = '0'; else { while (v) { u[k++] = '0' + v % 10; v /= 10; } } while (k) t[j++] = u[--k]; t[j] = 0; for (int k2 = 0; t[k2]; k2++) nb[p++] = t[k2]; }
                     nb[p++] = '\n'; nb[p] = 0;
                     sys_write(nb);
                 }
