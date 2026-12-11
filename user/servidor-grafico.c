@@ -399,13 +399,13 @@ static void scan_dock(int W){
     int nn = sys_vfs_list("/aplicativos", nodes, 16);
     /* Assinatura da listagem: sem mudanca, mantem a dock atual e
      * nao rele manifests via AHCI a cada poucos segundos (engasgo). */
-    {
-        static char last_sig[512];
-        char sig[512]; sig[0]=0;
-        for(int i=0;i<nn && i<16;i++){ if(nodes[i].type!=2) continue; scat2(sig,nodes[i].name,sizeof(sig)); scat2(sig,"/",sizeof(sig)); }
-        if (dyn_n > 0 && seqs2(sig,last_sig)) return;
-        scpy2(last_sig,sig,sizeof(last_sig));
-    }
+    static char last_sig[512];
+    char sig[512]; sig[0]=0;
+    for(int i=0;i<nn && i<16;i++){ if(nodes[i].type!=2) continue; scat2(sig,nodes[i].name,sizeof(sig)); scat2(sig,"/",sizeof(sig)); }
+    if (dyn_n > 0 && seqs2(sig,last_sig)) return;
+    /* A assinatura so e' gravada apos rebuild com apps reais
+     * (abaixo): falha transitoria de leitura de manifest nesta
+     * janela nao pode prender a dock no fallback para sempre. */
     dyn_n = 0;
     if (nn > 0) {
         for (int i = 0; i < nn && dyn_n < maxn; i++) {
@@ -442,6 +442,8 @@ static void scan_dock(int W){
             dyn_n++;
         }
     }
+    if (dyn_n > 0) scpy2(last_sig,sig,sizeof(last_sig));
+    else last_sig[0]=0; /* rebuild falhou: proximo rescan tenta de novo */
     if (dyn_n == 0) {
         int m = DOCK_N; if (m > maxn) m = maxn;
         for (int i = 0; i < m; i++) dyn[i] = DOCK[i];
@@ -508,6 +510,7 @@ void _start(void){
     int last_mx = -999, last_my = -999, last_mb = -999, last_sec = -999, last_nwin = -1;
     int hov_prev = -2; /* slot sob o mouse no ciclo anterior (hover da dock) */
     long last_scan_tick = 0;
+    int dock_force_full = 0; /* rescan mudou a dock: redesenhar tudo 1x */
     win_info_t wins[16];
 
     for (;;){
@@ -541,9 +544,11 @@ void _start(void){
         /* Rescan da dock a cada ~3s: app recem-instalado via TXPK
          * aparece sem reiniciar o servidor */
         if (sys_ticks() - last_scan_tick >= 300) {
+            int prev_dyn = dyn_n;
             last_scan_tick = sys_ticks();
             scan_dock(W);
             srv_dock_geom(W, H, dyn_n, &dock_x, &dock_y, &dock_w);
+            if (dyn_n != prev_dyn) dock_force_full = 1;
         }
 
         /* Lista de janelas (compositor) - em idle, consulta menos
@@ -817,7 +822,7 @@ void _start(void){
                 }
             }
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
-                !mouse_changed && !sec_changed && !drv_changed) {
+                !mouse_changed && !sec_changed && !drv_changed && !dock_force_full) {
                 continue; /* dorme no proximo get_event bloqueante (topo do loop) */
             }
             /* Damage tambem p/ janelas sujas: recompõe so os retangulos
@@ -834,7 +839,7 @@ void _start(void){
              * menu com seu retangulo proprio (abaixo) — antes cada
              * passo do arrastar/movimento redesenhava wallpaper +
              * todas as janelas (CPU alta e travamento percebido). */
-            if (nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6) {
+            if (nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6 && !dock_force_full) {
                 damage_only = 1;
                 ndmg = 0;
                 /* Rect do cursor PRIMEIRO: se ndmg estourar (muitas
@@ -930,6 +935,7 @@ void _start(void){
                 if (!ndmg) damage_only = 0;
             }
             drawn_nwin = nwin;
+            dock_force_full = 0;
             last_mx = mx; last_my = my; last_mb = mb; last_sec = cur_sec;
             if (drag_tid > 0 || drag_end_tid > 0) /* anterior p/ a uniao do proximo frame */
                 for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == (drag_tid > 0 ? drag_tid : drag_end_tid)) {

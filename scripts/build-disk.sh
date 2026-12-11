@@ -48,16 +48,25 @@ build_app user/editor.c      "$STAGE/aplicativos/Bloco de Notas/bin/editor"
 build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app user/monitor.c     "$STAGE/aplicativos/Monitor/bin/monitor"
 build_app user/instalador.c  "$STAGE/aplicativos/Instalador/bin/instalador"
-# Servidor grafico: logica pura em Rust (user/rust/serverlogic)
-# linkada quando cargo esta presente; senao, build C puro.
-if command -v cargo >/dev/null 2>&1; then
-  (cd user/rust/serverlogic && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
-    && build_irongfx_rs \
-    && gcc $USER_CFLAGS -DTRIXIE_RS_SERVER -o "$STAGE/sistema/servidor-grafico/bin/servidor-grafico" user/servidor-grafico.c "$FX_RUST_LIB" user/rust/serverlogic/target/x86_64-unknown-none/release/libtrixie_serverlogic.a \
-    || build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
-else
+# Servidor grafico: binario completo em Rust (user/rust/server)
+# quando cargo esta presente; senao, servidor C + logica Rust
+# (serverlogic) + libirongfx Rust/C via build_app.
+build_server() {
+  mkdir -p "$STAGE/sistema/servidor-grafico/bin"
+  if command -v cargo >/dev/null 2>&1 \
+     && (cd user/rust/server && cargo build --release >/dev/null 2>&1) \
+     && cp user/rust/server/target/x86_64-unknown-none/release/servidor-grafico "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"; then
+    return 0
+  fi
+  if command -v cargo >/dev/null 2>&1; then
+    (cd user/rust/serverlogic && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
+      && build_irongfx_rs \
+      && gcc $USER_CFLAGS -DTRIXIE_RS_SERVER -o "$STAGE/sistema/servidor-grafico/bin/servidor-grafico" user/servidor-grafico.c "$FX_RUST_LIB" user/rust/serverlogic/target/x86_64-unknown-none/release/libtrixie_serverlogic.a \
+      && return 0
+  fi
   build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
-fi
+}
+build_server
 # logsvc: piloto hibrido em Rust (user/rust/logsvc, no_std) com
 # fallback para o C se o cargo nao estiver disponivel.
 export PATH="$HOME/.cargo/bin:$PATH"

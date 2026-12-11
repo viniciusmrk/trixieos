@@ -5,7 +5,7 @@ edition = "2021"
 description = "Logica pura do servidor grafico TrixieOS em Rust (migracao hibrida)"
 
 [lib]
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 
 [profile.release]
 panic = "abort"

@@ -1,0 +1,24 @@
+[package]
+name = "servidor-grafico"
+version = "0.1.0"
+edition = "2021"
+description = "Servidor grafico do TrixieOS em Rust (compositor, porta 1:1 do C)"
+
+[[bin]]
+name = "servidor-grafico"
+path = "src/main.rs"
+
+[dependencies]
+trixie-irongfx = { path = "../irongfx" }
+# trixie-serverlogic NAO e' dependencia cargo: o build.rs gera um
+# modulo a partir da fonte canonica dela (ver build.rs) — duas
+# crates staticlib com panic_handler proprio nao linkam num
+# binario Rust so (E0152), e a irongfx ja traz o handler dele.
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+overflow-checks = false
+strip = true
