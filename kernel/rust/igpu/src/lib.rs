@@ -119,6 +119,74 @@ pub unsafe extern "C" fn rs_blt_src_copy_cmd(
     }
 }
 
+/// Escreve `n` dwords no ring BCS a partir de `idx` (logica de
+/// `blt_emit`): se o lote nao cabe antes do fim, preenche de
+/// MI_NOOP(0) ate o fim e recomeca do inicio. Retorna o novo idx.
+/// `ring` tem `size` dwords; assume-se que `n` cabe apos o wrap.
+///
+/// # Safety
+/// `ring` valido para `size` escritas; `dws` para `n` leituras.
+#[no_mangle]
+pub unsafe extern "C" fn rs_blt_ring_emit(ring: *mut u32, idx: u32, dws: *const u32, n: u32, size: u32) -> u32 {
+    if ring.is_null() || dws.is_null() {
+        return idx;
+    }
+    let mut off = idx;
+    unsafe {
+        if off.wrapping_add(n) >= size {
+            while off < size {
+                ring.add(off as usize).write(0);
+                off += 1;
+            }
+            off = 0;
+        }
+        for i in 0..n {
+            ring.add(off as usize).write(dws.add(i as usize).read());
+            off += 1;
+        }
+    }
+    off
+}
+
+/// Dwords livres no ring ate o HEAD, com wrap (logica de blt_begin).
+#[no_mangle]
+pub extern "C" fn rs_blt_free_dw(head_off: u32, tail_off: u32, size: u32) -> u32 {
+    if head_off >= tail_off {
+        size.wrapping_sub(head_off.wrapping_sub(tail_off))
+    } else {
+        tail_off.wrapping_sub(head_off)
+    }
+}
+
+/// Proxima sequencia de fence BCS: incrementa com wrap e pula 0
+/// (0 = "sem fence pendente" no driver).
+#[no_mangle]
+pub extern "C" fn rs_blt_fence_next(seq: u32) -> u32 {
+    let n = seq.wrapping_add(1);
+    if n == 0 { 1 } else { n }
+}
+
+/// Empacota o CUR_POS do cursor HW (logica de igpu_cursor_set_pos):
+/// bit31 = Y negativo (magnitude em 27:16), bit15 = X negativo
+/// (magnitude em 12:0).
+#[no_mangle]
+pub extern "C" fn rs_igpu_cursor_pos_pack(x: i32, y: i32) -> u32 {
+    let mut v: u32 = 0;
+    if y < 0 {
+        v |= 1u32 << 31;
+        v |= (y.wrapping_neg() as u32 & 0xFFF) << 16;
+    } else {
+        v |= (y as u32 & 0xFFF) << 16;
+    }
+    if x < 0 {
+        v |= 1u32 << 15;
+        v |= x.wrapping_neg() as u32 & 0x1FFF;
+    } else {
+        v |= x as u32 & 0x1FFF;
+    }
+    v
+}
+
 /// Aloca run contiguo de `npages` slots. Retorna offset ou -1.
 #[no_mangle]
 pub extern "C" fn rs_ggtt_alloc_run(npages: u32) -> i64 {

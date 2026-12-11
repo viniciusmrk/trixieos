@@ -11,6 +11,11 @@
  * XY_COLOR_BLT/XY_SRC_COPY_BLT; ring, fence e MMIO ficam aqui. */
 extern void rs_blt_color_cmd(uint32_t *out, uint32_t dst_ggtt, uint32_t pitch, int x, int y, int w, int h, uint32_t cor);
 extern void rs_blt_src_copy_cmd(uint32_t *out, uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy, uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h);
+/* Estagio 3: escrita no ring BCS, espaco livre, fence e CUR_POS */
+extern uint32_t rs_blt_ring_emit(uint32_t *ring, uint32_t idx, const uint32_t *dws, uint32_t n, uint32_t size);
+extern uint32_t rs_blt_free_dw(uint32_t head_off, uint32_t tail_off, uint32_t size);
+extern uint32_t rs_blt_fence_next(uint32_t seq);
+extern uint32_t rs_igpu_cursor_pos_pack(int x, int y);
 #endif
 
 /* Driver Intel iGPU (Gen7/7.5 Haswell) — retomada em degraus:
@@ -297,11 +302,15 @@ int igpu_cursor_active(void){ return cur_active; }
 
 void igpu_cursor_set_pos(int x,int y){
     if (!cur_active || !mmio_base) return;
+#ifdef TRIXIE_RS_IGPU
+    uint32_t v = rs_igpu_cursor_pos_pack(x, y);
+#else
     uint32_t v = 0;
     if (y<0){ v |= (1u<<31); v |= (uint32_t)((-y) & 0xFFF) << 16; }
     else    { v |= (uint32_t)(y & 0xFFF) << 16; }
     if (x<0){ v |= (1u<<15); v |= (uint32_t)((-x) & 0x1FFF); }
     else    { v |= (uint32_t)(x & 0x1FFF); }
+#endif
     *(volatile uint32_t*)(mmio_base + 0x70088u) = v;  /* CUR_POS_A */
 }
 
@@ -415,9 +424,13 @@ static int blt_begin(void){
     if (blt_tail_off >= 4096u) blt_tail_off = 0;
     /* Espaco livre ate o HEAD (com wrap): se < 512 dwords, drena. */
     {
+#ifdef TRIXIE_RS_IGPU
+        uint32_t free_dw = rs_blt_free_dw(blt_head_off, blt_tail_off, 4096u);
+#else
         uint32_t free_dw = (blt_head_off >= blt_tail_off)
             ? (4096u - (blt_head_off - blt_tail_off))
             : (blt_tail_off - blt_head_off);
+#endif
         if (free_dw < 512u && blt_prev_fence) {
             if (!blt_wait_fence_fwd(blt_prev_fence)) return -1;
             head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & ~7u;
@@ -429,12 +442,17 @@ static int blt_begin(void){
     return 0;
 }
 static void blt_emit(const uint32_t *dws, uint32_t n){
+#ifdef TRIXIE_RS_IGPU
+    uint32_t off = rs_blt_ring_emit(blt_ring, (uint32_t)(blt_cs - blt_ring), dws, n, 4096u);
+    blt_cs = &blt_ring[off];
+#else
     uint32_t off = (uint32_t)(blt_cs - blt_ring);
     if (off + n >= 4096u) { /* nunca encostar o fim exato: TAIL==size e ambiguo */
         while (off < 4096u) *blt_cs++ = 0; /* MI_NOOP ate o fim -> wrap */
         blt_cs = &blt_ring[0];
     }
     for (uint32_t i=0;i<n;++i) *blt_cs++ = dws[i];
+#endif
 }
 /* Gen6/Gen7 (doc i915 "Forcewake", intel_uncore.c __gen6_gt_wait_for_fifo):
  * escrever em registrador de GT (offset < 0x40000) sem checar o FIFO
@@ -460,8 +478,12 @@ static int blt_end(void){
      * wait so retorna quando o valor é visivel para a CPU,
      * o que garante todas as escritas anteriores drenadas
      * (HEAD==TAIL sozinho prova apenas o fetch dos comandos). */
+#ifdef TRIXIE_RS_IGPU
+    blt_fence_seq = rs_blt_fence_next(blt_fence_seq);
+#else
     blt_fence_seq++;
     if (!blt_fence_seq) blt_fence_seq = 1;
+#endif
     blt_last_fence = blt_fence_seq;
     blt_prev_fence = blt_last_fence;
     blt_fence[0] = blt_fence_seq;
