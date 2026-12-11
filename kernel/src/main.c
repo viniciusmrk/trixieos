@@ -601,15 +601,26 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     /* Sem desktop no kernel: servidor grafico vem do disco (HD/USB),
      * como no Linux. Se nao existir, cai para o shell de texto. */
     /* (logsvc adiado abaixo: ver logsvc_launcher) */
+    int desktop_up = 0;
     if (vfs_is_mounted()) {
         serial_write("[KLOG] Iniciando servidor grafico (disco)...\n");
         boot_step("start desktop", 0x00FFD700);
         if (launch_graphics_server(0) != 0)
             serial_write("[KLOG] servidor grafico nao encontrado no disco\n");
+        else
+            desktop_up = 1;
         /* logsvc + flush de seguranca adiados (task propria):
          * concorrencia com o warm do servidor travava os dois
          * loads no vfs_lock/AHCI. */
         sched_spawn(logsvc_launcher, "logsvc-launch");
+    }
+    /* Com desktop de pe, o shell de debug NAO roda: ele lia o
+     * mesmo buffer de teclado do servidor (teclas iam ora para
+     * um, ora para outro). Kmain estaciona dormindo; o shell de
+     * texto so existe quando nao ha servidor grafico. */
+    if (desktop_up) {
+        serial_write("[KLOG] desktop no ar; kernel-main estacionado (shell de debug desligado)\n");
+        for (;;) sched_sleep_ms(1000);
     }
 
     /* Simple early shell (Fase 0 debug) */
