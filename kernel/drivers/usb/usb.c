@@ -11,6 +11,17 @@
 #include <kernel/sched.h>
 #include <kernel/spinlock.h>
 
+#ifdef TRIXIE_RS_USB
+/* Partes puras em Rust (kernel/rust/usb): decode HID (mouse com
+ * ganho, teclado), encoders TRB/qTD e builder CBW do MSC.
+ * MMIO, doorbells, polling e recuperacao seguem neste C. */
+extern int64_t rs_usb_ms_decode(const uint8_t *r);
+extern int32_t rs_usb_hid_kbd_feed(const uint8_t *r, uint8_t *out);
+extern void rs_usb_trb_encode(uint8_t *out, uint32_t lo, uint32_t hi, uint32_t status, uint32_t control);
+extern void rs_usb_qtd_fill(uint8_t *out, uint32_t next, uint8_t pid, uint16_t len, uint8_t toggle, uint32_t buf_phys);
+extern void rs_usb_cbw_build(uint8_t *out, uint32_t tag, uint32_t len, int dir_in, const uint8_t *cb, uint8_t cb_len);
+#endif
+
 /*
  * USB driver (xHCI) - robustez primeiro.
  * - EHCI/UHCI: detectados e logados (sem driver completo).
@@ -255,11 +266,20 @@ static inline uint32_t ehci_rd32(uint32_t off){ return *(volatile uint32_t*)((vo
 static inline uint32_t ehci_phys(const void *p){ return (uint32_t)(uintptr_t)p; }
 
 static void ring_push(trb_t *ring, uint32_t *idx, uint8_t *cyc, uint32_t lo, uint32_t hi, uint32_t status, uint32_t control){
+#ifdef TRIXIE_RS_USB
+    rs_usb_trb_encode((uint8_t*)&ring[*idx], lo, hi, status, control | *cyc);
+#else
     trb_t *t=&ring[*idx]; t->lo=lo; t->hi=hi; t->status=status; t->control=control | *cyc;
+#endif
     (*idx)++;
     if (*idx >= CMD_RING_SIZE-1) {
-        trb_t *l=&ring[CMD_RING_SIZE-1]; uint64_t a=(uint64_t)(uintptr_t)ring;
+        uint64_t a=(uint64_t)(uintptr_t)ring;
+#ifdef TRIXIE_RS_USB
+        rs_usb_trb_encode((uint8_t*)&ring[CMD_RING_SIZE-1], (uint32_t)a, (uint32_t)(a>>32), 0, TRB_TYPE(6)|(1<<1)|*cyc);
+#else
+        trb_t *l=&ring[CMD_RING_SIZE-1];
         l->lo=(uint32_t)a; l->hi=(uint32_t)(a>>32); l->status=0; l->control=TRB_TYPE(6)|(1<<1)|*cyc;
+#endif
         *cyc ^= 1; *idx = 0;
     }
 }
@@ -388,11 +408,20 @@ static int xhci_bulk_xfer(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t *idx,
 }
 
 static void ep0_ring_push(trb_t *ring, uint32_t *idx, uint8_t *cyc, uint32_t lo, uint32_t hi, uint32_t status, uint32_t control){
+#ifdef TRIXIE_RS_USB
+    rs_usb_trb_encode((uint8_t*)&ring[*idx], lo, hi, status, control | *cyc);
+#else
     trb_t *t = &ring[*idx]; t->lo=lo; t->hi=hi; t->status=status; t->control=control | *cyc;
+#endif
     (*idx)++;
     if (*idx >= CMD_RING_SIZE-1) {
-        trb_t *l=&ring[CMD_RING_SIZE-1]; uint64_t a=(uint64_t)(uintptr_t)ring;
+        uint64_t a=(uint64_t)(uintptr_t)ring;
+#ifdef TRIXIE_RS_USB
+        rs_usb_trb_encode((uint8_t*)&ring[CMD_RING_SIZE-1], (uint32_t)a, (uint32_t)(a>>32), 0, TRB_TYPE(6)|(1<<1)|*cyc);
+#else
+        trb_t *l=&ring[CMD_RING_SIZE-1];
         l->lo=(uint32_t)a; l->hi=(uint32_t)(a>>32); l->status=0; l->control=TRB_TYPE(6)|(1<<1)|*cyc;
+#endif
         *cyc ^= 1; *idx = 0;
     }
 }
@@ -483,8 +512,12 @@ static int msc_bot_exec(const uint8_t *cb, uint8_t cb_len, void *data, uint32_t 
     static uint8_t csw_buf[64] __attribute__((aligned(64)));
     msc_cbw_t *cbw=(msc_cbw_t*)cbw_buf;
     memset(cbw_buf,0,sizeof(cbw_buf));
+#ifdef TRIXIE_RS_USB
+    rs_usb_cbw_build(cbw_buf, ++msc_tag, len, dir_in, cb, cb_len);
+#else
     cbw->sig=CBW_SIG; cbw->tag=++msc_tag; cbw->len=len; cbw->flags=dir_in?0x80:0x00; cbw->lun=0; cbw->cb_len=cb_len;
     for(uint8_t i=0;i<cb_len && i<16;i++) cbw->cb[i]=cb[i];
+#endif
     if(xhci_bulk_xfer(msc_slot, msc_dci_out, msc_ring_out, &msc_idx_out, &msc_cyc_out, cbw_buf, 31, 0)!=0) return -1;
     if(len>0 && data){
         uint8_t *p=(uint8_t*)data; uint32_t left=len;
@@ -940,6 +973,10 @@ static int ehci_wait_qtd(ehci_qtd_t *qtd, int loops){
 }
 
 static void ehci_qtd_fill(ehci_qtd_t *q, uint32_t next, uint8_t pid, uint16_t len, uint8_t toggle, void *buf){
+#ifdef TRIXIE_RS_USB
+    rs_usb_qtd_fill((uint8_t*)q, next, pid, len, toggle, buf ? (uint32_t)(uintptr_t)buf : 0);
+    return;
+#endif
     memset(q,0,sizeof(*q));
     q->next = next;
     q->alt = 1;
@@ -1061,8 +1098,12 @@ static int ehci_msc_bot(const uint8_t *cb, uint8_t cb_len, void *data, uint32_t 
     for(int attempt=0; attempt<3; ++attempt){
         cbw_t *cbw=(cbw_t*)cbw_buf; memset(cbw_buf,0,sizeof(cbw_buf));
         uint32_t tag=++ehci_msc_tag;
+#ifdef TRIXIE_RS_USB
+        rs_usb_cbw_build(cbw_buf, tag, len, dir_in, cb, cb_len);
+#else
         cbw->sig=0x43425355u; cbw->tag=tag; cbw->len=len; cbw->flags=dir_in?0x80:0; cbw->lun=0; cbw->cb_len=cb_len;
         for(uint8_t i=0;i<cb_len && i<16;i++) cbw->cb[i]=cb[i];
+#endif
         if(ehci_bulk_xfer(ehci_msc_addr, ehci_msc_out_ep, ehci_msc_out_mps, 0, cbw_buf, 31, &ehci_tog_out)!=0){ ehci_msc_recover(); continue; }
         if(len>0 && data){
             if(dir_in){ if(ehci_bulk_xfer(ehci_msc_addr, ehci_msc_in_ep, ehci_msc_in_mps, 1, data, len, &ehci_tog_in)!=0){ (void)ehci_clear_halt(ehci_msc_addr,(uint8_t)((ehci_msc_in_ep&0xFu)|0x80u)); ehci_tog_in=0; continue; } }
@@ -1517,6 +1558,11 @@ static const char hid_map_shift[128] = {
 
 static void hid_handle_report(const uint8_t *r) {
     if(!r) return;
+#ifdef TRIXIE_RS_USB
+    { uint8_t chars[6]; int32_t n = rs_usb_hid_kbd_feed(r, chars);
+      for (int i=0;i<n;i++) keyboard_push((char)chars[i]); }
+    return;
+#else
     uint8_t mod = r[0];
     int shift = (mod & 0x22) ? 1 : 0;
     for (int i=2;i<8;++i) {
@@ -1529,20 +1575,49 @@ static void hid_handle_report(const uint8_t *r) {
         if (c) keyboard_push(c);
     }
     for (int i=0;i<8;++i) hid_prev[i]=r[i];
+#endif
 }
 
 static void hid_rearm(void) {
     if (!hid_ready || !hid_ring || !hid_buf) return;
     memset(hid_buf,0,8);
+#ifdef TRIXIE_RS_USB
+    { uint32_t i = hid_idx++;
+      rs_usb_trb_encode((uint8_t*)&hid_ring[i], (uint32_t)(uintptr_t)hid_buf, (uint32_t)((uint64_t)(uintptr_t)hid_buf>>32), 8, TRB_TYPE(1)|(1<<5)|hid_cycle); }
+    if (hid_idx >= CMD_RING_SIZE-1) { uint64_t a=(uint64_t)(uintptr_t)hid_ring; rs_usb_trb_encode((uint8_t*)&hid_ring[CMD_RING_SIZE-1], (uint32_t)a, (uint32_t)(a>>32), 0, TRB_TYPE(6)|(1<<1)|hid_cycle); hid_cycle^=1; hid_idx=0; }
+#else
     trb_t *t = &hid_ring[hid_idx++];
     t->lo=(uint32_t)(uintptr_t)hid_buf; t->hi=(uint32_t)((uint64_t)(uintptr_t)hid_buf>>32); t->status=8; t->control=TRB_TYPE(1)|(1<<5)|hid_cycle;
     if (hid_idx >= CMD_RING_SIZE-1) { trb_t *l=&hid_ring[CMD_RING_SIZE-1]; uint64_t a=(uint64_t)(uintptr_t)hid_ring; l->lo=(uint32_t)a; l->hi=(uint32_t)(a>>32); l->status=0; l->control=TRB_TYPE(6)|(1<<1)|hid_cycle; hid_cycle^=1; hid_idx=0; }
+#endif
     xhci_ring_doorbell(hid_slot, hid_dci);
 }
 
 static int ms_reports_logged;
 static void ms_handle_report(const uint8_t *r) {
     if(!r) return;
+#ifdef TRIXIE_RS_USB
+    { int64_t pk = rs_usb_ms_decode(r);
+      usb_mouse_reports++;
+      ms_btn = (int)(pk & 7);
+      if (ms_reports_logged < 4) { /* evidencia pre-ganho, como o C */
+          serial_write("[KLOG] USB mouse event dx="); putdec((int8_t)r[1]); serial_write(" dy="); putdec((int8_t)r[2]);
+          serial_write(" btn="); putdec(ms_btn); serial_write(" ready="); putdec(ms_ready); serial_write("\n");
+          ++ms_reports_logged;
+      }
+      { int dx = (int)(int16_t)((pk >> 8) & 0xFFFF);
+        int dy = (int)(int16_t)((pk >> 32) & 0xFFFF);
+        ms_x += dx; ms_y += dy;
+        ms_pdx += dx; ms_pdy += dy; }
+      input_wake_all(); /* acorda get_event bloqueante (servidor) */
+      gfx_fb_t fb; gfx2d_get_fb(&fb);
+      int maxx = fb.width ? (int)fb.width-1 : 32767;
+      int maxy = fb.height ? (int)fb.height-1 : 32767;
+      if (ms_x < 0) ms_x = 0; if (ms_y < 0) ms_y = 0;
+      if (ms_x > maxx) ms_x = maxx; if (ms_y > maxy) ms_y = maxy;
+    }
+    return;
+#else
     usb_mouse_reports++;
     ms_btn = r[0] & 7;
     int dx = (int8_t)r[1];
@@ -1570,14 +1645,21 @@ static void ms_handle_report(const uint8_t *r) {
     int maxy = fb.height ? (int)fb.height-1 : 32767;
     if (ms_x < 0) ms_x = 0; if (ms_y < 0) ms_y = 0;
     if (ms_x > maxx) ms_x = maxx; if (ms_y > maxy) ms_y = maxy;
+#endif
 }
 
 static void ms_rearm(void) {
     if (!ms_ready || !ms_ring || !ms_buf) return;
     memset(ms_buf,0,8);
+#ifdef TRIXIE_RS_USB
+    { uint32_t i = ms_idx++;
+      rs_usb_trb_encode((uint8_t*)&ms_ring[i], (uint32_t)(uintptr_t)ms_buf, (uint32_t)((uint64_t)(uintptr_t)ms_buf>>32), 4, TRB_TYPE(1)|(1<<5)|ms_cycle); }
+    if (ms_idx >= CMD_RING_SIZE-1) { uint64_t a=(uint64_t)(uintptr_t)ms_ring; rs_usb_trb_encode((uint8_t*)&ms_ring[CMD_RING_SIZE-1], (uint32_t)a, (uint32_t)(a>>32), 0, TRB_TYPE(6)|(1<<1)|ms_cycle); ms_cycle^=1; ms_idx=0; }
+#else
     trb_t *t = &ms_ring[ms_idx++];
     t->lo=(uint32_t)(uintptr_t)ms_buf; t->hi=(uint32_t)((uint64_t)(uintptr_t)ms_buf>>32); t->status=4; t->control=TRB_TYPE(1)|(1<<5)|ms_cycle;
     if (ms_idx >= CMD_RING_SIZE-1) { trb_t *l=&ms_ring[CMD_RING_SIZE-1]; uint64_t a=(uint64_t)(uintptr_t)ms_ring; l->lo=(uint32_t)a; l->hi=(uint32_t)(a>>32); l->status=0; l->control=TRB_TYPE(6)|(1<<1)|ms_cycle; ms_cycle^=1; ms_idx=0; }
+#endif
     xhci_ring_doorbell(ms_slot, ms_dci);
 }
 

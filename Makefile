@@ -50,12 +50,14 @@ RS_KBD_DIR := kernel/rust/keyboard
 RS_KBD_LIB := $(RS_KBD_DIR)/target/x86_64-unknown-none/release/libtrixie_keyboard.a
 RS_BOCHS_DIR := kernel/rust/bochs
 RS_BOCHS_LIB := $(RS_BOCHS_DIR)/target/x86_64-unknown-none/release/libtrixie_bochs.a
+RS_USB_DIR := kernel/rust/usb
+RS_USB_LIB := $(RS_USB_DIR)/target/x86_64-unknown-none/release/libtrixie_usb.a
 ifeq ($(strip $(CARGO_BIN)),)
 RS_DEFS :=
 else
-RS_DEFS := -DTRIXIE_RS_IGPU=1 -DTRIXIE_RS_GFX2D=1 -DTRIXIE_RS_AHCI=1 -DTRIXIE_RS_PS2=1 -DTRIXIE_RS_PMM=1 -DTRIXIE_RS_KEYBOARD=1 -DTRIXIE_RS_BOCHS=1
-OBJS_NORAM += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB)
-OBJS += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB)
+RS_DEFS := -DTRIXIE_RS_IGPU=1 -DTRIXIE_RS_GFX2D=1 -DTRIXIE_RS_AHCI=1 -DTRIXIE_RS_PS2=1 -DTRIXIE_RS_PMM=1 -DTRIXIE_RS_KEYBOARD=1 -DTRIXIE_RS_BOCHS=1 -DTRIXIE_RS_USB=1
+OBJS_NORAM += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB)
+OBJS += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB)
 endif
 CFLAGS += $(RS_DEFS)
 
@@ -153,6 +155,9 @@ $(RS_KBD_LIB): $(RS_KBD_DIR)/src/lib.rs $(RS_KBD_DIR)/Cargo.toml
 
 $(RS_BOCHS_LIB): $(RS_BOCHS_DIR)/src/lib.rs $(RS_BOCHS_DIR)/Cargo.toml
 	cd $(RS_BOCHS_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
+
+$(RS_USB_LIB): $(RS_USB_DIR)/src/lib.rs $(RS_USB_DIR)/Cargo.toml
+	cd $(RS_USB_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
 
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@

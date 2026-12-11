@@ -1,0 +1,15 @@
+[package]
+name = "trixie-usb"
+version = "0.1.0"
+edition = "2021"
+description = "Partes puras do driver USB do TrixieOS em Rust (HID, TRB, qTD, CBW)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false
