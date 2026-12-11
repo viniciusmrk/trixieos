@@ -771,13 +771,14 @@ pub extern "C" fn _start() -> ! {
         let mut prewarmed = false;
         let mut drawn_nwin: i32 = -1;
         let mut last_drag_tick: i64 = -1000;
+        let mut last_frame_tick: i64 = -1000;
         let mut last_hov_log: i32 = -2;
 
         loop {
             let mut ev = AppEvent { ty: 0, key: 0, mx: 0, my: 0, mb: 0 };
             let mut keys = [0i32; 32];
             let mut nkeys: usize = 0;
-            let mut eret = sys_get_event_to(&mut ev, 250);
+            let mut eret = sys_get_event_to(&mut ev, 1000);
             if have_pos || ev.mx != 0 || ev.my != 0 {
                 mx = ev.mx;
                 my = ev.my;
@@ -1154,6 +1155,17 @@ pub extern "C" fn _start() -> ! {
                         last_drag_tick = nowt;
                     }
                 }
+                /* Throttle de cursor (~50Hz): pacote de mouse a 125Hz+
+                 * redesenhando a cena a cada um saturava a CPU com
+                 * apps abertos. Vale mesmo com janela suja (dirty de
+                 * present atrasado <=20ms e' imperceptivel); clique,
+                 * hover, tecla e drag nunca sao adiados. */
+                if mouse_changed && !hov_changed && mb == last_mb && nkeys == 0
+                    && drag_tid <= 0 && !menu_open && !DRV_CHANGED && !dock_force_full
+                    && sys_ticks() - last_frame_tick < 2
+                {
+                    continue;
+                }
                 if !any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin
                     && !mouse_changed && !sec_changed && !DRV_CHANGED && !dock_force_full
                 {
@@ -1191,6 +1203,7 @@ pub extern "C" fn _start() -> ! {
                             ndmg += 1;
                         }
                     }
+                    let mut skipped_occluded = false;
                     for wi in 0..nwin as usize {
                         if ndmg >= 20 {
                             break;
@@ -1198,6 +1211,26 @@ pub extern "C" fn _start() -> ! {
                         let wn = &wins[wi];
                         if wn.minimized != 0 || wn.dirty == 0 {
                             continue;
+                        }
+                        // Coberta por janela desenhada depois? Nem entra
+                        // no damage: o dirty nunca limpa (blit pulado) e
+                        // manteria o rect dela em todo frame. Quando a
+                        // de cima sair/mover, o rect volta a entrar.
+                        if wn.tid != focused_tid {
+                            let mut covered = false;
+                            for ej in 0..nwin as usize {
+                                if ej == wi { continue; }
+                                let w2 = &wins[ej];
+                                if w2.minimized != 0 { continue; }
+                                let w2foc = w2.tid == focused_tid;
+                                if !w2foc && ej < wi { continue; }
+                                if w2.wx - 1 <= wn.wx - 1 && w2.wy - 1 <= wn.wy - 1
+                                    && w2.wx + w2.ww + 1 >= wn.wx + wn.ww + 1
+                                    && w2.wy + w2.wh + 1 >= wn.wy + wn.wh + 1 {
+                                    covered = true; break;
+                                }
+                            }
+                            if covered { skipped_occluded = true; continue; }
                         }
                         let mut o = [0i32; 4];
                         if srvlogic::rs_srv_win_damage_rect(wn.wx, wn.wy, wn.ww, wn.wh, w_scr, h_scr, o.as_mut_ptr()) != 0 {
@@ -1235,7 +1268,7 @@ pub extern "C" fn _start() -> ! {
                             ndmg += 1;
                         }
                     }
-                    if sec_changed {
+                    if sec_changed && ndmg < 20 {
                         dmg_rects[ndmg] = [w_scr - 62, 0, 62, TOPBAR_H + 2];
                         ndmg += 1;
                     }
@@ -1255,10 +1288,16 @@ pub extern "C" fn _start() -> ! {
                     }
                     if ndmg == 0 {
                         damage_only = false;
+                        // So tinha suja coberta: nada visivel a desenhar
+                        // (frame completo aqui redesenharia tudo a cada wake).
+                        if skipped_occluded {
+                            continue;
+                        }
                     }
                 }
                 drawn_nwin = nwin;
                 dock_force_full = false;
+                last_frame_tick = sys_ticks();
                 last_mx = mx;
                 last_my = my;
                 last_mb = mb;
@@ -1280,6 +1319,31 @@ pub extern "C" fn _start() -> ! {
                 }
             }
 
+            // Funde retangulos sobrepostos: cada pass redesenha
+            // wallpaper + todas as janelas que cruzam o rect, logo
+            // N passes sobrepostos = N x o custo por frame.
+            if damage_only && ndmg > 1 {
+                let mut i = 0usize;
+                while i < ndmg {
+                    let mut j = i + 1;
+                    while j < ndmg {
+                        let (a, b) = (dmg_rects[i], dmg_rects[j]);
+                        if a[0] <= b[0] + b[2] && b[0] <= a[0] + a[2]
+                            && a[1] <= b[1] + b[3] && b[1] <= a[1] + a[3] {
+                            let x0 = a[0].min(b[0]);
+                            let y0 = a[1].min(b[1]);
+                            let x1 = (a[0] + a[2]).max(b[0] + b[2]);
+                            let y1 = (a[1] + a[3]).max(b[1] + b[3]);
+                            dmg_rects[i] = [x0, y0, x1 - x0, y1 - y0];
+                            ndmg -= 1;
+                            dmg_rects[j] = dmg_rects[ndmg];
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    i += 1;
+                }
+            }
             let npasses = if damage_only { ndmg } else { 1 };
             for dmg_i in 0..npasses {
                 let (drx, dry, drw, drh) = if damage_only {
@@ -1290,6 +1354,14 @@ pub extern "C" fn _start() -> ! {
                     (0, 0, 0, 0)
                 };
 
+                // Wallpaper so quando o rect nao esta totalmente sob o
+                // interior opaco (margem 12 dos cantos) da focada.
+                let wall_covered = damage_only && wins.iter().any(|w| {
+                    w.tid == focused_tid && w.minimized == 0
+                        && drx >= w.wx - 1 + 12 && dry >= w.wy - 1 + 12
+                        && drx + drw <= w.wx + w.ww + 1 - 12 && dry + drh <= w.wy + w.wh + 1 - 12
+                });
+                if !wall_covered {
                 if WALL_OK != 0 {
                     trixie_irongfx::fx_draw_bmp_scaled(&mut desk, THEME_WALLPAPER.as_ptr(), 0, 0, w_scr, h_scr, 0);
                 } else {
@@ -1307,7 +1379,9 @@ pub extern "C" fn _start() -> ! {
                         y += 8;
                     }
                 }
+                } // !wall_covered
 
+                if !damage_only || dry < TOPBAR_H {
                 if THEME_BAR != 0 {
                     trixie_irongfx::fx_draw_bmp_scaled(&mut desk, THEME_TOPBAR.as_ptr(), 0, 0, w_scr, TOPBAR_H, 0);
                 } else {
@@ -1322,8 +1396,16 @@ pub extern "C" fn _start() -> ! {
                 }
                 fill_rounded(&mut desk, w_scr - 62, 3, 54, TOPBAR_H - 6, 6, 0x1A1E26);
                 put_str(&mut desk, w_scr - 52, 4, clk.as_ptr(), 0xECECEC, 0x1A1E26);
+                }
 
                 for di in 0..NDRV {
+                    if damage_only {
+                        let ix = w_scr - 84;
+                        let iy = TOPBAR_H + 18 + di * 90;
+                        if ix + 56 <= drx || ix >= drx + drw || iy + 60 <= dry || iy >= dry + drh {
+                            continue;
+                        }
+                    }
                     draw_drive_icon(&mut desk, di, w_scr);
                 }
 
@@ -1341,6 +1423,32 @@ pub extern "C" fn _start() -> ! {
                             || wn.wy + wn.wh + 1 <= dry || wn.wy - 1 >= dry + drh)
                         {
                             continue;
+                        }
+                        if !foc {
+                            // Totalmente coberta por janela desenhada depois
+                            // (focada, ou nao-focada de indice maior)? Pula:
+                            // o custo por pass com 5 janelas sobrepostas era
+                            // decoracao+blit de todas em todo rect.
+                            let mut covered = false;
+                            for (j, w2) in wins.iter().enumerate() {
+                                if j == i || w2.minimized != 0 {
+                                    continue;
+                                }
+                                let w2foc = w2.tid == focused_tid;
+                                if !w2foc && j < i {
+                                    continue;
+                                }
+                                if w2.wx - 1 <= wn.wx - 1 && w2.wy - 1 <= wn.wy - 1
+                                    && w2.wx + w2.ww + 1 >= wn.wx + wn.ww + 1
+                                    && w2.wy + w2.wh + 1 >= wn.wy + wn.wh + 1
+                                {
+                                    covered = true;
+                                    break;
+                                }
+                            }
+                            if covered {
+                                continue;
+                            }
                         }
                         if THEME_OK != 0 {
                             trixie_irongfx::fx_draw_bmp_scaled(&mut desk,
@@ -1375,6 +1483,8 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
 
+                if !damage_only || (drx < dock_x - 1 + dock_w + 2 && drx + drw > dock_x - 1
+                    && dry < dock_y - 1 + DOCK_H + 2 && dry + drh > dock_y - 1) {
                 if THEME_BAR != 0 {
                     trixie_irongfx::fx_draw_bmp_scaled(&mut desk, THEME_DOCK.as_ptr(),
                                                        dock_x - 1, dock_y - 1, dock_w + 2, DOCK_H + 2, 0);
@@ -1417,6 +1527,7 @@ pub extern "C" fn _start() -> ! {
                         fill_rounded(&mut desk, sx + SLOT_W / 2 - 3, dock_y + DOCK_H - 9, 6, 6, 3, 0xE8EDF3);
                     }
                 }
+                } // dock intersecta o rect
 
                 if menu_open {
                     let mn = DYN_N + 2;

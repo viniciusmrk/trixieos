@@ -482,7 +482,8 @@ void _start(void){
             hh=term_hash_mix(hh,(unsigned)ip);
             hh=term_hash_mix(hh,(unsigned)fb.w);
             hh=term_hash_mix(hh,(unsigned)fb.h);
-            hh=term_hash_mix(hh,(unsigned)((sys_ticks()/40)%2));
+            /* fase do blink FORA do hash: piscar forcava present+recompose
+             * do servidor 2.5x/s em idle; cursor fica no estado do ultimo desenho */
             hh=term_hash_str(hh,inp);
             hh=term_hash_str(hh,cwd);
             for(int li=0;li<lcount;li++){ hh=term_hash_mix(hh,lfg[li]); hh=term_hash_str(hh,lbuf[li]); }

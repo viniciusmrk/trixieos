@@ -62,26 +62,55 @@ int blk_read(block_device_t *dev, uint64_t lba, uint32_t count_sectors, void *bu
     blk_ensure_init();
     int have_cache = blk_cache_ensure();
     uint8_t *out = (uint8_t *)buf;
-    for (uint32_t i = 0; i < count_sectors; ++i) {
-        uint64_t cur = lba + i;
-        if(have_cache){
-            uint32_t s = blk_cache_idx(dev, cur);
-            spinlock_acquire(&blk_lock);
-            if (cache[s].valid && cache[s].dev == dev && cache[s].lba == cur) {
-                memcpy(out + i * 512, cache[s].data, 512);
-                spinlock_release(&blk_lock);
-                continue;
+    /* Runs de misses vao ao disco num comando so (ate 128 setores,
+     * o bounce do AHCI): antes era 1 comando/setor — um ELF de
+     * 1MB eram ~2000 comandos AHCI e segundos de load. */
+    uint32_t i = 0;
+    while (i < count_sectors) {
+        if (have_cache) {
+            while (i < count_sectors) {
+                uint64_t cur = lba + i;
+                uint32_t s = blk_cache_idx(dev, cur);
+                spinlock_acquire(&blk_lock);
+                if (cache[s].valid && cache[s].dev == dev && cache[s].lba == cur) {
+                    memcpy(out + i * 512, cache[s].data, 512);
+                    spinlock_release(&blk_lock);
+                    i++;
+                } else {
+                    spinlock_release(&blk_lock);
+                    break;
+                }
             }
-            spinlock_release(&blk_lock);
+            if (i >= count_sectors) break;
         }
-        if (dev->read(dev, cur, 1, out + i * 512) != 0) return -1;
-        if(have_cache){
-            uint32_t s = blk_cache_idx(dev, cur);
-            spinlock_acquire(&blk_lock);
-            cache[s].dev = dev; cache[s].lba = cur; cache[s].valid = 1;
-            memcpy(cache[s].data, out + i * 512, 512);
-            spinlock_release(&blk_lock);
+        uint32_t run = 0;
+        if (have_cache) {
+            while (i + run < count_sectors && run < 128) {
+                uint64_t cur = lba + i + run;
+                uint32_t s = blk_cache_idx(dev, cur);
+                spinlock_acquire(&blk_lock);
+                int hit = cache[s].valid && cache[s].dev == dev && cache[s].lba == cur;
+                spinlock_release(&blk_lock);
+                if (hit) break;
+                run++;
+            }
+        } else {
+            run = count_sectors - i;
+            if (run > 128) run = 128;
         }
+        if (run == 0) run = 1;
+        if (dev->read(dev, lba + i, run, out + i * 512) != 0) return -1;
+        if (have_cache) {
+            for (uint32_t j = 0; j < run; j++) {
+                uint64_t cur = lba + i + j;
+                uint32_t s = blk_cache_idx(dev, cur);
+                spinlock_acquire(&blk_lock);
+                cache[s].dev = dev; cache[s].lba = cur; cache[s].valid = 1;
+                memcpy(cache[s].data, out + (i + j) * 512, 512);
+                spinlock_release(&blk_lock);
+            }
+        }
+        i += run;
     }
     return 0;
 }
@@ -98,10 +127,22 @@ int blk_write(block_device_t *dev, uint64_t lba, uint32_t count_sectors, const v
     if (!dev || !dev->write) return -1;
     blk_ensure_init();
     const uint8_t *in = (const uint8_t *)buf;
-    for (uint32_t i = 0; i < count_sectors; ++i) {
-        uint64_t cur = lba + i;
-        if (dev->write(dev, cur, 1, in + i * 512) != 0) return -1;
-        if(cache){
+    /* Um comando so p/ a faixa (driver quebra em chunks); antes
+     * era 1 comando AHCI por setor. */
+    if (dev->write(dev, lba, count_sectors, in) != 0) {
+        if (cache) { /* falha parcial pode ter gravado algo: invalida a faixa */
+            for (uint32_t i = 0; i < count_sectors; i++) {
+                uint32_t s = blk_cache_idx(dev, lba + i);
+                spinlock_acquire(&blk_lock);
+                if (cache[s].valid && cache[s].dev == dev && cache[s].lba == lba + i) cache[s].valid = 0;
+                spinlock_release(&blk_lock);
+            }
+        }
+        return -1;
+    }
+    if(cache){
+        for (uint32_t i = 0; i < count_sectors; i++) {
+            uint64_t cur = lba + i;
             uint32_t s = blk_cache_idx(dev, cur);
             spinlock_acquire(&blk_lock);
             if (cache[s].valid && cache[s].dev == dev && cache[s].lba == cur) memcpy(cache[s].data, in + i * 512, 512);

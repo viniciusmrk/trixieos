@@ -163,6 +163,17 @@ pub unsafe extern "C" fn rs_gfx_clip_rect(
 
 /// Porta de `pack`: RGB 0xRRGGBB -> pixel no formato do framebuffer.
 /// Com formato padrao 32bpp (`std32`), e' identidade mascarada.
+/// LUT por canal cacheada pelo formato: o caminho por pixel do
+/// kernel (BMPs/blits) chamava esta funcao com 3 divisoes/pixel.
+static mut PACK_KEY: (u32, u32, u32, u32, u32, u32) = (99, 99, 99, 0, 0, 0);
+static mut PACK_LUT_R: [u32; 256] = [0; 256];
+static mut PACK_LUT_G: [u32; 256] = [0; 256];
+static mut PACK_LUT_B: [u32; 256] = [0; 256];
+static mut UNPACK_KEY: (u32, u32, u32, u32, u32, u32) = (99, 99, 99, 0, 0, 0);
+static mut UNPACK_LUT_R: [u32; 256] = [0; 256];
+static mut UNPACK_LUT_G: [u32; 256] = [0; 256];
+static mut UNPACK_LUT_B: [u32; 256] = [0; 256];
+
 #[no_mangle]
 pub extern "C" fn rs_gfx_pack_rgb(
     rgb: u32, std32: i32,
@@ -175,6 +186,23 @@ pub extern "C" fn rs_gfx_pack_rgb(
     let r = (rgb >> 16) & 0xFF;
     let g = (rgb >> 8) & 0xFF;
     let b = rgb & 0xFF;
+    if rsz <= 8 && gsz <= 8 && bsz <= 8 {
+        unsafe {
+            let key = (rsz, gsz, bsz, rpos, gpos, bpos);
+            if PACK_KEY != key {
+                let rm = (1u32 << rsz) - 1;
+                let gm = (1u32 << gsz) - 1;
+                let bm = (1u32 << bsz) - 1;
+                for i in 0..256u32 {
+                    PACK_LUT_R[i as usize] = ((i * rm / 255) << rpos);
+                    PACK_LUT_G[i as usize] = ((i * gm / 255) << gpos);
+                    PACK_LUT_B[i as usize] = ((i * bm / 255) << bpos);
+                }
+                PACK_KEY = key;
+            }
+            return PACK_LUT_R[r as usize] | PACK_LUT_G[g as usize] | PACK_LUT_B[b as usize];
+        }
+    }
     let rm = (1u32 << rsz).wrapping_sub(1);
     let gm = (1u32 << gsz).wrapping_sub(1);
     let bm = (1u32 << bsz).wrapping_sub(1);
@@ -185,12 +213,30 @@ pub extern "C" fn rs_gfx_pack_rgb(
 
 /// Porta de `unpack_to_rgb`: pixel -> 0xRRGGBB reescalando cada
 /// canal pela mascara do campo (mascara 0 -> fator 1, como no C).
+/// LUT por canal cacheada (mascaras <= 255; senao formula direta).
 #[no_mangle]
 pub extern "C" fn rs_gfx_unpack_rgb(
     p: u32,
     rpos: u32, gpos: u32, bpos: u32,
     rm: u32, gm: u32, bm: u32,
 ) -> u32 {
+    if rm <= 255 && gm <= 255 && bm <= 255 {
+        unsafe {
+            let key = (rpos, gpos, bpos, rm, gm, bm);
+            if UNPACK_KEY != key {
+                for i in 0..256u32 {
+                    UNPACK_LUT_R[i as usize] = (i * 255) / if rm != 0 { rm } else { 1 };
+                    UNPACK_LUT_G[i as usize] = (i * 255) / if gm != 0 { gm } else { 1 };
+                    UNPACK_LUT_B[i as usize] = (i * 255) / if bm != 0 { bm } else { 1 };
+                }
+                UNPACK_KEY = key;
+            }
+            let r = UNPACK_LUT_R[((p >> rpos) & rm) as usize];
+            let g = UNPACK_LUT_G[((p >> gpos) & gm) as usize];
+            let b = UNPACK_LUT_B[((p >> bpos) & bm) as usize];
+            return (r << 16) | (g << 8) | b;
+        }
+    }
     let r = (((p >> rpos) & rm).wrapping_mul(255)) / if rm != 0 { rm } else { 1 };
     let g = (((p >> gpos) & gm).wrapping_mul(255)) / if gm != 0 { gm } else { 1 };
     let b = (((p >> bpos) & bm).wrapping_mul(255)) / if bm != 0 { bm } else { 1 };

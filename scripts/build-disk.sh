@@ -25,7 +25,7 @@ make -j4
 objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 
-USER_CFLAGS="-std=c11 -ffreestanding -nostdlib -static -m64 -mcmodel=small -mno-red-zone -Os -Iuser -Wl,-e,_start -Wl,-Ttext-segment=0x1000000"
+USER_CFLAGS="-std=c11 -ffreestanding -nostdlib -static -m64 -mcmodel=small -mno-red-zone -Os -s -Iuser -Wl,-e,_start -Wl,-Ttext-segment=0x1000000"
 export PATH="$HOME/.cargo/bin:$PATH"
 FX_RUST_LIB="user/rust/irongfx/target/x86_64-unknown-none/release/libtrixie_irongfx.a"
 build_irongfx_rs() {

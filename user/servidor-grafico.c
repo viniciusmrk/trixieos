@@ -511,6 +511,7 @@ void _start(void){
     int hov_prev = -2; /* slot sob o mouse no ciclo anterior (hover da dock) */
     long last_scan_tick = 0;
     int dock_force_full = 0; /* rescan mudou a dock: redesenhar tudo 1x */
+    long last_frame_tick = -1000;
     win_info_t wins[16];
 
     for (;;){
@@ -520,11 +521,11 @@ void _start(void){
          * o kernel reporta (0,0): mantem o centro ate mexer de verdade. */
         app_event_t ev; int keys[32]; int nkeys = 0; long eret;
         static int have_pos = 0;
-        /* Bloqueante ate evento (ou 250ms p/ relogio/rescan):
+        /* Bloqueante ate evento (ou 1000ms p/ relogio/rescan):
          * fim do polling de 8/33ms em repouso — o servidor dorme
          * na waitqueue de entrada do kernel, como um compositor
          * Wayland dormindo em epoll_wait(-1). */
-        eret = sys_get_event_to(&ev, 250);
+        eret = sys_get_event_to(&ev, 1000);
         if (have_pos || ev.mx != 0 || ev.my != 0) { mx = ev.mx; my = ev.my; have_pos = 1; }
         mb = ev.mb;
         if (ev.type == 1 && nkeys < 32) keys[nkeys++] = ev.key;
@@ -822,6 +823,15 @@ void _start(void){
                     last_drag_tick = nowt;
                 }
             }
+            /* Throttle de cursor (~50Hz): pacote a 125Hz+ redesenhando
+             * a cena a cada um saturava a CPU com apps abertos. Vale
+             * mesmo com janela suja (atraso <=20ms imperceptivel);
+             * clique/hover/tecla/drag nunca sao adiados. */
+            if (mouse_changed && !hov_changed && mb == last_mb && nkeys == 0 &&
+                drag_tid <= 0 && !menu_open && !drv_changed && !dock_force_full &&
+                sys_ticks() - last_frame_tick < 2) {
+                continue; /* coalesce: proximo wake desenha a posicao mais recente */
+            }
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
                 !mouse_changed && !sec_changed && !drv_changed && !dock_force_full) {
                 continue; /* dorme no proximo get_event bloqueante (topo do loop) */
@@ -863,9 +873,24 @@ void _start(void){
                     int y1 = my + CUR_H + 4; if (y1 > H) y1 = H;
                     if (mx >= 0 && my >= 0) { dmg_rects[ndmg][0]=mx; dmg_rects[ndmg][1]=my; dmg_rects[ndmg][2]=x1-mx; dmg_rects[ndmg][3]=y1-my; ndmg++; }
                 }
+                int skipped_occluded = 0;
                 for (int wi = 0; wi < nwin && ndmg < 20; wi++) {
                     win_info_t *wn = &wins[wi];
                     if (wn->minimized || !wn->dirty) continue;
+                    /* Coberta por janela desenhada depois? Nem entra no
+                     * damage (dirty nunca limpa com blit pulado). */
+                    if (wn->tid != focused_tid) {
+                        int covered = 0;
+                        for (int ej = 0; ej < nwin; ej++) {
+                            win_info_t *w2 = &wins[ej];
+                            if (ej == wi || w2->minimized) continue;
+                            int w2foc = (w2->tid == focused_tid);
+                            if (!w2foc && ej < wi) continue;
+                            if (w2->wx-1 <= wn->wx-1 && w2->wy-1 <= wn->wy-1 &&
+                                w2->wx+w2->ww+1 >= wn->wx+wn->ww+1 && w2->wy+w2->wh+1 >= wn->wy+wn->wh+1) { covered = 1; break; }
+                        }
+                        if (covered) { skipped_occluded = 1; continue; }
+                    }
 #ifdef TRIXIE_RS_SERVER
                     { int o[4]; if (rs_srv_win_damage_rect(wn->wx, wn->wy, wn->ww, wn->wh, W, H, o)) {
                           dmg_rects[ndmg][0]=o[0]; dmg_rects[ndmg][1]=o[1]; dmg_rects[ndmg][2]=o[2]; dmg_rects[ndmg][3]=o[3]; ndmg++; } }
@@ -910,7 +935,7 @@ void _start(void){
                     if (x1 > W) x1 = W; if (y1 > H) y1 = H;
                     if (x1 > x0 && y1 > y0) { dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++; }
                 }
-                if (sec_changed) {
+                if (sec_changed && ndmg < 20) {
                     dmg_rects[ndmg][0]=W-62; dmg_rects[ndmg][1]=0; dmg_rects[ndmg][2]=62; dmg_rects[ndmg][3]=TOPBAR_H+2; ndmg++;
                 }
                 if (hov_changed) {
@@ -933,10 +958,11 @@ void _start(void){
 #endif
                     }
                 }
-                if (!ndmg) damage_only = 0;
+                if (!ndmg) { damage_only = 0; if (skipped_occluded) continue; /* so tinha suja coberta: nada visivel */ }
             }
             drawn_nwin = nwin;
             dock_force_full = 0;
+            last_frame_tick = sys_ticks();
             last_mx = mx; last_my = my; last_mb = mb; last_sec = cur_sec;
             if (drag_tid > 0 || drag_end_tid > 0) /* anterior p/ a uniao do proximo frame */
                 for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == (drag_tid > 0 ? drag_tid : drag_end_tid)) {
@@ -947,11 +973,41 @@ void _start(void){
             if (drag_end_tid > 0 && drag_tid <= 0) drag_end_tid = 0; /* uniao do fim desenhada */
         }
 
+        /* Funde retangulos sobrepostos: cada pass redesenha
+         * wallpaper + todas as janelas que cruzam o rect, logo
+         * N passes sobrepostos = N x o custo por frame. */
+        if (damage_only && ndmg > 1) {
+            for (int i = 0; i < ndmg; i++) {
+                for (int j = i + 1; j < ndmg; ) {
+                    int *a = dmg_rects[i], *b = dmg_rects[j];
+                    if (a[0] <= b[0] + b[2] && b[0] <= a[0] + a[2] &&
+                        a[1] <= b[1] + b[3] && b[1] <= a[1] + a[3]) {
+                        int x0 = a[0] < b[0] ? a[0] : b[0];
+                        int y0 = a[1] < b[1] ? a[1] : b[1];
+                        int x1 = a[0] + a[2] > b[0] + b[2] ? a[0] + a[2] : b[0] + b[2];
+                        int y1 = a[1] + a[3] > b[1] + b[3] ? a[1] + a[3] : b[1] + b[3];
+                        a[0] = x0; a[1] = y0; a[2] = x1 - x0; a[3] = y1 - y0;
+                        ndmg--;
+                        for (int k = 0; k < 4; k++) dmg_rects[j][k] = dmg_rects[ndmg][k];
+                    } else j++;
+                }
+            }
+        }
+
         for (int dmg_i = 0; dmg_i < (damage_only ? ndmg : 1); dmg_i++) {
         int drx=0, dry=0, drw=0, drh=0;
         if (damage_only) { drx=dmg_rects[dmg_i][0]; dry=dmg_rects[dmg_i][1]; drw=dmg_rects[dmg_i][2]; drh=dmg_rects[dmg_i][3]; fx_set_clip(&desk,drx,dry,drw,drh); }
 
-        /* Papel de parede: arte do mascote (tema) ou gradiente */
+        /* Papel de parede: arte do mascote (tema) ou gradiente.
+         * Pula se o rect esta todo sob o interior opaco da focada. */
+        { int wall_covered = 0;
+          if (damage_only) for (int wi = 0; wi < nwin; wi++) {
+              win_info_t *w2 = &wins[wi];
+              if (w2->tid == focused_tid && !w2->minimized &&
+                  drx >= w2->wx-1+12 && dry >= w2->wy-1+12 &&
+                  drx+drw <= w2->wx+w2->ww+1-12 && dry+drh <= w2->wy+w2->wh+1-12) { wall_covered = 1; break; }
+          }
+          if (!wall_covered) {
         if (wall_ok) {
             fx_draw_bmp_scaled(&desk,THEME_WALLPAPER, 0, 0, W, H, 0);
         } else {
@@ -966,8 +1022,11 @@ void _start(void){
                 fx_fill(&desk,0, y, W, bh, col);
             }
         }
+          }
+        }
 
         /* Barra superior (fina): tema do HD ou fills vetoriais */
+        if (!damage_only || dry < TOPBAR_H) {
         if (theme_bar) fx_draw_bmp_scaled(&desk,THEME_TOPBAR, 0, 0, W, TOPBAR_H, 0);
         else {
             fx_fill(&desk,0, 0, W, TOPBAR_H, 0x101216);
@@ -977,9 +1036,16 @@ void _start(void){
         char clk[6]; { long ws = sys_wall_seconds(); fmt_clock(clk, ws > 0 ? (uint32_t)ws : (uint32_t)(sys_ticks()/100)); }
         fill_rounded(W-62, 3, 54, TOPBAR_H-6, 6, 0x1A1E26);
         put_str((int)W-52, 4, clk, 0xECECEC, 0x1A1E26);
+        }
 
         /* Dispositivos USB presentes: atalho na area de trabalho */
-        for (int di = 0; di < ndrv; di++) draw_drive_icon(di, W);
+        for (int di = 0; di < ndrv; di++) {
+            if (damage_only) {
+                int ix = W - 84, iy = TOPBAR_H + 18 + di*90;
+                if (ix+56<=drx || ix>=drx+drw || iy+60<=dry || iy>=dry+drh) continue;
+            }
+            draw_drive_icon(di, W);
+        }
 
         /* Area de trabalho: programas so na dock; so midia USB aparece aqui */
 
@@ -992,6 +1058,19 @@ void _start(void){
             int foc = (wn->tid == focused_tid);
             if ((pass == 0) == foc) continue; /* passe 0: nao-focadas; passe 1: focada */
             if (damage_only && (wn->wx+wn->ww+1<=drx || wn->wx-1>=drx+drw || wn->wy+wn->wh+1<=dry || wn->wy-1>=dry+drh)) continue; /* fora do damage: nem decoracao nem blit */
+            if (!foc) {
+                /* Totalmente coberta por janela desenhada depois? Pula. */
+                int covered = 0;
+                for (int j = 0; j < nwin; j++) {
+                    win_info_t *w2 = &wins[j];
+                    if (j == i || w2->minimized) continue;
+                    int w2foc = (w2->tid == focused_tid);
+                    if (!w2foc && j < i) continue;
+                    if (w2->wx-1 <= wn->wx-1 && w2->wy-1 <= wn->wy-1 &&
+                        w2->wx+w2->ww+1 >= wn->wx+wn->ww+1 && w2->wy+w2->wh+1 >= wn->wy+wn->wh+1) { covered = 1; break; }
+                }
+                if (covered) continue;
+            }
             if (theme_ok) {
                 /* Tema do HD: fundo+borda e titlebar de BMP cacheado */
                 fx_draw_bmp_scaled(&desk,foc ? THEME_WINBG_A : THEME_WINBG_I,
@@ -1022,6 +1101,7 @@ void _start(void){
         }
 
         /* Dock menor com cantos arredondados + borda: tema ou vetorial */
+        if (!damage_only || (drx < dock_x-1+dock_w+2 && drx+drw > dock_x-1 && dry < dock_y-1+DOCK_H+2 && dry+drh > dock_y-1)) {
         if (theme_bar) fx_draw_bmp_scaled(&desk,THEME_DOCK, dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 0);
         else {
             fill_rounded(dock_x-1, dock_y-1, dock_w+2, DOCK_H+2, 15, 0x3A4352);
@@ -1061,6 +1141,7 @@ void _start(void){
             for (int wi = 0; wi < nwin; wi++) if (seqs2(wins[wi].title, dyn[i].title)) rodando = 1;
             if (rodando) fill_rounded(sx + SLOT_W/2 - 3, dock_y + DOCK_H - 9, 6, 6, 3, 0xE8EDF3);
         }
+        } // dock intersecta o rect
 
         /* Menu do botao TrixieOS (por cima de tudo, menos o cursor) */
         if (menu_open) {
@@ -1123,6 +1204,6 @@ void _start(void){
         drv_changed = 0;
         fx_present(&desk);
         /* Sem sleep: o proximo ciclo bloqueia em sys_get_event_to
-         * (evento ou 250ms). Ritmo de frame vem dos eventos. */
+         * (evento ou 1000ms). Ritmo de frame vem dos eventos. */
     }
 }

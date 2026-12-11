@@ -498,10 +498,26 @@ render:
         { /* hash da tela: sem mudanca, pula desenho/present (30fps max) */
             unsigned hh=2166136261u;
             hh=arq_hash_mix(hh,(unsigned)W); hh=arq_hash_mix(hh,(unsigned)H);
-            hh=arq_hash_mix(hh,(unsigned)mx); hh=arq_hash_mix(hh,(unsigned)my);
+            { /* hover por ELEMENTO, nao por pixel: mx/my crus forcavam
+               * redraw+present a cada movimento do mouse (30x/s) */
+              int hhov=-1;
+              if(ctx_open || modal){ hh=arq_hash_mix(hh,(unsigned)mx); hh=arq_hash_mix(hh,(unsigned)my); }
+              else {
+                if(inr(mx,my,12,10,30,28)) hhov=1000;
+                else if(inr(mx,my,46,10,30,28)) hhov=1001;
+                else if(inr(mx,my,80,10,30,28)) hhov=1002;
+                else {
+                    for(int i=0;i<scn;i++){ int iy=topH+36+i*34; if(inr(mx,my,8,iy,sideW-16,30)){ hhov=2000+i; break; } }
+                    if(hhov<0 && mx>=listX && mx<listX+listW && my>=y0 && my<y0+mshow*rowH){
+                        int ri=(my-y0)/rowH; if(ri>=0 && ri<mshow) hhov=3000+scroll+ri;
+                    }
+                }
+                hh=arq_hash_mix(hh,(unsigned)hhov);
+              }
+            }
             hh=arq_hash_mix(hh,(unsigned)in_computer); hh=arq_hash_mix(hh,(unsigned)sel);
             hh=arq_hash_mix(hh,(unsigned)scroll); hh=arq_hash_mix(hh,(unsigned)n);
-            hh=arq_hash_mix(hh,(unsigned)(last_list_tick/100));
+            /* last_list_tick FORA do hash: forcava present 1x/s sem mudanca visual */
             hh=arq_hash_mix(hh,(unsigned)ctx_open); hh=arq_hash_mix(hh,(unsigned)ctx_x);
             hh=arq_hash_mix(hh,(unsigned)ctx_y); hh=arq_hash_mix(hh,(unsigned)ctx_kind);
             hh=arq_hash_mix(hh,(unsigned)ctx_idx); hh=arq_hash_mix(hh,(unsigned)modal);

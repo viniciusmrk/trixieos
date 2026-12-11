@@ -286,11 +286,25 @@ void _start(void){
            * o desenho e o servidor nao recompõe a tela */
             unsigned hh=2166136261u;
             hh=ed_hash_mix(hh,(unsigned)W); hh=ed_hash_mix(hh,(unsigned)H);
-            hh=ed_hash_mix(hh,(unsigned)mx); hh=ed_hash_mix(hh,(unsigned)my);
+            { /* hover por elemento (botoes da toolbar/modal), nao por pixel */
+              int hhov=-1;
+              if(modal==M_NONE){
+                if(inr(mx,my,10,6,70,24)) hhov=1000;
+                else if(inr(mx,my,86,6,70,24)) hhov=1001;
+                else if(inr(mx,my,162,6,100,24)) hhov=1002;
+              } else {
+                int mw2=W-60, mh2=H-100;
+                if(inr(mx,my,30+mw2-170,50+mh2-36,70,28)) hhov=2000;
+                else if(inr(mx,my,30+mw2-90,50+mh2-36,78,28)) hhov=2001;
+                else { hh=ed_hash_mix(hh,(unsigned)mx); hh=ed_hash_mix(hh,(unsigned)my); }
+              }
+              hh=ed_hash_mix(hh,(unsigned)hhov);
+            }
             hh=ed_hash_mix(hh,(unsigned)modal); hh=ed_hash_mix(hh,(unsigned)dirty?7u:3u);
             hh=ed_hash_mix(hh,(unsigned)nlines); hh=ed_hash_mix(hh,(unsigned)curL);
             hh=ed_hash_mix(hh,(unsigned)curC); hh=ed_hash_mix(hh,(unsigned)scrollY);
-            hh=ed_hash_mix(hh,(unsigned)((sys_ticks()/30)%2));
+            /* fase do blink FORA do hash: piscar forcava present+recompose
+             * do servidor ~3x/s em idle; cursor fica no estado do ultimo desenho */
             hh=ed_hash_str(hh,fpath); hh=ed_hash_str(hh,status);
             for(int li=0;li<nlines;li++) hh=ed_hash_str(hh,lines[li]);
             hh=ed_hash_mix(hh,(unsigned)sel); hh=ed_hash_mix(hh,(unsigned)bscroll);

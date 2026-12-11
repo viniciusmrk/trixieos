@@ -28,7 +28,7 @@ void _start(void){
     /* fix layout: 5x4 standard */
     const char *G[5][4]={{"C","<-","%","/"},{"7","8","9","*"},{ "4","5","6","-"},{"1","2","3","+"},{"+/-","0",".","="}};
     /* snapshot do ultimo frame (pular redesenho ocioso) */
-    char last_disp[32]=""; int last_acc=0, have_draw=0, last_newnum=-1, last_mx=0, last_my=0, last_W=0, last_H=0;
+    char last_disp[32]=""; int last_acc=0, have_draw=0, last_newnum=-1, last_mx=0, last_my=0, last_W=0, last_H=0, last_hov=-99;
     char last_op=0;
     for(;;){
         sys_fb_info(&fb); fx_check(&fxs); W=(int)fb.w; H=(int)fb.h; /* refresh: 1a chamada pode vir antes do bind da janela */
@@ -96,9 +96,16 @@ void _start(void){
             }
         }
 
+        /* hover por botao (nao por pixel): mx/my crus redesenhavam a
+         * cada movimento do mouse mesmo sem trocar de botao */
+        int hovbtn=-1;
+        for(int r=0;r<5;r++) for(int c=0;c<4;c++){
+            int bx=bx0+c*(bw+4), by=by0+r*(bh+4);
+            if(inr(mx,my,bx,by,bw,bh)){ hovbtn=r*4+c; break; }
+        }
         /* Nada mudou desde o ultimo frame? Pula desenho+present. */
         if(have_draw && seqs(disp,last_disp) && acc==last_acc && op==last_op &&
-           newnum==last_newnum && mx==last_mx && my==last_my && W==last_W && H==last_H){
+           newnum==last_newnum && hovbtn==last_hov && W==last_W && H==last_H){
             last_mb=mb; sys_sleep(33); continue;
         }
 
@@ -129,7 +136,7 @@ void _start(void){
         }
 
         scpy(last_disp,disp); last_acc=acc; last_op=op; last_newnum=newnum;
-        last_mx=mx; last_my=my; last_W=W; last_H=H; have_draw=1;
+        last_mx=mx; last_my=my; last_hov=hovbtn; last_W=W; last_H=H; have_draw=1;
 
         last_mb=mb;
         fx_present(&fxs);

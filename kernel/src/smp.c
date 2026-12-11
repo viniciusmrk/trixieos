@@ -115,6 +115,17 @@ void smp_init(void) {
 int smp_cpu_online(void) { return cpus_online; }
 
 int smp_cpu_index(void) {
+    /* Fast path: GS_BASE (kernel) aponta cpu_locals[idx], com
+     * cpu_index ja resolvido — sem ler o LAPIC via MMIO (era o
+     * hotspot sob carga: todo dispatch de memcpy/simd_guard e
+     * todo acquire de lock chamava isto por operacao). */
+    uint64_t gsbase;
+    __asm__ volatile("mov $0xC0000101, %%ecx; rdmsr" : "=a"(gsbase) : : "ecx", "edx");
+    if (gsbase) { /* low half basta: cpu_locals vive abaixo de 4GB */
+        uint32_t idx;
+        __asm__ volatile("mov %%gs:32, %0" : "=r"(idx));
+        return (int)idx;
+    }
     uint8_t id = (uint8_t)lapic_id();
     const uint8_t *ids = acpi_lapic_ids();
     int n = acpi_cpu_count();

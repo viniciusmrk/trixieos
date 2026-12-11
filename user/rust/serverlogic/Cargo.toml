@@ -9,6 +9,7 @@ crate-type = ["staticlib", "rlib"]
 
 [profile.release]
 panic = "abort"
+debug = false
 opt-level = "s"
 lto = true
 codegen-units = 1
