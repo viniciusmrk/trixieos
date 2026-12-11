@@ -1,8 +1,10 @@
-//! Logica pura do servidor grafico (estagio 1 da migracao Rust):
-//! hit-test de titulo/dock, clamp do arrastar, relogio e formato
-//! de drives — decisoes sem I/O, sem estado. O loop principal,
-//! syscalls e desenho seguem no C (servidor-grafico.c), que chama
-//! estas primitivas; sem a crate, o build cai para o C identico.
+//! Logica pura do servidor grafico (migracao Rust em estagios):
+//! hit-tests, clamps e geometria de dock/menu/janelas, rects de
+//! damage (janela/arrastar/hover), cantos arredondados, relogio,
+//! formato de drives e parse de manifest.txpk — decisoes sem
+//! I/O, sem estado. O loop principal, syscalls e desenho seguem
+//! no C (servidor-grafico.c), que chama estas primitivas; sem a
+//! crate, o build cai para o C identico.
 #![no_std]
 
 use core::panic::PanicInfo;
@@ -155,6 +157,265 @@ fn put_u64(out: *mut u8, mut v: u64) -> usize {
         m += 1;
     }
     m
+}
+
+// ---------------- estagio 2: geometria e parsing puros ----------------
+
+/// Raiz quadrada inteira (mesmo loop do C; quadrado em i64 —
+/// identico para entradas saneaveis, sem overflow).
+#[no_mangle]
+pub extern "C" fn rs_srv_isqrt(v: i32) -> i32 {
+    let mut r: i64 = 0;
+    while (r + 1) * (r + 1) <= v as i64 {
+        r += 1;
+    }
+    r as i32
+}
+
+/// Clamp do raio de canto arredondado (fill_rounded do C):
+/// r = min(r, w/2, h/2), sem clamp inferior.
+#[no_mangle]
+pub extern "C" fn rs_srv_rounded_clamp(r: i32, w: i32, h: i32) -> i32 {
+    let mut r = r;
+    if r > w / 2 {
+        r = w / 2;
+    }
+    if r > h / 2 {
+        r = h / 2;
+    }
+    r
+}
+
+/// Inset horizontal da linha `row` de um canto arredondado
+/// (fill_rounded do C): r - isqrt(r*r - (r-row)^2).
+#[no_mangle]
+pub extern "C" fn rs_srv_rounded_inset(r: i32, row: i32) -> i32 {
+    let dy = (r - row) as i64;
+    let v = (r as i64) * (r as i64) - dy * dy;
+    let mut s: i64 = 0;
+    while (s + 1) * (s + 1) <= v {
+        s += 1;
+    }
+    r - s as i32
+}
+
+fn cstr_len(p: *const u8) -> usize {
+    let mut n = 0usize;
+    unsafe {
+        while p.add(n).read() != 0 {
+            n += 1;
+        }
+    }
+    n
+}
+fn byte_at(p: *const u8, len: usize, i: usize) -> u8 {
+    if i >= len {
+        0
+    } else {
+        unsafe { p.add(i).read() }
+    }
+}
+
+/// Porta de manifest_get: valor da chave `key` na linha dela
+/// ("key=valor\n"), gravado em out[0..outsz]. Sem chave: out vazio.
+/// Leituras nunca passam do NUL final (byte_at devolve 0).
+///
+/// # Safety
+/// `buf`/`key` strings C; `out` valido para outsz escritas.
+#[no_mangle]
+pub unsafe extern "C" fn rs_srv_manifest_get(buf: *const u8, key: *const u8, out: *mut u8, outsz: i32) {
+    if buf.is_null() || key.is_null() || out.is_null() || outsz < 1 {
+        return;
+    }
+    out.write(0);
+    let blen = cstr_len(buf);
+    let klen = cstr_len(key);
+    let mut p: usize = 0;
+    while byte_at(buf, blen, p) != 0 {
+        let mut ok = true;
+        for i in 0..klen {
+            if byte_at(buf, blen, p + i) != byte_at(key, usize::MAX, i) {
+                ok = false;
+                break;
+            }
+        }
+        if ok && byte_at(buf, blen, p + klen) == b'=' {
+            let v = p + klen + 1;
+            let mut i: usize = 0;
+            while byte_at(buf, blen, v + i) != 0
+                && byte_at(buf, blen, v + i) != b'\n'
+                && byte_at(buf, blen, v + i) != b'\r'
+                && (i as i32) < outsz - 1
+            {
+                out.add(i).write(byte_at(buf, blen, v + i));
+                i += 1;
+            }
+            out.add(i).write(0);
+            return;
+        }
+        while byte_at(buf, blen, p) != 0 && byte_at(buf, blen, p) != b'\n' {
+            p += 1;
+        }
+        if byte_at(buf, blen, p) == b'\n' {
+            p += 1;
+        }
+    }
+}
+
+/// Clamp do cursor a tela (loop principal do servidor).
+#[no_mangle]
+pub unsafe extern "C" fn rs_srv_clamp_cursor(mx: i32, my: i32, w: i32, h: i32, ox: *mut i32, oy: *mut i32) {
+    let mut x = mx;
+    let mut y = my;
+    if x < 0 { x = 0; }
+    if y < 0 { y = 0; }
+    if x >= w { x = w - 1; }
+    if y >= h { y = h - 1; }
+    unsafe {
+        if !ox.is_null() { ox.write(x); }
+        if !oy.is_null() { oy.write(y); }
+    }
+}
+
+/// Geometria da dock: w = n*SLOT_W+12, x centra, y = H-DOCK_H-10.
+#[no_mangle]
+pub unsafe extern "C" fn rs_srv_dock_geom(w: i32, h: i32, n: i32, ox: *mut i32, oy: *mut i32, ow: *mut i32) {
+    let dw = n * SLOT_W + 12;
+    unsafe {
+        if !ox.is_null() { ox.write((w - dw) / 2); }
+        if !oy.is_null() { oy.write(h - DOCK_H - 10); }
+        if !ow.is_null() { ow.write(dw); }
+    }
+}
+
+/// Maximo de apps na dock pela largura (scan_dock): (W-40)/SLOT_W
+/// limitado a [1,10].
+#[no_mangle]
+pub extern "C" fn rs_srv_dock_maxn(w: i32) -> i32 {
+    let mut m = (w - 40) / SLOT_W;
+    if m > 10 { m = 10; }
+    if m < 1 { m = 1; }
+    m
+}
+
+/// Rect da janela maximizada (duplicado no C): (8, TOPBAR_H+6, W-16,
+/// H-(TOPBAR_H+6)-84), com altura minima via fallback.
+#[no_mangle]
+pub unsafe extern "C" fn rs_srv_maximize_rect(w: i32, h: i32, ox: *mut i32, oy: *mut i32, ow: *mut i32, oh: *mut i32) {
+    let mw = w - 16;
+    let mut mh = h - (TOPBAR_H + 6) - 84;
+    if mh < 220 {
+        mh = h - (TOPBAR_H + 6) - 8;
+    }
+    unsafe {
+        if !ox.is_null() { ox.write(8); }
+        if !oy.is_null() { oy.write(TOPBAR_H + 6); }
+        if !ow.is_null() { ow.write(mw); }
+        if !oh.is_null() { oh.write(mh); }
+    }
+}
+
+/// Item do menu sob o mouse ou -1 (mi = (my-(TOPBAR_H+10))/34,
+/// x em [8,228), mi em [0, n+2)).
+#[no_mangle]
+pub extern "C" fn rs_srv_menu_item(mx: i32, my: i32, n: i32) -> i32 {
+    let mi = (my - (TOPBAR_H + 10)) / 34;
+    if mx >= 8 && mx < 228 && mi >= 0 && mi < n + 2 {
+        mi
+    } else {
+        -1
+    }
+}
+
+fn clamp_rect(x0: i32, y0: i32, x1: i32, y1: i32, w: i32, h: i32, out: *mut i32) -> i32 {
+    let mut x0 = x0;
+    let mut y0 = y0;
+    let mut x1 = x1;
+    let mut y1 = y1;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > w { x1 = w; }
+    if y1 > h { y1 = h; }
+    if x1 > x0 && y1 > y0 {
+        unsafe {
+            if !out.is_null() {
+                out.write(x0);
+                out.add(1).write(y0);
+                out.add(2).write(x1 - x0);
+                out.add(3).write(y1 - y0);
+            }
+        }
+        1
+    } else {
+        0
+    }
+}
+
+/// Damage de janela suja: (wx-1, wy-1)..(wx+ww+1, wy+wh+1) clipado.
+/// Escreve {x,y,w,h} em out[0..4]; 1 se nao-vazio.
+///
+/// # Safety
+/// `out` valido para 4 escritas de i32.
+#[no_mangle]
+pub unsafe extern "C" fn rs_srv_win_damage_rect(wx: i32, wy: i32, ww: i32, wh: i32, w: i32, h: i32, out: *mut i32) -> i32 {
+    clamp_rect(wx - 1, wy - 1, wx + ww + 1, wy + wh + 1, w, h, out)
+}
+
+/// Damage do arrastar: uniao do rect atual (wx-1..) com o anterior
+/// (px-1..) quando px>=0, clipado. Mesmo contrato da anterior.
+///
+/// # Safety
+/// `out` valido para 4 escritas de i32.
+#[no_mangle]
+pub unsafe extern "C" fn rs_srv_drag_damage_rect(
+    wx: i32, wy: i32, ww: i32, wh: i32,
+    px: i32, py: i32, pw: i32, ph: i32,
+    w: i32, h: i32, out: *mut i32,
+) -> i32 {
+    let mut x0 = wx - 1;
+    let mut y0 = wy - 1;
+    let mut x1 = wx + ww + 1;
+    let mut y1 = wy + wh + 1;
+    if px >= 0 {
+        if px - 1 < x0 { x0 = px - 1; }
+        if py - 1 < y0 { y0 = py - 1; }
+        if px + pw + 1 > x1 { x1 = px + pw + 1; }
+        if py + ph + 1 > y1 { y1 = py + ph + 1; }
+    }
+    clamp_rect(x0, y0, x1, y1, w, h, out)
+}
+
+/// Damage do anel de hover do slot (56x56 centrado no slot),
+/// encolhido as bordas da tela. Slot valido presumido (o C checa).
+///
+/// # Safety
+/// `out` valido para 4 escritas de i32.
+#[no_mangle]
+pub unsafe extern "C" fn rs_srv_hover_damage_rect(slot: i32, dock_x: i32, dock_y: i32, w: i32, h: i32, out: *mut i32) -> i32 {
+    let hsx = dock_x + 6 + slot * SLOT_W;
+    let hscx = hsx + SLOT_W / 2;
+    let hscy = dock_y + DOCK_H / 2;
+    let mut hx = hscx - 28;
+    let mut hy = hscy - 28;
+    let mut hw = 56;
+    let mut hh = 56;
+    if hx < 0 { hx = 0; }
+    if hy < 0 { hy = 0; }
+    if hx + hw > w { hw = w - hx; }
+    if hy + hh > h { hh = h - hy; }
+    if hw > 0 && hh > 0 {
+        unsafe {
+            if !out.is_null() {
+                out.write(hx);
+                out.add(1).write(hy);
+                out.add(2).write(hw);
+                out.add(3).write(hh);
+            }
+        }
+        1
+    } else {
+        0
+    }
 }
 
 /// "N MiB" / "X.Y GiB" em out (contrato do C: buffer >= 24 bytes).

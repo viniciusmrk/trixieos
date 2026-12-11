@@ -21,6 +21,21 @@ extern int32_t rs_srv_dock_slot(int32_t mx, int32_t my, int32_t dock_x, int32_t 
 extern void rs_srv_drag_clamp(int32_t mx, int32_t my, int32_t dx, int32_t dy, int32_t ww, int32_t wh, int32_t W, int32_t H, int32_t *nwx, int32_t *nwy);
 extern uint32_t rs_srv_drv_sig_one(uint32_t sig, const char *name, uint64_t sectors);
 extern void rs_srv_drv_size_str(uint64_t sectors, uint32_t sector_size, char *out);
+/* Estagio 2: geometria/parsing puros */
+extern int32_t rs_srv_isqrt(int32_t v);
+extern int32_t rs_srv_rounded_clamp(int32_t r, int32_t w, int32_t h);
+extern int32_t rs_srv_rounded_inset(int32_t r, int32_t row);
+extern void rs_srv_manifest_get(const char *buf, const char *key, char *out, int32_t outsz);
+extern void rs_srv_clamp_cursor(int32_t mx, int32_t my, int32_t w, int32_t h, int32_t *ox, int32_t *oy);
+extern void rs_srv_dock_geom(int32_t w, int32_t h, int32_t n, int32_t *ox, int32_t *oy, int32_t *ow);
+extern int32_t rs_srv_dock_maxn(int32_t w);
+extern void rs_srv_maximize_rect(int32_t w, int32_t h, int32_t *ox, int32_t *oy, int32_t *ow, int32_t *oh);
+extern int32_t rs_srv_menu_item(int32_t mx, int32_t my, int32_t n);
+extern int32_t rs_srv_win_damage_rect(int32_t wx, int32_t wy, int32_t ww, int32_t wh, int32_t w, int32_t h, int32_t *out);
+extern int32_t rs_srv_drag_damage_rect(int32_t wx, int32_t wy, int32_t ww, int32_t wh,
+                                       int32_t px, int32_t py, int32_t pw, int32_t ph,
+                                       int32_t w, int32_t h, int32_t *out);
+extern int32_t rs_srv_hover_damage_rect(int32_t slot, int32_t dock_x, int32_t dock_y, int32_t w, int32_t h, int32_t *out);
 #endif
 static fx_surface_t desk; /* IronGFX modo fila/desktop (composicao ordenada) */
 static int cur_drawn_x = -999, cur_drawn_y = -999; /* ultima posicao do cursor desenhada */
@@ -29,18 +44,32 @@ static int slen2(const char *s){ int n=0; while(s && s[n]) n++; return n; }
 static int seqs2(const char *a, const char *b){ if(!a||!b) return 0; int i=0; while(a[i]&&b[i]){ if(a[i]!=b[i]) return 0; i++; } return a[i]==b[i]; }
 static void put_str(int x,int y,const char*s,uint32_t fg,uint32_t bg){ fx_text(&desk,x,y,s,fg,bg); }
 
-static int isqrt_int(int v){ int r=0; while((r+1)*(r+1)<=v) r++; return r; }
+static int isqrt_int(int v){
+#ifdef TRIXIE_RS_SERVER
+    return rs_srv_isqrt(v);
+#else
+    int r=0; while((r+1)*(r+1)<=v) r++; return r;
+#endif
+}
 
 /* Retangulo de cantos arredondados (raio r) desenhado linha a linha */
 static void fill_rounded(int x,int y,int w,int h,int r,uint32_t col){
+#ifdef TRIXIE_RS_SERVER
+    r = rs_srv_rounded_clamp(r, w, h);
+#else
     if (r > w/2) r = w/2;
     if (r > h/2) r = h/2;
+#endif
     /* Banda central cheia (1 op) + linhas dos cantos (2r ops):
      * antes era 1 sys_fill por linha (~450 ops por janela!). */
     if (h - 2*r > 0) fx_fill(&desk,x, y+r, w, h-2*r, col);
     for (int row = 0; row < r; row++) {
+#ifdef TRIXIE_RS_SERVER
+        int inset = rs_srv_rounded_inset(r, row);
+#else
         int dy = r - row;
         int inset = r - isqrt_int(r*r - dy*dy);
+#endif
         if (w - 2*inset > 0) {
             fx_fill(&desk,x+inset, y+row, w-2*inset, 1, col);
             fx_fill(&desk,x+inset, y+h-1-row, w-2*inset, 1, col);
@@ -221,6 +250,22 @@ static uint32_t srv_drv_sig_one(uint32_t sig, const char *name, uint64_t sectors
     return sig*31u + (uint32_t)sectors;
 #endif
 }
+static void srv_dock_geom(int W, int H, int n, int *x, int *y, int *w){
+#ifdef TRIXIE_RS_SERVER
+    rs_srv_dock_geom(W, H, n, x, y, w);
+#else
+    *w = n * SLOT_W + 12; *x = (W - *w) / 2; *y = H - DOCK_H - 10;
+#endif
+}
+static void srv_maximize_rect(int W, int H, int *x, int *y, int *w, int *h){
+#ifdef TRIXIE_RS_SERVER
+    rs_srv_maximize_rect(W, H, x, y, w, h);
+#else
+    *x = 8; *y = TOPBAR_H + 6; *w = W - 16;
+    *h = H - (TOPBAR_H + 6) - 84;
+    if (*h < 220) *h = H - (TOPBAR_H + 6) - 8;
+#endif
+}
 
 static void drive_scan(void){
     long now = sys_ticks();
@@ -324,6 +369,9 @@ static void fmt_clock(char out[6], uint32_t sec){
 static void scpy2(char *d, const char *s, int n){ int i=0; if(n<=0) return; for(;i<n-1&&s&&s[i];i++) d[i]=s[i]; d[i]=0; }
 static void scat2(char *d, const char *s, int n){ int l=slen2(d); int i=0; while(s&&s[i]&&l<n-1) d[l++]=s[i++]; d[l]=0; }
 static void manifest_get(const char *buf, const char *key, char *out, int outsz){
+#ifdef TRIXIE_RS_SERVER
+    rs_srv_manifest_get(buf, key, out, outsz); return;
+#else
     out[0]=0; int klen=slen2(key); const char *p=buf;
     while(*p){
         int ok=1;
@@ -336,12 +384,17 @@ static void manifest_get(const char *buf, const char *key, char *out, int outsz)
         while(*p&&*p!='\n') p++;
         if(*p=='\n') p++;
     }
+#endif
 }
 /* Monta a dock a partir dos apps instalados em /aplicativos:
  * le o manifest.txpk de cada pasta (name/exec/icon) e o icone
  * permanente resources/icon.bmp da pasta do app. */
 static void scan_dock(int W){
+#ifdef TRIXIE_RS_SERVER
+    int maxn = rs_srv_dock_maxn(W);
+#else
     int maxn = (W - 40) / SLOT_W; if(maxn > 10) maxn = 10; if(maxn < 1) maxn = 1;
+#endif
     static vfs_node_t nodes[16];
     int nn = sys_vfs_list("/aplicativos", nodes, 16);
     /* Assinatura da listagem: sem mudanca, mantem a dock atual e
@@ -445,9 +498,8 @@ void _start(void){
 
     scan_dock(W);
     int mx = W/2, my = H/2, mb = 0, prev_mb = 0;
-    int dock_w = dyn_n * SLOT_W + 12;
-    int dock_x = (W - dock_w) / 2;
-    int dock_y = H - DOCK_H - 10;
+    int dock_w = 0, dock_x = 0, dock_y = 0;
+    srv_dock_geom(W, H, dyn_n, &dock_x, &dock_y, &dock_w);
     int focused_tid = 0;
     int drag_tid = 0, drag_dx = 0, drag_dy = 0; /* arrastar janela pela barra de titulo */
     int drag_px = -1, drag_py = -1, drag_pw = 0, drag_ph = 0; /* rect anterior da arrastada (damage do drag) */
@@ -479,16 +531,19 @@ void _start(void){
             mb = ev.mb;
             if (ev.type == 1 && nkeys < 32) keys[nkeys++] = ev.key;
         } while (eret == 1);
+#ifdef TRIXIE_RS_SERVER
+        rs_srv_clamp_cursor(mx, my, W, H, &mx, &my);
+#else
         if (mx < 0) mx = 0; if (my < 0) my = 0;
         if (mx >= W) mx = W-1; if (my >= H) my = H-1;
+#endif
 
         /* Rescan da dock a cada ~3s: app recem-instalado via TXPK
          * aparece sem reiniciar o servidor */
         if (sys_ticks() - last_scan_tick >= 300) {
             last_scan_tick = sys_ticks();
             scan_dock(W);
-            dock_w = dyn_n * SLOT_W + 12;
-            dock_x = (W - dock_w) / 2;
+            srv_dock_geom(W, H, dyn_n, &dock_x, &dock_y, &dock_w);
         }
 
         /* Lista de janelas (compositor) - em idle, consulta menos
@@ -545,8 +600,13 @@ void _start(void){
                 else if (menu_open) { menu_open = 0; handled = 1; last_mx = -999; }
             } else if (menu_open) {
                 /* Itens do menu: apps instalados, Reiniciar, Desligar */
+#ifdef TRIXIE_RS_SERVER
+                int mi = rs_srv_menu_item(mx, my, dyn_n);
+                if (mi >= 0) {
+#else
                 int mi = (my - (TOPBAR_H + 10)) / 34;
                 if (mx >= 8 && mx < 228 && mi >= 0 && mi < dyn_n + 2) {
+#endif
                     if (mi < dyn_n) launch_app(mi);
                     else if (mi == dyn_n) sys_reboot();
                     else sys_shutdown();
@@ -597,9 +657,8 @@ void _start(void){
                     if (wn->maximized) {
                         sys_win_resize(wn->tid, wn->rx, wn->ry, wn->rw, wn->rh, 0);
                     } else {
-                        int mw2 = W - 16, mh2 = H - (TOPBAR_H + 6) - 84;
-                        if (mh2 < 220) mh2 = H - (TOPBAR_H + 6) - 8;
-                        sys_win_resize(wn->tid, 8, TOPBAR_H + 6, mw2, mh2, 1);
+                        { int mxx, myy, mw2, mh2; srv_maximize_rect(W, H, &mxx, &myy, &mw2, &mh2);
+                          sys_win_resize(wn->tid, mxx, myy, mw2, mh2, 1); }
                     }
                     focused_tid = wn->tid; sys_win_focus(wn->tid);
                     handled = 1; break;
@@ -616,9 +675,8 @@ void _start(void){
                             if (wn->maximized) {
                                 sys_win_resize(wn->tid, wn->rx, wn->ry, wn->rw, wn->rh, 0);
                             } else {
-                                int mw2 = W - 16, mh2 = H - (TOPBAR_H + 6) - 84;
-                                if (mh2 < 220) mh2 = H - (TOPBAR_H + 6) - 8;
-                                sys_win_resize(wn->tid, 8, TOPBAR_H + 6, mw2, mh2, 1);
+                                { int mxx, myy, mw2, mh2; srv_maximize_rect(W, H, &mxx, &myy, &mw2, &mh2);
+                                  sys_win_resize(wn->tid, mxx, myy, mw2, mh2, 1); }
                             }
                         } else {
                             last_title_tid = wn->tid; last_title_tick = now;
@@ -802,11 +860,16 @@ void _start(void){
                 for (int wi = 0; wi < nwin && ndmg < 20; wi++) {
                     win_info_t *wn = &wins[wi];
                     if (wn->minimized || !wn->dirty) continue;
+#ifdef TRIXIE_RS_SERVER
+                    { int o[4]; if (rs_srv_win_damage_rect(wn->wx, wn->wy, wn->ww, wn->wh, W, H, o)) {
+                          dmg_rects[ndmg][0]=o[0]; dmg_rects[ndmg][1]=o[1]; dmg_rects[ndmg][2]=o[2]; dmg_rects[ndmg][3]=o[3]; ndmg++; } }
+#else
                     int x0 = wn->wx-1, y0 = wn->wy-1;
                     int x1 = wn->wx+wn->ww+1, y1 = wn->wy+wn->wh+1;
                     if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
                     if (x1 > W) x1 = W; if (y1 > H) y1 = H;
                     if (x1 > x0 && y1 > y0) { dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++; }
+#endif
                 }
                 /* (rect do cursor ja reservado no inicio da lista) */
                 if ((drag_tid > 0 || drag_end_tid > 0) && ndmg < 20) {
@@ -814,6 +877,11 @@ void _start(void){
                     int dtid = drag_tid > 0 ? drag_tid : drag_end_tid;
                     for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == dtid) {
                         win_info_t *wn = &wins[wi];
+#ifdef TRIXIE_RS_SERVER
+                        { int o[4]; if (rs_srv_drag_damage_rect(wn->wx, wn->wy, wn->ww, wn->wh,
+                                        drag_px, drag_py, drag_pw, drag_ph, W, H, o)) {
+                              dmg_rects[ndmg][0]=o[0]; dmg_rects[ndmg][1]=o[1]; dmg_rects[ndmg][2]=o[2]; dmg_rects[ndmg][3]=o[3]; ndmg++; } }
+#else
                         int x0 = wn->wx-1, y0 = wn->wy-1;
                         int x1 = wn->wx+wn->ww+1, y1 = wn->wy+wn->wh+1;
                         if (drag_px >= 0) {
@@ -825,6 +893,7 @@ void _start(void){
                         if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
                         if (x1 > W) x1 = W; if (y1 > H) y1 = H;
                         if (x1 > x0 && y1 > y0) { dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++; }
+#endif
                         break;
                     }
                 }
@@ -844,6 +913,10 @@ void _start(void){
                     for (int si2 = 0; si2 < 2; si2++) {
                         int sidx = slots2[si2];
                         if (sidx < 0 || sidx >= dyn_n || ndmg >= 20) continue;
+#ifdef TRIXIE_RS_SERVER
+                        { int o[4]; if (rs_srv_hover_damage_rect(sidx, dock_x, dock_y, W, H, o)) {
+                              dmg_rects[ndmg][0]=o[0]; dmg_rects[ndmg][1]=o[1]; dmg_rects[ndmg][2]=o[2]; dmg_rects[ndmg][3]=o[3]; ndmg++; } }
+#else
                         int hsx = dock_x + 6 + sidx*SLOT_W;
                         int hscx = hsx + SLOT_W/2;
                         int hscy = dock_y + DOCK_H/2;
@@ -851,6 +924,7 @@ void _start(void){
                         if (hx < 0) hx = 0; if (hy < 0) hy = 0;
                         if (hx+hw2 > W) hw2 = W-hx; if (hy+hh2 > H) hh2 = H-hy;
                         if (hw2 > 0 && hh2 > 0) { dmg_rects[ndmg][0]=hx; dmg_rects[ndmg][1]=hy; dmg_rects[ndmg][2]=hw2; dmg_rects[ndmg][3]=hh2; ndmg++; }
+#endif
                     }
                 }
                 if (!ndmg) damage_only = 0;
