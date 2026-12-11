@@ -1365,7 +1365,9 @@ static void bmp_blit_cached(bmp_scaled_cache_t *e,int x,int y,int radius){
         }
       }
     }
-    mark_dirty(x,y,e->tw,e->th);
+    /* Dirty so do segmento VISIVEL (clipado): marcar a imagem inteira
+     * fazia o present copiar tela cheia a cada pass clipado. */
+    if (sx1>sx0 && sy1>sy0) mark_dirty(x+sx0, y+sy0, sx1-sx0, sy1-sy0);
 }
 int gfx2d_draw_bmp_file_scaled_r(const char *path, int x, int y, int dw, int dh, int radius);
 

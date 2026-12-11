@@ -439,7 +439,20 @@ int fx_draw_bmp_scaled(fx_surface_t *s, const char *path, int x, int y, int w, i
         if(s->clip_on) sys_fb_set_clip(s->cx,s->cy,s->cw,s->ch);
         long r = sys_draw_bmp_scaled(path,x,y,w,h,radius);
         if(s->clip_on) sys_fb_reset_clip();
-        fx_dmg_add(s,x,y,w>0?w:(int)s->w,h>0?h:(int)s->h);
+        { /* damage SO da area clipada/visivel: antes o retangulo
+           * inteiro da imagem entrava no present (tela cheia por
+           * pass clipado — custo CPU/GPU por frame de movimento). */
+            int dw2 = w>0?w:(int)s->w, dh2 = h>0?h:(int)s->h;
+            int dx0=x, dy0=y, dx1=x+dw2, dy1=y+dh2;
+            if(dx0<0)dx0=0; if(dy0<0)dy0=0;
+            if(dx1>(int)s->w)dx1=(int)s->w; if(dy1>(int)s->h)dy1=(int)s->h;
+            if(s->clip_on){
+                if(dx0<s->cx)dx0=s->cx; if(dy0<s->cy)dy0=s->cy;
+                if(dx1>s->cx+s->cw)dx1=s->cx+s->cw;
+                if(dy1>s->cy+s->ch)dy1=s->cy+s->ch;
+            }
+            if(dx1>dx0 && dy1>dy0) fx_dmg_add(s,dx0,dy0,dx1-dx0,dy1-dy0);
+        }
         return r==0?0:-1;
     }
     if(!s->mapped) return (int)sys_draw_bmp_scaled(path,x,y,w,h,radius)==0?0:-1;

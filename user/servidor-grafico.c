@@ -353,6 +353,8 @@ void _start(void){
     int dock_y = H - DOCK_H - 10;
     int focused_tid = 0;
     int drag_tid = 0, drag_dx = 0, drag_dy = 0; /* arrastar janela pela barra de titulo */
+    int drag_px = -1, drag_py = -1, drag_pw = 0, drag_ph = 0; /* rect anterior da arrastada (damage do drag) */
+    int drag_end_tid = 0; /* soltou com frame pendente (throttle): uniao 1x */
     int menu_open = 0; /* menu do botao TrixieOS na barra superior */
     int last_mx = -999, last_my = -999, last_mb = -999, last_sec = -999, last_nwin = -1;
     int hov_prev = -2; /* slot sob o mouse no ciclo anterior (hover da dock) */
@@ -513,7 +515,7 @@ void _start(void){
                             }
                         } else {
                             last_title_tid = wn->tid; last_title_tick = now;
-                            if (!wn->maximized) { drag_tid = wn->tid; drag_dx = mx - wn->wx; drag_dy = my - wn->wy; }
+                            if (!wn->maximized) { drag_tid = wn->tid; drag_end_tid = 0; drag_dx = mx - wn->wx; drag_dy = my - wn->wy; drag_px = wn->wx; drag_py = wn->wy; drag_pw = wn->ww; drag_ph = wn->wh; }
                         }
                     }
                     handled = 1;
@@ -524,6 +526,7 @@ void _start(void){
         /* Arrastar janela: enquanto o botao esquerdo estiver pressionado */
         if (drag_tid > 0) {
             if (!(mb & 1)) {
+                drag_end_tid = drag_tid; /* frame final (uniao) na sequencia */
                 drag_tid = 0;
             } else {
                 for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == drag_tid) {
@@ -637,6 +640,23 @@ void _start(void){
             int mouse_changed = (mb != last_mb) || hov_changed ||
                                 (!hw_cursor && (mx != last_mx || my != last_my));
             int sec_changed = (cur_sec != last_sec);
+            /* Throttle do drag (~50Hz): relatorios de mouse a 125Hz+
+             * redesenhando a uniao inteira a cada um = CPU alta ao
+             * arrastar. Posicoes intermediarias somem na uniao
+             * anterior x atual do proximo frame desenhado. */
+            if (drag_tid > 0) {
+                static long last_drag_tick = -1000;
+                long nowt = sys_ticks();
+                int moved = 0;
+                for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == drag_tid) {
+                    moved = (wins[wi].wx != drag_px || wins[wi].wy != drag_py);
+                    break;
+                }
+                if (moved) {
+                    if (nowt - last_drag_tick < 2) continue; /* coalesce */
+                    last_drag_tick = nowt;
+                }
+            }
             if (!any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin &&
                 !mouse_changed && !sec_changed && !drv_changed) {
                 continue; /* dorme no proximo get_event bloqueante (topo do loop) */
@@ -650,7 +670,12 @@ void _start(void){
             /* Cursor software: save/restore do fundo (abaixo) dispensa
              * frame completo por passo — o custo por movimento volta
              * a ser so a caixa do sprite (21% medido com completo). */
-            if (drag_tid <= 0 && !menu_open && nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6) {
+            /* Drag e menu aberto NAO forcavam frame completo no resto
+             * do caminho: drag entra com a uniao anterior x atual e o
+             * menu com seu retangulo proprio (abaixo) — antes cada
+             * passo do arrastar/movimento redesenhava wallpaper +
+             * todas as janelas (CPU alta e travamento percebido). */
+            if (nwin == drawn_nwin && last_mx != -999 && !drv_changed && ndirty <= 6) {
                 damage_only = 1;
                 ndmg = 0;
                 /* Rect do cursor PRIMEIRO: se ndmg estourar (muitas
@@ -683,6 +708,32 @@ void _start(void){
                     if (x1 > x0 && y1 > y0) { dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++; }
                 }
                 /* (rect do cursor ja reservado no inicio da lista) */
+                if ((drag_tid > 0 || drag_end_tid > 0) && ndmg < 20) {
+                    /* Uniao: rect desenhado anterior x atual da arrastada */
+                    int dtid = drag_tid > 0 ? drag_tid : drag_end_tid;
+                    for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == dtid) {
+                        win_info_t *wn = &wins[wi];
+                        int x0 = wn->wx-1, y0 = wn->wy-1;
+                        int x1 = wn->wx+wn->ww+1, y1 = wn->wy+wn->wh+1;
+                        if (drag_px >= 0) {
+                            if (drag_px-1 < x0) x0 = drag_px-1;
+                            if (drag_py-1 < y0) y0 = drag_py-1;
+                            if (drag_px+drag_pw+1 > x1) x1 = drag_px+drag_pw+1;
+                            if (drag_py+drag_ph+1 > y1) y1 = drag_py+drag_ph+1;
+                        }
+                        if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+                        if (x1 > W) x1 = W; if (y1 > H) y1 = H;
+                        if (x1 > x0 && y1 > y0) { dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++; }
+                        break;
+                    }
+                }
+                if (menu_open && ndmg < 20) {
+                    /* Menu: retangulo inteiro (hover dos itens incluso) */
+                    int menu_h2 = (dyn_n + 2) * 34 + 14;
+                    int x0 = 7, y0 = TOPBAR_H+3, x1 = 7+222, y1 = TOPBAR_H+3+menu_h2;
+                    if (x1 > W) x1 = W; if (y1 > H) y1 = H;
+                    if (x1 > x0 && y1 > y0) { dmg_rects[ndmg][0]=x0; dmg_rects[ndmg][1]=y0; dmg_rects[ndmg][2]=x1-x0; dmg_rects[ndmg][3]=y1-y0; ndmg++; }
+                }
                 if (sec_changed) {
                     dmg_rects[ndmg][0]=W-62; dmg_rects[ndmg][1]=0; dmg_rects[ndmg][2]=62; dmg_rects[ndmg][3]=TOPBAR_H+2; ndmg++;
                 }
@@ -705,6 +756,13 @@ void _start(void){
             }
             drawn_nwin = nwin;
             last_mx = mx; last_my = my; last_mb = mb; last_sec = cur_sec;
+            if (drag_tid > 0 || drag_end_tid > 0) /* anterior p/ a uniao do proximo frame */
+                for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == (drag_tid > 0 ? drag_tid : drag_end_tid)) {
+                    drag_px = wins[wi].wx; drag_py = wins[wi].wy;
+                    drag_pw = wins[wi].ww; drag_ph = wins[wi].wh;
+                    break;
+                }
+            if (drag_end_tid > 0 && drag_tid <= 0) drag_end_tid = 0; /* uniao do fim desenhada */
         }
 
         for (int dmg_i = 0; dmg_i < (damage_only ? ndmg : 1); dmg_i++) {
@@ -772,8 +830,13 @@ void _start(void){
             fill_rounded(wn->wx+28, wn->wy+9, 14, 14, 7, 0xFEBC2E);
             fill_rounded(wn->wx+46, wn->wy+9, 14, 14, 7, 0x28C840);
             put_str(wn->wx+68, wn->wy+9, wn->title, foc ? 0xFFFFFF : 0x9AA6B5, foc ? 0x2B3444 : 0x20242C);
-            /* Conteudo do app */
+            /* Conteudo do app. Em pass de damage, liga o clip do
+             * KERNEL ao redor do blit: o fx_set_clip mapeado e' so'
+             * local a lib e o win_blit copiava a janela INTEIRA a
+             * cada pass clipado (custo por movimento/drag). */
+            if (damage_only) sys_fb_set_clip(drx, dry, drw, drh);
             fx_commit_window(wn->tid);
+            if (damage_only) sys_fb_reset_clip();
         }
 
         /* Dock menor com cantos arredondados + borda: tema ou vetorial */

@@ -289,17 +289,23 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 int me = sched_current_id();
                 uint64_t t0 = timer_get_ticks();
                 uint32_t tout_ticks = (timeout_ms + 9) / 10;
+                /* Peek por contadores VISTOS x atuais: os contadores
+                 * dos drivers sao cumulativos (nunca zeram) — testar
+                 * "!= 0" fazia has=1 para sempre apos o 1o relatorio
+                 * e o servidor nunca dormia (giro em CPU0 ~50% ao
+                 * mexer o mouse no HW). So quem bloqueia (timeout>0,
+                 * o servidor) avanca os vistos: apps nao-bloqueantes
+                 * nao roubam o sinal de wakeup do servidor. */
+                static uint32_t seen_usb, seen_ps2;
                 for (;;) {
                     /* recheca condicao ANTES de dormir (anti-perda) */
                     app_win_t *w0 = win_current();
                     int has = (w0 && w0->qc > 0);
                     if (!has) {
-                        int udx0 = 0, udy0 = 0, pdx0 = 0, pdy0 = 0;
-                        /* peek sem consumir: contadores de relatorio/pacote */
-                        if (usb_mouse_report_count() || ps2mouse_packet_count()) {
-                            /* havendo relatorio/pacote novo, sai e consome abaixo */
+                        if (usb_mouse_report_count() != seen_usb ||
+                            ps2mouse_packet_count() != seen_ps2) {
+                            /* relatorio/pacote novo desde a ultima espera */
                             has = 1;
-                            (void)udx0; (void)udy0; (void)pdx0; (void)pdy0;
                         }
                     }
                     if (!has && !w0) {
@@ -312,13 +318,28 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                             return 1;
                         }
                     }
-                    if (has) break;
+                    if (has) {
+                        if (timeout_ms) { /* so quem bloqueia avanca os vistos */
+                            seen_usb = usb_mouse_report_count();
+                            seen_ps2 = ps2mouse_packet_count();
+                        }
+                        break;
+                    }
                     if (!timeout_ms) break;
                     if (timer_get_ticks() - t0 >= tout_ticks) break;
                     input_waitqueue_add(me);
                     /* recheca apos registrar (anti-perda de wakeup) */
                     app_win_t *w1 = win_current();
-                    if (w1 && w1->qc > 0) { input_waitqueue_remove(me); break; }
+                    if ((w1 && w1->qc > 0) ||
+                        usb_mouse_report_count() != seen_usb ||
+                        ps2mouse_packet_count() != seen_ps2) {
+                        if (timeout_ms) {
+                            seen_usb = usb_mouse_report_count();
+                            seen_ps2 = ps2mouse_packet_count();
+                        }
+                        input_waitqueue_remove(me);
+                        break;
+                    }
                     sched_sleep_ms(10);
                     input_waitqueue_remove(me);
                 }
