@@ -243,18 +243,15 @@ static void idle_fn(void) { for(;;) __asm__ volatile("hlt"); }
 
 static int worker_cpu_count(void){
     int n = acpi_cpu_count(); if(n<=0) n=1;
-    /* O ultimo nucleo fica reservado (render/idle): liberar p/
-     * tarefas gerais expoe corrupcao de frame ao migrar tarefa
-     * em syscall entre CPUs (stack de syscall por CPU) — panic
-     * observado ao habilitar. Requer stacks de syscall por
-     * tarefa p/ liberar com seguranca (gfx2d_render_reserved()
-     * ja expoe a intencao do dreno: fila off = livre no papel). */
-    if(n > 1) n = n - 1;
+    /* Ultimo nucleo reservado SO com a fila de render ativa
+     * (sem GPU/BCS): com GPU pronta a fila desliga e TODOS os
+     * nucleos viram workers. */
+    if(n > 1 && gfx2d_render_reserved()) n = n - 1;
     return n;
 }
 static int is_render_cpu(int cpu){
     int n = acpi_cpu_count(); if(n<=0) n=1;
-    return (n>1 && cpu == n-1);
+    return (n>1 && cpu == n-1 && gfx2d_render_reserved());
 }
 
 
@@ -331,10 +328,16 @@ static task_t *pick_next(int cpu) {
         for (int tries=0; tries<MAX_TASKS; ++tries) {
             task_t *t = rq_pop(steal_target);
             if (!t) break;
-            /* So READY/RUNNING podem rodar. BLOCKED sai da fila aqui e e
+            /* NUNCA roubar a idle da outra CPU: ela pode estar como
+             * current_cpu dela (preemptada mas ainda apontada la) —
+             * duas CPUs salvando/restaurando o mesmo contexto
+             * corrompia o frame (panics PF/GPF/#UD ao liberar o
+             * ultimo nucleo). Devolve pro rabo e tenta a proxima. */
+            if (t == idle_task[steal_target]) { rq_push(steal_target, t); continue; }
+            /* So READY pode rodar. BLOCKED sai da fila aqui e e
              * re-enfileirada pelo wakeup (tick/sched_wake) quando acordar;
              * rodar BLOCKED corrompia o contexto (urgia voltar ao sleep). */
-            if (t->state == TASK_READY || t->state == TASK_RUNNING) { stat_steals[cpu]++; return t; }
+            if (t->state == TASK_READY) { stat_steals[cpu]++; return t; }
         }
     }
 
