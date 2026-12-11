@@ -233,14 +233,12 @@ void _start(void){
         unsigned long used_mb=tot_mb>fre_mb?tot_mb-fre_mb:0;
         int mem_pct=tot_mb? (int)(used_mb*100/tot_mb):0;
 
-        /* graficos lado a lado */
-        int gw=(W-36)/2;
-        { char lb[48]; lb[0]=0; scat(lb,"CPU total "); { char nb[16]; u2s((unsigned int)total_pct,nb); scat(lb,nb); scat(lb,"%"); }
-          fx_text(&fxs,12,28,lb,0xE8EDF3,bg); }
-        graph(12,46,gw,52,hist_cpu,hist_n,0x7EE787);
+        /* Memoria em largura cheia: o grafico de CPU total saiu
+         * (o uso por core ja aparece nos mini-graficos estilo
+         * Windows mais abaixo). */
         { char lb[48]; lb[0]=0; scat(lb,"Memoria "); { unsigned long pt10=tot_mb?(used_mb*1000)/tot_mb:0; char nb[16]; u2s((unsigned int)(pt10/10),nb); scat(lb,nb); scat(lb,"."); nb[0]=(char)('0'+(pt10%10)); nb[1]=0; scat(lb,nb); scat(lb,"%"); }
-          fx_text(&fxs,24+gw,28,lb,0xE8EDF3,bg); }
-        graph(24+gw,46,gw,52,hist_mem,hist_n,0x6CB6FF);
+          fx_text(&fxs,12,28,lb,0xE8EDF3,bg); }
+        graph(12,46,W-24,52,hist_mem,hist_n,0x6CB6FF);
 
         /* memoria (numeros) */
         { char ln[160], nb[24]; ln[0]=0;
