@@ -409,6 +409,55 @@ static int gfx_avx2_ready(void){
     __atomic_store_n(&avx2_state[cpu], ok ? 2 : 1, __ATOMIC_RELAXED);
     return ok;
 }
+/* Guarda SIMD do kernel: salva o estado XMM/YMM da tarefa dona
+ * (FXSAVE/XSAVE) antes do SSE/AVX do kernel e restaura depois,
+ * deixando CR0.TS setado (lazy #NM decide o proximo carregamento).
+ * Pilha por-CPU: IRQ aninhada no meio da copia usa outro slot. */
+static uint8_t simd_save_area[32][4][2048] __attribute__((aligned(64)));
+static int simd_save_depth[32];
+static int gfx_sse2_state[32];
+static int gfx_sse2_ready(void){
+    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
+    int st = __atomic_load_n(&gfx_sse2_state[cpu], __ATOMIC_RELAXED);
+    if (st) return st == 2;
+    uint32_t eax, ebx, ecx, edx, maxleaf; int ok = 0;
+    __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
+    if (maxleaf >= 1) {
+        __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(1));
+        ok = (int)((edx >> 26) & 1u);
+    }
+    __atomic_store_n(&gfx_sse2_state[cpu], ok ? 2 : 1, __ATOMIC_RELAXED);
+    return ok;
+}
+static int simd_guard_begin(int use_xsave){
+    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
+    int d = simd_save_depth[cpu]; if (d >= 4) return 0;
+    simd_save_depth[cpu] = d + 1;
+    void *a = simd_save_area[cpu][d];
+    __asm__ volatile("clts");
+    if (use_xsave) {
+        uint32_t lo, hi;
+        __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+        __asm__ volatile("xsave (%0)"::"r"(a),"a"(lo),"d"(hi):"memory");
+    } else {
+        __asm__ volatile("fxsave (%0)"::"r"(a):"memory");
+    }
+    return 1;
+}
+static void simd_guard_end(int use_xsave){
+    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
+    int d = simd_save_depth[cpu]; if (d <= 0) return;
+    simd_save_depth[cpu] = d - 1;
+    void *a = simd_save_area[cpu][d-1];
+    if (use_xsave) {
+        uint32_t lo, hi;
+        __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+        __asm__ volatile("xrstor (%0)"::"r"(a),"a"(lo),"d"(hi):"memory");
+    } else {
+        __asm__ volatile("fxrstor (%0)"::"r"(a):"memory");
+    }
+    sched_fpu_set_ts();
+}
 __attribute__((target("avx2")))
 static inline void gfx_copy_row_avx2(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
     uint32_t i = 0;
@@ -447,7 +496,8 @@ void gfx2d_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rg
     if (!clip_rect(&x,&y,&w,&h)) return;
     uint32_t p = pack(rgb);
     int use_avx = (bppb == 4 && w >= 8 && gfx_avx2_ready());
-    int use_sse = (bppb == 4 && w >= 4);
+    int use_sse = (bppb == 4 && w >= 4 && gfx_sse2_ready());
+    int simd_g = (use_avx || use_sse) ? simd_guard_begin(use_avx) : 0;
     for (uint32_t yy = 0; yy < h; ++yy) {
         uint8_t *row = rt_buf + (uint64_t)(y + yy) * rt_pitch + x*bppb;
         if (bppb == 4) {
@@ -460,6 +510,7 @@ void gfx2d_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rg
             for (uint32_t xx=0; xx<w; ++xx){ uint8_t *pp=row+xx*3; pp[0]=b0; pp[1]=b1; pp[2]=b2; }
         }
     }
+    if (simd_g) simd_guard_end(use_avx);
     mark_dirty(x,y,w,h);
 }
 
@@ -696,9 +747,19 @@ __attribute__((target("sse2"))) static inline void gfx_copy_row_sse2(uint8_t *ds
     for (; i+16 <= bytes; i+=16) { __asm__ volatile("movdqu (%1), %%xmm0; movdqu %%xmm0, (%0)"::"r"(dst+i),"r"(src+i):"memory","xmm0"); }
     for (; i < bytes; i++) dst[i]=src[i];
 }
+static inline void gfx_copy_row_scalar(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+    for (uint32_t i = 0; i < bytes; i++) dst[i] = src[i];
+}
 static inline void gfx_copy_row(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
-    if (bytes >= 32 && gfx_avx2_ready()) gfx_copy_row_avx2(dst, src, bytes);
-    else gfx_copy_row_sse2(dst, src, bytes);
+    if (bytes >= 32 && gfx_avx2_ready()) {
+        int g = simd_guard_begin(1);
+        gfx_copy_row_avx2(dst, src, bytes);
+        if (g) simd_guard_end(1);
+    } else if (bytes >= 16 && gfx_sse2_ready()) {
+        int g = simd_guard_begin(0);
+        gfx_copy_row_sse2(dst, src, bytes);
+        if (g) simd_guard_end(0);
+    } else gfx_copy_row_scalar(dst, src, bytes);
 }
 __attribute__((target("sse2")))
 static int blt_present_verified;

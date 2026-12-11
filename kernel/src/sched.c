@@ -47,9 +47,82 @@ static inline void sched_lock_release(uint64_t f){
 }
 #define DEFAULT_QUANTUM 100  /* ticks before preemption */
 
+/* ---- Lazy FPU/SIMD (modelo Linux classico): a cada troca o
+ * sched seta CR0.TS; a primeira SSE/AVX da tarefa nova dispara
+ * #NM e so ai salvamos o dono anterior (XSAVE/FXSAVE) e
+ * carregamos o dela. Kernel compila -mno-sse; os usos SSE/AVX do
+ * kernel (gfx2d) se protegem com guarda explicita (simd_guard),
+ * que deixa TS setado ao sair. ---- */
+static int fpu_xsave_ok;
+static uint32_t fpu_xsave_size;
+static task_t *fpu_last[MAX_CPUS]; /* dono dos regs XMM/YMM por CPU */
+static void fpu_ensure_osxsave(void){
+    uint64_t cr4; __asm__ volatile("mov %%cr4,%0":"=r"(cr4));
+    if(!(cr4 & (1ull<<18))){ cr4 |= (1ull<<18); __asm__ volatile("mov %0,%%cr4"::"r"(cr4):"memory"); }
+}
+static void fpu_save_to(task_t *t){
+    if(fpu_xsave_ok){
+        fpu_ensure_osxsave();
+        uint32_t lo, hi;
+        __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+        __asm__ volatile("xsave (%0)"::"r"(t->fpu_state),"a"(lo),"d"(hi):"memory");
+    } else {
+        __asm__ volatile("fxsave (%0)"::"r"(t->fpu_state):"memory");
+    }
+}
+static void fpu_load_from(task_t *t){
+    if(!t->fpu_used){
+        __asm__ volatile("fninit");
+        fpu_save_to(t);
+        t->fpu_used = 1;
+        return; /* estado recem-inicializado ja esta nos registradores */
+    }
+    if(fpu_xsave_ok){
+        fpu_ensure_osxsave();
+        uint32_t lo, hi;
+        __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+        __asm__ volatile("xrstor (%0)"::"r"(t->fpu_state),"a"(lo),"d"(hi):"memory");
+    } else {
+        __asm__ volatile("fxrstor (%0)"::"r"(t->fpu_state):"memory");
+    }
+}
+static void fpu_forget(task_t *t){
+    for(int c=0;c<MAX_CPUS;c++) if(fpu_last[c]==t) fpu_last[c]=0;
+}
+void sched_fpu_nm(struct interrupt_frame *f){
+    (void)f;
+    __asm__ volatile("clts");
+    int cpu=smp_cpu_index(); if(cpu<0||cpu>=MAX_CPUS) cpu=0;
+    task_t *cur=current_cpu[cpu]; if(!cur) return;
+    task_t *last=fpu_last[cpu];
+    if(last==cur) return; /* regs ja sao dela (TS espurio pos-guarda) */
+    if(last) fpu_save_to(last);
+    fpu_load_from(cur);
+    fpu_last[cpu]=cur;
+}
+static void fpu_detect(void){
+    uint32_t eax,ebx,ecx,edx,maxleaf=0;
+    __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
+    int sse2=0, osx=0;
+    if(maxleaf>=1){
+        __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(1));
+        sse2=(int)((edx>>26)&1u); osx=(int)((ecx>>27)&1u);
+    }
+    if(osx && maxleaf>=13){
+        uint32_t sz=0, a2, d2;
+        __asm__ volatile("cpuid":"=a"(a2),"=b"(sz),"=c"(ecx),"=d"(d2):"a"(13),"c"(0));
+        if(sz>=512 && sz<=2048){ fpu_xsave_ok=1; fpu_xsave_size=sz; }
+    }
+    serial_write("[KLOG] FPU: lazy switching ");
+    serial_write(fpu_xsave_ok?"XSAVE":"FXSAVE");
+    serial_write(" sse2="); serial_write(sse2?"1":"0");
+    serial_write(" xsave_sz="); { static const char *dg="0123456789"; char b[12]; int i=0; uint32_t v=fpu_xsave_size; if(!v) b[i++]='0'; else { char t[12]; int k=0; while(v){t[k++]=(char)('0'+v%10); v/=10;} while(k) b[i++]=t[--k]; } b[i]=0; serial_write(b); }
+    serial_write("\n");
+}
+
 static task_t *alloc_task(void) {
     for (int i=0;i<MAX_TASKS;++i) if (tasks[i].id==0) return &tasks[i];
-    for (int i=0;i<MAX_TASKS;++i) if (tasks[i].state==TASK_DEAD) { memset(&tasks[i],0,sizeof(tasks[i])); return &tasks[i]; }
+    for (int i=0;i<MAX_TASKS;++i) if (tasks[i].state==TASK_DEAD) { fpu_forget(&tasks[i]); memset(&tasks[i],0,sizeof(tasks[i])); return &tasks[i]; }
     return 0;
 }
 
@@ -120,6 +193,7 @@ static void setup_idle(int cpu, int make_current) {
 }
 
 void sched_init(void) {
+    fpu_detect();
     spinlock_init(&sched_lock);
     { extern void gdt_fix_ist1(void); gdt_fix_ist1(); }
     kernel_cr3 = (uint64_t)(uintptr_t)vmm_kernel_pml4();
@@ -321,7 +395,7 @@ static uint64_t sched_tick_common(struct interrupt_frame *f, int charge_stats) {
             if (next->state == TASK_DEAD) next = idle_task[cpu] ? idle_task[cpu] : cur;
             next->state = TASK_RUNNING;
             current_cpu[cpu] = next;
-            if (next != cur) stat_switches[cpu]++;
+            if (next != cur) { stat_switches[cpu]++; sched_fpu_set_ts(); }
             uint64_t target_cr3 = next->cr3 ? next->cr3 : kernel_cr3;
             uint64_t cur_cr3v; __asm__ volatile("mov %%cr3,%0":"=r"(cur_cr3v));
             if (target_cr3 && target_cr3 != cur_cr3v) {
@@ -351,7 +425,7 @@ static uint64_t sched_tick_common(struct interrupt_frame *f, int charge_stats) {
     if (next->state == TASK_DEAD) next = idle_task[cpu] ? idle_task[cpu] : cur;
     next->state = TASK_RUNNING;
     current_cpu[cpu] = next;
-    if (next != cur) stat_switches[cpu]++;
+    if (next != cur) { stat_switches[cpu]++; sched_fpu_set_ts(); }
     uint64_t target_cr3 = next->cr3 ? next->cr3 : kernel_cr3;
     uint64_t cur_cr3v; __asm__ volatile("mov %%cr3,%0":"=r"(cur_cr3v));
     if (target_cr3 && target_cr3 != cur_cr3v) {
@@ -489,7 +563,7 @@ void sched_kill_current(int code) {
     uint64_t __slf6 = sched_lock_acquire();
     int cpu = smp_cpu_index();
     task_t *cur = current_cpu[cpu];
-    if (cur && cur != idle_task[cpu]) { cur->exit_code = code; cur->state = TASK_ZOMBIE; task_count--; }
+    if (cur && cur != idle_task[cpu]) { cur->exit_code = code; cur->state = TASK_ZOMBIE; fpu_forget(cur); task_count--; }
     sched_lock_release(__slf6);
     sched_yield();
     for(;;) __asm__ volatile("hlt");
@@ -501,6 +575,7 @@ void sched_kill(int id) {
     for (int i=0;i<MAX_TASKS;++i) {
         if (tasks[i].id==id && tasks[i].state!=TASK_DEAD) {
             tasks[i].state = TASK_DEAD;
+            fpu_forget(&tasks[i]);
             task_count--;
             break;
         }
@@ -582,6 +657,7 @@ void sched_reap_task(int id) {
         if(tasks[i].id==id && (tasks[i].state==TASK_ZOMBIE || tasks[i].state==TASK_DEAD)){
             if(tasks[i].stack_base){ for(uint32_t p=0;p<tasks[i].stack_pages;++p) pmm_free_page((uint8_t*)tasks[i].stack_base+p*4096); }
             cr3 = tasks[i].cr3;
+            fpu_forget(&tasks[i]);
             memset(&tasks[i],0,sizeof(tasks[i]));
             break;
         }
@@ -675,6 +751,7 @@ int sched_waitpid(int pid, int *status) {
                 int rid=t->id, code=t->exit_code;
                 if(t->stack_base){ for(uint32_t p=0;p<t->stack_pages;++p) pmm_free_page((uint8_t*)t->stack_base+p*4096); }
                 if(t->cr3) vmm_release_user_pml4((uint64_t *)(uintptr_t)t->cr3);
+                fpu_forget(t);
                 memset(t,0,sizeof(*t));
                 sched_lock_release(__slf12);
                 if(status) *status=code;

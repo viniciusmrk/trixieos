@@ -82,10 +82,11 @@ void pmm_init(uint32_t mb_info_addr) {
     /* Reserve first 1MB, kernel, and bitmap itself */
     mark_region(0, 0x100000, 0);
     /* Faixa [0x400000,0x2000000) NUNCA vai para o kernel: em VA identidade
-     * ela colide com a area de codigo do usuario (ELF em 0x400000) nos
+     * ela colide com a area de codigo do usuario (ELF em 0x1000000) nos
      * clones de PML4 — objetos do heap/backbuffer ai eram sombreados
      * pelas paginas de codigo (fault/corrupcao em contexto de syscall,
-     * ex.: servidor morria desenhando com >4 apps abertos). */
+     * ex.: servidor morria desenhando com >4 apps abertos). A imagem
+     * estatica do kernel termina antes de 0x1000000; a reserva cobre. */
     mark_region(0x400000, 0x2000000 - 0x400000, 0);
     uint64_t kernel_start = 0x100000;
     uint64_t kernel_end_addr = bitmap_addr + bitmap_size;

@@ -5,10 +5,70 @@
 #include "libirongfx.h"
 
 /* mem* proprios: apps sao linkados sem libc; o compilador pode emitir
- * chamadas para estes simbolos ao sintetizar copias. */
-void *memcpy(void *d, const void *s, unsigned long n){ uint8_t *dd=d; const uint8_t *ss=s; while(n--) *dd++=*ss++; return d; }
-void *memmove(void *d, const void *s, unsigned long n){ uint8_t *dd=d; const uint8_t *ss=s; if(dd<ss){ while(n--) *dd++=*ss++; } else { dd+=n; ss+=n; while(n--) *--dd=*--ss; } return d; }
-void *memset(void *d, int v, unsigned long n){ uint8_t *dd=d; while(n--) *dd++=(uint8_t)v; return d; }
+ * chamadas para estes simbolos ao sintetizar copias.
+ * SSE2 com dispatch CPUID (contexto seguro pelo lazy FPU do kernel:
+ * a 1a instrucao SSE apos troca de tarefa carrega o estado via #NM). */
+static int fx_sse2_ok(void){
+    static int c = -1;
+    if(c < 0){
+        uint32_t eax, ebx, ecx, edx, maxleaf;
+        __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
+        c = 0;
+        if(maxleaf >= 1){
+            __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(1));
+            c = (int)((edx >> 26) & 1u);
+        }
+    }
+    return c;
+}
+void *memcpy(void *d, const void *s, unsigned long n){
+    uint8_t *dd=d; const uint8_t *ss=s;
+    if(n >= 32 && fx_sse2_ok()){
+        unsigned long i = 0;
+        for(; i + 16 <= n; i += 16)
+            __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(dd+i),"r"(ss+i):"memory","xmm0");
+        for(; i < n; i++) dd[i] = ss[i];
+        return d;
+    }
+    while(n--) *dd++=*ss++;
+    return d;
+}
+void *memmove(void *d, const void *s, unsigned long n){
+    uint8_t *dd=d; const uint8_t *ss=s;
+    if(n >= 32 && fx_sse2_ok()){
+        if(dd <= ss){
+            unsigned long i = 0;
+            for(; i + 16 <= n; i += 16)
+                __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(dd+i),"r"(ss+i):"memory","xmm0");
+            for(; i < n; i++) dd[i] = ss[i];
+        } else {
+            unsigned long i = n;
+            while(i >= 16){
+                i -= 16;
+                __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(dd+i),"r"(ss+i):"memory","xmm0");
+            }
+            while(i > 0){ i--; dd[i] = ss[i]; }
+        }
+        return d;
+    }
+    if(dd<ss){ while(n--) *dd++=*ss++; } else { dd+=n; ss+=n; while(n--) *--dd=*--ss; }
+    return d;
+}
+void *memset(void *d, int v, unsigned long n){
+    uint8_t *dd=d;
+    if(n >= 32 && fx_sse2_ok()){
+        uint32_t p = (uint32_t)(uint8_t)v;
+        p |= p << 8; p |= p << 16;
+        __asm__ volatile("movd %0,%%xmm0; pshufd $0,%%xmm0,%%xmm0"::"r"(p):"xmm0");
+        unsigned long i = 0;
+        for(; i + 16 <= n; i += 16)
+            __asm__ volatile("movdqu %%xmm0,(%0)"::"r"(dd+i):"memory");
+        for(; i < n; i++) dd[i] = (uint8_t)v;
+        return d;
+    }
+    while(n--) *dd++=(uint8_t)v;
+    return d;
+}
 static int fx_seq(const char *a, const char *b){ if(!a||!b) return 0; while(*a&&*b){ if(*a!=*b) return 0; a++; b++; } return *a==*b; }
 
 /* ---------- superficie ---------- */

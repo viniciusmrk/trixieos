@@ -355,7 +355,7 @@ uint64_t *vmm_new_user_pml4(void){
     for(int i=256;i<512;i++) pml4[i] = kernel_pml4[i];
 
     /* Low half: share by default, but give each process private tables for
-     * user-mapped ranges (ELF code near 0x400000, stack near 0x80000000).
+     * user-mapped ranges (ELF code near 0x1000000, stack near 0x80000000).
      * This prevents elf_load_user from corrupting another process' mappings
      * while avoiding the huge cost of cloning the full identity map. */
     for(int i=0;i<256;i++){
@@ -376,7 +376,7 @@ uint64_t *vmm_new_user_pml4(void){
             if(!pd2) continue;
             /* Clone PTs for user-code/stack slots to avoid shared PT corruption. */
             if(pdpti == 0){
-                /* 0x400000 area: PD index 2 (and nearby) */
+                /* ELF em 0x1000000 = PD index 8; clona 0..15 (0-32MB) */
                 for(int k=0;k<16;k++) clone_user_pt(pd2, k);
             } else if(pdpti == 1){
                 /* stack near 0x80000000 maps into PDPT[1], high PD indexes */

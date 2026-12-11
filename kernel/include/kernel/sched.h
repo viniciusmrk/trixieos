@@ -39,6 +39,10 @@ typedef struct task {
     fd_ent_t fds[TASK_FD_MAX];
     struct task *next;
     uint64_t cpu_ticks; /* ticks como tarefa atual (nao-idle) */
+    /* Estado SIMD (FXSAVE/XSAVE) p/ lazy switching (#NM): 2048B
+     * alinhado (cobre XMM+YMM; AVX-512 futuro exigiria crescer). */
+    uint8_t fpu_state[2048] __attribute__((aligned(64)));
+    uint32_t fpu_used; /* 1 = estado ja inicializado na area */
 } task_t;
 
 void sched_init(void);
@@ -56,6 +60,18 @@ void sched_yield(void);
 int sched_task_count(void);
 void sched_block_current(void);
 void sched_wake(int id);
+/* Lazy FPU/SIMD: handler da excecao #NM (vetor 7) — salva o dono
+ * anterior e carrega o estado da tarefa corrente sob demanda.
+ * Chamado pelo isr_handler ANTES do caminho fatal de excecoes. */
+void sched_fpu_nm(struct interrupt_frame *f);
+/* Marca CR0.TS (bit 3): proxima instrucao SSE/AVX da tarefa que
+ * assumir esta CPU dispara #NM e o estado e carregado lazy. */
+static inline void sched_fpu_set_ts(void){
+    uint64_t v;
+    __asm__ volatile("mov %%cr0,%0":"=r"(v));
+    v |= 8ull;
+    __asm__ volatile("mov %0,%%cr0"::"r"(v):"memory");
+}
 void sched_sleep_ms(uint32_t ms);
 void sched_stats(uint64_t *ticks, uint64_t *switches, uint64_t *steals, int cpu);
 void sched_cpu_usage(int cpu, uint64_t *total_ticks, uint64_t *idle_ticks);

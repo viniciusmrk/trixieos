@@ -64,6 +64,13 @@ static void serial_hex64(uint64_t v) {
 }
 
 uint64_t isr_handler(struct interrupt_frame *f) {
+    /* #NM (Device Not Available): lazy FPU/SIMD — carrega o estado
+     * da tarefa corrente e retorna (a instrucao que faultou roda
+     * em seguida). NUNCA cai no caminho fatal de excecoes abaixo. */
+    if (f->int_no == 7) {
+        sched_fpu_nm(f);
+        return (uint64_t)f;
+    }
     if (f->int_no < 32) {
         /* Falha em contexto de usuario: encerra so a tarefa (como um
          * SIGSEGV), nao o sistema inteiro. Falha no kernel continua panic. */

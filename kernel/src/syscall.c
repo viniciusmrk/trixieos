@@ -37,7 +37,7 @@ static void touch_user_range(uint64_t addr, uint64_t len){
 
 typedef struct { uint32_t w,h,pitch,bpp; } fb_info_t;
 /* IronGFX (libirongfx): info da superficie mapeada no VA do dono.
- * Arena fixa por processo em 0x10000000 (64MB): ELF fica em 0x400000,
+ * Arena fixa por processo em 0x10000000 (64MB): ELF fica em 0x1000000,
  * heap em 0x40000000 — sem colisao com nenhuma regiao existente. */
 typedef struct { uint64_t va; uint32_t w,h,pitch; uint32_t gpu; uint32_t gen; uint32_t pad; } fx_info_t;
 #define FX_ARENA_VA 0x10000000ULL

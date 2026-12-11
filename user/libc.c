@@ -5,17 +5,66 @@
 int errno = 0;
 
 /* ==================== memory ==================== */
+/* SSE2 com dispatch CPUID (leaf 1 EDX.26): o contexto XMM e'
+ * protegido pelo lazy FPU do kernel (#NM na 1a SSE apos troca). */
+static int libc_sse2_ok(void){
+    static int c = -1;
+    if(c < 0){
+        uint32_t eax, ebx, ecx, edx, maxleaf;
+        __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
+        c = 0;
+        if(maxleaf >= 1){
+            __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(1));
+            c = (int)((edx >> 26) & 1u);
+        }
+    }
+    return c;
+}
 void *memcpy(void *dst, const void *src, size_t n){
     uint8_t *d=(uint8_t*)dst; const uint8_t *s=(const uint8_t*)src;
+    if(n >= 32 && libc_sse2_ok()){
+        size_t i = 0;
+        for(; i + 16 <= n; i += 16)
+            __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(d+i),"r"(s+i):"memory","xmm0");
+        for(; i < n; i++) d[i] = s[i];
+        return dst;
+    }
     for(size_t i=0;i<n;i++) d[i]=s[i];
     return dst;
 }
 void *memset(void *dst, int c, size_t n){
-    uint8_t *d=(uint8_t*)dst; for(size_t i=0;i<n;i++) d[i]=(uint8_t)c; return dst;
+    uint8_t *d=(uint8_t*)dst;
+    if(n >= 32 && libc_sse2_ok()){
+        uint32_t p = (uint32_t)(uint8_t)c;
+        p |= p << 8; p |= p << 16;
+        __asm__ volatile("movd %0,%%xmm0; pshufd $0,%%xmm0,%%xmm0"::"r"(p):"xmm0");
+        size_t i = 0;
+        for(; i + 16 <= n; i += 16)
+            __asm__ volatile("movdqu %%xmm0,(%0)"::"r"(d+i):"memory");
+        for(; i < n; i++) d[i] = (uint8_t)c;
+        return dst;
+    }
+    for(size_t i=0;i<n;i++) d[i]=(uint8_t)c; return dst;
 }
 void *memmove(void *dst, const void *src, size_t n){
     uint8_t *d=(uint8_t*)dst; const uint8_t *s=(const uint8_t*)src;
     if(d==s||n==0) return dst;
+    if(n >= 32 && libc_sse2_ok()){
+        if(d < s){
+            size_t i = 0;
+            for(; i + 16 <= n; i += 16)
+                __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(d+i),"r"(s+i):"memory","xmm0");
+            for(; i < n; i++) d[i] = s[i];
+        } else {
+            size_t i = n;
+            while(i >= 16){
+                i -= 16;
+                __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(d+i),"r"(s+i):"memory","xmm0");
+            }
+            while(i > 0){ i--; d[i] = s[i]; }
+        }
+        return dst;
+    }
     if(d<s){ for(size_t i=0;i<n;i++) d[i]=s[i]; }
     else { for(size_t i=n;i>0;i--) d[i-1]=s[i-1]; }
     return dst;

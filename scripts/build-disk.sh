@@ -25,7 +25,7 @@ make -j4
 objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 
-USER_CFLAGS="-std=c11 -ffreestanding -nostdlib -static -m64 -mcmodel=small -mno-red-zone -Os -Iuser -Wl,-e,_start -Wl,-Ttext-segment=0x400000"
+USER_CFLAGS="-std=c11 -ffreestanding -nostdlib -static -m64 -mcmodel=small -mno-red-zone -Os -Iuser -Wl,-e,_start -Wl,-Ttext-segment=0x1000000"
 build_app() { # src dst
   mkdir -p "$(dirname "$2")"
   gcc $USER_CFLAGS -o "$2" "$1" user/libirongfx.c
