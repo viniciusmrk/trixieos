@@ -53,6 +53,9 @@ void gfx2d_reset_clip(void);
 void gfx2d_present(void);
 /* Fila de renderizacao: composicao (backbuffer) roda no ultimo nucleo */
 int  gfx2d_render_offload_active(void);
+/* Ultimo nucleo reservado ao scheduler apenas com a fila ativa;
+ * GPU pronta (BCS/Bochs) libera todos os nucleos p/ tarefas. */
+int  gfx2d_render_reserved(void);
 int  gfx2d_render_enqueue_fill(int x,int y,int w,int h,uint32_t rgb);
 int  gfx2d_render_enqueue_rect(int x,int y,int w,int h,uint32_t rgb);
 int  gfx2d_render_enqueue_clear(uint32_t rgb);

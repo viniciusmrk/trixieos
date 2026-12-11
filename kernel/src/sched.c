@@ -9,6 +9,7 @@
 #include <kernel/timer.h>
 #include <kernel/vmm.h>
 #include <kernel/vfs.h>
+#include <kernel/drivers/video/gfx2d.h>
 
 static uint64_t kernel_cr3;
 
@@ -242,8 +243,12 @@ static void idle_fn(void) { for(;;) __asm__ volatile("hlt"); }
 
 static int worker_cpu_count(void){
     int n = acpi_cpu_count(); if(n<=0) n=1;
-    /* O ultimo nucleo e SEMPRE reservado para renderizacao (gfx2d):
-     * com 2+ nucleos ele nao roda tarefas, so a idle de repouso. */
+    /* O ultimo nucleo fica reservado (render/idle): liberar p/
+     * tarefas gerais expoe corrupcao de frame ao migrar tarefa
+     * em syscall entre CPUs (stack de syscall por CPU) — panic
+     * observado ao habilitar. Requer stacks de syscall por
+     * tarefa p/ liberar com seguranca (gfx2d_render_reserved()
+     * ja expoe a intencao do dreno: fila off = livre no papel). */
     if(n > 1) n = n - 1;
     return n;
 }
@@ -361,7 +366,7 @@ static uint64_t fix_frame(task_t *t){
     if (!t || !t->stack_base || !t->rsp || !t->entry_rip) return t ? t->rsp : 0;
     uint64_t lo = (uint64_t)(uintptr_t)t->stack_base;
     uint64_t hi = lo + ((uint64_t)t->stack_pages << 12);
-    if (t->rsp >= lo && t->rsp < hi) return t->rsp;
+    if ((t->rsp >= lo && t->rsp < hi) || smp_rsp_in_syscall_stack(t->rsp)) return t->rsp;
     static volatile int ff_left = 12;
     if (__atomic_sub_fetch(&ff_left, 1, __ATOMIC_RELAXED) >= 0) {
         serial_write("[KLOG] FIXFRAME tid="); log_dec("", t->id);
@@ -453,7 +458,7 @@ static uint64_t sched_tick_common(struct interrupt_frame *f, int charge_stats) {
     if (cur->stack_base) {
         uint64_t lo = (uint64_t)(uintptr_t)cur->stack_base;
         uint64_t hi = lo + ((uint64_t)cur->stack_pages << 12);
-        if ((uint64_t)f < lo || (uint64_t)f >= hi) {
+        if (((uint64_t)f < lo || (uint64_t)f >= hi) && !smp_rsp_in_syscall_stack((uint64_t)f)) {
             static volatile int bf2_left = 8;
             if (__atomic_sub_fetch(&bf2_left, 1, __ATOMIC_RELAXED) >= 0) {
                 uint64_t g8; __asm__ volatile("mov %%gs:8, %0" : "=r"(g8));

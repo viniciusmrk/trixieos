@@ -987,6 +987,8 @@ static volatile uint64_t rq_ops_done, rq_flush_timeouts, rq_max_backlog, rq_drai
 static int rq_active, rq_init_done, rq_render_cpu;
 static int rq_override = -1; /* -1 auto, 0 off, 1 on (cmdline render_offload=) */
 void gfx2d_set_render_offload_override(int v){ rq_override = v; }
+static volatile int rq_reserved = 1; /* ate a init decidir (GPU pronta libera) */
+int gfx2d_render_reserved(void){ return rq_reserved; }
 static uint64_t tsc_hz;
 
 static uint64_t rq_rdtsc(void){ uint32_t lo, hi; __asm__ volatile("rdtsc":"=a"(lo),"=d"(hi)); return ((uint64_t)hi << 32) | lo; }
@@ -1004,8 +1006,10 @@ static void rq_ensure_init(void){
     if (rq_override==0 || (rq_override<0 && (irongfx_ready() || bochs_gpu_ready()))) {
         if (rq_override==0) serial_write("[KLOG] render: fila DESATIVADA via cmdline (render_offload=off)\n");
         else serial_write("[KLOG] render: fila desativada (GPU ok Intel BCS/Bochs — todas as CPUs livres p/ o sistema)\n");
+        rq_reserved = 0;
         return;
     }
+    rq_reserved = 1;
     rq_render_cpu = n - 1;
     spinlock_init(&rq_lock);
     uint64_t t0 = rq_rdtsc();

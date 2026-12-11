@@ -32,12 +32,22 @@ typedef struct { uint64_t self; uint64_t syscall_rsp; uint64_t user_rsp; uint64_
 static cpu_local_t cpu_locals[32];
 
 static inline void wrmsr(uint32_t msr, uint64_t val){ uint32_t lo=(uint32_t)val, hi=(uint32_t)(val>>32); __asm__ volatile("wrmsr"::"c"(msr),"a"(lo),"d"(hi)); }
+/* Frame salvo pode legalmente estar na stack de syscall da CPU
+ * (tarefa preemptada no meio de syscall antes do primeiro switch
+ * sets gs:8 p/ a stack privada): aceita essas faixas como validas. */
+int smp_rsp_in_syscall_stack(uint64_t rsp){
+    for (int i = 0; i < 32; i++) {
+        uint64_t top = cpu_locals[i].syscall_rsp;
+        if (top && rsp >= top - 16384 && rsp < top) return 1;
+    }
+    return 0;
+}
 static void cpu_local_init(int idx, uint8_t apic_id){
     cpu_locals[idx].self=(uint64_t)&cpu_locals[idx];
     cpu_locals[idx].cpu_index=(uint32_t)idx;
     cpu_locals[idx].lapic_id=apic_id;
-    void *stk = pmm_alloc_page();
-    if (stk) { cpu_locals[idx].syscall_rsp = (uint64_t)(uintptr_t)stk + 4096; cpu_locals[idx].bootstrap_rsp = cpu_locals[idx].syscall_rsp; gdt_set_rsp0(idx, cpu_locals[idx].syscall_rsp); }
+    void *stk = pmm_alloc_pages(4);
+    if (stk) { cpu_locals[idx].syscall_rsp = (uint64_t)(uintptr_t)stk + 16384; cpu_locals[idx].bootstrap_rsp = cpu_locals[idx].syscall_rsp; gdt_set_rsp0(idx, cpu_locals[idx].syscall_rsp); }
     wrmsr(0xC0000101,(uint64_t)&cpu_locals[idx]); /* GS_BASE = kernel */
     wrmsr(0xC0000102,0); /* KERNEL_GS_BASE = user (swapped on syscall) */
 }
