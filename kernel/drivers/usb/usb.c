@@ -20,6 +20,16 @@ extern int32_t rs_usb_hid_kbd_feed(const uint8_t *r, uint8_t *out);
 extern void rs_usb_trb_encode(uint8_t *out, uint32_t lo, uint32_t hi, uint32_t status, uint32_t control);
 extern void rs_usb_qtd_fill(uint8_t *out, uint32_t next, uint8_t pid, uint16_t len, uint8_t toggle, uint32_t buf_phys);
 extern void rs_usb_cbw_build(uint8_t *out, uint32_t tag, uint32_t len, int dir_in, const uint8_t *cb, uint8_t cb_len);
+/* Estagio 2: decode de eventos, comandos, SCSI e descritores */
+extern uint64_t rs_usb_evt_decode(uint32_t lo, uint32_t status, uint32_t control);
+extern uint32_t rs_usb_cmd_control(uint32_t typ, uint32_t slot, uint32_t dci);
+extern uint32_t rs_usb_dci_from_addr(uint8_t addr);
+extern uint32_t rs_usb_epctx_dw1(uint32_t state, uint32_t etype, uint32_t mps);
+extern uint32_t rs_usb_speed_mps(uint32_t speed);
+extern void rs_usb_scsi_rw10_cb(uint8_t *out, int32_t write, uint32_t lba, uint16_t count);
+extern void rs_usb_scsi_inquiry_cb(uint8_t *out);
+extern void rs_usb_scsi_capacity_parse(const uint8_t *buf, uint64_t *sectors, uint32_t *ssz);
+extern void rs_usb_parse_config(const uint8_t *buf, uint16_t tot, uint8_t *out);
 #endif
 
 /*
@@ -313,7 +323,12 @@ static int xhci_next_event(uint32_t *type,uint32_t *cc,uint32_t *slot,uint32_t *
     uint64_t fl=spinlock_acquire_irqsave(&evt_lock);
     trb_t *ev=&evt_ring[evt_idx];
     if((ev->control&1)!=evt_cycle){ spinlock_release_irqrestore(&evt_lock,fl); return 0; }
+#ifdef TRIXIE_RS_USB
+    { uint64_t pk = rs_usb_evt_decode(ev->lo, ev->status, ev->control);
+      *type=(uint32_t)(pk&0x3F); *cc=(uint32_t)((pk>>8)&0xFF); *slot=(uint32_t)((pk>>16)&0xFF); *epid=(uint32_t)((pk>>24)&0x1F); }
+#else
     *type=(ev->control>>10)&0x3F; *cc=(ev->status>>24)&0xFF; *slot=(ev->control>>24)&0xFF; *epid=(ev->control>>16)&0x1F;
+#endif
     evt_idx++; if(evt_idx>=EVT_RING_SIZE){evt_idx=0; evt_cycle^=1;}
     xhci_ack_event();
     if(*type==32){ xfer_last_slot=*slot; xfer_last_ep=*epid; xfer_last_cc=*cc; xfer_done_counter++; }
@@ -457,7 +472,11 @@ static int xhci_address_device(uint8_t port1, uint8_t slot) {
     if(!xhci_op || !dcbaa) return -1;
     uint32_t sc = rd32(xhci_op, 0x400 + (uint32_t)(port1-1)*0x10);
     uint32_t speed = (sc >> 10) & 0xF;
+#ifdef TRIXIE_RS_USB
+    uint16_t mps = (uint16_t)rs_usb_speed_mps(speed);
+#else
     uint16_t mps = (speed==4||speed>=5)?512:(speed==3||speed==1)?64:8;
+#endif
 
     uint8_t *input = (uint8_t*)pmm_alloc_page();
     uint8_t *devctx = (uint8_t*)pmm_alloc_page();
@@ -472,14 +491,22 @@ static int xhci_address_device(uint8_t port1, uint8_t slot) {
     slotctx[0] = (1u<<27) | ((uint32_t)speed<<20);
     slotctx[1] = ((uint32_t)port1 << 16);
     uint32_t *ep0ctx = (uint32_t*)(input + cs*2);
+#ifdef TRIXIE_RS_USB
+    ep0ctx[1] = rs_usb_epctx_dw1(3, 4, mps);
+#else
     ep0ctx[1] = (3u<<1) | (4u<<3) | ((uint32_t)mps<<16);
+#endif
     uint64_t ep0_addr = (uint64_t)(uintptr_t)ep0;
     ep0ctx[2] = (uint32_t)ep0_addr | 1;
     ep0ctx[3] = (uint32_t)(ep0_addr >> 32);
     ep0ctx[4] = 8;
+#ifdef TRIXIE_RS_USB
+    rs_usb_trb_encode((uint8_t*)&ep0[CMD_RING_SIZE-1], (uint32_t)ep0_addr, (uint32_t)(ep0_addr>>32), 0, TRB_TYPE(6) | (1<<1) | 1);
+#else
     ep0[CMD_RING_SIZE-1].lo = (uint32_t)ep0_addr;
     ep0[CMD_RING_SIZE-1].hi = (uint32_t)(ep0_addr>>32);
     ep0[CMD_RING_SIZE-1].control = TRB_TYPE(6) | (1<<1) | 1;
+#endif
 
     dcbaa[slot] = (uint64_t)(uintptr_t)devctx;
     uint64_t in_addr = (uint64_t)(uintptr_t)input;
@@ -488,7 +515,11 @@ static int xhci_address_device(uint8_t port1, uint8_t slot) {
     for (int attempt = 0; attempt < 3 && r != 0; ++attempt) {
         if (attempt > 0) { xhci_wait_ticks(2); serial_write("[KLOG] USB: AddressDevice retry "); putdec(attempt+1); serial_write("\n"); }
         cc = 0; out_slot = 0;
+#ifdef TRIXIE_RS_USB
+        r = xhci_cmd_submit((uint32_t)in_addr, (uint32_t)(in_addr>>32), 0, rs_usb_cmd_control(11, slot, 0), &cc, &out_slot);
+#else
         r = xhci_cmd_submit((uint32_t)in_addr, (uint32_t)(in_addr>>32), 0, TRB_TYPE(11) | ((uint32_t)slot<<24), &cc, &out_slot);
+#endif
         serial_write("[KLOG] USB: xHCI AddressDevice cc="); putdec(cc); serial_write(" slot="); putdec(slot); serial_write(r==0?" ok\n":" fail\n");
     }
     if (r==0) { ep0_ring_cur = ep0; ep0_idx_cur = 0; ep0_cycle_cur = 1; xhci_wait_ticks(2); }
@@ -541,7 +572,13 @@ static int msc_scsi_test_unit_ready(void){
     uint8_t cb[6]={0}; cb[0]=0x00; return msc_bot_exec(cb,6,0,0,1);
 }
 static int msc_scsi_inquiry(void){
-    uint8_t cb[6]={0}; uint8_t buf[36]; cb[0]=0x12; cb[4]=36; memset(buf,0,sizeof(buf));
+    uint8_t cb[6]={0}; uint8_t buf[36];
+#ifdef TRIXIE_RS_USB
+    rs_usb_scsi_inquiry_cb(cb);
+#else
+    cb[0]=0x12; cb[4]=36;
+#endif
+    memset(buf,0,sizeof(buf));
     if(msc_bot_exec(cb,6,buf,36,1)!=0) return -1;
     char vend[9]={0}, prod[17]={0}; for(int i=0;i<8;i++) vend[i]=buf[8+i]; for(int i=0;i<16;i++) prod[i]=buf[16+i];
     serial_write("[KLOG] USB MSC INQUIRY: "); serial_write(vend); serial_write(" "); serial_write(prod); serial_write("\n");
@@ -550,19 +587,34 @@ static int msc_scsi_inquiry(void){
 static int msc_scsi_read_capacity(uint64_t *sectors, uint32_t *ssz){
     uint8_t cb[10]={0}; uint8_t buf[8]; cb[0]=0x25; memset(buf,0,sizeof(buf));
     if(msc_bot_exec(cb,10,buf,8,1)!=0) return -1;
-    uint32_t last_lba=be32(buf); uint32_t bsz=be32(buf+4);
+    uint32_t bsz;
+#ifdef TRIXIE_RS_USB
+    rs_usb_scsi_capacity_parse(buf, sectors, ssz); bsz = *ssz;
+#else
+    uint32_t last_lba=be32(buf); bsz=be32(buf+4);
     if(bsz==0) bsz=512;
     *sectors = (uint64_t)last_lba + 1;
     *ssz = bsz;
+#endif
     serial_write("[KLOG] USB MSC capacity sectors="); putdec((int)(*sectors>0x7FFFFFFF?0x7FFFFFFF:*sectors)); serial_write(" bsz="); putdec((int)bsz); serial_write("\n");
     return 0;
 }
 static int msc_scsi_read10(uint32_t lba, uint16_t count, void *buf){
-    uint8_t cb[10]={0}; cb[0]=0x28; wrbe32(cb+2,lba); wrbe16(cb+7,count);
+    uint8_t cb[10]={0};
+#ifdef TRIXIE_RS_USB
+    rs_usb_scsi_rw10_cb(cb, 0, lba, count);
+#else
+    cb[0]=0x28; wrbe32(cb+2,lba); wrbe16(cb+7,count);
+#endif
     return msc_bot_exec(cb,10,buf,(uint32_t)count*512,1);
 }
 static int msc_scsi_write10(uint32_t lba, uint16_t count, const void *buf){
-    uint8_t cb[10]={0}; cb[0]=0x2A; wrbe32(cb+2,lba); wrbe16(cb+7,count);
+    uint8_t cb[10]={0};
+#ifdef TRIXIE_RS_USB
+    rs_usb_scsi_rw10_cb(cb, 1, lba, count);
+#else
+    cb[0]=0x2A; wrbe32(cb+2,lba); wrbe16(cb+7,count);
+#endif
     return msc_bot_exec(cb,10,(void*)buf,(uint32_t)count*512,0);
 }
 
@@ -625,20 +677,32 @@ static int usb_msc_init_device(uint8_t slot, uint8_t port, uint8_t dci_in, uint8
 
 static int xhci_cmd_reset_ep(uint8_t slot, uint8_t dci){
     uint32_t cc=0;
+#ifdef TRIXIE_RS_USB
+    int r = xhci_cmd_submit(0,0,0, rs_usb_cmd_control(15, slot, dci), &cc, 0); /* 15=Reset EP */
+#else
     int r = xhci_cmd_submit(0,0,0, TRB_TYPE(15) | ((uint32_t)slot<<24) | ((uint32_t)dci<<16), &cc, 0); /* 15=Reset EP */
+#endif
     serial_write("[KLOG] USB: ResetEP slot="); putdec(slot); serial_write(" dci="); putdec(dci); serial_write(" cc="); putdec(cc); serial_write(r==0?" ok\n":" fail\n");
     return r;
 }
 static int xhci_cmd_stop_ep(uint8_t slot, uint8_t dci){
     uint32_t cc=0;
+#ifdef TRIXIE_RS_USB
+    int r = xhci_cmd_submit(0,0,0, rs_usb_cmd_control(16, slot, dci), &cc, 0); /* 16=Stop EP */
+#else
     int r = xhci_cmd_submit(0,0,0, TRB_TYPE(16) | ((uint32_t)slot<<24) | ((uint32_t)dci<<16), &cc, 0); /* 16=Stop EP */
+#endif
     serial_write("[KLOG] USB: StopEP slot="); putdec(slot); serial_write(" dci="); putdec(dci); serial_write(" cc="); putdec(cc); serial_write(r==0?" ok\n":" fail\n");
     return r;
 }
 static int xhci_cmd_set_tr_dequeue(uint8_t slot, uint8_t dci, uint64_t deq, uint8_t cycle){
     uint32_t cc=0;
     uint64_t ptr = deq | cycle;
+#ifdef TRIXIE_RS_USB
+    int r = xhci_cmd_submit((uint32_t)ptr, (uint32_t)(ptr>>32), 0, rs_usb_cmd_control(17, slot, dci), &cc, 0); /* 17=Set TR Dequeue */
+#else
     int r = xhci_cmd_submit((uint32_t)ptr, (uint32_t)(ptr>>32), 0, TRB_TYPE(17) | ((uint32_t)slot<<24) | ((uint32_t)dci<<16), &cc, 0); /* 17=Set TR Dequeue */
+#endif
     serial_write("[KLOG] USB: SetTRDeq cc="); putdec(cc); serial_write(r==0?" ok\n":" fail\n");
     return r;
 }
@@ -675,10 +739,24 @@ static int xhci_enumerate_port_raw(uint8_t p) {
         if (xhci_ep0_control(slot, 0x80, 6, 0x0200, 0, tot, buf)!=0) return -1;
         uint8_t cfg_val = buf[5];
         typedef struct { uint8_t addr,attr,interval,prot,iface; uint16_t mps; } hid_ep_t;
-        hid_ep_t heps[2]; int hep_n=0; int cur_prot=-1; uint8_t cur_iface=0;
+        hid_ep_t heps[2]; int hep_n=0;
         /* MSC: class 8, subclass 6 (SCSI), protocol 0x50 (BOT) */
-        int cur_msc = 0; uint8_t msc_iface = 0;
+        uint8_t msc_iface = 0;
         uint8_t msc_ep_in=0, msc_ep_out=0; uint16_t msc_mps_in_l=0, msc_mps_out_l=0;
+        int is_msc = 0;
+#ifdef TRIXIE_RS_USB
+        { uint8_t po[32]; rs_usb_parse_config(buf, tot, po);
+          hep_n = po[16]; is_msc = po[17]; msc_iface = po[18];
+          msc_ep_in = po[19]; msc_ep_out = po[20];
+          msc_mps_in_l = (uint16_t)po[21]|((uint16_t)po[22]<<8);
+          msc_mps_out_l = (uint16_t)po[23]|((uint16_t)po[24]<<8);
+          for (int i=0;i<hep_n && i<2;i++) {
+              heps[i].addr=po[i*8+0]; heps[i].attr=po[i*8+1]; heps[i].interval=po[i*8+2];
+              heps[i].prot=po[i*8+3]; heps[i].iface=po[i*8+4];
+              heps[i].mps=(uint16_t)po[i*8+5]|((uint16_t)po[i*8+6]<<8);
+          } }
+#else
+        { int cur_prot=-1; uint8_t cur_iface=0; int cur_msc = 0;
         for (uint16_t off=0; off+2<=tot; ) {
             uint8_t len=buf[off], type=buf[off+1]; if(len==0) break;
             if (type==4 && len>=9) {
@@ -698,8 +776,9 @@ static int xhci_enumerate_port_raw(uint8_t p) {
                 }
             }
             off += len;
-        }
-        int is_msc = (msc_ep_in && msc_ep_out) ? 1 : 0;
+        } }
+        is_msc = (msc_ep_in && msc_ep_out) ? 1 : 0;
+#endif
         if (hep_n==0 && !is_msc) { serial_write("[KLOG] USB: no HID/MSC endpoint\n"); return -1; }
         if (xhci_ep0_control(slot, 0x00, 9, cfg_val, 0, 0, 0)!=0) return -1;
         for(int i=0;i<hep_n;++i) (void)xhci_ep0_control(slot, 0x21, 0x0B, 0, heps[i].iface, 0, 0); /* SET_PROTOCOL boot */
@@ -717,14 +796,22 @@ static int xhci_enumerate_port_raw(uint8_t p) {
         int new_kbd=0, new_ms=0;
         for (int e=0;e<hep_n;++e) {
             uint8_t ep_num = heps[e].addr & 0x0F, ep_in = (heps[e].addr&0x80)?1:0;
+#ifdef TRIXIE_RS_USB
+            uint32_t dci = rs_usb_dci_from_addr(heps[e].addr);
+#else
             uint32_t dci = ep_num*2 + ep_in;
+#endif
             if (dci > max_dci) max_dci=dci;
             add_flags |= (1u<<dci);
             trb_t *ep_ring = (trb_t*)pmm_alloc_page(); if(!ep_ring) { serial_write("[KLOG] USB: ep ring oom\n"); return -1; }
             memset(ep_ring,0,4096);
             uint32_t *epctx = (uint32_t*)(input + cs*(dci+1));
             uint8_t etype = (heps[e].attr&3)==3 ? (ep_in?7:3) : (ep_in?6:2);
+#ifdef TRIXIE_RS_USB
+            epctx[1] = rs_usb_epctx_dw1(3, etype, heps[e].mps);
+#else
             epctx[1] = (3u<<1) | ((uint32_t)etype<<3) | ((uint32_t)heps[e].mps<<16);
+#endif
             /* Interval (DW0 bits 23:16) p/ endpoints de interrupcao: sem
              * ele o controlador real usa intervalo enorme padrao e o
              * mouse parece em camera lenta (QEMU ignora o campo). */
@@ -732,8 +819,12 @@ static int xhci_enumerate_port_raw(uint8_t p) {
             uint64_t ering = (uint64_t)(uintptr_t)ep_ring;
             epctx[2] = (uint32_t)ering | 1; epctx[3] = (uint32_t)(ering>>32);
             epctx[4] = heps[e].mps;
+#ifdef TRIXIE_RS_USB
+            rs_usb_trb_encode((uint8_t*)&ep_ring[CMD_RING_SIZE-1], (uint32_t)ering, (uint32_t)(ering>>32), 0, TRB_TYPE(6)|(1<<1)|1);
+#else
             ep_ring[CMD_RING_SIZE-1].lo=(uint32_t)ering; ep_ring[CMD_RING_SIZE-1].hi=(uint32_t)(ering>>32);
             ep_ring[CMD_RING_SIZE-1].control=TRB_TYPE(6)|(1<<1)|1;
+#endif
             if (heps[e].prot==1 && !hid_ready) { hid_slot=slot; hid_dci=(uint8_t)dci; hid_ring=ep_ring; hid_idx=0; hid_cycle=1; hid_ready=1; new_kbd=1; }
             else if (heps[e].prot==2 && !ms_ready) { ms_slot=slot; ms_dci=(uint8_t)dci; ms_port=p; ms_ring=ep_ring; ms_idx=0; ms_cycle=1; ms_ready=1; new_ms=1; ms_recover_due=0; ms_cc4_streak=0; ms_last_ms_tick=timer_get_ticks(); ms_last_recover_tick=0; }
             serial_write("[KLOG] USB: HID prot="); putdec(heps[e].prot); serial_write(" ep="); puthex32(heps[e].addr); serial_write(" dci="); putdec(dci); serial_write("\n");
@@ -748,19 +839,31 @@ static int xhci_enumerate_port_raw(uint8_t p) {
                 uint8_t eaddr = mi==0 ? msc_ep_in : msc_ep_out;
                 uint16_t emps = mi==0 ? msc_mps_in_l : msc_mps_out_l;
                 uint8_t ep_num = eaddr & 0x0F, ep_in = (eaddr&0x80)?1:0;
+#ifdef TRIXIE_RS_USB
+                uint32_t dci = rs_usb_dci_from_addr(eaddr);
+#else
                 uint32_t dci = ep_num*2 + ep_in;
+#endif
                 if (dci > max_dci) max_dci=dci;
                 add_flags |= (1u<<dci);
                 trb_t *ep_ring = (trb_t*)pmm_alloc_page(); if(!ep_ring) { serial_write("[KLOG] USB: msc ring oom\n"); is_msc=0; break; }
                 memset(ep_ring,0,4096);
                 uint32_t *epctx = (uint32_t*)(input + cs*(dci+1));
                 uint8_t etype = ep_in ? 6 : 2; /* bulk in/out */
+#ifdef TRIXIE_RS_USB
+                epctx[1] = rs_usb_epctx_dw1(0, etype, emps);
+#else
                 epctx[1] = (0u<<1) | ((uint32_t)etype<<3) | ((uint32_t)emps<<16);
+#endif
                 uint64_t ering = (uint64_t)(uintptr_t)ep_ring;
                 epctx[2] = (uint32_t)ering | 1; epctx[3] = (uint32_t)(ering>>32);
                 epctx[4] = emps;
+#ifdef TRIXIE_RS_USB
+                rs_usb_trb_encode((uint8_t*)&ep_ring[CMD_RING_SIZE-1], (uint32_t)ering, (uint32_t)(ering>>32), 0, TRB_TYPE(6)|(1<<1)|1);
+#else
                 ep_ring[CMD_RING_SIZE-1].lo=(uint32_t)ering; ep_ring[CMD_RING_SIZE-1].hi=(uint32_t)(ering>>32);
                 ep_ring[CMD_RING_SIZE-1].control=TRB_TYPE(6)|(1<<1)|1;
+#endif
                 if (ep_in) { msc_rin=ep_ring; msc_dci_in_l=(uint8_t)dci; }
                 else { msc_rout=ep_ring; msc_dci_out_l=(uint8_t)dci; }
                 serial_write("[KLOG] USB: MSC ep="); puthex32(eaddr); serial_write(" dci="); putdec(dci); serial_write("\n");
@@ -769,7 +872,11 @@ static int xhci_enumerate_port_raw(uint8_t p) {
         icc[1] = add_flags;
         slotctx_in[0] = (slotctx_in[0] & ~(0x1Fu<<27)) | (max_dci<<27);
         uint32_t cc2=0; uint8_t os=0; uint64_t inaddr=(uint64_t)(uintptr_t)input;
+#ifdef TRIXIE_RS_USB
+        int cr = xhci_cmd_submit((uint32_t)inaddr,(uint32_t)(inaddr>>32),0,rs_usb_cmd_control(12, slot, 0),&cc2,&os);
+#else
         int cr = xhci_cmd_submit((uint32_t)inaddr,(uint32_t)(inaddr>>32),0,TRB_TYPE(12)|((uint32_t)slot<<24),&cc2,&os);
+#endif
         serial_write("[KLOG] USB: ConfigureEP cc="); putdec(cc2); serial_write(cr==0?" ok\n":" fail\n");
         if (cr!=0) return -1;
         if (new_kbd && hid_ready) {
@@ -779,16 +886,26 @@ static int xhci_enumerate_port_raw(uint8_t p) {
             } else {
                 hid_buf=(uint8_t*)pmm_alloc_page();
                 if(hid_buf){ memset(hid_buf,0,4096); hid_idx=0; hid_cycle=1;
+#ifdef TRIXIE_RS_USB
+                    { uint32_t i=hid_idx++; rs_usb_trb_encode((uint8_t*)&hid_ring[i], (uint32_t)(uintptr_t)hid_buf, (uint32_t)((uint64_t)(uintptr_t)hid_buf>>32), 8, TRB_TYPE(1)|(1<<5)|hid_cycle); }
+                    if (hid_idx >= CMD_RING_SIZE-1) { uint64_t a=(uint64_t)(uintptr_t)hid_ring; rs_usb_trb_encode((uint8_t*)&hid_ring[CMD_RING_SIZE-1], (uint32_t)a, (uint32_t)(a>>32), 0, TRB_TYPE(6)|(1<<1)|hid_cycle); hid_cycle^=1; hid_idx=0; }
+#else
                     trb_t *t=&hid_ring[hid_idx++]; t->lo=(uint32_t)(uintptr_t)hid_buf; t->hi=(uint32_t)((uint64_t)(uintptr_t)hid_buf>>32); t->status=8; t->control=TRB_TYPE(1)|(1<<5)|hid_cycle;
                     if (hid_idx >= CMD_RING_SIZE-1) { trb_t *l=&hid_ring[CMD_RING_SIZE-1]; uint64_t a=(uint64_t)(uintptr_t)hid_ring; l->lo=(uint32_t)a; l->hi=(uint32_t)(a>>32); l->status=0; l->control=TRB_TYPE(6)|(1<<1)|hid_cycle; hid_cycle^=1; hid_idx=0; }
+#endif
                     xhci_ring_doorbell(hid_slot,hid_dci); serial_write("[KLOG] USB: HID kbd armed\n");
                 } else hid_ready=0;
             }
         }
         if (new_ms && ms_ready) {
             ms_buf=(uint8_t*)pmm_alloc_page(); if(ms_buf){ memset(ms_buf,0,4096);
+#ifdef TRIXIE_RS_USB
+            { uint32_t i=ms_idx++; rs_usb_trb_encode((uint8_t*)&ms_ring[i], (uint32_t)(uintptr_t)ms_buf, (uint32_t)((uint64_t)(uintptr_t)ms_buf>>32), 4, TRB_TYPE(1)|(1<<5)|ms_cycle); }
+            if (ms_idx>=CMD_RING_SIZE-1){uint64_t a=(uint64_t)(uintptr_t)ms_ring; rs_usb_trb_encode((uint8_t*)&ms_ring[CMD_RING_SIZE-1], (uint32_t)a, (uint32_t)(a>>32), 0, TRB_TYPE(6)|(1<<1)|ms_cycle); ms_cycle^=1; ms_idx=0;}
+#else
             trb_t *t=&ms_ring[ms_idx++]; t->lo=(uint32_t)(uintptr_t)ms_buf; t->hi=(uint32_t)((uint64_t)(uintptr_t)ms_buf>>32); t->status=4; t->control=TRB_TYPE(1)|(1<<5)|ms_cycle;
             if (ms_idx>=CMD_RING_SIZE-1){trb_t *l=&ms_ring[CMD_RING_SIZE-1]; uint64_t a=(uint64_t)(uintptr_t)ms_ring; l->lo=(uint32_t)a; l->hi=(uint32_t)(a>>32); l->status=0; l->control=TRB_TYPE(6)|(1<<1)|ms_cycle; ms_cycle^=1; ms_idx=0;}
+#endif
             xhci_ring_doorbell(ms_slot,ms_dci); serial_write("[KLOG] USB: HID mouse armed\n"); } else ms_ready=0;
         }
         if (is_msc && msc_rin && msc_rout && !msc_ready) {
@@ -1127,9 +1244,14 @@ static int ehci_msc_read(block_device_t *dev, uint64_t lba, uint32_t count, void
     (void)dev; uint8_t *p=(uint8_t*)buf;
     while(count>0){
         uint16_t ch = count>16 ? 16 : (uint16_t)count;
-        uint8_t cb[10]={0}; cb[0]=0x28;
+        uint8_t cb[10]={0};
+#ifdef TRIXIE_RS_USB
+        rs_usb_scsi_rw10_cb(cb, 0, (uint32_t)lba, ch);
+#else
+        cb[0]=0x28;
         cb[2]=(lba>>24)&0xFF; cb[3]=(lba>>16)&0xFF; cb[4]=(lba>>8)&0xFF; cb[5]=lba&0xFF;
         cb[7]=(ch>>8)&0xFF; cb[8]=ch&0xFF;
+#endif
         int r=-1; /* real pendrives can flake once then succeed; up to 3 (SaguiOS) */
         for(int t=0;t<3;++t){ r=ehci_msc_bot(cb,10,p,(uint32_t)ch*512,1); if(r==0) break; ehci_msc_request_sense(); }
         if(r!=0) return -1;
@@ -1141,9 +1263,14 @@ static int ehci_msc_write_blk(block_device_t *dev, uint64_t lba, uint32_t count,
     (void)dev; const uint8_t *p=(const uint8_t*)buf;
     while(count>0){
         uint16_t ch = count>16 ? 16 : (uint16_t)count;
-        uint8_t cb[10]={0}; cb[0]=0x2A;
+        uint8_t cb[10]={0};
+#ifdef TRIXIE_RS_USB
+        rs_usb_scsi_rw10_cb(cb, 1, (uint32_t)lba, ch);
+#else
+        cb[0]=0x2A;
         cb[2]=(lba>>24)&0xFF; cb[3]=(lba>>16)&0xFF; cb[4]=(lba>>8)&0xFF; cb[5]=lba&0xFF;
         cb[7]=(ch>>8)&0xFF; cb[8]=ch&0xFF;
+#endif
         int r=-1;
         for(int t=0;t<3;++t){ r=ehci_msc_bot(cb,10,(void*)p,(uint32_t)ch*512,0); if(r==0) break; ehci_msc_request_sense(); }
         if(r!=0) return -1;
