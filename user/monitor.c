@@ -288,6 +288,8 @@ void _start(void){
           scat(ln,"/"); u2s((unsigned int)r_maxbacklog,nb); scat(ln,nb);
           scat(ln,"  timeouts "); u2s((unsigned int)r_timeouts,nb); scat(ln,nb);
           fx_text(&fxs,12,286,ln,0x8892A0,bg); }
+        if(r_gpub==0 && r_wb_gpu==0 && r_bmp_gpu==0)
+          fx_text(&fxs,12,302,"sem blitter BCS aqui (QEMU/Bochs): render por CPU, GPU% = 0 honesto",0x8892A0,bg);
         y=306;
         }
 
