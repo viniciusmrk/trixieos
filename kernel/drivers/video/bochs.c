@@ -1,3 +1,4 @@
+#ifndef TRIXIE_RS_BOCHS
 #include <kernel/drivers/video/bochs.h>
 #include <kernel/pci.h>
 #include <kernel/serial.h>
@@ -68,3 +69,4 @@ uint64_t bochs_lfb_phys(void){ return b_lfb; }
 uint32_t bochs_width(void){ return b_w; }
 uint32_t bochs_height(void){ return b_h; }
 uint32_t bochs_bpp(void){ return b_bpp; }
+#endif /* !TRIXIE_RS_BOCHS — com a define, quem provem os simbolos e' kernel/rust/bochs */

@@ -5,6 +5,8 @@ kernel/rust/gfx2d/target/
 kernel/rust/ahci/target/
 kernel/rust/ps2mouse/target/
 kernel/rust/pmm/target/
+kernel/rust/keyboard/target/
+kernel/rust/bochs/target/
 user/rust/serverlogic/target/
 user/rust/serverlogic/Cargo.lock
 user/rust/logsvc/Cargo.lock

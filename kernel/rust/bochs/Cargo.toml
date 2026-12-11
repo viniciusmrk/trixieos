@@ -1,0 +1,15 @@
+[package]
+name = "trixie-bochs"
+version = "0.1.0"
+edition = "2021"
+description = "Driver Bochs VGA (QEMU std) do TrixieOS em Rust"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false
