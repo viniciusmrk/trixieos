@@ -1,0 +1,15 @@
+[package]
+name = "trixie-ahci"
+version = "0.1.0"
+edition = "2021"
+description = "Construcao de descritores AHCI do TrixieOS em Rust (migracao hibrida)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false

@@ -8,6 +8,16 @@
 #include <kernel/heap.h>
 #include <kernel/pmm.h>
 
+#ifdef TRIXIE_RS_AHCI
+/* Construcao de descritores em Rust (kernel/rust/ahci): header,
+ * FIS e PRDT puros; MMIO/poll/COMRESET seguem aqui no C. */
+extern void rs_ahci_build_header(uint8_t *out, int write);
+extern void rs_ahci_build_fis(uint8_t *out, uint8_t cmd, uint64_t lba, uint16_t count);
+extern void rs_ahci_build_prdt(uint8_t *out, uint64_t dma_addr, uint16_t count);
+extern int32_t rs_ahci_find_slot(uint32_t sact, uint32_t ci);
+extern uint16_t rs_ahci_chunk(uint32_t remaining);
+#endif
+
 #define HBA_GHC_AE   (1u<<31)
 #define HBA_GHC_IE   (1u<<1)
 #define ATA_CMD_READ_DMA_EXT   0x25
@@ -86,9 +96,21 @@ static void port_reset(hba_port_t *p){
 }
 
 static int find_slot(hba_port_t *p){
+#ifdef TRIXIE_RS_AHCI
+    return rs_ahci_find_slot(p->sact, p->ci);
+#else
     uint32_t s=p->sact|p->ci;
     for(int i=0;i<8;i++) if(!(s&(1u<<i))) return i;
     return -1;
+#endif
+}
+
+static uint16_t ahci_chunk(uint32_t remaining){
+#ifdef TRIXIE_RS_AHCI
+    return rs_ahci_chunk(remaining);
+#else
+    return remaining>128?128:(uint16_t)remaining;
+#endif
 }
 
 /* COMRESET de recuperacao: usado apos timeout (slot pendurado
@@ -144,16 +166,23 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     struct hba_cmd_header *hdr=(struct hba_cmd_header*)g_cmd_list;
     hdr += slot;
     memset(hdr,0,sizeof(*hdr));
+#ifdef TRIXIE_RS_AHCI
+    rs_ahci_build_header((uint8_t*)hdr, write);
+#else
     hdr->cfl_awp_c_r_p = sizeof(struct fis_reg_h2d)/4;
     hdr->prdtl=1;
     /* W (bit 6) fica no PRIMEIRO byte (cfl_awp_c_r_p); o byte flags e
      * reservado. Com W=0 o controlador real aborta a escrita (TFES/
      * timeout); o QEMU tolerava e escrevia pelo opcode do FIS. */
     if(write) hdr->cfl_awp_c_r_p |= (1<<6);
+#endif
     uint64_t ctpa=v2p(g_cmd_tbl_buf); hdr->ctba=(uint32_t)ctpa; hdr->ctbau=(uint32_t)(ctpa>>32);
 
     struct hba_cmd_tbl *tbl=(struct hba_cmd_tbl*)g_cmd_tbl_buf;
     memset(tbl,0,sizeof(*tbl));
+#ifdef TRIXIE_RS_AHCI
+    rs_ahci_build_fis(tbl->cfis, cmd, lba, count);
+#else
     struct fis_reg_h2d *fis=(struct fis_reg_h2d*)tbl->cfis;
     fis->fis_type=FIS_TYPE_REG_H2D;
     fis->pmport_c=0x80;
@@ -162,11 +191,16 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     fis->device=1<<6;
     fis->lba3=(uint8_t)(lba>>24); fis->lba4=(uint8_t)(lba>>32); fis->lba5=(uint8_t)(lba>>40);
     fis->countl=(uint8_t)count; fis->counth=(uint8_t)(count>>8);
+#endif
 
     uint64_t bpa=v2p(buf);
+#ifdef TRIXIE_RS_AHCI
+    rs_ahci_build_prdt((uint8_t*)&tbl->prdt_entry[0], bpa, count);
+#else
     tbl->prdt_entry[0].dba=(uint32_t)bpa;
     tbl->prdt_entry[0].dbau=(uint32_t)(bpa>>32);
     tbl->prdt_entry[0].dbc_i=((uint32_t)count*512u - 1u) | (1u<<31);
+#endif
 
     /* Se ERR bit setado, limpar SERR */
     if(p->tfd & 0x01){
@@ -226,7 +260,7 @@ static int ahci_blk_read_fn(block_device_t *dev, uint64_t lba, uint32_t count, v
     uint8_t *out=(uint8_t*)buf;
     if (dma_bounce_ensure()!=0) return -1;
     while(count>0){
-        uint16_t ch = count>128?128:(uint16_t)count;
+        uint16_t ch = ahci_chunk(count);
         if(ahci_cmd_exec(port,ATA_CMD_READ_DMA_EXT,lba,ch,dma_bounce,0)!=0) return -1;
         memcpy(out, dma_bounce, (size_t)ch*512u);
         lba+=ch;
@@ -241,7 +275,7 @@ static int ahci_blk_write_fn(block_device_t *dev, uint64_t lba, uint32_t count, 
     const uint8_t *in=(const uint8_t*)buf;
     if (dma_bounce_ensure()!=0) return -1;
     while(count>0){
-        uint16_t ch = count>128?128:(uint16_t)count;
+        uint16_t ch = ahci_chunk(count);
         memcpy(dma_bounce, in, (size_t)ch*512u);
         if(ahci_cmd_exec(port,ATA_CMD_WRITE_DMA_EXT,lba,ch,dma_bounce,1)!=0) return -1;
         lba+=ch;

@@ -2,6 +2,7 @@ build/
 user/rust/logsvc/target/
 kernel/rust/igpu/target/
 kernel/rust/gfx2d/target/
+kernel/rust/ahci/target/
 user/rust/serverlogic/target/
 user/rust/serverlogic/Cargo.lock
 user/rust/logsvc/Cargo.lock
