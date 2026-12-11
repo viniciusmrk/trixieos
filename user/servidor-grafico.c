@@ -721,7 +721,8 @@ void _start(void){
                     if (wins[wi].tid == focused_tid) { relx = mx - wins[wi].x; rely = my - wins[wi].y; break; }
                 sys_win_push_event(focused_tid, 1, key, relx, rely, mb);
             } else if (key == 27) {
-                sys_exit(); /* ESC sem foco: sai do servidor */
+                /* ESC sem foco: nao-op (sys_exit aqui matava o
+                 * compositor com ESC duplicado apos fechar janela) */
             } else if (key >= '1' && key <= '9') {
                 int ai = key - '1'; if (ai < dyn_n) launch_app(ai);
             }

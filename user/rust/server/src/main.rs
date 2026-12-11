@@ -64,10 +64,6 @@ unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i6
     ret
 }
 unsafe fn sys_write(s: *const u8) -> i64 { unsafe { sc(1, s as i64, 0, 0, 0, 0, 0) } }
-unsafe fn sys_exit() -> ! {
-    unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
-    loop { unsafe { asm!("pause") } }
-}
 unsafe fn sys_reboot() -> ! {
     unsafe { sc(40, 0, 0, 0, 0, 0, 0) };
     loop { unsafe { asm!("pause") } }
@@ -1054,7 +1050,9 @@ pub extern "C" fn _start() -> ! {
                     }
                     sys_win_push_event(focused_tid, 1, key, relx, rely, mb);
                 } else if key == 27 {
-                    sys_exit();
+                    /* ESC sem foco: nao-op. Antes chamava sys_exit e o
+                     * compositor morria (janela fechada + ESC duplicado
+                     * via fila/global = tela congelada p/ sempre). */
                 } else if key >= '1' as i32 && key <= '9' as i32 {
                     let ai = key - '1' as i32;
                     if ai < DYN_N {

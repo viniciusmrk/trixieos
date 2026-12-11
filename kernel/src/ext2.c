@@ -57,6 +57,25 @@ static char mount_info[64];
 static char vfs_err[96];
 static void vfs_err_set(const char *m){ int i=0; while(m[i] && i<95){ vfs_err[i]=m[i]; ++i; } vfs_err[i]=0; }
 static spinlock_t vfs_lock;
+/* Acquire dormivel do vfs_lock: o lock e' segurado atraves de I/O
+ * de disco (pode levar ms), e girar nele com IF=0 (contexto de
+ * syscall) mata o timer do BSP (so ele incrementa ticks) e
+ * trava o sistema inteiro quando o dono esta preemptado na
+ * mesma CPU. Try + sleep(1ms): quem espera dorme, o dono roda
+ * e libera. Seguro em contexto de tarefa (todos os chamadores
+ * de VFS sao syscall/boot-task); sem tarefa corrente o sleep
+ * retorna na hora e vira spin ate liberar (boot single-thread
+ * nunca contende). */
+static void vfs_lock_acquire(void){
+    for(;;){
+        uint64_t f;
+        if (spinlock_try_acquire_irqsave(&vfs_lock,&f)) {
+            __asm__ volatile("push %0; popfq"::"r"(f):"memory","cc");
+            return;
+        }
+        sched_sleep_ms(1);
+    }
+}
 
 static int read_block(uint32_t blk, void *buf) {
     uint32_t sectors = block_size / 512;
@@ -736,7 +755,7 @@ int vfs_mount_first_ext2(const char *root_spec) {
         }
     }
     spinlock_init(&vfs_lock);
-    spinlock_acquire(&vfs_lock);
+    vfs_lock_acquire();
     int ndev = blk_count();
     if (ndev <= 0) { serial_write("[KLOG] VFS: sem bloco\n"); vfs_err_set("VFS: sem bloco (nenhum block device; AHCI/USB MSC nao registrou)"); dev = 0; block_size = 0; strcpy(mount_info,"none"); spinlock_release(&vfs_lock); return -1; }
 
@@ -812,7 +831,7 @@ int vfs_mount_first_ext2(const char *root_spec) {
 }
 
 int vfs_list(const char *path, vfs_node_t *out, int max) {
-    spinlock_acquire(&vfs_lock);
+    vfs_lock_acquire();
     if (!dev || block_size == 0 || inodes_per_group == 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode dir;
     if (resolve_path(path, &dir, 0) != 0) { spinlock_release(&vfs_lock); return -1; }
@@ -848,7 +867,7 @@ int vfs_list(const char *path, vfs_node_t *out, int max) {
 
 volatile uint32_t vfs_dbg_owner_tid; /* diagnostico: dono atual do vfs_lock (HMP) */
 volatile uint32_t vfs_dbg_owner_line;
-#define VFS_LOCK(line) do { spinlock_acquire(&vfs_lock); vfs_dbg_owner_tid = (uint32_t)sched_current_id(); vfs_dbg_owner_line = (line); } while (0)
+#define VFS_LOCK(line) do { vfs_lock_acquire(); vfs_dbg_owner_tid = (uint32_t)sched_current_id(); vfs_dbg_owner_line = (line); } while (0)
 #define VFS_UNLOCK() do { vfs_dbg_owner_tid = 0; spinlock_release(&vfs_lock); } while (0)
 
 int vfs_read_at(const char *path, void *buf, size_t max, size_t off) {
@@ -886,7 +905,7 @@ int vfs_read(const char *path, void *buf, size_t max) { return vfs_read_at(path,
 int vfs_statfs(const char *path, vfs_statfs_t *st) {
     (void)path; /* montagem unica: raiz */
     if (!st || !dev || block_size == 0) return -1;
-    spinlock_acquire(&vfs_lock);
+    vfs_lock_acquire();
     struct ext2_superblock sb;
     if (read_sb(&sb) == 0) {
         st->total_bytes = (uint64_t)sb.s_blocks_count * block_size;
@@ -919,7 +938,7 @@ static int split_path(const char *path, char *parent, size_t pcap, char *name, s
 }
 
 int vfs_create(const char *path) {
-    spinlock_acquire(&vfs_lock);
+    vfs_lock_acquire();
     if (!dev || block_size == 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode tmp; uint32_t tmp_inum;
     if (resolve_path(path, &tmp, &tmp_inum) == 0) { spinlock_release(&vfs_lock); return 0; }
@@ -941,7 +960,7 @@ int vfs_create(const char *path) {
 }
 
 int vfs_mkdir(const char *path) {
-    spinlock_acquire(&vfs_lock);
+    vfs_lock_acquire();
     if (!dev || block_size == 0) { spinlock_release(&vfs_lock); return -1; }
     struct ext2_inode tmp; uint32_t tmp_inum;
     if (resolve_path(path, &tmp, &tmp_inum) == 0) { spinlock_release(&vfs_lock); return 0; }
@@ -1036,7 +1055,7 @@ int vfs_write(const char *path, const void *buf, size_t len) {
     int r = vfs_write_at(path, buf, len, 0);
     if (r < 0) return r;
     /* truncate if new size smaller */
-    spinlock_acquire(&vfs_lock);
+    vfs_lock_acquire();
     struct ext2_inode ino; uint32_t inum=0;
     if (resolve_path(path,&ino,&inum)==0 && ino.i_size > (uint32_t)len) {
         ino.i_size = (uint32_t)len;
@@ -1051,7 +1070,7 @@ int vfs_write(const char *path, const void *buf, size_t len) {
 
 int vfs_stat(const char *path, vfs_stat_t *st) {
     if (!st) return -1;
-    spinlock_acquire(&vfs_lock);
+    vfs_lock_acquire();
     struct ext2_inode ino; uint32_t inum;
     if (resolve_path(path, &ino, &inum) != 0) { spinlock_release(&vfs_lock); return -1; }
     st->inode = inum; st->size = ino.i_size;
@@ -1061,7 +1080,7 @@ int vfs_stat(const char *path, vfs_stat_t *st) {
 }
 
 int vfs_unlink(const char *path) {
-    spinlock_acquire(&vfs_lock);
+    vfs_lock_acquire();
     if (!dev || block_size == 0) { spinlock_release(&vfs_lock); return -1; }
     char parent[128], name[64];
     if (split_path(path, parent, sizeof(parent), name, sizeof(name)) != 0) { spinlock_release(&vfs_lock); return -1; }
@@ -1105,7 +1124,7 @@ int vfs_unlink(const char *path) {
 }
 
 int vfs_rename(const char *oldpath, const char *newpath) {
-    spinlock_acquire(&vfs_lock);
+    vfs_lock_acquire();
     if (!dev || block_size == 0) { spinlock_release(&vfs_lock); return -1; }
     char op[128], on[64], np[128], nn[64];
     if (split_path(oldpath, op, sizeof(op), on, sizeof(on)) != 0) { spinlock_release(&vfs_lock); return -1; }

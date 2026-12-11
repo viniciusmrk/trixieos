@@ -18,6 +18,7 @@
 #include <kernel/pmm.h>
 
 extern void syscall_entry(void);
+static int proc_exec_tid(const char *path, char *const argv[], int *tid_out);
 
 /* Toca (mapeia sob demanda) as paginas do buffer de usuario ANTES de
  * o kernel copiar para/dele: sem isso, copiar para uma pagina BSS/
@@ -551,14 +552,17 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
              * o CR3 — o caminho de falha volta ao CR3 do kernel antes
              * de destruir o winbuf (VA dele so existe la). */
             __asm__ volatile("sti");
-            if(proc_exec(pbuf,0)!=0){
+            int spawned_tid=-1;
+            if(proc_exec_tid(pbuf,0,&spawned_tid)!=0){
                 __asm__ volatile("cli");
                 if(saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
                 syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb);
                 if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
                 __asm__ volatile("sti"); return (uint64_t)-1;
             }
-            syscall_win_attach_pending(proc_last_task_id());
+            /* tid EXATO deste spawn (nao o global proc_last: outro
+             * spawn durante o load trocava o dono da janela) */
+            syscall_win_attach_pending(spawned_tid>=0?spawned_tid:proc_last_task_id());
             if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
             __asm__ volatile("sti");
             return 0;
@@ -1140,7 +1144,7 @@ static uint64_t push_user_str(uint64_t *rsp, uint64_t pml4, const char *s){
     return *rsp;
 }
 
-int proc_exec(const char *path, char *const argv[]) {
+static int proc_exec_tid(const char *path, char *const argv[], int *tid_out) {
     uint64_t entry=0, pml4=0, stack_top=0;
     uint64_t bss_ranges[4][2]; int bss_n=0;
     serial_write("[KLOG] exec: load begin "); serial_write(path); serial_write("\n");
@@ -1167,6 +1171,7 @@ int proc_exec(const char *path, char *const argv[]) {
     serial_write("[KLOG] exec: spawning\n");
     int tid = sched_spawn_user(entry, rsp, pml4, path, &bss_ranges[0][0], bss_n);
     if (tid < 0) { serial_write("[KLOG] exec: spawn fail\n"); return -1; }
+    if (tid_out) *tid_out = tid;
     proc_last_tid = tid;
     /* Registro do servidor grafico POR CONSTRUCAO: quem spawna pelo
      * caminho conhecido grava o tid aqui mesmo, sem depender de
@@ -1180,3 +1185,4 @@ int proc_exec(const char *path, char *const argv[]) {
     char tb[16]; int ti=0; int tv=tid; if(tv==0) tb[ti++]='0'; else { char tmp[16]; int tj=0; while(tv>0&&tj<15){ tmp[tj++]='0'+(tv%10); tv/=10;} while(tj>0) tb[ti++]=tmp[--tj]; } tb[ti]=0; serial_write(tb); serial_write("\n");
     return 0;
 }
+int proc_exec(const char *path, char *const argv[]) { return proc_exec_tid(path, argv, 0); }
