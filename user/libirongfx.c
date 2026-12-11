@@ -17,6 +17,7 @@ static void fx_set_from_info(fx_surface_t *s, const fx_info_t *info, int kind){
     s->base = (uint8_t *)(uintptr_t)info->va;
     s->w = info->w; s->h = info->h; s->pitch = info->pitch;
     s->bpp = info->bpp ? info->bpp : 4;
+    s->format = (s->bpp==3) ? FX_FMT_RGB888 : FX_FMT_ARGB8888; /* 1.1 (create2 sobrescreve) */
     s->gen = info->gen; s->gpu = info->gpu ? 1 : 0; s->mapped = 1;
     s->kind = kind; s->clip_on = 0; s->dmg_on = 0; s->cur_on = 0;
     s->npend = 0; s->ncur = 0;
@@ -141,7 +142,18 @@ fx_caps_t fx_caps(const fx_surface_t *s){
     c.max_surf_w = 8192; c.max_surf_h = 8192;
     c.surfaces = 16;
     c.formats = 3u; /* RGB888 + ARGB8888 */
-    c.reserved[0] = 0; c.reserved[1] = 0;
+    /* 1.1: caps versionado do kernel (engines/filas reais);
+     * kernel antigo sem a syscall 94 -> estimativa 1.0 local. */
+    c.abi_major = 1; c.abi_minor = 0;
+    c.engines = c.gpu_surface ? 1u : 0u; /* bit0 BCS */
+    c.max_queues = 0; c.reserved[0] = 0;
+    { fx_caps2_t q2;
+      if (sys_fx_caps_query(&q2) == 0) {
+          c.abi_major = q2.abi_major; c.abi_minor = q2.abi_minor;
+          c.engines = q2.engines; c.max_queues = q2.max_queues;
+          c.max_surf_w = (int)q2.max_surf_w; c.max_surf_h = (int)q2.max_surf_h;
+          c.formats = q2.formats;
+      } }
     return c;
 }
 
@@ -171,6 +183,60 @@ int fx_surface_destroy(fx_surface_t *s){
     s->npend = 0; s->ncur = 0; s->dmg_on = 0; s->cur_on = 0;
     fx_err = FX_OK;
     return 0;
+}
+
+/* ---------- IronGFX 1.1: formato explicito + fila/fence ---------- */
+int fx_surface_create2(fx_surface_t *s, int w, int h, uint32_t format){
+    if (!s || w <= 0 || h <= 0) { fx_err = FX_ERR_INVAL; return -1; }
+    s->mapped = 0; s->base = 0; s->kind = 2; s->handle = 0;
+    s->npend = 0; s->ncur = 0; s->dmg_on = 0; s->cur_on = 0; s->clip_on = 0;
+    fx_surf_desc_t d; d.w = (uint32_t)w; d.h = (uint32_t)h; d.format = format; d.flags = 0;
+    fx_info_t info;
+    long r = sys_fx_surf_create2(&d, &info);
+    if (r != 0 || !info.va || !info.w || !info.h) {
+        fx_err = (r < 0) ? (int)r : FX_ERR_NOMEM;
+        return -1;
+    }
+    fx_set_from_info(s, &info, 3);
+    s->handle = info.gen;
+    s->format = format; /* explicito (ex.: DEPTH24 nao segue o bpp do fb) */
+    fx_err = FX_OK;
+    return 0;
+}
+
+static int fx_map_rc(long r){
+    if (r == 0) { fx_err = FX_OK; return 0; }
+    fx_err = (int)r; /* kernel devolve os FX_ERR_* direto (1.1) */
+    return -1;
+}
+int fx_queue_create(fx_queue_t *q, int engine){
+    if (!q) { fx_err = FX_ERR_INVAL; return -1; }
+    q->handle = 0; q->engine = engine;
+    uint32_t hnd = 0;
+    long r = sys_fx_queue_create(engine, &hnd);
+    if (r != 0 || !hnd) { fx_err = (r < 0) ? (int)r : FX_ERR_STATE; return -1; }
+    q->handle = hnd;
+    fx_err = FX_OK;
+    return 0;
+}
+int fx_queue_destroy(fx_queue_t *q){
+    if (!q || !q->handle) { fx_err = FX_ERR_INVAL; return -1; }
+    long r = sys_fx_queue_destroy(q->handle);
+    if (r == 0) q->handle = 0;
+    return fx_map_rc(r);
+}
+int fx_queue_submit(fx_queue_t *q, const fx_op_t *ops, int nops, uint32_t *fence_out){
+    if (!q || !q->handle || nops < 0 || (nops > 0 && !ops)) { fx_err = FX_ERR_INVAL; return -1; }
+    fx_submit_t s;
+    s.version = 1; s.nops = (uint32_t)nops; s.ops = (uint64_t)(uintptr_t)ops;
+    s.cmdbuf = 0; s.cmdlen = 0; s.fence_out = 0; s.pad = 0;
+    long r = sys_fx_queue_submit(q->handle, &s);
+    if (r == 0 && fence_out) *fence_out = s.fence_out;
+    return fx_map_rc(r);
+}
+int fx_fence_wait(fx_queue_t *q, uint32_t fence, uint32_t timeout_ms){
+    if (!q || !q->handle) { fx_err = FX_ERR_INVAL; return -1; }
+    return fx_map_rc(sys_fx_fence_wait(q->handle, fence, timeout_ms));
 }
 
 /* ---------- pixels (superficie mapeada) ---------- */

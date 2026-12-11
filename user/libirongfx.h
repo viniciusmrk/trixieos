@@ -35,6 +35,7 @@ typedef struct {
     int gpu;            /* superficie mapeada na GGTT (blit GPU) */
     int kind;           /* 0=janela mapeada, 1=desktop mapeada (servidor), 2=fila */
     uint32_t handle;    /* contexto grafico (modelo drm_file): dono=quem mapeou */
+    uint32_t format;    /* 1.1: FX_FMT_* (ARGB8888=1, RGB888=2, DEPTH24=3) */
     int clip_on, cx, cy, cw, ch;      /* clip do produtor (damage passes) */
     fx_rect_t pend[FX_DMG_MAX]; int npend;   /* pending damage (pre-commit) */
     fx_rect_t cur[FX_DMG_MAX]; int ncur;    /* current damage (pos-commit) */
@@ -51,7 +52,11 @@ typedef struct {
     int max_surf_w, max_surf_h;
     int surfaces;       /* superficies arbitrarias suportadas */
     uint32_t formats;   /* bit0=RGB888(3bpp) bit1=ARGB8888(4bpp) */
-    uint32_t reserved[2];
+    /* 1.1: versao da ABI + fila de submissao por engine */
+    uint32_t abi_major, abi_minor; /* 1.1 nesta build */
+    uint32_t engines;     /* bit0=BCS, bit1=RCS (backend 3D futuro) */
+    uint32_t max_queues;
+    uint32_t reserved[1];
 } fx_caps_t;
 
 /* Erros 1.0 (fx_last_error): 0 ok, <0 codigo. */
@@ -60,6 +65,8 @@ typedef struct {
 #define FX_ERR_NOMEM (-2) /* sem memoria/slots */
 #define FX_ERR_GPU   (-3) /* GPU nao pronta/falhou */
 #define FX_ERR_STATE (-4) /* estado (ex.: nao mapeada onde exige) */
+#define FX_ERR_NOTSUP (-5) /* engine/op/formato nao suportados (1.1) */
+#define FX_ERR_TIMEOUT (-6) /* fence nao concluiu no prazo (1.1) */
 int fx_last_error(void);
 
 /* Inicializa ligando a superficie (mapeada se houver janela).
@@ -102,6 +109,33 @@ int fx_copy_gpu(int dst_tid, int dx, int dy, int src_tid, int sx, int sy, int w,
 int fx_copy_within(fx_surface_t *s, int dx, int dy, int sx, int sy, int w, int h);
 /* Servidor: compoe a janela tid no backbuffer (fila/BCS). */
 void fx_commit_window(int tid);
+/* ---- IronGFX 1.1: fila de submissao + fence + formato ----
+ * Doc: docs/IRONGFX-1.1.md. Aditivo sobre a 1.0 (present/copy
+ * sincronos continuam). A fila e o objeto logico de submit por
+ * engine (modelo Vulkan queue/EGL context): hoje engine BCS;
+ * o backend 3D (RCS) nascera como engine=1 na MESMA fila, com
+ * cmdbuf cru reservado em fx_submit_t. */
+#define FX_ENGINE_BCS 0
+#define FX_ENGINE_RCS 1 /* reservado: caps.engines anuncia quando existir */
+#define FX_FMT_ARGB8888 1u
+#define FX_FMT_RGB888   2u
+#define FX_FMT_DEPTH24  3u /* reservado p/ 3D: storage+GGTT, uso futuro */
+#define FX_OP_COPY 1u
+#define FX_OP_FILL 2u
+typedef struct { uint32_t handle; int engine; } fx_queue_t;
+/* Cria fila (engine BCS/RCS). 0 ok; -1 + fx_last_error. */
+int fx_queue_create(fx_queue_t *q, int engine);
+int fx_queue_destroy(fx_queue_t *q);
+/* Submete ops validadas (copy/fill entre superficies por tid,
+ * -2 = backbuffer desktop) de forma ASSINCRONA: devolve a fence
+ * do batch em *fence_out (0 = batch vazio). Nao bloqueia. */
+int fx_queue_submit(fx_queue_t *q, const fx_op_t *ops, int nops, uint32_t *fence_out);
+/* Espera a fence concluir (dormindo no kernel, sem spin).
+ * timeout_ms=0 consulta na hora. 0 ok, FX_ERR_TIMEOUT, etc. */
+int fx_fence_wait(fx_queue_t *q, uint32_t fence, uint32_t timeout_ms);
+/* Superficie arbitrária com formato explicito (1.1). */
+int fx_surface_create2(fx_surface_t *s, int w, int h, uint32_t format);
+
 /* Pre-aquece o cache kernel de um BMP (decode+escala fora do lock);
  * chamar no startup p/ a 1a janela nao pagar IO+bilinear no frame. */
 void fx_warm_bmp(const char *path, int w, int h);

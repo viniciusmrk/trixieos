@@ -36,5 +36,7 @@ uint32_t irongfx_end_fence(void);
 int irongfx_end(void);
 int irongfx_wait_idle(void);
 int irongfx_wait_fence(uint32_t seq); /* 0 = espera o ultimo batch */
+int irongfx_fence_done(uint32_t seq); /* 1.1: poll nao-bloqueante (1=concluida) */
+uint64_t irongfx_gpu_busy_cycles(void); /* ciclos TSC acumulados com ring BCS nao-vazio (GPU%) */
 void igpu_cursor_set_pos(int x, int y);
 #endif

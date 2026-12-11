@@ -341,8 +341,40 @@ static int launch_app(int i){
     return r;
 }
 
+static void scat_i2(char *d, int cap, int v){
+    char t[16]; int k = 0;
+    if (v < 0) { scat2(d, "-", cap); v = -v; }
+    if (!v) { scat2(d, "0", cap); return; }
+    while (v) { t[k++] = (char)('0' + v % 10); v /= 10; }
+    while (k) { char c[2]; c[0] = t[--k]; c[1] = 0; scat2(d, c, cap); }
+}
+
 void _start(void){
     fb_info_t fb; sys_fb_info(&fb); fx_check(&desk);
+    /* Probe IronGFX 1.1: fila BCS + submit assincrono + fence_wait
+     * (1x1 desktop->desktop inofensivo). No HW valida o caminho
+     * novo; sem GPU (QEMU) loga e segue no modo 1.0. */
+    {
+        fx_queue_t q;
+        if (fx_queue_create(&q, FX_ENGINE_BCS) == 0) {
+            fx_op_t op; uint32_t fence = 0;
+            op.op = FX_OP_COPY; op.dst_tid = -2; op.dx = 0; op.dy = 0;
+            op.src_tid = -2; op.sx = 0; op.sy = 0; op.w = 1; op.h = 1; op.color = 0;
+            int sr = fx_queue_submit(&q, &op, 1, &fence);
+            int wr = (sr == 0) ? fx_fence_wait(&q, fence, 200) : fx_last_error();
+            char ln[96]; ln[0] = 0;
+            scat2(ln, "[fx] IronGFX 1.1 fila BCS submit=", 96); scat_i2(ln, 96, sr);
+            scat2(ln, " wait=", 96); scat_i2(ln, 96, wr);
+            scat2(ln, " fence=", 96); scat_i2(ln, 96, (int)fence);
+            scat2(ln, "\n", 96); sys_write(ln);
+            fx_queue_destroy(&q);
+        } else {
+            char ln[80]; ln[0] = 0;
+            scat2(ln, "[fx] IronGFX 1.1 fila BCS indisponivel err=", 80);
+            scat_i2(ln, 80, fx_last_error());
+            scat2(ln, " (modo 1.0)\n", 80); sys_write(ln);
+        }
+    }
     int W = (int)fb.w, H = (int)fb.h;
     if (W <= 0 || H <= 0) { W = 800; H = 600; }
 

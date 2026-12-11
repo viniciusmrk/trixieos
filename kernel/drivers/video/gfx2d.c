@@ -154,6 +154,7 @@ static uint64_t flip_count;
 /* Telemetria BCS (Degrau A): batches GPU ok, fallbacks apos tentativa
  * BCS e reamostragens periodicas do present verificado. */
 static uint64_t gpu_batches, gpu_fallbacks, present_rechecks;
+static uint64_t gpu_win_blits, gpu_win_cpu; /* blit de janela: GPU x fallback CPU */
 static uint32_t present_frames;
 /* Pipeline de present (1 frame): o batch submete e a fence e'
  * confirmada no INICIO do present seguinte — nunca girar em
@@ -1194,6 +1195,9 @@ void gfx2d_render_stats(gfx_render_stats_t *o){
     o->gpu_batches = gpu_batches;
     o->gpu_fallbacks = gpu_fallbacks;
     o->present_rechecks = present_rechecks;
+    o->gpu_win_blits = gpu_win_blits;
+    o->gpu_win_cpu = gpu_win_cpu;
+    o->gpu_busy_tsc = irongfx_ready() ? irongfx_gpu_busy_cycles() : 0;
     { uint32_t hh = __atomic_load_n(&rq_head, __ATOMIC_ACQUIRE);
       uint32_t tt = __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE);
       o->backlog = (uint64_t)(hh - tt); }
@@ -1726,6 +1730,56 @@ void gfx2d_winbuf_unbind(void) {
     rt_clip_x=0; rt_clip_y=0; rt_clip_w=front.width; rt_clip_h=front.height;
     rt_is_winbuf = 0;
     winbuf_dirty = 0;
+}
+/* Flush por faixa (padrao do fx_copy_gpu): linhas do winbuf que o
+ * BCS vai ler, sem wbinvd global. */
+static void gfx_clflush_range(const void *p, unsigned long len){
+    uintptr_t a = (uintptr_t)p & ~(uintptr_t)63u;
+    uintptr_t e = (uintptr_t)p + len;
+    for (; a < e; a += 64u) __asm__ volatile("clflush (%0)" :: "r"(a) : "memory");
+    __asm__ volatile("sfence");
+}
+/* Blit de janela via BCS (IronGFX/GPU): conteudo do app vai do
+ * winbuf (GGTT) direto p/ o backbuffer (GGTT), clipado pelo clip
+ * de producao (sys_fb_set_clip do servidor) e pela tela.
+ * Assincrono por fence e FIFO no mesmo ring do present: o batch
+ * do present so copia p/ a frente depois que este drena.
+ * Chamado com gfx_lock adquirido; retorna 1 se submeteu a GPU,
+ * 0 = chamador usa o memcpy CPU (fallback transparente). */
+int gfx2d_winbuf_blit_gpu(gfx2d_winbuf_t *wb, int x, int y) {
+    if (!wb || !wb->buf || !back) return 0;
+    if (!irongfx_ready() || wb->ggtt_off == ~0u || blt_back_ggtt == ~0u ||
+        bppb != 4 || (wb->pitch & 15u) || (front.pitch & 15u)) {
+        gpu_win_cpu++;
+        return 0;
+    }
+    int ix0 = x, iy0 = y;
+    int ix1 = x + (int)wb->w, iy1 = y + (int)wb->h;
+    { int cx0, cy0, cx1, cy1;
+      if (gfx2d_render_clip_state(&cx0, &cy0, &cx1, &cy1)) {
+          if (ix0 < cx0) ix0 = cx0; if (iy0 < cy0) iy0 = cy0;
+          if (ix1 > cx1) ix1 = cx1; if (iy1 > cy1) iy1 = cy1;
+      } }
+    if (ix0 < 0) ix0 = 0; if (iy0 < 0) iy0 = 0;
+    if (ix1 > (int)front.width) ix1 = (int)front.width;
+    if (iy1 > (int)front.height) iy1 = (int)front.height;
+    if (ix1 <= ix0 || iy1 <= iy0) return 1; /* fora do damage: nada a fazer */
+    int iw = ix1 - ix0, ih = iy1 - iy0;
+    if (iw * ih < 4096) { /* minusculo: memcpy sai mais barato que doorbell */
+        gpu_win_cpu++;
+        return 0;
+    }
+    uint8_t *sbuf = wb->display_buf ? wb->display_buf : wb->buf;
+    int sx = ix0 - x, sy = iy0 - y;
+    for (int r = 0; r < ih; r++)
+        gfx_clflush_range(sbuf + (size_t)(sy + r) * wb->pitch + (size_t)sx * 4u, (size_t)iw * 4u);
+    if (irongfx_begin() != 0) { gpu_win_cpu++; return 0; }
+    irongfx_emit_copy(blt_back_ggtt, front.pitch, ix0, iy0,
+                      wb->ggtt_off, wb->pitch, sx, sy, iw, ih);
+    if (!irongfx_end_fence()) { gpu_win_cpu++; return 0; }
+    gpu_win_blits++;
+    mark_dirty((uint32_t)ix0, (uint32_t)iy0, (uint32_t)iw, (uint32_t)ih);
+    return 1;
 }
 void gfx2d_winbuf_blit(gfx2d_winbuf_t *wb, int x, int y) {
     if (!wb || !wb->buf || !back) return;

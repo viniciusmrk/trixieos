@@ -353,8 +353,38 @@ static uint32_t blt_batch_start;
 static uint32_t blt_head_off; /* espelho do HEAD do HW (lido no begin) */
 static uint32_t blt_prev_fence;
 static int blt_wait_fence_fwd(uint32_t seq);
+/* Telemetria de uso da GPU (% estilo CPU do Monitor): busy =
+ * intervalos com o ring BCS nao-vazio (da submissao que enche o
+ * ring ocioso ate a fence-sentinela do ultimo batch drenar),
+ * acumulados em ciclos TSC. Observado preguiçosamente nos
+ * begin/end/wait (ponto de observacao frequente por construcao). */
+static uint64_t blt_busy_cycles, blt_busy_start;
+static int blt_busy_active;
+static uint32_t blt_last_fence; /* (declaracao antecipada p/ a contabilidade) */
+static inline uint64_t blt_rdtsc(void){
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+static void blt_account_busy(void){
+    if (!blt_busy_active) return;
+    if (!blt_last_fence) { blt_busy_active = 0; return; } /* pos-recover: descarta */
+    clflush_range(&blt_fence[1], 4);
+    uint32_t got = blt_fence[1];
+    if ((int32_t)(got - blt_last_fence) >= 0) {
+        uint64_t d = blt_rdtsc() - blt_busy_start;
+        if (d > 3000000000ull) d = 3000000000ull; /* teto anti-wedge (~1s) */
+        blt_busy_cycles += d;
+        blt_busy_active = 0;
+    }
+}
+uint64_t irongfx_gpu_busy_cycles(void){
+    blt_account_busy();
+    return blt_busy_cycles;
+}
 static int blt_begin(void){
     if (blt_dead) return -1;
+    blt_account_busy(); /* observacao preguicosa do dreno (telemetria GPU%) */
     /* Async de verdade (modelo GL): NAO drena o batch anterior.
      * Escreve a partir do tail corrente; se o batch cruzar o fim
      * do ring, o wrap nao pode pisar em comandos em voo — nesse
@@ -405,8 +435,8 @@ static void gt_wr32(uint32_t off, uint32_t v){
 
 static void emit_src_copy_blt(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
                               uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h);
-static uint32_t blt_last_fence;
 static int blt_end(void){
+    blt_account_busy(); /* fecha intervalo anterior ANTES de atualizar a fence */
     /* Cerca de conclusao: copia-sentinela 1x1 no fim do lote. O
      * wait so retorna quando o valor é visivel para a CPU,
      * o que garante todas as escritas anteriores drenadas
@@ -429,6 +459,10 @@ static int blt_end(void){
     }
     clflush_range(&blt_fence[0], 8);
     gt_wr32(BCS_TAIL, blt_tail_off*4u);
+    if (!blt_busy_active) { /* ring estava ocioso: abre intervalo busy */
+        blt_busy_active = 1;
+        blt_busy_start = blt_rdtsc();
+    }
     return 0;
 }
 /* Espera uma fence especifica (0 = ultima submetida). So a
@@ -441,10 +475,10 @@ static int blt_wait_fence(uint32_t seq){
     for (int i=0;i<100000;++i){
         if ((i & 31) == 0) clflush_range(&blt_fence[1], 4);
         uint32_t got = blt_fence[1];
-        if (got == seq) return 1;
+        if (got == seq) { blt_account_busy(); return 1; }
         /* seqs sao monoticas (wrap 2^32 desprezivel aqui): fence
          * mais nova que a pedida tambem satisfaz. */
-        if ((int32_t)(got - seq) > 0) return 1;
+        if ((int32_t)(got - seq) > 0) { blt_account_busy(); return 1; }
         __asm__ volatile("pause");
     }
     blt_dead = 1;
@@ -514,6 +548,15 @@ uint32_t irongfx_end_fence(void){ if (blt_end() != 0) return 0; return blt_last_
 int irongfx_end(void){ return blt_end(); }
 int irongfx_wait_idle(void){ return irongfx_ready() ? blt_wait_idle() : -1; }
 int irongfx_wait_fence(uint32_t seq){ return irongfx_ready() ? blt_wait_fence(seq) : -1; }
+/* Poll nao-bloqueante da fence (IronGFX 1.1: fx_fence_wait dorme
+ * em loop chamando isto — nunca gira sob lock/cli). */
+int irongfx_fence_done(uint32_t seq){
+    if (!seq) return 1;
+    if (!irongfx_ready()) return 0;
+    clflush_range(&blt_fence[1], 4);
+    uint32_t got = blt_fence[1];
+    return (int32_t)(got - seq) >= 0;
+}
 
 /* --- Degrau 2b: present via BCS ---
  * Mapeia paginas fisicas (<4GB) em slots GGTT consecutivos livres

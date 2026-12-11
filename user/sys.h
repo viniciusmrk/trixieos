@@ -24,7 +24,7 @@ static inline long sys_fb_reset_clip(void){ return _sc(72,0,0,0,0,0,0); }
 static inline long sys_cursor_set(int x,int y){ return _sc(76,x,y,0,0,0,0); }
 typedef struct { char name[16]; uint64_t sectors; uint32_t sector_size; uint32_t removable; uint32_t online; uint32_t pad; } blk_info_t;
 static inline long sys_blk_list(blk_info_t*o,int max){ return _sc(77,(long)o,max,0,0,0,0); }
-typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; uint64_t gpu_batches; uint64_t gpu_fallbacks; uint64_t present_rechecks; } render_stats_t;
+typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; uint64_t gpu_batches; uint64_t gpu_fallbacks; uint64_t present_rechecks; uint64_t gpu_win_blits; uint64_t gpu_win_cpu; uint64_t gpu_busy_tsc; } render_stats_t;
 /* IronGFX (libirongfx): superficie mapeada + copia GPU */
 typedef struct { uint64_t va; uint32_t w,h,pitch; uint32_t gpu; uint32_t gen; uint32_t bpp; } fx_info_t;
 static inline long sys_fx_map(fx_info_t*o){ return _sc(81,(long)o,0,0,0,0,0); }
@@ -38,6 +38,17 @@ static inline long sys_fx_map_desktop(fx_info_t*o){ return _sc(88,(long)o,0,0,0,
 static inline long sys_fx_desktop_present(unsigned int hnd,int x,int y,int w,int h){ return _sc(89,(long)hnd,x,y,w,h,0); }
 static inline long sys_fx_surf_create(int w,int h,fx_info_t*o){ return _sc(92,w,h,0,(long)o,0,0); }
 static inline long sys_fx_surf_destroy(unsigned int hnd){ return _sc(93,(long)hnd,0,0,0,0,0); }
+/* IronGFX 1.1 (syscalls 94-99, doc docs/IRONGFX-1.1.md) */
+typedef struct { uint32_t abi_major, abi_minor, engines, max_queues, max_surf_w, max_surf_h, formats; uint32_t reserved[2]; } fx_caps2_t;
+static inline long sys_fx_caps_query(fx_caps2_t*o){ return _sc(94,(long)o,0,0,0,0,0); }
+static inline long sys_fx_queue_create(int engine, uint32_t*out){ return _sc(95,engine,(long)out,0,0,0,0); }
+static inline long sys_fx_queue_destroy(uint32_t hnd){ return _sc(96,(long)hnd,0,0,0,0,0); }
+typedef struct { uint32_t op; int32_t dst_tid,dx,dy; int32_t src_tid,sx,sy,w,h; uint32_t color; } fx_op_t;
+typedef struct { uint32_t version; uint32_t nops; uint64_t ops; uint64_t cmdbuf; uint32_t cmdlen; uint32_t fence_out; uint32_t pad; } fx_submit_t;
+static inline long sys_fx_queue_submit(uint32_t hnd, fx_submit_t*s){ return _sc(97,(long)hnd,(long)s,0,0,0,0); }
+static inline long sys_fx_fence_wait(uint32_t hnd,uint32_t seq,uint32_t timeout_ms){ return _sc(98,(long)hnd,(long)seq,(long)timeout_ms,0,0,0); }
+typedef struct { uint32_t w,h,format,flags; } fx_surf_desc_t;
+static inline long sys_fx_surf_create2(fx_surf_desc_t*d, fx_info_t*o){ return _sc(99,(long)d,(long)o,0,0,0,0); }
 static inline long sys_render_stats(render_stats_t*st){ return _sc(73,(long)st,0,0,0,0,0); }
 static inline long sys_app_install(const char*path){ return _sc(74,(long)path,0,0,0,0,0); }
 static inline long sys_get_event(app_event_t*e){ return _sc(16,(long)e,0,0,0,0,0); }

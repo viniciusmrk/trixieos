@@ -76,6 +76,7 @@ typedef struct {
     uint32_t w, h, pitch, npages;
     uint64_t va;          /* VA kernel das paginas PMM */
     uint32_t ggtt;        /* offset GGTT (~0u = sem GPU) */
+    uint32_t format;      /* 1.1: 1=ARGB8888 2=RGB888 3=DEPTH24(reserv.) */
 } fx_surf_t;
 static fx_surf_t fx_surfs[FX_SURF_MAX];
 static fx_surf_t *fx_surf_find(uint32_t gen){
@@ -93,6 +94,66 @@ static void fx_surf_destroy_one(fx_surf_t *sf){
 static void fx_surf_free_owner(int owner){
     for(int i=0;i<FX_SURF_MAX;i++) if(fx_surfs[i].used && fx_surfs[i].owner_tid==owner) fx_surf_destroy_one(&fx_surfs[i]);
 }
+
+/* Filas de submissao IronGFX 1.1 (modelo Vulkan queue): handle por
+ * engine (0=BCS hoje; 1=RCS reservado p/ backend 3D). Dono validado
+ * como ctx/surf. O ring fisico continua unico (BCS) — a fila e o
+ * objeto logico de submit+fence do cliente. */
+#define FX_QUEUE_MAX 8
+#define FX_ENGINE_BCS 0
+#define FX_ENGINE_RCS 1
+typedef struct { int used; int owner_tid; uint32_t gen; int engine; } fx_queue_t;
+static fx_queue_t fx_queues[FX_QUEUE_MAX];
+static fx_queue_t *fx_queue_find(uint32_t gen){
+    for(int i=0;i<FX_QUEUE_MAX;i++) if(fx_queues[i].used && fx_queues[i].gen==gen) return &fx_queues[i];
+    return 0;
+}
+static void fx_queue_free_owner(int owner){
+    for(int i=0;i<FX_QUEUE_MAX;i++) if(fx_queues[i].used && fx_queues[i].owner_tid==owner) fx_queues[i].used=0;
+}
+/* Criacao de superficie arbitraria compartilhada (92 legada + 99 1.1):
+ * aloca paginas PMM, mapeia GGTT (bpp4) e a arena do dono. `o` ja
+ * tocado pelo chamador. Retorna 0 ok, -1 falha. */
+static int fx_surf_create_impl(uint32_t w, uint32_t h, uint32_t bpp, uint32_t format, fx_info_t *o){
+    uint64_t cr3=sched_current_cr3();
+    if(!cr3) return -1;
+    fx_surf_t *sf=0;
+    for(int i=0;i<FX_SURF_MAX;i++) if(!fx_surfs[i].used){ sf=&fx_surfs[i]; break; }
+    if(!sf) return -1;
+    uint32_t pitch = w*bpp;
+    uint32_t npages = (uint32_t)(((uint64_t)pitch*h + 4095ull)/4096ull);
+    if(!npages || npages>FX_ARENA_PAGES) return -1;
+    void *pg = pmm_alloc_pages(npages);
+    if(!pg) return -1;
+    uint64_t va=(uint64_t)(uintptr_t)pg;
+    for(uint32_t i=0;i<npages;i++) memset((void*)(uintptr_t)(va+(uint64_t)i*4096ull),0,4096);
+    uint64_t *phys=(uint64_t*)kmalloc((size_t)npages*sizeof(uint64_t));
+    if(!phys){ for(uint32_t i=0;i<npages;i++) pmm_free_page((void*)(uintptr_t)(va+(uint64_t)i*4096ull)); return -1; }
+    for(uint32_t i=0;i<npages;i++) phys[i]=va+(uint64_t)i*4096ull;
+    uint32_t ggtt=~0u;
+    if (bpp==4 && irongfx_ready()) ggtt = igpu_ggtt_map_pages(phys, npages);
+    uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
+    vmm_unmap_range_in(pml4, FX_ARENA_VA, npages);
+    int ok = vmm_map_range_in(pml4, FX_ARENA_VA, phys, npages,
+            VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER)==0;
+    kfree(phys);
+    if(!ok){ if(ggtt!=~0u) igpu_ggtt_unmap(ggtt,npages); for(uint32_t i=0;i<npages;i++) pmm_free_page((void*)(uintptr_t)(va+(uint64_t)i*4096ull)); return -1; }
+    sf->used=1; sf->owner_tid=sched_current_id();
+    sf->gen=0x5F100000u | ((uint32_t)(sf-fx_surfs));
+    sf->w=w; sf->h=h; sf->pitch=pitch; sf->npages=npages; sf->va=va; sf->ggtt=ggtt; sf->format=format;
+    o->va=FX_ARENA_VA; o->w=w; o->h=h; o->pitch=pitch;
+    o->gpu=(ggtt!=~0u)?1u:0u; o->gen=sf->gen; o->pad=bpp;
+    return 0;
+}
+
+/* ---- IronGFX 1.1: caps/fila/submit (doc docs/IRONGFX-1.1.md) ---- */
+typedef struct { uint32_t abi_major, abi_minor, engines, max_queues, max_surf_w, max_surf_h, formats; uint32_t reserved[2]; } fx_caps2_t;
+#define FX_OP_COPY 1u
+#define FX_OP_FILL 2u
+typedef struct { uint32_t op; int32_t dst_tid, dx, dy; int32_t src_tid, sx, sy, w, h; uint32_t color; } fx_op_t;
+typedef struct { uint32_t version; uint32_t nops; uint64_t ops; uint64_t cmdbuf; uint32_t cmdlen; uint32_t fence_out; uint32_t pad; } fx_submit_t;
+#define FX_SUBMIT_MAX_OPS 64u
+typedef struct { uint32_t ggtt, pitch; int w, h; gfx2d_winbuf_t *wb; } fx_resolve_t;
 
 #define MAX_APP_WINS 16
 static app_win_t app_wins[MAX_APP_WINS];
@@ -114,6 +175,18 @@ static app_win_t *win_current(void){
         return &app_wins[pending_win_slot];
     }
     return 0;
+}
+
+/* Resolve superficie p/ submit 1.1 (mesma semantica do caso 84):
+ * tid 0 = janela do chamador, -2 = backbuffer desktop, senao tid. */
+static int fx_resolve_surf(int32_t tid, fx_resolve_t *r){
+    r->ggtt=~0u; r->pitch=0; r->w=0; r->h=0; r->wb=0;
+    if(tid==-2){ r->ggtt=gfx2d_back_ggtt(); r->pitch=gfx2d_back_pitch(); r->w=(int)gfx2d_width(); r->h=(int)gfx2d_height(); }
+    else {
+        app_win_t *wn = (tid==0) ? win_current() : win_by_tid((int)tid);
+        if(wn && wn->wb){ r->wb=wn->wb; r->ggtt=wn->wb->ggtt_off; r->pitch=wn->wb->pitch; r->w=(int)wn->wb->w; r->h=(int)wn->wb->h; }
+    }
+    return (r->ggtt!=~0u && r->pitch && r->w>0 && r->h>0) ? 0 : -1;
 }
 
 const char *syscall_pending_app(void){ return pending_app[0] ? pending_app : 0; }
@@ -504,7 +577,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     syscall_win_unregister(dead_tid);
                     if(wb){ gfx2d_lock(); gfx2d_winbuf_destroy(wb); gfx2d_unlock(); }
                     gfx2d_winbuf_free_zombies_for(dead_tid);
-                    fx_surf_free_owner(dead_tid); fx_ctx_free_owner(dead_tid);
+                    fx_surf_free_owner(dead_tid); fx_ctx_free_owner(dead_tid); fx_queue_free_owner(dead_tid);
                     sched_reap_task(dead_tid); /* libera stack + paginas do processo */
                     if(focused_app_tid==dead_tid) focused_app_tid=0;
                     continue;
@@ -530,7 +603,13 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if (saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
             __asm__ volatile("cli");
             gfx2d_lock();
-            { int cx0,cy0,cx1,cy1; if(gfx2d_render_clip_state(&cx0,&cy0,&cx1,&cy1)) gfx2d_winbuf_blit_clip(wn->wb,wn->x,wn->y,cx0,cy0,cx1,cy1); else gfx2d_winbuf_blit(wn->wb, wn->x, wn->y); }
+            /* Composicao na GPU (IronGFX/BCS): conteudo da janela vai
+             * winbuf->backbuffer por XY_SRC_COPY_BLT; sem GPU/sem GGTT
+             * cai no memcpy CPU clipado. Assincrono — a fence do
+             * present (mesmo ring) garante a ordem. */
+            if (!gfx2d_winbuf_blit_gpu(wn->wb, wn->x, wn->y)) {
+                int cx0,cy0,cx1,cy1; if(gfx2d_render_clip_state(&cx0,&cy0,&cx1,&cy1)) gfx2d_winbuf_blit_clip(wn->wb,wn->x,wn->y,cx0,cy0,cx1,cy1); else gfx2d_winbuf_blit(wn->wb, wn->x, wn->y);
+            }
             gfx2d_winbuf_clear_dirty(wn->wb);
             gfx2d_unlock();
             __asm__ volatile("sti");
@@ -842,38 +921,25 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             uint32_t w=(uint32_t)f->rdi, h=(uint32_t)f->rsi;
             if(!o || !w || !h || w>8192u || h>8192u) return (uint64_t)-1;
             touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
-            uint64_t cr3=sched_current_cr3();
-            if(!cr3) return (uint64_t)-1;
-            fx_surf_t *sf=0;
-            for(int i=0;i<FX_SURF_MAX;i++) if(!fx_surfs[i].used){ sf=&fx_surfs[i]; break; }
-            if(!sf) return (uint64_t)-1;
             uint32_t bpp = (gfx2d_width() && gfx2d_back_pitch()/gfx2d_width()==3) ? 3u : 4u;
             if (gfx2d_back_pitch() && gfx2d_width()) bpp = gfx2d_back_pitch()/gfx2d_width();
             if (bpp!=3 && bpp!=4) bpp=4;
-            uint32_t pitch = w*bpp;
-            uint32_t npages = (uint32_t)(((uint64_t)pitch*h + 4095ull)/4096ull);
-            if(!npages || npages>FX_ARENA_PAGES) return (uint64_t)-1;
-            void *pg = pmm_alloc_pages(npages);
-            if(!pg) return (uint64_t)-1;
-            uint64_t va=(uint64_t)(uintptr_t)pg;
-            for(uint32_t i=0;i<npages;i++) memset((void*)(uintptr_t)(va+(uint64_t)i*4096ull),0,4096);
-            uint64_t *phys=(uint64_t*)kmalloc((size_t)npages*sizeof(uint64_t));
-            if(!phys){ for(uint32_t i=0;i<npages;i++) pmm_free_page((void*)(uintptr_t)(va+(uint64_t)i*4096ull)); return (uint64_t)-1; }
-            for(uint32_t i=0;i<npages;i++) phys[i]=va+(uint64_t)i*4096ull;
-            uint32_t ggtt=~0u;
-            if (bpp==4 && irongfx_ready()) ggtt = igpu_ggtt_map_pages(phys, npages);
-            uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
-            vmm_unmap_range_in(pml4, FX_ARENA_VA, npages);
-            int ok = vmm_map_range_in(pml4, FX_ARENA_VA, phys, npages,
-                    VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER)==0;
-            kfree(phys);
-            if(!ok){ if(ggtt!=~0u) igpu_ggtt_unmap(ggtt,npages); for(uint32_t i=0;i<npages;i++) pmm_free_page((void*)(uintptr_t)(va+(uint64_t)i*4096ull)); return (uint64_t)-1; }
-            sf->used=1; sf->owner_tid=sched_current_id();
-            sf->gen=0x5F100000u | ((uint32_t)(sf-fx_surfs));
-            sf->w=w; sf->h=h; sf->pitch=pitch; sf->npages=npages; sf->va=va; sf->ggtt=ggtt;
-            o->va=FX_ARENA_VA; o->w=w; o->h=h; o->pitch=pitch;
-            o->gpu=(ggtt!=~0u)?1u:0u; o->gen=sf->gen; o->pad=bpp;
-            return 0;
+            return fx_surf_create_impl(w,h,bpp,bpp==3?2u:1u,o)==0 ? 0 : (uint64_t)-1;
+        }
+        case 99: { /* fx_surface_create2(desc*,out*): 1.1 c/ formato explicito */
+            typedef struct { uint32_t w,h,format,flags; } fx_surf_desc_t;
+            fx_surf_desc_t *ud=(fx_surf_desc_t*)(uintptr_t)f->rdi;
+            fx_info_t *o=(fx_info_t*)(uintptr_t)f->rsi;
+            if(!ud || !o) return (uint64_t)(int64_t)-1;
+            touch_user_range((uint64_t)(uintptr_t)ud, sizeof(*ud));
+            touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
+            fx_surf_desc_t d=*ud;
+            if(!d.w || !d.h || d.w>8192u || d.h>8192u) return (uint64_t)(int64_t)-1;
+            uint32_t bpp;
+            if(d.format==1 || d.format==3) bpp=4;       /* ARGB8888 / DEPTH24 (storage 4B) */
+            else if(d.format==2) bpp=3;                  /* RGB888 */
+            else return (uint64_t)(int64_t)-5;           /* formato nao suportado */
+            return fx_surf_create_impl(d.w,d.h,bpp,d.format,o)==0 ? 0 : (uint64_t)(int64_t)-2;
         }
         case 93: { /* fx_surface_destroy(handle): libera superficie arbitrária */
             fx_surf_t *sf = fx_surf_find((uint32_t)f->rdi);
@@ -905,6 +971,127 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             char pbuf[160]; int pi=0; for(; pi<159 && p[pi]; pi++) pbuf[pi]=p[pi]; pbuf[pi]=0;
             gfx2d_warm_bmp_file(pbuf,(int)f->rsi,(int)f->rdx);
             return 0;
+        }
+        case 94: { /* fx_caps_query(out*): caps 1.1 versionado */
+            fx_caps2_t *o=(fx_caps2_t*)(uintptr_t)f->rdi;
+            if(!o) return (uint64_t)(int64_t)-1;
+            touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
+            fx_caps2_t c; c.abi_major=1; c.abi_minor=1;
+            c.engines = irongfx_ready() ? 1u : 0u; /* bit0 BCS; bit1 RCS quando existir */
+            c.max_queues = FX_QUEUE_MAX; c.max_surf_w=8192; c.max_surf_h=8192;
+            c.formats = 3u; /* bit0 RGB888, bit1 ARGB8888 */
+            c.reserved[0]=0; c.reserved[1]=0;
+            *o=c;
+            return 0;
+        }
+        case 95: { /* fx_queue_create(engine,out_handle) */
+            int engine=(int)f->rdi;
+            uint32_t *oh=(uint32_t*)(uintptr_t)f->rsi;
+            if(!oh) return (uint64_t)(int64_t)-1;
+            if(engine!=FX_ENGINE_BCS && engine!=FX_ENGINE_RCS) return (uint64_t)(int64_t)-1;
+            if(engine==FX_ENGINE_RCS) return (uint64_t)(int64_t)-5; /* backend 3D futuro */
+            if(!irongfx_ready()) return (uint64_t)(int64_t)-3;
+            touch_user_range((uint64_t)(uintptr_t)oh, sizeof(*oh));
+            fx_queue_t *q=0;
+            for(int i=0;i<FX_QUEUE_MAX;i++) if(!fx_queues[i].used){ q=&fx_queues[i]; break; }
+            if(!q) return (uint64_t)(int64_t)-2;
+            q->used=1; q->owner_tid=sched_current_id(); q->engine=engine;
+            q->gen=0x51510000u | ((uint32_t)(q-fx_queues) + 1u);
+            *oh=q->gen;
+            return 0;
+        }
+        case 96: { /* fx_queue_destroy(handle) */
+            fx_queue_t *q=fx_queue_find((uint32_t)f->rdi);
+            if(!q || q->owner_tid!=sched_current_id()) return (uint64_t)(int64_t)-1;
+            q->used=0;
+            return 0;
+        }
+        case 97: { /* fx_queue_submit(handle,submit*): assincrono+fence */
+            uint32_t qh=(uint32_t)f->rdi;
+            fx_submit_t *us=(fx_submit_t*)(uintptr_t)f->rsi;
+            if(!us) return (uint64_t)(int64_t)-1;
+            touch_user_range((uint64_t)(uintptr_t)us, sizeof(*us));
+            fx_submit_t s=*us;
+            fx_queue_t *q=fx_queue_find(qh);
+            if(!q || q->owner_tid!=sched_current_id()) return (uint64_t)(int64_t)-1;
+            if(s.version!=1u) return (uint64_t)(int64_t)-1;
+            if(q->engine!=FX_ENGINE_BCS) return (uint64_t)(int64_t)-5;
+            if(s.cmdlen!=0) return (uint64_t)(int64_t)-5; /* cmdbuf cru = RCS futuro */
+            if(s.nops>FX_SUBMIT_MAX_OPS) return (uint64_t)(int64_t)-1;
+            if(!irongfx_ready()) return (uint64_t)(int64_t)-3;
+            uint32_t fence_out=0;
+            if(s.nops==0){ s.fence_out=0; *us=s; return 0; }
+            if(!s.ops) return (uint64_t)(int64_t)-1;
+            touch_user_range((uint64_t)s.ops, (unsigned long)s.nops*sizeof(fx_op_t));
+            fx_op_t *ops=(fx_op_t*)kmalloc((size_t)s.nops*sizeof(fx_op_t));
+            fx_resolve_t *rd=(fx_resolve_t*)kmalloc((size_t)s.nops*sizeof(fx_resolve_t));
+            fx_resolve_t *rs=(fx_resolve_t*)kmalloc((size_t)s.nops*sizeof(fx_resolve_t));
+            char *skip=(char*)kmalloc((size_t)s.nops);
+            if(!ops||!rd||!rs||!skip){ kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-2; }
+            for(uint32_t i=0;i<s.nops;i++) ops[i]=((fx_op_t*)(uintptr_t)s.ops)[i];
+            int bad=0;
+            for(uint32_t i=0;i<s.nops && !bad;i++){
+                fx_op_t *op=&ops[i]; skip[i]=0;
+                if(op->op==FX_OP_COPY){
+                    if(fx_resolve_surf(op->dst_tid,&rd[i])!=0 || fx_resolve_surf(op->src_tid,&rs[i])!=0){ bad=1; break; }
+                    if((rd[i].pitch&15u)||(rs[i].pitch&15u)){ bad=1; break; }
+                    if(op->dx<0||op->dy<0||op->sx<0||op->sy<0){ bad=1; break; }
+                    if(op->w>rd[i].w-op->dx) op->w=rd[i].w-op->dx;
+                    if(op->h>rd[i].h-op->dy) op->h=rd[i].h-op->dy;
+                    if(op->w>rs[i].w-op->sx) op->w=rs[i].w-op->sx;
+                    if(op->h>rs[i].h-op->sy) op->h=rs[i].h-op->sy;
+                    if(op->w<=0||op->h<=0) skip[i]=1;
+                } else if(op->op==FX_OP_FILL){
+                    if(fx_resolve_surf(op->dst_tid,&rd[i])!=0){ bad=1; break; }
+                    if(rd[i].pitch&15u){ bad=1; break; }
+                    if(op->dx<0||op->dy<0){ bad=1; break; }
+                    if(op->w>rd[i].w-op->dx) op->w=rd[i].w-op->dx;
+                    if(op->h>rd[i].h-op->dy) op->h=rd[i].h-op->dy;
+                    if(op->w<=0||op->h<=0) skip[i]=1;
+                } else bad=1; /* op reservada/desconhecida: rejeita atomico */
+            }
+            if(bad){ kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-1; }
+            gfx2d_lock();
+            for(uint32_t i=0;i<s.nops;i++) if(ops[i].op==FX_OP_COPY && !skip[i] && rs[i].wb && rs[i].wb->buf){
+                for(int r=0;r<ops[i].h;r++)
+                    clflush_range(rs[i].wb->buf + (size_t)(ops[i].sy+r)*rs[i].pitch + (size_t)ops[i].sx*4u, (size_t)ops[i].w*4u);
+            }
+            if(irongfx_begin()!=0){ gfx2d_unlock(); kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-3; }
+            for(uint32_t i=0;i<s.nops;i++){
+                if(skip[i]) continue;
+                fx_op_t *op=&ops[i];
+                if(op->op==FX_OP_COPY){
+                    irongfx_emit_copy(rd[i].ggtt, rd[i].pitch, op->dx, op->dy,
+                                      rs[i].ggtt, rs[i].pitch, op->sx, op->sy, op->w, op->h);
+                    if(rd[i].wb) rd[i].wb->dirty=1;
+                    else gfx2d_mark_dirty_rect((uint32_t)op->dx,(uint32_t)op->dy,(uint32_t)op->w,(uint32_t)op->h);
+                } else {
+                    irongfx_emit_fill(rd[i].ggtt, rd[i].pitch, op->dx, op->dy, op->w, op->h,
+                                      0xFF000000u | (op->color & 0xFFFFFFu));
+                    if(rd[i].wb) rd[i].wb->dirty=1;
+                    else gfx2d_mark_dirty_rect((uint32_t)op->dx,(uint32_t)op->dy,(uint32_t)op->w,(uint32_t)op->h);
+                }
+            }
+            fence_out=irongfx_end_fence();
+            gfx2d_unlock();
+            kfree(ops); kfree(rd); kfree(rs); kfree(skip);
+            if(!fence_out) return (uint64_t)(int64_t)-3;
+            s.fence_out=fence_out; *us=s;
+            return 0;
+        }
+        case 98: { /* fx_fence_wait(handle,seq,timeout_ms): dorme, sem spin */
+            fx_queue_t *q=fx_queue_find((uint32_t)f->rdi);
+            uint32_t seq=(uint32_t)f->rsi;
+            uint32_t timeout_ms=(uint32_t)f->rdx;
+            if(!q || q->owner_tid!=sched_current_id()) return (uint64_t)(int64_t)-1;
+            if(!irongfx_ready()) return (uint64_t)(int64_t)-3;
+            uint64_t t0=timer_get_ticks();
+            uint32_t tout=(timeout_ms+9u)/10u; /* ticks PIT de 10ms */
+            for(;;){
+                if(irongfx_fence_done(seq)) return 0;
+                if(timer_get_ticks()-t0>=tout) return (uint64_t)(int64_t)-6; /* FX_ERR_TIMEOUT */
+                sched_sleep_ms(2);
+            }
         }
         default:
             serial_write("[KLOG] unknown syscall\n");
