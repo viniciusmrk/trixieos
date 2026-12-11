@@ -39,6 +39,15 @@ extern uint32_t rs_gfx_unpack_rgb(uint32_t p, uint32_t rpos, uint32_t gpos, uint
                                   uint32_t rm, uint32_t gm, uint32_t bm);
 extern int32_t rs_gfx_rr_dx(int32_t r, int32_t dy);
 extern uint32_t rs_gfx_alpha_blend(uint32_t src, uint32_t dst, uint32_t alpha);
+/* Estagio 3: find/install dos caches de BMP sobre as tabelas daqui */
+extern int32_t rs_bmp_cache_find(const void *table, const char *path);
+extern int32_t rs_bmp_cache_install(void *table, const char *path, uint64_t rgba, int32_t w, int32_t h,
+                                    int32_t *hit, uint64_t *evict_rgba, int32_t *evict_w, int32_t *evict_h);
+extern int32_t rs_bmp_scaled_find(const void *table, const char *path, int32_t tw, int32_t th);
+extern int32_t rs_bmp_scaled_install(void *table, const char *path, uint64_t rgba, int32_t tw, int32_t th,
+                                     int32_t packed, int32_t opaque, uint32_t pitch, int32_t pmm,
+                                     int32_t *hit, uint64_t *evict_rgba, uint32_t *evict_ggtt,
+                                     uint32_t *evict_npages, uint32_t *evict_pitch, int32_t *evict_th, int32_t *evict_pmm);
 static int dmg_count(void){ return (int)rs_damage_count(); }
 static int dmg_full(void){ return rs_damage_full(); }
 static void dmg_clear(void){ rs_damage_clear(); }
@@ -1302,10 +1311,19 @@ typedef struct { char path[64]; int32_t w,h; uint8_t *rgba; } bmp_cache_t;
  * cada draw (cache cheio sem eviction) era desperdicio puro. */
 #define BMP_CACHE_N 48
 static bmp_cache_t bmp_cache[BMP_CACHE_N];
+/* A crate gfx2d opera sobre estas tabelas por offsets: travar o layout. */
+_Static_assert(sizeof(bmp_cache_t) == 80, "bmp_cache_t size");
+_Static_assert(__builtin_offsetof(bmp_cache_t, w) == 64, "bmp_cache_t w");
+_Static_assert(__builtin_offsetof(bmp_cache_t, h) == 68, "bmp_cache_t h");
+_Static_assert(__builtin_offsetof(bmp_cache_t, rgba) == 72, "bmp_cache_t rgba");
 
 static bmp_cache_t *bmp_cache_find(const char *path) {
+#ifdef TRIXIE_RS_GFX2D
+    { int32_t i = rs_bmp_cache_find(bmp_cache, path); return (i >= 0) ? &bmp_cache[i] : 0; }
+#else
     for (int i=0;i<BMP_CACHE_N;++i) if (bmp_cache[i].rgba && strcmp(bmp_cache[i].path,path)==0) return &bmp_cache[i];
     return 0;
+#endif
 }
 /* Decodifica p/ buffer LOCAL (sem tocar os caches): permite IO+decode
  * fora do gfx_lock (warm), instalando so o resultado sob lock. */
@@ -1357,6 +1375,15 @@ static int bmp_decode_local(const char *path, uint8_t **out_rgba, int32_t *out_w
 /* Instala buffer decodificado (pre: gfx_lock). Dono do buffer em todos
  * os casos: duplicata/sem slot libera e devolve a entrada existente. */
 static bmp_cache_t *bmp_cache_install(const char *path, uint8_t *rgba, int32_t bw, int32_t bh) {
+#ifdef TRIXIE_RS_GFX2D
+    { int32_t hit=0, ew=0, eh=0; uint64_t evr=0;
+      int32_t idx = rs_bmp_cache_install(bmp_cache, path, (uint64_t)(uintptr_t)rgba, bw, bh, &hit, &evr, &ew, &eh);
+      if (idx < 0) return 0;
+      if (hit) { bmp_free_pmm_pages(rgba,(uint32_t)(((uint64_t)bw*(uint64_t)bh*4ull+4095ull)/4096ull)); return &bmp_cache[idx]; }
+      if (evr) bmp_free_pmm_pages((uint8_t*)(uintptr_t)evr,(uint32_t)(((uint64_t)(uint32_t)ew*(uint64_t)(uint32_t)eh*4ull+4095ull)/4096ull));
+      serial_write("[KLOG] BMP: cached "); serial_write(path); serial_write("\n");
+      return &bmp_cache[idx]; }
+#else
     bmp_cache_t *hit = bmp_cache_find(path);
     if (hit) { bmp_free_pmm_pages(rgba,(uint32_t)(((uint64_t)bw*(uint64_t)bh*4ull+4095ull)/4096ull)); return hit; }
     for (int i=0;i<BMP_CACHE_N;++i) {
@@ -1374,6 +1401,7 @@ static bmp_cache_t *bmp_cache_install(const char *path, uint8_t *rgba, int32_t b
       e->w=bw; e->h=bh; e->rgba=rgba;
       serial_write("[KLOG] BMP: cached "); serial_write(path); serial_write("\n");
       return e; }
+#endif
 }
 /* Versao sob lock (desenhos): hit ou decode+instala. */
 static bmp_cache_t *bmp_cache_get(const char *path) {
@@ -1388,6 +1416,16 @@ static bmp_cache_t *bmp_cache_get(const char *path) {
  * so faz blit com alpha (rapido o suficiente para icones por frame). */
 typedef struct { char path[64]; int tw,th; uint8_t *rgba; uint8_t opaque; uint8_t packed; uint32_t pitch; uint32_t ggtt; uint32_t npages; uint8_t pmm; } bmp_scaled_cache_t;
 static bmp_scaled_cache_t bmp_scaled_cache[64]; /* era 16: variantes de tamanho do tema estouravam e re-decodificavam */
+_Static_assert(sizeof(bmp_scaled_cache_t) == 104, "scaled size");
+_Static_assert(__builtin_offsetof(bmp_scaled_cache_t, tw) == 64, "scaled tw");
+_Static_assert(__builtin_offsetof(bmp_scaled_cache_t, th) == 68, "scaled th");
+_Static_assert(__builtin_offsetof(bmp_scaled_cache_t, rgba) == 72, "scaled rgba");
+_Static_assert(__builtin_offsetof(bmp_scaled_cache_t, opaque) == 80, "scaled opaque");
+_Static_assert(__builtin_offsetof(bmp_scaled_cache_t, packed) == 81, "scaled packed");
+_Static_assert(__builtin_offsetof(bmp_scaled_cache_t, pitch) == 84, "scaled pitch");
+_Static_assert(__builtin_offsetof(bmp_scaled_cache_t, ggtt) == 88, "scaled ggtt");
+_Static_assert(__builtin_offsetof(bmp_scaled_cache_t, npages) == 92, "scaled npages");
+_Static_assert(__builtin_offsetof(bmp_scaled_cache_t, pmm) == 96, "scaled pmm");
 static int bmp_scaled_slot_next;
 static int bmp_in_round(int x,int y,int w,int h,int r){
     if(r<=0) return 1;
@@ -1600,11 +1638,15 @@ int gfx2d_draw_bmp_file(const char *path, int x, int y) {
  * O escalonamento bilinear e calculado uma vez por (path,w,h) e o
  * resultado fica em RAM; por frame so o blit com alpha (rapido). */
 static bmp_scaled_cache_t *bmp_scaled_find(const char *path, int outw, int outh){
+#ifdef TRIXIE_RS_GFX2D
+    { int32_t i = rs_bmp_scaled_find(bmp_scaled_cache, path, outw, outh); return (i >= 0) ? &bmp_scaled_cache[i] : 0; }
+#else
     for(int i=0;i<64;++i){
         bmp_scaled_cache_t *e=&bmp_scaled_cache[i];
         if(e->rgba && e->tw==outw && e->th==outh && strcmp(e->path,path)==0) return e;
     }
     return 0;
+#endif
 }
 /* Renderiza a versao escalada em buffer LOCAL (sem lock): o custo
  * (bilinear por pixel) roda fora do gfx_lock no warm. */
@@ -1647,6 +1689,24 @@ static uint8_t *bmp_scaled_render_new(bmp_cache_t *c, int outw, int outh, int *o
 /* Instala buffer escalado (pre: gfx_lock). Dono do buffer em todos
  * os casos (duplicata libera e devolve a existente). */
 static bmp_scaled_cache_t *bmp_scaled_install(const char *path, uint8_t *rgba, int outw, int outh, int packed, int opaque, uint32_t pitch, int pmm){
+#ifdef TRIXIE_RS_GFX2D
+    { int32_t hit=0, eth=0, epmm=0; uint64_t evr=0; uint32_t egg=0, enp=0, epitch=0;
+      int32_t idx = rs_bmp_scaled_install(bmp_scaled_cache, path, (uint64_t)(uintptr_t)rgba, outw, outh,
+                                       packed, opaque, pitch, pmm,
+                                       &hit, &evr, &egg, &enp, &epitch, &eth, &epmm);
+      if (idx < 0) return 0;
+      if (hit) {
+          if(pmm) bmp_free_pmm_pages(rgba,(pitch*(uint32_t)outh+4095u)/4096u);
+          else kfree(rgba);
+          return &bmp_scaled_cache[idx];
+      }
+      if (evr) {
+          if(egg!=~0u) igpu_ggtt_unmap(egg,enp);
+          if(epmm) bmp_free_pmm_pages((uint8_t*)(uintptr_t)evr, enp ? enp : (epitch*(uint32_t)eth+4095u)/4096u);
+          else kfree((void*)(uintptr_t)evr);
+      }
+      return &bmp_scaled_cache[idx]; }
+#else
     bmp_scaled_cache_t *hit = bmp_scaled_find(path,outw,outh);
     if (hit) {
         if(pmm) bmp_free_pmm_pages(rgba,(pitch*(uint32_t)outh+4095u)/4096u);
@@ -1665,6 +1725,7 @@ static bmp_scaled_cache_t *bmp_scaled_install(const char *path, uint8_t *rgba, i
     e->packed=(uint8_t)packed; e->opaque=(uint8_t)opaque;
     e->pitch=pitch; e->pmm=(uint8_t)pmm; e->ggtt=~0u; e->npages=0;
     return e;
+#endif
 }
 /* Garante a entrada escalada em cache (pre: gfx_lock adquirido). */
 static bmp_scaled_cache_t *bmp_scaled_ensure(const char *path, bmp_cache_t *c, int outw, int outh){

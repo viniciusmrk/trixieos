@@ -211,6 +211,240 @@ pub extern "C" fn rs_gfx_rr_dx(r: i32, dy: i32) -> i32 {
     ((r as i64) - 1 - dx) as i32
 }
 
+// ---------------- estagio 3: contabilidade dos caches de BMP ----------------
+// As tabelas continuam no C (bmp_cache_t[48], bmp_scaled_cache_t[64]);
+// esta secao decide slot/find/eviccao sobre elas. Layouts conferidos
+// por _Static_assert no gfx2d.c:
+//   bmp_cache_t:       path[64]@0, w@64, h@68, rgba@72, size 80
+//   bmp_scaled_cache_t: path[64]@0, tw@64, th@68, rgba@72, opaque@80,
+//                       packed@81, pitch@84, ggtt@88, npages@92, pmm@96, size 104
+
+const BMP_N: usize = 48;
+const BMP_STRIDE: usize = 80;
+const BMP_W: usize = 64;
+const BMP_H: usize = 68;
+const BMP_RGBA: usize = 72;
+const BS_N: usize = 64;
+const BS_STRIDE: usize = 104;
+const BS_TW: usize = 64;
+const BS_TH: usize = 68;
+const BS_RGBA: usize = 72;
+const BS_OPAQUE: usize = 80;
+const BS_PACKED: usize = 81;
+const BS_PITCH: usize = 84;
+const BS_GGTT: usize = 88;
+const BS_NPAGES: usize = 92;
+const BS_PMM: usize = 96;
+
+fn rd_u8(p: *const u8, off: usize) -> u8 {
+    unsafe { p.add(off).read_unaligned() }
+}
+fn rd_u32(p: *const u8, off: usize) -> u32 {
+    unsafe { (p.add(off) as *const u32).read_unaligned() }
+}
+fn rd_i32(p: *const u8, off: usize) -> i32 {
+    rd_u32(p, off) as i32
+}
+fn rd_u64(p: *const u8, off: usize) -> u64 {
+    unsafe { (p.add(off) as *const u64).read_unaligned() }
+}
+fn wr_u8(p: *mut u8, off: usize, v: u8) {
+    unsafe { p.add(off).write_unaligned(v) }
+}
+fn wr_u32(p: *mut u8, off: usize, v: u32) {
+    unsafe { (p.add(off) as *mut u32).write_unaligned(v) }
+}
+fn wr_i32(p: *mut u8, off: usize, v: i32) {
+    wr_u32(p, off, v as u32)
+}
+fn wr_u64(p: *mut u8, off: usize, v: u64) {
+    unsafe { (p.add(off) as *mut u64).write_unaligned(v) }
+}
+fn path_eq(entry: *const u8, path: *const u8) -> bool {
+    for i in 0..64 {
+        let a = rd_u8(entry, i);
+        let b = rd_u8(path, i);
+        if a != b {
+            return false;
+        }
+        if a == 0 {
+            return true;
+        }
+    }
+    false
+}
+fn write_path(entry: *mut u8, path: *const u8) {
+    for i in 0..64 {
+        wr_u8(entry, i, 0);
+    }
+    for i in 0..63 {
+        let b = rd_u8(path, i);
+        wr_u8(entry, i, b);
+        if b == 0 {
+            break;
+        }
+    }
+    wr_u8(entry, 63, 0);
+}
+fn wr_out_i32(p: *mut i32, v: i32) {
+    if !p.is_null() { unsafe { p.write(v) } }
+}
+fn wr_out_u32(p: *mut u32, v: u32) {
+    if !p.is_null() { unsafe { p.write(v) } }
+}
+fn wr_out_u64(p: *mut u64, v: u64) {
+    if !p.is_null() { unsafe { p.write(v) } }
+}
+
+/// Indice do BMP em cache com esse path (rgba!=0), ou -1.
+/// Porta de bmp_cache_find sobre a tabela do C.
+///
+/// # Safety
+/// `table` = bmp_cache[48] do C; `path` = string C.
+#[no_mangle]
+pub unsafe extern "C" fn rs_bmp_cache_find(table: *const u8, path: *const u8) -> i32 {
+    if table.is_null() || path.is_null() {
+        return -1;
+    }
+    for i in 0..BMP_N {
+        let e = table.add(i * BMP_STRIDE);
+        if rd_u64(e, BMP_RGBA) != 0 && path_eq(e, path) {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+static mut BMP_NEXT: u32 = 0;
+
+/// Instala BMP decodificado (porta de bmp_cache_install): hit ->
+/// retorna o slot existente (*hit=1, tabela intocada); senao o
+/// primeiro slot vazio; cheio -> despeja round-robin e devolve
+/// o despejado em evict_* (o C libera o buffer antigo).
+/// Retorna o indice do slot.
+///
+/// # Safety
+/// `table` = bmp_cache[48]; saidas validas ou nulas.
+#[no_mangle]
+pub unsafe extern "C" fn rs_bmp_cache_install(
+    table: *mut u8, path: *const u8, rgba: u64, w: i32, h: i32,
+    hit: *mut i32, evict_rgba: *mut u64, evict_w: *mut i32, evict_h: *mut i32,
+) -> i32 {
+    wr_out_i32(hit, 0);
+    wr_out_u64(evict_rgba, 0);
+    wr_out_i32(evict_w, 0);
+    wr_out_i32(evict_h, 0);
+    if table.is_null() || path.is_null() {
+        return -1;
+    }
+    let found = rs_bmp_cache_find(table, path);
+    if found >= 0 {
+        wr_out_i32(hit, 1);
+        return found;
+    }
+    let mut idx: i32 = -1;
+    for i in 0..BMP_N {
+        if rd_u64(table.add(i * BMP_STRIDE), BMP_RGBA) == 0 {
+            idx = i as i32;
+            break;
+        }
+    }
+    if idx < 0 {
+        unsafe {
+            idx = (BMP_NEXT % BMP_N as u32) as i32;
+            BMP_NEXT = BMP_NEXT.wrapping_add(1);
+        }
+        let e = table.add(idx as usize * BMP_STRIDE);
+        wr_out_u64(evict_rgba, rd_u64(e, BMP_RGBA));
+        wr_out_i32(evict_w, rd_i32(e, BMP_W));
+        wr_out_i32(evict_h, rd_i32(e, BMP_H));
+    }
+    let e = table.add(idx as usize * BMP_STRIDE);
+    write_path(e, path);
+    wr_i32(e, BMP_W, w);
+    wr_i32(e, BMP_H, h);
+    wr_u64(e, BMP_RGBA, rgba);
+    idx
+}
+
+/// Indice do escalado (path+tw+th, rgba!=0) ou -1.
+///
+/// # Safety
+/// `table` = bmp_scaled_cache[64]; `path` = string C.
+#[no_mangle]
+pub unsafe extern "C" fn rs_bmp_scaled_find(table: *const u8, path: *const u8, tw: i32, th: i32) -> i32 {
+    if table.is_null() || path.is_null() {
+        return -1;
+    }
+    for i in 0..BS_N {
+        let e = table.add(i * BS_STRIDE);
+        if rd_u64(e, BS_RGBA) != 0 && rd_i32(e, BS_TW) == tw && rd_i32(e, BS_TH) == th && path_eq(e, path) {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+static mut BS_NEXT: u32 = 0;
+
+/// Instala escalado (porta de bmp_scaled_install): hit ->
+/// *hit=1 e slot existente; senao slot = NEXT++ & 63 (sempre,
+/// mesmo com slots vazios — como no C), despeja o ocupante em
+/// evict_* (o C faz unmap/free do antigo) e escreve a entrada.
+/// Retorna o indice do slot.
+///
+/// # Safety
+/// `table` = bmp_scaled_cache[64]; saidas validas ou nulas.
+#[no_mangle]
+pub unsafe extern "C" fn rs_bmp_scaled_install(
+    table: *mut u8, path: *const u8, rgba: u64, tw: i32, th: i32,
+    packed: i32, opaque: i32, pitch: u32, pmm: i32,
+    hit: *mut i32, evict_rgba: *mut u64, evict_ggtt: *mut u32,
+    evict_npages: *mut u32, evict_pitch: *mut u32, evict_th: *mut i32, evict_pmm: *mut i32,
+) -> i32 {
+    wr_out_i32(hit, 0);
+    wr_out_u64(evict_rgba, 0);
+    wr_out_u32(evict_ggtt, 0);
+    wr_out_u32(evict_npages, 0);
+    wr_out_u32(evict_pitch, 0);
+    wr_out_i32(evict_th, 0);
+    wr_out_i32(evict_pmm, 0);
+    if table.is_null() || path.is_null() {
+        return -1;
+    }
+    let found = rs_bmp_scaled_find(table, path, tw, th);
+    if found >= 0 {
+        wr_out_i32(hit, 1);
+        return found;
+    }
+    let idx: usize = unsafe {
+        let v = (BS_NEXT & 63) as usize;
+        BS_NEXT = BS_NEXT.wrapping_add(1);
+        v
+    };
+    let e = table.add(idx * BS_STRIDE);
+    let old_rgba = rd_u64(e, BS_RGBA);
+    if old_rgba != 0 {
+        wr_out_u64(evict_rgba, old_rgba);
+        wr_out_u32(evict_ggtt, rd_u32(e, BS_GGTT));
+        wr_out_u32(evict_npages, rd_u32(e, BS_NPAGES));
+        wr_out_u32(evict_pitch, rd_u32(e, BS_PITCH));
+        wr_out_i32(evict_th, rd_i32(e, BS_TH));
+        wr_out_i32(evict_pmm, rd_u8(e, BS_PMM) as i32);
+    }
+    write_path(e, path);
+    wr_i32(e, BS_TW, tw);
+    wr_i32(e, BS_TH, th);
+    wr_u64(e, BS_RGBA, rgba);
+    wr_u8(e, BS_OPAQUE, opaque as u8);
+    wr_u8(e, BS_PACKED, packed as u8);
+    wr_u32(e, BS_PITCH, pitch);
+    wr_u32(e, BS_GGTT, 0xFFFF_FFFF);
+    wr_u32(e, BS_NPAGES, 0);
+    wr_u8(e, BS_PMM, pmm as u8);
+    idx as i32
+}
+
 /// Blend alfa sobre RGB desempatado (a matematica de
 /// gfx2d_put_pixel_alpha, sem ler/escrever pixel).
 #[no_mangle]
