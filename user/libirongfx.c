@@ -257,6 +257,29 @@ static inline uint32_t fx_px_get(fx_surface_t *s, int x, int y){
     return *(uint32_t*)(s->base + (size_t)y*s->pitch + (size_t)x*4) & 0xFFFFFFu;
 }
 
+/* Fills grandes via BCS (IronGFX 1.1): batch pendente na fila do
+ * processo; flush (submit+fence_wait) antes de qualquer escrita
+ * CPU na superficie — a ordem do pintor fica preservada (fill GPU
+ * nunca pisa desenho CPU posterior, e vice-versa). Sem GPU a fila
+ * nao cria e tudo segue CPU (QEMU). Escrita direta em s->base pelo
+ * app nao e interceptada (limitacao documentada, como GL). */
+#define FX_PEND_MAX 64
+static fx_queue_t fx_fill_q;
+static int fx_fill_q_tried, fx_fill_q_ok;
+static fx_op_t fx_pend_ops[FX_PEND_MAX];
+static int fx_pend_n;
+static int fx_gpu_available(void){
+    if(!fx_fill_q_tried){ fx_fill_q_tried=1; fx_fill_q_ok = fx_queue_create(&fx_fill_q, FX_ENGINE_BCS)==0; }
+    return fx_fill_q_ok;
+}
+static void fx_gpu_flush(void){
+    if(!fx_pend_n) return;
+    uint32_t fence=0;
+    if(fx_queue_submit(&fx_fill_q, fx_pend_ops, fx_pend_n, &fence)==0 && fence)
+        fx_fence_wait(&fx_fill_q, fence, 1000);
+    fx_pend_n=0;
+}
+
 void fx_fill(fx_surface_t *s, int x, int y, int w, int h, uint32_t rgb){
     if(!s) return;
     if(!s->mapped){ sys_fill(x,y,w,h,rgb); return; }
@@ -273,6 +296,18 @@ void fx_fill(fx_surface_t *s, int x, int y, int w, int h, uint32_t rgb){
         if(w<=0||h<=0) return;
     }
     fx_dmg_add(s,x,y,w,h);
+    /* Fill grande em superficie GPU (janela propria ou desktop):
+     * enfileira op FILL; o resto do frame pode acumular ate o
+     * flush (texto/present/blit). */
+    if(s->bpp==4 && s->gpu && (s->kind==0 || s->kind==1) &&
+       (uint32_t)w*(uint32_t)h >= 4096u && fx_gpu_available()){
+        if(fx_pend_n >= FX_PEND_MAX) fx_gpu_flush();
+        fx_op_t *op=&fx_pend_ops[fx_pend_n++];
+        op->op=FX_OP_FILL; op->dst_tid=(s->kind==1?-2:0); op->dx=x; op->dy=y;
+        op->src_tid=0; op->sx=0; op->sy=0; op->w=w; op->h=h; op->color=rgb&0xFFFFFFu;
+        return;
+    }
+    fx_gpu_flush(); /* desenho CPU a seguir: drena fills pendentes antes */
     rgb &= 0xFFFFFFu;
     if(s->bpp==4){
         /* Linha 32bpp em blocos de 4px (SSE2): o compilador dos apps
@@ -339,6 +374,7 @@ void fx_put_pixel(fx_surface_t *s, int x, int y, uint32_t rgb){
     if(!s->mapped){ sys_put_pixel(x,y,rgb); return; }
     if(x<0||y<0||x>=(int)s->w||y>=(int)s->h) return;
     if(s->clip_on && (x<s->cx||y<s->cy||x>=s->cx+s->cw||y>=s->cy+s->ch)) return;
+    fx_gpu_flush();
     fx_dmg_add(s,x,y,1,1);
     fx_px(s,x,y,rgb);
 }
@@ -416,6 +452,7 @@ static void fx_draw_char(fx_surface_t *s, int x, int y, uint32_t cp, uint32_t fg
 void fx_text(fx_surface_t *s, int x, int y, const char *str, uint32_t fg, uint32_t bg){
     if(!s||!str) return;
     if(!s->mapped){ sys_text(x,y,str,fg,bg); return; }
+    fx_gpu_flush(); /* glifos CPU so apos fills GPU pendentes */
     fx_font_load();
     int cx = x;
     const unsigned char *p = (const unsigned char*)str;
@@ -494,6 +531,7 @@ static int fx_in_round(int x,int y,int w,int h,int r){
 
 int fx_draw_bmp_scaled(fx_surface_t *s, const char *path, int x, int y, int w, int h, int radius){
     if(!s||!path) return -1;
+    if(s->mapped) fx_gpu_flush(); /* BMP (kernel/GPU ou lib) apos fills pendentes */
     if(s->kind==1 && s->mapped){
         /* Desktop: BMPs do tema/icones seguem pelo cache do KERNEL
          * (pre-aquecidos no startup, bilinear uma vez em RAM do
@@ -595,6 +633,7 @@ static void fx_present_current(fx_surface_t *s){
 
 void fx_present(fx_surface_t *s){
     if(s && s->mapped){
+        fx_gpu_flush(); /* fills submetidos antes do present copiar */
         fx_commit(s); /* pending -> current (wl_surface.commit) */
         if(s->cur_on) fx_present_current(s);
         return;
@@ -603,6 +642,7 @@ void fx_present(fx_surface_t *s){
 }
 void fx_present_rect(fx_surface_t *s, int x, int y, int w, int h){
     if(s && s->mapped){
+        fx_gpu_flush();
         fx_dmg_add(s,x,y,w,h); /* rect entra como pending... */
         fx_commit(s);          /* ...e o commit promove tudo */
         if(s->cur_on) fx_present_current(s);
@@ -612,6 +652,7 @@ void fx_present_rect(fx_surface_t *s, int x, int y, int w, int h){
 }
 
 int fx_copy_gpu(int dst_tid, int dx, int dy, int src_tid, int sx, int sy, int w, int h){
+    fx_gpu_flush();
     fx_copy_desc_t d;
     d.dst_tid=dst_tid; d.dx=dx; d.dy=dy; d.src_tid=src_tid;
     d.sx=sx; d.sy=sy; d.w=w; d.h=h;
@@ -620,6 +661,7 @@ int fx_copy_gpu(int dst_tid, int dx, int dy, int src_tid, int sx, int sy, int w,
 
 int fx_copy_within(fx_surface_t *s, int dx, int dy, int sx, int sy, int w, int h){
     if(!s||!s->mapped||w<=0||h<=0) return -1;
+    fx_gpu_flush(); /* copia le a superficie: fills pendentes primeiro */
     if(fx_copy_gpu(0,dx,dy,0,sx,sy,w,h)==0) return 0;
     if(dx<0||dy<0||sx<0||sy<0) return -1;
     if(dx+w>(int)s->w) w=(int)s->w-dx;
@@ -640,5 +682,8 @@ int fx_copy_within(fx_surface_t *s, int dx, int dy, int sx, int sy, int w, int h
     return 0;
 }
 
-void fx_commit_window(int tid){ sys_win_blit(tid); }
+void fx_commit_window(int tid){
+    fx_gpu_flush(); /* decoracao (fills GPU) antes do conteudo entrar */
+    sys_win_blit(tid);
+}
 void fx_warm_bmp(const char *path, int w, int h){ sys_fx_warm_bmp(path,w,h); }

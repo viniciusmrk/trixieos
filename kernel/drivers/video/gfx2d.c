@@ -155,6 +155,7 @@ static uint64_t flip_count;
  * BCS e reamostragens periodicas do present verificado. */
 static uint64_t gpu_batches, gpu_fallbacks, present_rechecks;
 static uint64_t gpu_win_blits, gpu_win_cpu; /* blit de janela: GPU x fallback CPU */
+static uint64_t gpu_bmp_blits; /* BMPs de tema/wallpaper via BCS */
 static uint32_t present_frames;
 /* Pipeline de present (1 frame): o batch submete e a fence e'
  * confirmada no INICIO do present seguinte — nunca girar em
@@ -1198,6 +1199,7 @@ void gfx2d_render_stats(gfx_render_stats_t *o){
     o->gpu_win_blits = gpu_win_blits;
     o->gpu_win_cpu = gpu_win_cpu;
     o->gpu_busy_tsc = irongfx_ready() ? irongfx_gpu_busy_cycles() : 0;
+    o->gpu_bmp_blits = gpu_bmp_blits;
     { uint32_t hh = __atomic_load_n(&rq_head, __ATOMIC_ACQUIRE);
       uint32_t tt = __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE);
       o->backlog = (uint64_t)(hh - tt); }
@@ -1288,7 +1290,7 @@ static bmp_cache_t *bmp_cache_get(const char *path) {
 
 /* Cache do escalonamento: renderiza 1x para um buffer RGBA e depois
  * so faz blit com alpha (rapido o suficiente para icones por frame). */
-typedef struct { char path[64]; int tw,th; uint8_t *rgba; uint8_t opaque; uint8_t packed; } bmp_scaled_cache_t;
+typedef struct { char path[64]; int tw,th; uint8_t *rgba; uint8_t opaque; uint8_t packed; uint32_t pitch; uint32_t ggtt; uint32_t npages; uint8_t pmm; } bmp_scaled_cache_t;
 static bmp_scaled_cache_t bmp_scaled_cache[16];
 static int bmp_scaled_slot_next;
 static int bmp_in_round(int x,int y,int w,int h,int r){
@@ -1342,11 +1344,40 @@ static void bmp_blit_cached(bmp_scaled_cache_t *e,int x,int y,int radius){
     if (sx0<0) sx0=0; if (sy0<0) sy0=0;
     if (sx1>e->tw) sx1=e->tw; if (sy1>e->th) sy1=e->th;
     int use_round = radius>0;
-    if (sx1>sx0 && sy1>sy0) {
+    /* Blit via BCS quando o destino e' o backbuffer desktop: tema/
+     * wallpaper (packed, pitch alinhado, buffer PMM mapeado na
+     * GGTT sob demanda) copiam na GPU em vez de memcpy por linha
+     * da CPU — era o maior custo CPU do pass de drag/composicao.
+     * Ordem FIFO com o present dispensa espera; escrita CPU
+     * posterior no mesmo rect e redesenhada no mesmo pass. */
+    int gpu_done=0;
+    if (!use_round && e->packed && e->pmm && bppb==4 && !rt_is_winbuf &&
+        sx1>sx0 && sy1>sy0 && (e->pitch&15u)==0 && blt_back_ggtt!=~0u && irongfx_ready()) {
+        if (e->ggtt==~0u) {
+            uint32_t npages=(e->pitch*(uint32_t)e->th+4095u)/4096u;
+            uint64_t *phys=(uint64_t*)kmalloc((size_t)npages*sizeof(uint64_t));
+            if (phys) {
+                for(uint32_t i=0;i<npages;i++) phys[i]=(uint64_t)(uintptr_t)(e->rgba+(size_t)i*4096u);
+                e->ggtt=igpu_ggtt_map_pages(phys,npages);
+                if (e->ggtt!=~0u) e->npages=npages;
+                kfree(phys);
+            }
+        }
+        if (e->ggtt!=~0u && irongfx_begin()==0) {
+            irongfx_emit_copy(blt_back_ggtt, front.pitch, x+sx0, y+sy0,
+                              e->ggtt, e->pitch, sx0, sy0, sx1-sx0, sy1-sy0);
+            if (irongfx_end_fence()) {
+                gpu_done=1; gpu_bmp_blits++;
+                static int bmp_gpu_logged;
+                if(!bmp_gpu_logged){ bmp_gpu_logged=1; serial_write("[KLOG] gfx2d: BMP tema/wallpaper via BCS ativo\n"); }
+            }
+        }
+    }
+    if (!gpu_done && sx1>sx0 && sy1>sy0) {
       for(int syi=sy0; syi<sy1; ++syi){
         int dy=y+syi;
         uint8_t *dst=rt_buf+(uint64_t)(uint32_t)dy*rt_pitch;
-        const uint8_t *src=e->rgba+(uint32_t)syi*(uint32_t)e->tw*4u;
+        const uint8_t *src=e->rgba+(uint32_t)syi*e->pitch;
         int dx0=x+sx0;
         /* Superficie opaca convertida p/ packed: copia por linha (AVX) */
         if (e->packed && bppb==4 && !use_round) {
@@ -1470,10 +1501,14 @@ static bmp_scaled_cache_t *bmp_scaled_find(const char *path, int outw, int outh)
 }
 /* Renderiza a versao escalada em buffer LOCAL (sem lock): o custo
  * (bilinear por pixel) roda fora do gfx_lock no warm. */
-static uint8_t *bmp_scaled_render_new(bmp_cache_t *c, int outw, int outh, int *out_packed, int *out_opaque){
+static void bmp_free_pmm_pages(uint8_t *base, uint32_t npages){
+    for(uint32_t i=0;i<npages;i++) pmm_free_page(base + (size_t)i*4096u);
+}
+static uint8_t *bmp_scaled_render_new(bmp_cache_t *c, int outw, int outh, int *out_packed, int *out_opaque, uint32_t *out_pitch, int *out_pmm){
     uint8_t *rgba = bmp_render_scaled(c,outw,outh);
     if(!rgba) return 0;
     int opaque=1, packed=0;
+    *out_pitch=(uint32_t)outw*4u; *out_pmm=0;
     /* Converte p/ packed (BGRA na memoria, formato padrao) quando
      * 100% opaca: blit vira copia por linha. */
     { size_t np=(size_t)(uint32_t)outw*(uint32_t)outh;
@@ -1484,6 +1519,19 @@ static uint8_t *bmp_scaled_render_new(bmp_cache_t *c, int outw, int outh, int *o
               rgba[i*4]=b; rgba[i*4+1]=g; rgba[i*4+2]=r; rgba[i*4+3]=0;
           }
           packed=1;
+          /* Copia p/ buffer PMM de paginas inteiras c/ pitch alinhado
+           * a 64B: mapeavel na GGTT p/ blit BCS (pitch tight de
+           * 1366px = 5464B nao e multiplo de 16). PMM e' VA==fisico
+           * aqui (identidade, mesmo padrao das superficies fx). */
+          uint32_t pitch=((uint32_t)outw*4u + 63u) & ~63u;
+          uint32_t npages=(pitch*(uint32_t)outh + 4095u)/4096u;
+          uint8_t *nb=(uint8_t*)(uintptr_t)pmm_alloc_pages(npages);
+          if(nb){
+              for(int row=0;row<outh;row++)
+                  memcpy(nb+(size_t)row*pitch, rgba+(size_t)row*(uint32_t)outw*4u, (size_t)(uint32_t)outw*4u);
+              kfree(rgba);
+              rgba=nb; *out_pitch=pitch; *out_pmm=1;
+          }
       }
     }
     *out_packed=packed; *out_opaque=opaque;
@@ -1491,24 +1539,34 @@ static uint8_t *bmp_scaled_render_new(bmp_cache_t *c, int outw, int outh, int *o
 }
 /* Instala buffer escalado (pre: gfx_lock). Dono do buffer em todos
  * os casos (duplicata libera e devolve a existente). */
-static bmp_scaled_cache_t *bmp_scaled_install(const char *path, uint8_t *rgba, int outw, int outh, int packed, int opaque){
+static bmp_scaled_cache_t *bmp_scaled_install(const char *path, uint8_t *rgba, int outw, int outh, int packed, int opaque, uint32_t pitch, int pmm){
     bmp_scaled_cache_t *hit = bmp_scaled_find(path,outw,outh);
-    if (hit) { kfree(rgba); return hit; }
+    if (hit) {
+        if(pmm) bmp_free_pmm_pages(rgba,(pitch*(uint32_t)outh+4095u)/4096u);
+        else kfree(rgba);
+        return hit;
+    }
     bmp_scaled_cache_t *e=&bmp_scaled_cache[bmp_scaled_slot_next++ & 15];
-    if(e->rgba){ kfree(e->rgba); e->rgba=0; }
+    if(e->rgba){
+        if(e->ggtt!=~0u) igpu_ggtt_unmap(e->ggtt,e->npages);
+        if(e->pmm) bmp_free_pmm_pages(e->rgba,e->npages ? e->npages : (e->pitch*(uint32_t)e->th+4095u)/4096u);
+        else kfree(e->rgba);
+        e->rgba=0;
+    }
     e->rgba=rgba;
     strncpy(e->path,path,63); e->path[63]=0; e->tw=outw; e->th=outh;
     e->packed=(uint8_t)packed; e->opaque=(uint8_t)opaque;
+    e->pitch=pitch; e->pmm=(uint8_t)pmm; e->ggtt=~0u; e->npages=0;
     return e;
 }
 /* Garante a entrada escalada em cache (pre: gfx_lock adquirido). */
 static bmp_scaled_cache_t *bmp_scaled_ensure(const char *path, bmp_cache_t *c, int outw, int outh){
     bmp_scaled_cache_t *hit = bmp_scaled_find(path,outw,outh);
     if (hit) return hit;
-    int packed=0, opaque=0;
-    uint8_t *rgba = bmp_scaled_render_new(c,outw,outh,&packed,&opaque);
+    int packed=0, opaque=0, pmm=0; uint32_t pitch=0;
+    uint8_t *rgba = bmp_scaled_render_new(c,outw,outh,&packed,&opaque,&pitch,&pmm);
     if(!rgba) return 0;
-    return bmp_scaled_install(path,rgba,outw,outh,packed,opaque);
+    return bmp_scaled_install(path,rgba,outw,outh,packed,opaque,pitch,pmm);
 }
 /* Aquece os caches de um BMP SEM segurar o gfx_lock durante IO/escala
  * (o custo roda solto; so a instalacao toma o lock por instantes).
@@ -1524,12 +1582,12 @@ static void gfx2d_bmp_warm(const char *path,int dw,int dh){
         if (!bmp_decode_local(path,&local_rgba,&bw,&bh)) return;
         bmp_cache_t localc; localc.w=bw; localc.h=bh; localc.rgba=local_rgba; localc.path[0]=0;
         int ow=(dw>0)?dw:bw, oh=(dh>0)?dh:bh;
-        uint8_t *scaled=0; int packed=0, opaque=0;
+        uint8_t *scaled=0; int packed=0, opaque=0, pmm=0; uint32_t pitch=0;
         if (ow>0 && oh>0 && (uint64_t)(uint32_t)ow*(uint32_t)oh<=4194304u)
-            scaled = bmp_scaled_render_new(&localc,ow,oh,&packed,&opaque);
+            scaled = bmp_scaled_render_new(&localc,ow,oh,&packed,&opaque,&pitch,&pmm);
         gfx2d_lock();
         bmp_cache_install(path,local_rgba,bw,bh); /* consome local_rgba */
-        if (scaled) bmp_scaled_install(path,scaled,ow,oh,packed,opaque);
+        if (scaled) bmp_scaled_install(path,scaled,ow,oh,packed,opaque,pitch,pmm);
         gfx2d_unlock();
         return;
     }
@@ -1538,11 +1596,11 @@ static void gfx2d_bmp_warm(const char *path,int dw,int dh){
     gfx2d_unlock();
     if (have_scaled) return;
     if (ow>0 && oh>0 && (uint64_t)(uint32_t)ow*(uint32_t)oh<=4194304u) {
-        int packed=0, opaque=0;
-        uint8_t *scaled = bmp_scaled_render_new(hit,ow,oh,&packed,&opaque);
+        int packed=0, opaque=0, pmm=0; uint32_t pitch=0;
+        uint8_t *scaled = bmp_scaled_render_new(hit,ow,oh,&packed,&opaque,&pitch,&pmm);
         if (scaled) {
             gfx2d_lock();
-            bmp_scaled_install(path,scaled,ow,oh,packed,opaque);
+            bmp_scaled_install(path,scaled,ow,oh,packed,opaque,pitch,pmm);
             gfx2d_unlock();
         }
     }

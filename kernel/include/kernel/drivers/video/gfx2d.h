@@ -70,7 +70,7 @@ void gfx2d_winbuf_blit_clip(gfx2d_winbuf_t *wb,int x,int y,int cx0,int cy0,int c
  * clipado pelo clip de producao corrente. Assumindo gfx_lock ja
  * adquirido. Retorna 1 se submetido a GPU; 0 = usar caminho CPU. */
 int gfx2d_winbuf_blit_gpu(gfx2d_winbuf_t *wb,int x,int y);
-typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; uint64_t gpu_batches; uint64_t gpu_fallbacks; uint64_t present_rechecks; uint64_t gpu_win_blits; uint64_t gpu_win_cpu; uint64_t gpu_busy_tsc; } gfx_render_stats_t;
+typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; uint64_t gpu_batches; uint64_t gpu_fallbacks; uint64_t present_rechecks; uint64_t gpu_win_blits; uint64_t gpu_win_cpu; uint64_t gpu_busy_tsc; uint64_t gpu_bmp_blits; } gfx_render_stats_t;
 /* IronGFX: libera winbufs zumbis (destruidos com mapeamento de usuario
  * ainda vivo) do dono; back_ggtt = GGTT do backbuffer p/ fx_copy_gpu. */
 void gfx2d_winbuf_free_zombies_for(int owner_tid);

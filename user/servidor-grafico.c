@@ -430,10 +430,20 @@ void _start(void){
          * frequentemente para reduzir syscalls/sem preempcoes a toa */
         static int win_poll_cnt = 0;
         static int last_nwin = 0;
+        static long last_wl_tick = -1000;
         int nwin;
         if (last_nwin > 0 || (win_poll_cnt++ & 15) == 0) {
-            nwin = (int)sys_win_list(wins, 16);
-            if (nwin < 0) nwin = 0;
+            /* Throttle ~20ms: acordar por relatorio de mouse (125Hz)
+             * nao precisa relistar janelas a cada wake — a lista so
+             * muda em spawn/morte/resize (capturados no poll). */
+            long nowl = sys_ticks();
+            if (last_nwin > 0 && nowl - last_wl_tick < 2) {
+                nwin = last_nwin;
+            } else {
+                nwin = (int)sys_win_list(wins, 16);
+                if (nwin < 0) nwin = 0;
+                last_wl_tick = nowl;
+            }
             last_nwin = nwin;
         } else {
             nwin = last_nwin;
