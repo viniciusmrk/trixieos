@@ -1243,6 +1243,7 @@ void gfx2d_sync_from_front(void) {
 uint32_t gfx2d_width(void) { return front.width; }
 uint32_t gfx2d_height(void) { return front.height; }
 void gfx2d_get_fb(gfx_fb_t *out){ if(out) *out = front; }
+static void bmp_free_pmm_pages(uint8_t *base, uint32_t npages); /* def. junto ao render escalado */
 typedef struct { char path[64]; int32_t w,h; uint8_t *rgba; } bmp_cache_t;
 /* 48 entradas: com GBs de RAM sobrando, decodificar BMP de novo a
  * cada draw (cache cheio sem eviction) era desperdicio puro. */
@@ -1260,26 +1261,30 @@ static int bmp_decode_local(const char *path, uint8_t **out_rgba, int32_t *out_w
         if (bmp_cache_find(path)) return 0; /* chamador usa o hit */
         vfs_stat_t st;
         if (vfs_stat(path, &st) != 0 || st.size < 54 || st.size > 16*1024*1024) { serial_write("[KLOG] BMP: stat fail "); serial_write(path); serial_write("\n"); return 0; }
-        uint8_t *buf = (uint8_t*)kmalloc(st.size);
+        /* Buffers grandes via PMM (paginas contiguas, free O(n)):
+         * kmalloc de MBs varria o heap sob lock a cada decode. */
+        uint32_t buf_npages = (st.size + 4095u)/4096u;
+        uint8_t *buf = (uint8_t*)(uintptr_t)pmm_alloc_pages(buf_npages);
         if (!buf) return 0;
         int rd = vfs_read(path, buf, st.size);
-        if (rd < 54) { serial_write("[KLOG] BMP: read fail\n"); kfree(buf); return 0; }
-        if (buf[0]!='B'||buf[1]!='M'){ serial_write("[KLOG] BMP: bad magic\n"); kfree(buf); return 0; }
+        if (rd < 54) { serial_write("[KLOG] BMP: read fail\n"); bmp_free_pmm_pages(buf,buf_npages); return 0; }
+        if (buf[0]!='B'||buf[1]!='M'){ serial_write("[KLOG] BMP: bad magic\n"); bmp_free_pmm_pages(buf,buf_npages); return 0; }
         uint32_t data_off = *(uint32_t*)(buf+10);
         uint32_t dib = *(uint32_t*)(buf+14);
-        if (dib < 40 || data_off >= (uint32_t)rd) { serial_write("[KLOG] BMP: bad hdr\n"); kfree(buf); return 0; }
+        if (dib < 40 || data_off >= (uint32_t)rd) { serial_write("[KLOG] BMP: bad hdr\n"); bmp_free_pmm_pages(buf,buf_npages); return 0; }
         int32_t bw=*(int32_t*)(buf+18), bh=*(int32_t*)(buf+22);
         uint16_t bpp=*(uint16_t*)(buf+28); uint32_t comp=*(uint32_t*)(buf+30);
-        if (bw<=0||bh==0){ kfree(buf); return 0; }
+        if (bw<=0||bh==0){ bmp_free_pmm_pages(buf,buf_npages); return 0; }
         int top_down=0; if (bh<0){ bh=-bh; top_down=1; }
-        if (comp!=0 || (bpp!=32&&bpp!=24)) { serial_write("[KLOG] BMP: bad fmt\n"); kfree(buf); return 0; }
+        if (comp!=0 || (bpp!=32&&bpp!=24)) { serial_write("[KLOG] BMP: bad fmt\n"); bmp_free_pmm_pages(buf,buf_npages); return 0; }
         uint32_t row_bytes=((uint32_t)bw*(bpp/8)+3u)&~3u;
         uint32_t need=data_off + row_bytes*(uint32_t)bh;
-        if (need > (uint32_t)rd) { serial_write("[KLOG] BMP: short\n"); kfree(buf); return 0; }
+        if (need > (uint32_t)rd) { serial_write("[KLOG] BMP: short\n"); bmp_free_pmm_pages(buf,buf_npages); return 0; }
         int has_alpha=0;
         if (bpp==32){ for(int32_t ry=0;ry<bh&&!has_alpha;++ry){ uint8_t*row=buf+data_off+(uint32_t)ry*row_bytes; for(int32_t rx=0;rx<bw;++rx){ if(row[rx*4+3]!=0){has_alpha=1;break;} } } }
-        uint8_t *rgba=(uint8_t*)kmalloc((uint32_t)bw*(uint32_t)bh*4u);
-        if(!rgba){ kfree(buf); return 0; }
+        uint32_t rgba_npages = (uint32_t)(((uint64_t)bw*(uint64_t)bh*4ull + 4095ull)/4096ull);
+        uint8_t *rgba=(uint8_t*)(uintptr_t)pmm_alloc_pages(rgba_npages);
+        if(!rgba){ bmp_free_pmm_pages(buf,buf_npages); return 0; }
         for(int32_t syi=0; syi<bh; ++syi){
             int32_t ry = top_down ? syi : (bh-1-syi);
             uint8_t *row = buf + data_off + (uint32_t)ry*row_bytes;
@@ -1291,7 +1296,7 @@ static int bmp_decode_local(const char *path, uint8_t **out_rgba, int32_t *out_w
                 rgba[o]=r; rgba[o+1]=g; rgba[o+2]=b; rgba[o+3]=a;
             }
         }
-        kfree(buf);
+        bmp_free_pmm_pages(buf,buf_npages);
         *out_rgba = rgba; *out_w = bw; *out_h = bh;
         return 1;
     }
@@ -1300,7 +1305,7 @@ static int bmp_decode_local(const char *path, uint8_t **out_rgba, int32_t *out_w
  * os casos: duplicata/sem slot libera e devolve a entrada existente. */
 static bmp_cache_t *bmp_cache_install(const char *path, uint8_t *rgba, int32_t bw, int32_t bh) {
     bmp_cache_t *hit = bmp_cache_find(path);
-    if (hit) { kfree(rgba); return hit; }
+    if (hit) { bmp_free_pmm_pages(rgba,(uint32_t)(((uint64_t)bw*(uint64_t)bh*4ull+4095ull)/4096ull)); return hit; }
     for (int i=0;i<BMP_CACHE_N;++i) {
         if (bmp_cache[i].rgba) continue;
         strncpy(bmp_cache[i].path,path,63); bmp_cache[i].path[63]=0;
@@ -1311,7 +1316,7 @@ static bmp_cache_t *bmp_cache_install(const char *path, uint8_t *rgba, int32_t b
     /* Cheio: despeja round-robin (com RAM de sobra, quase nunca) */
     { static int bmp_cache_next;
       bmp_cache_t *e=&bmp_cache[bmp_cache_next++ % BMP_CACHE_N];
-      if(e->rgba) kfree(e->rgba);
+      if(e->rgba) bmp_free_pmm_pages(e->rgba,(uint32_t)(((uint64_t)(uint32_t)e->w*(uint64_t)(uint32_t)e->h*4ull+4095ull)/4096ull));
       strncpy(e->path,path,63); e->path[63]=0;
       e->w=bw; e->h=bh; e->rgba=rgba;
       serial_write("[KLOG] BMP: cached "); serial_write(path); serial_write("\n");
@@ -1340,7 +1345,10 @@ static int bmp_in_round(int x,int y,int w,int h,int r){
     return 1;
 }
 static uint8_t *bmp_render_scaled(bmp_cache_t *c,int outw,int outh){
-    uint8_t *buf=(uint8_t*)kmalloc((size_t)outw*(size_t)outh*4u);
+    /* PMM contiguo (identity VA): buffer de MBs fora do heap —
+     * sem varredura de lista sob lock nem fragmentacao. */
+    uint32_t npages=(uint32_t)(((uint64_t)(uint32_t)outw*(uint64_t)(uint32_t)outh*4ull+4095ull)/4096ull);
+    uint8_t *buf=(uint8_t*)(uintptr_t)pmm_alloc_pages(npages);
     if(!buf) return 0;
     for(int syi=0; syi<outh; ++syi){
         uint32_t fy = ((uint32_t)syi * (uint32_t)c->h * 256u) / (uint32_t)outh;
@@ -1546,7 +1554,7 @@ static uint8_t *bmp_scaled_render_new(bmp_cache_t *c, int outw, int outh, int *o
     uint8_t *rgba = bmp_render_scaled(c,outw,outh);
     if(!rgba) return 0;
     int opaque=1, packed=0;
-    *out_pitch=(uint32_t)outw*4u; *out_pmm=0;
+    *out_pitch=(uint32_t)outw*4u; *out_pmm=1; /* render_scaled ja nasce em PMM */
     /* Converte p/ packed (BGRA na memoria, formato padrao) quando
      * 100% opaca: blit vira copia por linha. */
     { size_t np=(size_t)(uint32_t)outw*(uint32_t)outh;
@@ -1567,7 +1575,7 @@ static uint8_t *bmp_scaled_render_new(bmp_cache_t *c, int outw, int outh, int *o
           if(nb){
               for(int row=0;row<outh;row++)
                   memcpy(nb+(size_t)row*pitch, rgba+(size_t)row*(uint32_t)outw*4u, (size_t)(uint32_t)outw*4u);
-              kfree(rgba);
+              bmp_free_pmm_pages(rgba,(uint32_t)(((uint64_t)(uint32_t)outw*(uint64_t)(uint32_t)outh*4ull+4095ull)/4096ull));
               rgba=nb; *out_pitch=pitch; *out_pmm=1;
           }
       }

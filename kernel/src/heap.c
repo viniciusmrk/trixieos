@@ -21,6 +21,20 @@ static void heap_grow(size_t min_size) {
     size_t pages = (min_size + sizeof(struct heap_block) + PAGE_SIZE - 1) / PAGE_SIZE;
     if (pages < 4) pages = 4;
 
+    /* Primeiro: run contiguo unico via PMM — segmento grande de
+     * verdade (kmalloc de MBs nao depende de sorte na varredura) e
+     * lista curta (scan O(n) sob lock com IRQ off encolhe). */
+    uint8_t *contig = (uint8_t *)pmm_alloc_pages((uint32_t)pages);
+    if (contig) {
+        struct heap_block *blk = (struct heap_block *)contig;
+        blk->magic = HEAP_MAGIC;
+        blk->free = 1;
+        blk->size = pages * PAGE_SIZE - sizeof(struct heap_block);
+        blk->next = 0;
+        if (!heap_head) heap_head = blk;
+        else { struct heap_block *c = heap_head; while (c->next) c = c->next; c->next = blk; }
+        return;
+    }
     uint8_t *base = (uint8_t *)pmm_alloc_page();
     if (!base) return;
     size_t got = 1;
