@@ -128,6 +128,85 @@ static void fpu_detect(void){
     serial_write("\n");
 }
 
+/* Deteccao SIMD por CPU + guarda de contexto p/ SSE/AVX do kernel
+ * (compartilhado por memcpy do string.c; o gfx2d mantem a sua
+ * para os caminhos criticos de apresentacao). */
+static uint8_t simd_save_area[32][4][2048] __attribute__((aligned(64)));
+static int simd_save_depth[32];
+static volatile int cpu_avx2_state[32];
+static int cpu_sse2_state[32];
+int cpu_sse2_ready(void){
+    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
+    int st = __atomic_load_n(&cpu_sse2_state[cpu], __ATOMIC_RELAXED);
+    if (st) return st == 2;
+    uint32_t eax, ebx, ecx, edx, maxleaf; int ok = 0;
+    __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
+    if (maxleaf >= 1) {
+        __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(1));
+        ok = (int)((edx >> 26) & 1u);
+    }
+    __atomic_store_n(&cpu_sse2_state[cpu], ok ? 2 : 1, __ATOMIC_RELAXED);
+    return ok;
+}
+int cpu_avx2_ready(void){
+    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
+    int st = __atomic_load_n(&cpu_avx2_state[cpu], __ATOMIC_RELAXED);
+    if (st) return st == 2;
+    int ok = 0;
+    uint32_t eax, ebx, ecx, edx, maxleaf;
+    __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
+    if (maxleaf >= 7) {
+        uint32_t ecx1;
+        __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx1),"=d"(edx):"a"(1));
+        int has_avx = (int)((ecx1 >> 28) & 1u), has_osx = (int)((ecx1 >> 27) & 1u);
+        uint32_t ebx7;
+        __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx7),"=c"(ecx1),"=d"(edx):"a"(7),"c"(0));
+        int has_avx2 = (int)((ebx7 >> 5) & 1u);
+        if (has_avx && has_osx && has_avx2) {
+            fpu_ensure_osxsave();
+            uint32_t lo, hi;
+            __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+            uint64_t xcr0 = ((uint64_t)hi << 32) | lo;
+            if ((xcr0 & 0x6ull) != 0x6ull) {
+                uint64_t nv = xcr0 | 0x6ull;
+                __asm__ volatile("xsetbv" : : "c"(0), "a"((uint32_t)nv), "d"((uint32_t)(nv >> 32)));
+            }
+            ok = 1;
+        }
+    }
+    __atomic_store_n(&cpu_avx2_state[cpu], ok ? 2 : 1, __ATOMIC_RELAXED);
+    return ok;
+}
+int simd_guard_begin(int use_xsave){
+    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
+    int d = simd_save_depth[cpu]; if (d >= 4) return 0;
+    simd_save_depth[cpu] = d + 1;
+    void *a = simd_save_area[cpu][d];
+    __asm__ volatile("clts");
+    if (use_xsave) {
+        uint32_t lo, hi;
+        __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+        __asm__ volatile("xsave (%0)"::"r"(a),"a"(lo),"d"(hi):"memory");
+    } else {
+        __asm__ volatile("fxsave (%0)"::"r"(a):"memory");
+    }
+    return 1;
+}
+void simd_guard_end(int use_xsave){
+    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
+    int d = simd_save_depth[cpu]; if (d <= 0) return;
+    simd_save_depth[cpu] = d - 1;
+    void *a = simd_save_area[cpu][d-1];
+    if (use_xsave) {
+        uint32_t lo, hi;
+        __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+        __asm__ volatile("xrstor (%0)"::"r"(a),"a"(lo),"d"(hi):"memory");
+    } else {
+        __asm__ volatile("fxrstor (%0)"::"r"(a):"memory");
+    }
+    sched_fpu_set_ts();
+}
+
 static task_t *alloc_task(void) {
     for (int i=0;i<MAX_TASKS;++i) if (tasks[i].id==0) return &tasks[i];
     for (int i=0;i<MAX_TASKS;++i) if (tasks[i].state==TASK_DEAD) { fpu_forget(&tasks[i]); memset(&tasks[i],0,sizeof(tasks[i])); return &tasks[i]; }

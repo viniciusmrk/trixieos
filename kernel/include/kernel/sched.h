@@ -64,6 +64,13 @@ void sched_wake(int id);
  * anterior e carrega o estado da tarefa corrente sob demanda.
  * Chamado pelo isr_handler ANTES do caminho fatal de excecoes. */
 void sched_fpu_nm(struct interrupt_frame *f);
+/* Detecção SIMD por CPU (cacheada, CPUID) + guarda de contexto
+ * p/ uso SSE/AVX pelo kernel (memcpy/fills): salva o estado da
+ * dona, libera TS durante o uso, restaura e religa o TS. */
+int cpu_sse2_ready(void);
+int cpu_avx2_ready(void);
+int simd_guard_begin(int use_xsave);
+void simd_guard_end(int use_xsave);
 /* Marca CR0.TS (bit 3): proxima instrucao SSE/AVX da tarefa que
  * assumir esta CPU dispara #NM e o estado e carregado lazy. */
 static inline void sched_fpu_set_ts(void){

@@ -402,6 +402,22 @@ void fx_fill(fx_surface_t *s, int x, int y, int w, int h, uint32_t rgb){
     }
     fx_gpu_flush(); /* desenho CPU a seguir: drena fills pendentes antes */
     rgb &= 0xFFFFFFu;
+    if(s->bpp==4 && fx_cpu_level()==2 && w>=8){
+        /* Fill AVX2: broadcast uma vez, 32B/loops; cauda SSE2 usa a
+         * metade baixa do ymm0 (mesmo padrao broadcast). */
+        __asm__ volatile("vpbroadcastd %0,%%ymm0"::"r"(rgb):"ymm0");
+        for(int r=0;r<h;r++){
+            uint32_t *row = (uint32_t*)(s->base + (size_t)(y+r)*s->pitch) + x;
+            int cx = 0;
+            for (; cx + 8 <= w; cx += 8)
+                __asm__ volatile("vmovdqu %%ymm0,(%0)"::"r"(row+cx):"memory");
+            for (; cx + 4 <= w; cx += 4)
+                __asm__ volatile("movdqu %%xmm0,(%0)"::"r"(row+cx):"memory");
+            for (; cx < w; cx++) row[cx]=rgb;
+        }
+        __asm__ volatile("vzeroupper");
+        return;
+    }
     if(s->bpp==4){
         /* Linha 32bpp em blocos de 4px (SSE2): o compilador dos apps
          * roda -Os escalar; fills grandes (wallpaper/decorações do

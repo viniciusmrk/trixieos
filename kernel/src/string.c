@@ -1,8 +1,67 @@
 #include <kernel/string.h>
+#include <kernel/sched.h>
 
+/* Copias grandes do kernel em SSE2/AVX2 sob simd_guard (o estado
+ * XMM/YMM da tarefa dona e' salvo/restaurado — lazy #NM assume o
+ * resto). Limiares altos: abaixo deles o XSAVE/FXSAVE da guarda
+ * custaria mais que a copia escalar de 8B/ciclo. */
+__attribute__((target("avx2")))
+static void k_memcpy_avx2(uint8_t *d, const uint8_t *s, size_t n) {
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32)
+        __asm__ volatile("vmovdqu (%1),%%ymm0; vmovdqu %%ymm0,(%0)"::"r"(d+i),"r"(s+i):"memory","ymm0");
+    __asm__ volatile("vzeroupper");
+    if (i + 16 <= n) {
+        __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(d+i),"r"(s+i):"memory","xmm0");
+        i += 16;
+    }
+    for (; i < n; i++) d[i] = s[i];
+}
+__attribute__((target("sse2")))
+static void k_memcpy_sse2(uint8_t *d, const uint8_t *s, size_t n) {
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16)
+        __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(d+i),"r"(s+i):"memory","xmm0");
+    for (; i < n; i++) d[i] = s[i];
+}
+__attribute__((target("avx2")))
+static void k_memset_avx2(uint8_t *p, uint32_t pat, uint8_t v, size_t n) {
+    size_t i = 0;
+    __asm__ volatile("vpbroadcastd %0,%%ymm0"::"r"(pat):"ymm0");
+    for (; i + 32 <= n; i += 32)
+        __asm__ volatile("vmovdqu %%ymm0,(%0)"::"r"(p+i):"memory");
+    __asm__ volatile("vzeroupper");
+    for (; i + 16 <= n; i += 16)
+        __asm__ volatile("movdqu %%xmm0,(%0)"::"r"(p+i):"memory");
+    for (; i < n; i++) p[i] = v;
+}
+__attribute__((target("sse2")))
+static void k_memset_sse2(uint8_t *p, uint32_t pat, uint8_t v, size_t n) {
+    size_t i = 0;
+    __asm__ volatile("movd %0,%%xmm0; pshufd $0,%%xmm0,%%xmm0"::"r"(pat):"xmm0");
+    for (; i + 16 <= n; i += 16)
+        __asm__ volatile("movdqu %%xmm0,(%0)"::"r"(p+i):"memory");
+    for (; i < n; i++) p[i] = v;
+}
 void *memset(void *dst, int c, size_t n) {
     uint8_t *p = (uint8_t *)dst;
     uint8_t v = (uint8_t)c;
+    if (n >= 256) {
+        uint32_t pat = (uint32_t)v;
+        pat |= pat << 8; pat |= pat << 16;
+        if (cpu_avx2_ready()) {
+            int g = simd_guard_begin(1);
+            k_memset_avx2(p, pat, v, n);
+            if (g) simd_guard_end(1);
+            return dst;
+        }
+        if (cpu_sse2_ready()) {
+            int g = simd_guard_begin(0);
+            k_memset_sse2(p, pat, v, n);
+            if (g) simd_guard_end(0);
+            return dst;
+        }
+    }
     uint64_t vv = 0x0101010101010101ULL * v;
     while (n && ((uintptr_t)p & 7u)) { *p++ = v; --n; }
     uint64_t *p64 = (uint64_t *)p;
@@ -16,6 +75,18 @@ void *memset(void *dst, int c, size_t n) {
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
+    if (n >= 256 && cpu_avx2_ready()) {
+        int g = simd_guard_begin(1);
+        k_memcpy_avx2(d, s, n);
+        if (g) simd_guard_end(1);
+        return dst;
+    }
+    if (n >= 128 && cpu_sse2_ready()) {
+        int g = simd_guard_begin(0);
+        k_memcpy_sse2(d, s, n);
+        if (g) simd_guard_end(0);
+        return dst;
+    }
     while (n >= 64) {
         *(uint64_t*)(d+0)=*(const uint64_t*)(s+0); *(uint64_t*)(d+8)=*(const uint64_t*)(s+8);
         *(uint64_t*)(d+16)=*(const uint64_t*)(s+16); *(uint64_t*)(d+24)=*(const uint64_t*)(s+24);

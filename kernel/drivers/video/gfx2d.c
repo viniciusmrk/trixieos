@@ -409,12 +409,9 @@ static int gfx_avx2_ready(void){
     __atomic_store_n(&avx2_state[cpu], ok ? 2 : 1, __ATOMIC_RELAXED);
     return ok;
 }
-/* Guarda SIMD do kernel: salva o estado XMM/YMM da tarefa dona
- * (FXSAVE/XSAVE) antes do SSE/AVX do kernel e restaura depois,
- * deixando CR0.TS setado (lazy #NM decide o proximo carregamento).
- * Pilha por-CPU: IRQ aninhada no meio da copia usa outro slot. */
-static uint8_t simd_save_area[32][4][2048] __attribute__((aligned(64)));
-static int simd_save_depth[32];
+/* Guarda SIMD: implementacao unica em sched.c (simd_guard_begin/
+ * end, declaradas em sched.h) — compartilhada com o memcpy do
+ * kernel. Aqui fica so a deteccao SSE2 local dos despachantes. */
 static int gfx_sse2_state[32];
 static int gfx_sse2_ready(void){
     int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
@@ -428,35 +425,6 @@ static int gfx_sse2_ready(void){
     }
     __atomic_store_n(&gfx_sse2_state[cpu], ok ? 2 : 1, __ATOMIC_RELAXED);
     return ok;
-}
-static int simd_guard_begin(int use_xsave){
-    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
-    int d = simd_save_depth[cpu]; if (d >= 4) return 0;
-    simd_save_depth[cpu] = d + 1;
-    void *a = simd_save_area[cpu][d];
-    __asm__ volatile("clts");
-    if (use_xsave) {
-        uint32_t lo, hi;
-        __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
-        __asm__ volatile("xsave (%0)"::"r"(a),"a"(lo),"d"(hi):"memory");
-    } else {
-        __asm__ volatile("fxsave (%0)"::"r"(a):"memory");
-    }
-    return 1;
-}
-static void simd_guard_end(int use_xsave){
-    int cpu = smp_cpu_index(); if (cpu < 0 || cpu >= 32) cpu = 0;
-    int d = simd_save_depth[cpu]; if (d <= 0) return;
-    simd_save_depth[cpu] = d - 1;
-    void *a = simd_save_area[cpu][d-1];
-    if (use_xsave) {
-        uint32_t lo, hi;
-        __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
-        __asm__ volatile("xrstor (%0)"::"r"(a),"a"(lo),"d"(hi):"memory");
-    } else {
-        __asm__ volatile("fxrstor (%0)"::"r"(a):"memory");
-    }
-    sched_fpu_set_ts();
 }
 __attribute__((target("avx2")))
 static inline void gfx_copy_row_avx2(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
