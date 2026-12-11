@@ -966,6 +966,16 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             else return (uint64_t)(int64_t)-5;           /* formato nao suportado */
             return fx_surf_create_impl(d.w,d.h,bpp,d.format,o)==0 ? 0 : (uint64_t)(int64_t)-2;
         }
+        case 100: { /* gpu_name(buf,len): modelo comercial da GPU (Monitor) */
+            char *buf=(char*)(uintptr_t)f->rdi; uint32_t len=(uint32_t)f->rsi;
+            if(!buf||!len) return (uint64_t)(int64_t)-1;
+            touch_user_range((uint64_t)(uintptr_t)buf, len);
+            const char *nm = igpu_model_name();
+            if(!nm) nm = "Bochs VGA (QEMU) / software";
+            uint32_t i=0; for(; nm[i] && i+1<len; i++) buf[i]=nm[i];
+            buf[i]=0;
+            return (uint64_t)i;
+        }
         case 93: { /* fx_surface_destroy(handle): libera superficie arbitrária */
             fx_surf_t *sf = fx_surf_find((uint32_t)f->rdi);
             if(!sf) return (uint64_t)-1;

@@ -9,6 +9,7 @@
 void igpu_init(int blt_test); /* blt_test!=0 roda self-test do BCS (padrao; igpu_blt=0 desliga) */
 int igpu_present(void);
 uint16_t igpu_device_id(void);
+const char *igpu_model_name(void); /* nome comercial (HD 4400 etc) ou 0 sem Intel */
 uint64_t igpu_bar0(void);
 volatile uint32_t *igpu_mmio(void);
 uint32_t igpu_mmio_read32(uint32_t reg);

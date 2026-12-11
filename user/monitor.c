@@ -17,6 +17,35 @@ static void pad2(unsigned int v,char*b){ /* dois digitos com zero a esquerda */
     b[0]=(char)('0'+(v/10)%10); b[1]=(char)('0'+v%10); b[2]=0;
 }
 
+/* Modelo da CPU (CPUID brand string, ring3 pode) + modelo da
+ * GPU (syscall 100 do kernel, tabela do driver Intel). */
+static char cpu_model[64];
+static char gpu_model[64];
+static void fill_cpu_model(void){
+    unsigned int a,b,c,d, maxext=0;
+    cpu_model[0]=0;
+    __asm__ volatile("cpuid":"=a"(a),"=b"(b),"=c"(c),"=d"(d):"a"(0x80000000u));
+    maxext=a;
+    if(maxext>=0x80000004u){
+        unsigned int regs[3][4];
+        for(int leaf=0;leaf<3;leaf++){
+            __asm__ volatile("cpuid":"=a"(a),"=b"(b),"=c"(c),"=d"(d):"a"(0x80000002u+(unsigned int)leaf));
+            regs[leaf][0]=a; regs[leaf][1]=b; regs[leaf][2]=c; regs[leaf][3]=d;
+        }
+        unsigned char *p=(unsigned char*)regs;
+        for(int i=0;i<48;i++) cpu_model[i]=(char)p[i];
+        cpu_model[48]=0;
+        int s=0; while(cpu_model[s]==' ') s++;
+        if(s>0){ int j=0; while(cpu_model[s]) cpu_model[j++]=cpu_model[s++]; cpu_model[j]=0; }
+        int e=slen(cpu_model); while(e>0 && cpu_model[e-1]==' ') cpu_model[--e]=0;
+    }
+    if(!cpu_model[0]) scpy(cpu_model,"CPU desconhecida");
+}
+static void fill_gpu_model(void){
+    gpu_model[0]=0;
+    if(sys_gpu_name(gpu_model,(long)sizeof(gpu_model))<=0) scpy(gpu_model,"GPU desconhecida");
+}
+
 #define HIST_N 60
 static int hist_cpu[HIST_N], hist_mem[HIST_N], hist_n=0;
 static void hist_push(int cpu,int mem){
@@ -96,6 +125,7 @@ static int proc_is_kernel(const proc_t *p){ return (p->flags & SCHED_FLAG_KERNEL
 
 void _start(void){
     fb_info_t fb; sys_fb_info(&fb); fx_check(&fxs);
+    fill_cpu_model(); fill_gpu_model();
     uint64_t prev_ticks[16], prev_idle[16];
     int pcts[16];
     int have_prev=0;
@@ -272,25 +302,26 @@ void _start(void){
         { char lb[48]; lb[0]=0; char nb[16]; scat(lb,"GPU BCS  "); u2s((unsigned int)gpu_pct,nb); scat(lb,nb); scat(lb,"%");
           fx_text(&fxs,12,50,lb,0x7DCFFF,bg); }
         graph(12,68,W-24,170,hist_gpu,hist_n,0x7DCFFF);
+        fx_text(&fxs,12,242,gpu_model,0xE8EDF3,bg);
         { char ln[160], nb[24]; ln[0]=0;
           scat(ln,"present ok "); u2s((unsigned int)r_gpub,nb); scat(ln,nb);
           scat(ln,"  fallbacks "); u2s((unsigned int)r_gpuf,nb); scat(ln,nb);
           scat(ln,"  flips "); u2s((unsigned int)r_flips,nb); scat(ln,nb);
           scat(ln, r_flipon?" (on)":" (off)");
-          fx_text(&fxs,12,254,ln,0x8892A0,bg); }
+          fx_text(&fxs,12,260,ln,0x8892A0,bg); }
         { char ln[160], nb[24]; ln[0]=0;
           scat(ln,"win blit GPU "); u2s((unsigned int)r_wb_gpu,nb); scat(ln,nb);
           scat(ln,"  CPU "); u2s((unsigned int)r_wb_cpu,nb); scat(ln,nb);
           scat(ln,"  bmp GPU "); u2s((unsigned int)r_bmp_gpu,nb); scat(ln,nb);
-          fx_text(&fxs,12,270,ln,0x8892A0,bg); }
+          fx_text(&fxs,12,276,ln,0x8892A0,bg); }
         { char ln[160], nb[24]; ln[0]=0;
           scat(ln,"fila "); u2s((unsigned int)r_backlog,nb); scat(ln,nb);
           scat(ln,"/"); u2s((unsigned int)r_maxbacklog,nb); scat(ln,nb);
           scat(ln,"  timeouts "); u2s((unsigned int)r_timeouts,nb); scat(ln,nb);
-          fx_text(&fxs,12,286,ln,0x8892A0,bg); }
+          fx_text(&fxs,12,292,ln,0x8892A0,bg); }
         if(r_gpub==0 && r_wb_gpu==0 && r_bmp_gpu==0)
-          fx_text(&fxs,12,302,"sem blitter BCS aqui (QEMU/Bochs): render por CPU, GPU% = 0 honesto",0x8892A0,bg);
-        y=306;
+          fx_text(&fxs,12,308,"sem blitter BCS aqui (QEMU/Bochs): render por CPU, GPU% = 0 honesto",0x8892A0,bg);
+        y=314;
         }
 
         /* memoria (numeros) — aba Memoria, abaixo do grafico */
@@ -312,6 +343,7 @@ void _start(void){
          * Desempenho): SEM barras — um mini-grafico por core com o
          * % total no titulo da caixa; GPU BCS e mais uma caixa. */
         if(tab==0){
+        fx_text(&fxs,12,y,cpu_model,0x7EE787,bg); y+=18;
         fx_text(&fxs,12,y,"CPU por nucleo",0xE8EDF3,bg); y+=20;
         {
             int show_cores = ncpus<16?ncpus:16;

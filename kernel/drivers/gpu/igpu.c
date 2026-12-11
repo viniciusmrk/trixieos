@@ -1115,6 +1115,7 @@ void igpu_init(int blt_test) {
 
 int igpu_present(void){ return found; }
 uint16_t igpu_device_id(void){ return dev_id; }
+const char *igpu_model_name(void){ return dev_id ? igpu_name(dev_id) : 0; }
 uint64_t igpu_bar0(void){ return bar0_addr; }
 volatile uint32_t *igpu_mmio(void){ return (volatile uint32_t*)mmio_base; }
 
