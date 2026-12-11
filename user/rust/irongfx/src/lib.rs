@@ -1,0 +1,1895 @@
+//! libirongfx em Rust — porta completa (1:1) de `user/libirongfx.c`.
+//!
+//! Mesma ABI C (`fx_*`, `fx_surface_t`/`fx_caps_t` repr(C) com o
+//! layout do header), mesmas decisões: superfícies mapeadas por
+//! handle, damage pending->current por lista, fills grandes via
+//! fila BCS com flush antes de escrita CPU, texto PSF2 com
+//! fallback font8x16, BMP com bilinear em userspace (desktop
+//! kind=1 segue pelo cache do kernel, como no C) e os `mem*`
+//! com dispatch SSE2/AVX2 que os apps linkam sem libc.
+//! O kernel não muda: tudo continua via syscalls 11-99 de `sys.h`,
+//! aqui via asm `syscall` (mesma convenção do logsvc).
+#![no_std]
+
+use core::arch::asm;
+use core::panic::PanicInfo;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        unsafe { asm!("pause") }
+    }
+}
+
+mod font;
+use font::FONT8X16;
+
+// ---------- layouts da ABI (conferidos contra libirongfx.h/sys.h) ----------
+
+pub const FX_DMG_MAX: usize = 16;
+pub const FX_OK: i32 = 0;
+pub const FX_ERR_INVAL: i32 = -1;
+pub const FX_ERR_NOMEM: i32 = -2;
+pub const FX_ERR_STATE: i32 = -4;
+pub const FX_ENGINE_BCS: i32 = 0;
+pub const FX_FMT_ARGB8888: u32 = 1;
+pub const FX_FMT_RGB888: u32 = 2;
+pub const FX_OP_COPY: u32 = 1;
+pub const FX_OP_FILL: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FxRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[repr(C)]
+pub struct FxSurface {
+    pub base: *mut u8,
+    pub w: u32,
+    pub h: u32,
+    pub pitch: u32,
+    pub bpp: u32,
+    pub gen: u32,
+    pub mapped: i32,
+    pub gpu: i32,
+    pub kind: i32,
+    pub handle: u32,
+    pub format: u32,
+    pub clip_on: i32,
+    pub cx: i32,
+    pub cy: i32,
+    pub cw: i32,
+    pub ch: i32,
+    pub pend: [FxRect; FX_DMG_MAX],
+    pub npend: i32,
+    pub cur: [FxRect; FX_DMG_MAX],
+    pub ncur: i32,
+    pub dmg_on: i32,
+    pub dx0: i32,
+    pub dy0: i32,
+    pub dx1: i32,
+    pub dy1: i32,
+    pub cur_on: i32,
+    pub ux0: i32,
+    pub uy0: i32,
+    pub ux1: i32,
+    pub uy1: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FxCaps {
+    pub mapped: i32,
+    pub gpu_surface: i32,
+    pub gpu_copy: i32,
+    pub async_submit: i32,
+    pub max_surf_w: i32,
+    pub max_surf_h: i32,
+    pub surfaces: i32,
+    pub formats: u32,
+    pub abi_major: u32,
+    pub abi_minor: u32,
+    pub engines: u32,
+    pub max_queues: u32,
+    pub reserved: [u32; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FxQueue {
+    pub handle: u32,
+    pub engine: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FxOp {
+    pub op: u32,
+    pub dst_tid: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub src_tid: i32,
+    pub sx: i32,
+    pub sy: i32,
+    pub w: i32,
+    pub h: i32,
+    pub color: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FxInfo {
+    va: u64,
+    w: u32,
+    h: u32,
+    pitch: u32,
+    gpu: u32,
+    gen: u32,
+    bpp: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FbInfo {
+    w: u32,
+    h: u32,
+    pitch: u32,
+    bpp: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FxCaps2 {
+    abi_major: u32,
+    abi_minor: u32,
+    engines: u32,
+    max_queues: u32,
+    max_surf_w: u32,
+    max_surf_h: u32,
+    formats: u32,
+    reserved: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FxSubmit {
+    version: u32,
+    nops: u32,
+    ops: u64,
+    cmdbuf: u64,
+    cmdlen: u32,
+    fence_out: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FxSurfDesc {
+    w: u32,
+    h: u32,
+    format: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FxCopyDesc {
+    dst_tid: i32,
+    dx: i32,
+    dy: i32,
+    src_tid: i32,
+    sx: i32,
+    sy: i32,
+    w: i32,
+    h: i32,
+}
+
+// ---------- syscalls (mesma convenção de user/sys.h) ----------
+
+#[inline(always)]
+unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
+            out("rcx") _,
+            out("r11") _,
+            options(att_syntax, nostack),
+        );
+    }
+    ret
+}
+unsafe fn sys_write(s: *const u8) -> i64 { unsafe { sc(1, s as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fb_info(o: *mut FbInfo) -> i64 { unsafe { sc(10, o as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fb_clear(c: u32) -> i64 { unsafe { sc(11, c as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fill(x: i32, y: i32, w: i32, h: i32, c: u32) -> i64 { unsafe { sc(12, x as i64, y as i64, w as i64, h as i64, c as i64, 0) } }
+unsafe fn sys_rect(x: i32, y: i32, w: i32, h: i32, c: u32) -> i64 { unsafe { sc(13, x as i64, y as i64, w as i64, h as i64, c as i64, 0) } }
+unsafe fn sys_text(x: i32, y: i32, s: *const u8, fg: u32, bg: u32) -> i64 { unsafe { sc(14, x as i64, y as i64, s as i64, fg as i64, bg as i64, 0) } }
+unsafe fn sys_present() -> i64 { unsafe { sc(15, 0, 0, 0, 0, 0, 0) } }
+unsafe fn sys_put_pixel(x: i32, y: i32, c: u32) -> i64 { unsafe { sc(19, x as i64, y as i64, c as i64, 0, 0, 0) } }
+unsafe fn sys_draw_bmp(path: *const u8, x: i32, y: i32) -> i64 { unsafe { sc(20, path as i64, x as i64, y as i64, 0, 0, 0) } }
+unsafe fn sys_vfs_read(path: *const u8, buf: *mut u8, max: usize) -> i64 { unsafe { sc(30, path as i64, buf as i64, max as i64, 0, 0, 0) } }
+unsafe fn sys_win_blit(tid: i32) -> i64 { unsafe { sc(61, tid as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_draw_bmp_scaled(path: *const u8, x: i32, y: i32, w: i32, h: i32, r: i32) -> i64 {
+    unsafe { sc(67, path as i64, x as i64, y as i64, w as i64, h as i64, r as i64) }
+}
+unsafe fn sys_fb_set_clip(x: i32, y: i32, w: i32, h: i32) -> i64 { unsafe { sc(71, x as i64, y as i64, w as i64, h as i64, 0, 0) } }
+unsafe fn sys_fb_reset_clip() -> i64 { unsafe { sc(72, 0, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fx_map(o: *mut FxInfo) -> i64 { unsafe { sc(81, o as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fx_damage(x: i32, y: i32, w: i32, h: i32) -> i64 { unsafe { sc(83, x as i64, y as i64, w as i64, h as i64, 0, 0) } }
+unsafe fn sys_fx_copy_gpu(d: *const FxCopyDesc) -> i64 { unsafe { sc(84, d as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fx_warm_bmp(path: *const u8, w: i32, h: i32) -> i64 { unsafe { sc(86, path as i64, w as i64, h as i64, 0, 0, 0) } }
+unsafe fn sys_fx_map_desktop(o: *mut FxInfo) -> i64 { unsafe { sc(88, o as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fx_desktop_present(hnd: u32, x: i32, y: i32, w: i32, h: i32) -> i64 {
+    unsafe { sc(89, hnd as i64, x as i64, y as i64, w as i64, h as i64, 0) }
+}
+unsafe fn sys_fx_surf_create(w: i32, h: i32, o: *mut FxInfo) -> i64 { unsafe { sc(92, w as i64, h as i64, 0, o as i64, 0, 0) } }
+unsafe fn sys_fx_surf_destroy(hnd: u32) -> i64 { unsafe { sc(93, hnd as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fx_caps_query(o: *mut FxCaps2) -> i64 { unsafe { sc(94, o as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fx_queue_create(engine: i32, out: *mut u32) -> i64 { unsafe { sc(95, engine as i64, out as i64, 0, 0, 0, 0) } }
+unsafe fn sys_fx_queue_destroy(hnd: u32) -> i64 { unsafe { sc(96, hnd as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_fx_queue_submit(hnd: u32, s: *const FxSubmit) -> i64 { unsafe { sc(97, hnd as i64, s as i64, 0, 0, 0, 0) } }
+unsafe fn sys_fx_fence_wait(hnd: u32, seq: u32, timeout_ms: u32) -> i64 {
+    unsafe { sc(98, hnd as i64, seq as i64, timeout_ms as i64, 0, 0, 0) }
+}
+unsafe fn sys_fx_surf_create2(d: *const FxSurfDesc, o: *mut FxInfo) -> i64 { unsafe { sc(99, d as i64, o as i64, 0, 0, 0, 0) } }
+
+// ---------- CPUID + mem* (exportados: apps linkam sem libc) ----------
+
+use core::sync::atomic::{AtomicI32, Ordering};
+static FX_LVL: AtomicI32 = AtomicI32::new(-1);
+
+unsafe fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    unsafe {
+        asm!(
+            "push rbx",
+            "mov eax, {leaf:e}",
+            "mov ecx, {sub:e}",
+            "cpuid",
+            "mov {a:e}, eax",
+            "mov {b:e}, ebx",
+            "mov {c:e}, ecx",
+            "mov {d:e}, edx",
+            "pop rbx",
+            leaf = in(reg) leaf,
+            sub = in(reg) sub,
+            a = out(reg) a,
+            b = out(reg) b,
+            c = out(reg) c,
+            d = out(reg) d,
+            out("rax") _,
+            out("rcx") _,
+            out("rdx") _,
+        );
+    }
+    (a, b, c, d)
+}
+
+fn fx_cpu_level() -> i32 {
+    let cur = FX_LVL.load(Ordering::Relaxed);
+    if cur >= 0 {
+        return cur;
+    }
+    let mut lvl: i32 = 0;
+    unsafe {
+        // rbx nao pode ser operando asm (reservado pelo LLVM): push/pop em volta
+        let (maxleaf, _b, _c, _d) = cpuid(0, 0);
+        if maxleaf >= 1 {
+            let (_eax, _b1, ecx, edx) = cpuid(1, 0);
+            if (edx >> 26) & 1 != 0 {
+                lvl = 1;
+                if ((ecx >> 27) & 1 != 0) && ((ecx >> 28) & 1 != 0) && maxleaf >= 7 {
+                    let (_a7, ebx7, _c7, _d7) = cpuid(7, 0);
+                    if (ebx7 >> 5) & 1 != 0 {
+                        let xlo: u32;
+                        asm!("mov ecx, 0", "xgetbv", "mov {a:e}, eax",
+                             a = out(reg) xlo, out("rax") _, out("rcx") _, out("rdx") _);
+                        if xlo & 6 == 6 {
+                            lvl = 2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    FX_LVL.store(lvl, Ordering::Relaxed);
+    lvl
+}
+
+unsafe fn byte_rd(p: *const u8, i: usize) -> u8 {
+    unsafe { core::ptr::read_volatile(p.add(i)) }
+}
+unsafe fn byte_wr(p: *mut u8, i: usize, v: u8) {
+    unsafe { core::ptr::write_volatile(p.add(i), v) }
+}
+
+unsafe fn memcpy_sse2(dd: *mut u8, ss: *const u8, n: usize) {
+    let mut i = 0usize;
+    while i + 16 <= n {
+        unsafe {
+            asm!("movdqu ({s}), %xmm0", "movdqu %xmm0, ({d})",
+                 d = in(reg) dd.add(i), s = in(reg) ss.add(i),
+                 out("xmm0") _, options(att_syntax, nostack));
+        }
+        i += 16;
+    }
+    while i < n {
+        unsafe { byte_wr(dd, i, byte_rd(ss, i)) };
+        i += 1;
+    }
+}
+unsafe fn memcpy_avx2(dd: *mut u8, ss: *const u8, n: usize) {
+    let mut i = 0usize;
+    while i + 32 <= n {
+        unsafe {
+            asm!("vmovdqu ({s}), %ymm0", "vmovdqu %ymm0, ({d})",
+                 d = in(reg) dd.add(i), s = in(reg) ss.add(i),
+                 out("ymm0") _, options(att_syntax, nostack));
+        }
+        i += 32;
+    }
+    unsafe { asm!("vzeroupper", options(att_syntax, nostack)) };
+    if i + 16 <= n {
+        unsafe {
+            asm!("movdqu ({s}), %xmm0", "movdqu %xmm0, ({d})",
+                 d = in(reg) dd.add(i), s = in(reg) ss.add(i),
+                 out("xmm0") _, options(att_syntax, nostack));
+        }
+        i += 16;
+    }
+    while i < n {
+        unsafe { byte_wr(dd, i, byte_rd(ss, i)) };
+        i += 1;
+    }
+}
+
+unsafe fn memcpy_impl(dd: *mut u8, ss: *const u8, n: usize) {
+    let lvl = fx_cpu_level();
+    if n >= 64 && lvl == 2 {
+        unsafe { memcpy_avx2(dd, ss, n) };
+    } else if n >= 32 && lvl >= 1 {
+        unsafe { memcpy_sse2(dd, ss, n) };
+    } else {
+        let mut i = 0usize;
+        while i < n {
+            unsafe { byte_wr(dd, i, byte_rd(ss, i)) };
+            i += 1;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+    unsafe { memcpy_impl(d, s, n) };
+    d
+}
+
+unsafe fn memmove_impl(dd: *mut u8, ss: *const u8, n: usize) {
+    let lvl = fx_cpu_level();
+    if n >= 32 && lvl >= 1 {
+        if dd <= ss as *mut u8 {
+            if n >= 64 && lvl == 2 {
+                unsafe { memcpy_avx2(dd, ss, n) };
+            } else {
+                unsafe { memcpy_sse2(dd, ss, n) };
+            }
+        } else {
+            let mut i = n;
+            while i >= 16 {
+                i -= 16;
+                unsafe {
+                    asm!("movdqu ({s}), %xmm0", "movdqu %xmm0, ({d})",
+                         d = in(reg) dd.add(i), s = in(reg) ss.add(i),
+                         out("xmm0") _, options(att_syntax, nostack));
+                }
+            }
+            while i > 0 {
+                i -= 1;
+                unsafe { byte_wr(dd, i, byte_rd(ss, i)) };
+            }
+        }
+        return;
+    }
+    if dd < ss as *mut u8 {
+        let mut i = 0usize;
+        while i < n {
+            unsafe { byte_wr(dd, i, byte_rd(ss, i)) };
+            i += 1;
+        }
+    } else {
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            unsafe { byte_wr(dd, i, byte_rd(ss, i)) };
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+    unsafe { memmove_impl(d, s, n) };
+    d
+}
+
+#[no_mangle]
+pub extern "C" fn memset(d: *mut u8, v: i32, n: usize) -> *mut u8 {
+    let lvl = fx_cpu_level();
+    if n >= 32 && lvl >= 1 {
+        let vb = v as u8;
+        let mut p = vb as u32;
+        p |= p << 8;
+        p |= p << 16;
+        let mut i = 0usize;
+        if n >= 64 && lvl == 2 {
+            unsafe {
+                asm!("vpbroadcastd {v:e}, %ymm0", v = in(reg) p, out("ymm0") _, options(att_syntax, nostack));
+                while i + 32 <= n {
+                    asm!("vmovdqu %ymm0, ({d})", d = in(reg) d.add(i), options(att_syntax, nostack));
+                    i += 32;
+                }
+                asm!("vzeroupper", options(att_syntax, nostack));
+            }
+            // a cauda de 16B abaixo usa a metade baixa do ymm0 (vzeroupper preserva)
+        } else {
+            unsafe {
+                asm!("movd {v:e}, %xmm0", "pshufd $0, %xmm0, %xmm0",
+                     v = in(reg) p, out("xmm0") _, options(att_syntax, nostack));
+            }
+        }
+        while i + 16 <= n {
+            unsafe {
+                asm!("movdqu %xmm0, ({d})", d = in(reg) d.add(i), out("xmm0") _, options(att_syntax, nostack));
+            }
+            i += 16;
+        }
+        while i < n {
+            unsafe { byte_wr(d, i, vb) };
+            i += 1;
+        }
+        return d;
+    }
+    let mut i = 0usize;
+    while i < n {
+        unsafe { byte_wr(d, i, v as u8) };
+        i += 1;
+    }
+    d
+}
+
+// ---------- helpers ----------
+
+static mut FX_ERR: i32 = 0;
+fn set_err(e: i32) { unsafe { FX_ERR = e } }
+
+fn fx_seq(a: *const u8, b: *const u8) -> bool {
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut i = 0usize;
+        loop {
+            let ca = a.add(i).read();
+            let cb = b.add(i).read();
+            if ca != cb {
+                return false;
+            }
+            if ca == 0 {
+                return true;
+            }
+            i += 1;
+        }
+    }
+}
+fn cstr_len(p: *const u8) -> usize {
+    let mut n = 0usize;
+    unsafe {
+        while p.add(n).read() != 0 {
+            n += 1;
+        }
+    }
+    n
+}
+fn byte_cstr(p: *const u8, len: usize, i: usize) -> u8 {
+    if i >= len { 0 } else { unsafe { p.add(i).read() } }
+}
+
+
+// ---------- superficie / damage ----------
+
+unsafe fn set_from_info(s: *mut FxSurface, info: &FxInfo, kind: i32) {
+    unsafe {
+        let s = &mut *s;
+        s.base = info.va as *mut u8;
+        s.w = info.w;
+        s.h = info.h;
+        s.pitch = info.pitch;
+        s.bpp = if info.bpp != 0 { info.bpp } else { 4 };
+        s.format = if s.bpp == 3 { FX_FMT_RGB888 } else { FX_FMT_ARGB8888 };
+        s.gen = info.gen;
+        s.gpu = if info.gpu != 0 { 1 } else { 0 };
+        s.mapped = 1;
+        s.kind = kind;
+        s.clip_on = 0;
+        s.dmg_on = 0;
+        s.cur_on = 0;
+        s.npend = 0;
+        s.ncur = 0;
+        s.handle = if kind == 1 { info.gen } else { 0 };
+    }
+}
+
+unsafe fn dmg_bbox(s: *mut FxSurface) {
+    unsafe {
+        let s = &mut *s;
+        s.dmg_on = if s.npend > 0 { 1 } else { 0 };
+        if s.npend <= 0 {
+            return;
+        }
+        s.dx0 = s.pend[0].x;
+        s.dy0 = s.pend[0].y;
+        s.dx1 = s.pend[0].x.wrapping_add(s.pend[0].w);
+        s.dy1 = s.pend[0].y.wrapping_add(s.pend[0].h);
+        for i in 1..s.npend as usize {
+            let r = s.pend[i];
+            if r.x < s.dx0 { s.dx0 = r.x; }
+            if r.y < s.dy0 { s.dy0 = r.y; }
+            if r.x.wrapping_add(r.w) > s.dx1 { s.dx1 = r.x.wrapping_add(r.w); }
+            if r.y.wrapping_add(r.h) > s.dy1 { s.dy1 = r.y.wrapping_add(r.h); }
+        }
+    }
+}
+
+unsafe fn dmg_add(s: *mut FxSurface, x: i32, y: i32, w: i32, h: i32) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        let s = &mut *s;
+        if s.mapped == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        if s.npend as usize >= FX_DMG_MAX {
+            crate::dmg_bbox(s as *mut FxSurface);
+            s.pend[0].x = if s.dmg_on != 0 { s.dx0 } else { x };
+            s.pend[0].y = if s.dmg_on != 0 { s.dy0 } else { y };
+            let mut mx1 = if s.dmg_on != 0 { s.dx1 } else { x.wrapping_add(w) };
+            let mut my1 = if s.dmg_on != 0 { s.dy1 } else { y.wrapping_add(h) };
+            if x < s.pend[0].x { s.pend[0].x = x; }
+            if y < s.pend[0].y { s.pend[0].y = y; }
+            if x.wrapping_add(w) > mx1 { mx1 = x.wrapping_add(w); }
+            if y.wrapping_add(h) > my1 { my1 = y.wrapping_add(h); }
+            s.pend[0].w = mx1.wrapping_sub(s.pend[0].x);
+            s.pend[0].h = my1.wrapping_sub(s.pend[0].y);
+            s.npend = 1;
+        } else {
+            let i = s.npend as usize;
+            s.pend[i] = FxRect { x, y, w, h };
+            s.npend += 1;
+        }
+        crate::dmg_bbox(s as *mut FxSurface);
+    }
+}
+
+unsafe fn dmg_commit(s: *mut FxSurface) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        let s = &mut *s;
+        if s.mapped == 0 {
+            return;
+        }
+        if s.npend > 0 {
+            crate::dmg_bbox(s as *mut FxSurface);
+            if s.cur_on == 0 {
+                s.cur_on = 1;
+                s.ncur = s.npend;
+                for i in 0..s.npend as usize {
+                    s.cur[i] = s.pend[i];
+                }
+                s.ux0 = s.dx0;
+                s.uy0 = s.dy0;
+                s.ux1 = s.dx1;
+                s.uy1 = s.dy1;
+            } else {
+                if s.dx0 < s.ux0 { s.ux0 = s.dx0; }
+                if s.dy0 < s.uy0 { s.uy0 = s.dy0; }
+                if s.dx1 > s.ux1 { s.ux1 = s.dx1; }
+                if s.dy1 > s.uy1 { s.uy1 = s.dy1; }
+                s.cur[0] = FxRect {
+                    x: s.ux0,
+                    y: s.uy0,
+                    w: s.ux1 - s.ux0,
+                    h: s.uy1 - s.uy0,
+                };
+                s.ncur = 1;
+            }
+            s.npend = 0;
+            s.dmg_on = 0;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_init(s: *mut FxSurface) -> i32 {
+    if s.is_null() {
+        return 0;
+    }
+    unsafe {
+        let s = &mut *s;
+        s.base = core::ptr::null_mut();
+        s.w = 0;
+        s.h = 0;
+        s.pitch = 0;
+        s.bpp = 4;
+        s.gen = 0;
+        s.mapped = 0;
+        s.gpu = 0;
+        s.kind = 2;
+        s.clip_on = 0;
+        s.dmg_on = 0;
+        let mut info = FxInfo::default();
+        if sys_fx_map(&mut info) == 0 && info.va != 0 && info.w != 0 && info.h != 0 {
+            set_from_info(s as *mut FxSurface, &info, 0);
+            sys_write(b"[fx] superficie mapeada gen=\0".as_ptr());
+            let mut nb = [0u8; 12];
+            let mut i = 0usize;
+            let mut g = info.gen;
+            if g == 0 {
+                nb[i] = b'0';
+                i += 1;
+            } else {
+                let mut t = [0u8; 12];
+                let mut j = 0usize;
+                while g != 0 {
+                    t[j] = b'0' + (g % 10) as u8;
+                    j += 1;
+                    g /= 10;
+                }
+                while j > 0 {
+                    j -= 1;
+                    nb[i] = t[j];
+                    i += 1;
+                }
+            }
+            nb[i] = 0;
+            sys_write(nb.as_ptr());
+            sys_write(b"\n\0".as_ptr());
+            return 1;
+        }
+        if sys_fx_map_desktop(&mut info) == 0 && info.va != 0 && info.w != 0 && info.h != 0 {
+            set_from_info(s as *mut FxSurface, &info, 1);
+            sys_write(b"[fx] superficie desktop mapeada\n\0".as_ptr());
+            return 1;
+        }
+        let mut fb = FbInfo::default();
+        if sys_fb_info(&mut fb) == 0 {
+            s.w = fb.w;
+            s.h = fb.h;
+            s.pitch = fb.w * 4;
+        }
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_check(s: *mut FxSurface) -> i32 {
+    if s.is_null() {
+        return 0;
+    }
+    unsafe {
+        let s = &mut *s;
+        if s.mapped == 0 && s.base.is_null() && s.w == 0 && s.gen == 0 {
+            fx_init(s as *mut FxSurface);
+        }
+        if s.kind == 1 {
+            return 0;
+        }
+        let mut fb = FbInfo::default();
+        if sys_fb_info(&mut fb) != 0 {
+            return 0;
+        }
+        if s.mapped != 0 {
+            if fb.w == s.w && fb.h == s.h {
+                return 0;
+            }
+            let mut info = FxInfo::default();
+            if sys_fx_map(&mut info) == 0 && info.va != 0 && info.w != 0 && info.h != 0 {
+                set_from_info(s as *mut FxSurface, &info, 0);
+                return 1;
+            }
+            s.mapped = 0;
+            s.base = core::ptr::null_mut();
+            s.gpu = 0;
+        }
+        s.w = fb.w;
+        s.h = fb.h;
+        s.pitch = fb.w * 4;
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_caps(s: *const FxSurface) -> FxCaps {
+    let mut c = FxCaps::default();
+    unsafe {
+        let (mapped, gpu) = if s.is_null() {
+            (0, 0)
+        } else {
+            ((*s).mapped, (*s).gpu)
+        };
+        c.mapped = if mapped != 0 { 1 } else { 0 };
+        c.gpu_surface = if mapped != 0 && gpu != 0 { 1 } else { 0 };
+        c.gpu_copy = if c.mapped != 0 { 1 } else { 0 };
+        c.async_submit = 1;
+        c.max_surf_w = 8192;
+        c.max_surf_h = 8192;
+        c.surfaces = 16;
+        c.formats = 3;
+        c.abi_major = 1;
+        c.abi_minor = 0;
+        c.engines = if c.gpu_surface != 0 { 1 } else { 0 };
+        c.max_queues = 0;
+        c.reserved[0] = 0;
+        let mut q2 = FxCaps2::default();
+        if sys_fx_caps_query(&mut q2) == 0 {
+            c.abi_major = q2.abi_major;
+            c.abi_minor = q2.abi_minor;
+            c.engines = q2.engines;
+            c.max_queues = q2.max_queues;
+            c.max_surf_w = q2.max_surf_w as i32;
+            c.max_surf_h = q2.max_surf_h as i32;
+            c.formats = q2.formats;
+        }
+    }
+    c
+}
+
+#[no_mangle]
+pub extern "C" fn fx_last_error() -> i32 {
+    unsafe { FX_ERR }
+}
+
+unsafe fn surface_create_common(s: *mut FxSurface, w: i32, h: i32, create2: bool, format: u32) -> i32 {
+    if s.is_null() || w <= 0 || h <= 0 {
+        set_err(FX_ERR_INVAL);
+        return -1;
+    }
+    unsafe {
+        let s = &mut *s;
+        s.mapped = 0;
+        s.base = core::ptr::null_mut();
+        s.kind = 2;
+        s.handle = 0;
+        s.npend = 0;
+        s.ncur = 0;
+        s.dmg_on = 0;
+        s.cur_on = 0;
+        s.clip_on = 0;
+        let mut info = FxInfo::default();
+        let r = if create2 {
+            let d = FxSurfDesc { w: w as u32, h: h as u32, format, flags: 0 };
+            sys_fx_surf_create2(&d, &mut info)
+        } else {
+            sys_fx_surf_create(w, h, &mut info)
+        };
+        if r != 0 || info.va == 0 || info.w == 0 || info.h == 0 {
+            set_err(if create2 && r < 0 { r as i32 } else { FX_ERR_NOMEM });
+            return -1;
+        }
+        set_from_info(s as *mut FxSurface, &info, 3);
+        s.handle = info.gen;
+        if create2 {
+            s.format = format;
+        }
+        set_err(FX_OK);
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_surface_create(s: *mut FxSurface, w: i32, h: i32) -> i32 {
+    unsafe { surface_create_common(s, w, h, false, 0) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_surface_create2(s: *mut FxSurface, w: i32, h: i32, format: u32) -> i32 {
+    unsafe { surface_create_common(s, w, h, true, format) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_surface_destroy(s: *mut FxSurface) -> i32 {
+    if s.is_null() {
+        set_err(FX_ERR_INVAL);
+        return -1;
+    }
+    unsafe {
+        let s = &mut *s;
+        if s.kind != 3 || s.handle == 0 {
+            set_err(FX_ERR_INVAL);
+            return -1;
+        }
+        if sys_fx_surf_destroy(s.handle) != 0 {
+            set_err(FX_ERR_STATE);
+            return -1;
+        }
+        s.mapped = 0;
+        s.base = core::ptr::null_mut();
+        s.kind = 2;
+        s.handle = 0;
+        s.w = 0;
+        s.h = 0;
+        s.pitch = 0;
+        s.gpu = 0;
+        s.npend = 0;
+        s.ncur = 0;
+        s.dmg_on = 0;
+        s.cur_on = 0;
+        set_err(FX_OK);
+        0
+    }
+}
+
+// ---------- IronGFX 1.1: fila/fence ----------
+
+unsafe fn map_rc(r: i64) -> i32 {
+    if r == 0 {
+        set_err(FX_OK);
+        0
+    } else {
+        set_err(r as i32);
+        -1
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_queue_create(q: *mut FxQueue, engine: i32) -> i32 {
+    if q.is_null() {
+        set_err(FX_ERR_INVAL);
+        return -1;
+    }
+    unsafe {
+        let q = &mut *q;
+        q.handle = 0;
+        q.engine = engine;
+        let mut hnd: u32 = 0;
+        let r = sys_fx_queue_create(engine, &mut hnd);
+        if r != 0 || hnd == 0 {
+            set_err(if r < 0 { r as i32 } else { FX_ERR_STATE });
+            return -1;
+        }
+        q.handle = hnd;
+        set_err(FX_OK);
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_queue_destroy(q: *mut FxQueue) -> i32 {
+    if q.is_null() || unsafe { (*q).handle } == 0 {
+        set_err(FX_ERR_INVAL);
+        return -1;
+    }
+    unsafe {
+        let r = sys_fx_queue_destroy((*q).handle);
+        if r == 0 {
+            (*q).handle = 0;
+        }
+        map_rc(r)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_queue_submit(q: *mut FxQueue, ops: *const FxOp, nops: i32, fence_out: *mut u32) -> i32 {
+    if q.is_null() || unsafe { (*q).handle } == 0 || nops < 0 || (nops > 0 && ops.is_null()) {
+        set_err(FX_ERR_INVAL);
+        return -1;
+    }
+    unsafe {
+        let mut s = FxSubmit::default();
+        s.version = 1;
+        s.nops = nops as u32;
+        s.ops = ops as u64;
+        s.cmdbuf = 0;
+        s.cmdlen = 0;
+        s.fence_out = 0;
+        s.pad = 0;
+        let r = sys_fx_queue_submit((*q).handle, &s);
+        if r == 0 && !fence_out.is_null() {
+            fence_out.write(s.fence_out);
+        }
+        map_rc(r)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_fence_wait(q: *mut FxQueue, fence: u32, timeout_ms: u32) -> i32 {
+    if q.is_null() || unsafe { (*q).handle } == 0 {
+        set_err(FX_ERR_INVAL);
+        return -1;
+    }
+    unsafe { map_rc(sys_fx_fence_wait((*q).handle, fence, timeout_ms)) }
+}
+
+// ---------- pixels ----------
+
+#[inline]
+unsafe fn px(s: &FxSurface, x: i32, y: i32, rgb: u32) {
+    unsafe {
+        if s.bpp == 3 {
+            let p = s.base.add((y as usize).wrapping_mul(s.pitch as usize)).add((x as usize).wrapping_mul(3));
+            p.write(rgb as u8);
+            p.add(1).write((rgb >> 8) as u8);
+            p.add(2).write((rgb >> 16) as u8);
+        } else {
+            (s.base.add((y as usize).wrapping_mul(s.pitch as usize)).add((x as usize).wrapping_mul(4)) as *mut u32)
+                .write_unaligned(rgb & 0xFFFFFF);
+        }
+    }
+}
+#[inline]
+unsafe fn px_get(s: &FxSurface, x: i32, y: i32) -> u32 {
+    unsafe {
+        if s.bpp == 3 {
+            let p = s.base.add((y as usize).wrapping_mul(s.pitch as usize)).add((x as usize).wrapping_mul(3));
+            (p.read() as u32) | ((p.add(1).read() as u32) << 8) | ((p.add(2).read() as u32) << 16)
+        } else {
+            (s.base.add((y as usize).wrapping_mul(s.pitch as usize)).add((x as usize).wrapping_mul(4)) as *const u32)
+                .read_unaligned() & 0xFFFFFF
+        }
+    }
+}
+
+// ---------- fills via fila BCS ----------
+
+const FX_PEND_MAX: usize = 64;
+static mut FILL_Q: FxQueue = FxQueue { handle: 0, engine: 0 };
+static mut FILL_Q_TRIED: bool = false;
+static mut FILL_Q_OK: bool = false;
+static mut PEND_OPS: [FxOp; FX_PEND_MAX] = [FxOp { op: 0, dst_tid: 0, dx: 0, dy: 0, src_tid: 0, sx: 0, sy: 0, w: 0, h: 0, color: 0 }; FX_PEND_MAX];
+static mut PEND_N: usize = 0;
+
+unsafe fn gpu_available() -> bool {
+    unsafe {
+        if !FILL_Q_TRIED {
+            FILL_Q_TRIED = true;
+            FILL_Q_OK = fx_queue_create(core::ptr::addr_of_mut!(FILL_Q), FX_ENGINE_BCS) == 0;
+        }
+        FILL_Q_OK
+    }
+}
+unsafe fn gpu_flush() {
+    unsafe {
+        if PEND_N == 0 {
+            return;
+        }
+        let mut fence: u32 = 0;
+        if fx_queue_submit(core::ptr::addr_of_mut!(FILL_Q), PEND_OPS.as_ptr(), PEND_N as i32, &mut fence) == 0 && fence != 0 {
+            fx_fence_wait(core::ptr::addr_of_mut!(FILL_Q), fence, 1000);
+        }
+        PEND_N = 0;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_fill(s: *mut FxSurface, x0: i32, y0: i32, w0: i32, h0: i32, rgb_in: u32) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        let s = &mut *s;
+        if s.mapped == 0 {
+            sys_fill(x0, y0, w0, h0, rgb_in);
+            return;
+        }
+        let mut x = x0;
+        let mut y = y0;
+        let mut w = w0;
+        let mut h = h0;
+        if x < 0 { w += x; x = 0; }
+        if y < 0 { h += y; y = 0; }
+        if x >= s.w as i32 || y >= s.h as i32 || w <= 0 || h <= 0 {
+            return;
+        }
+        if x + w > s.w as i32 { w = s.w as i32 - x; }
+        if y + h > s.h as i32 { h = s.h as i32 - y; }
+        if s.clip_on != 0 {
+            let x1 = x + w;
+            let y1 = y + h;
+            if x < s.cx { w -= s.cx - x; x = s.cx; }
+            if y < s.cy { h -= s.cy - y; y = s.cy; }
+            if x1 > s.cx + s.cw { w = (s.cx + s.cw) - x; }
+            if y1 > s.cy + s.ch { h = (s.cy + s.ch) - y; }
+            if w <= 0 || h <= 0 {
+                return;
+            }
+        }
+        dmg_add(s as *mut FxSurface, x, y, w, h);
+        if s.bpp == 4 && s.gpu != 0 && (s.kind == 0 || s.kind == 1)
+            && (w as u32).wrapping_mul(h as u32) >= 4096 && gpu_available()
+        {
+            if PEND_N >= FX_PEND_MAX {
+                gpu_flush();
+            }
+            let op = &mut PEND_OPS[PEND_N];
+            PEND_N += 1;
+            op.op = FX_OP_FILL;
+            op.dst_tid = if s.kind == 1 { -2 } else { 0 };
+            op.dx = x;
+            op.dy = y;
+            op.src_tid = 0;
+            op.sx = 0;
+            op.sy = 0;
+            op.w = w;
+            op.h = h;
+            op.color = rgb_in & 0xFFFFFF;
+            return;
+        }
+        gpu_flush();
+        let rgb = rgb_in & 0xFFFFFF;
+        if s.bpp == 4 && fx_cpu_level() == 2 && w >= 8 {
+            asm!("vpbroadcastd {v:e}, %ymm0", v = in(reg) rgb, out("ymm0") _, options(att_syntax, nostack));
+            for r in 0..h {
+                let row = (s.base.add((y + r) as usize * s.pitch as usize) as *mut u32).add(x as usize);
+                let mut cx = 0i32;
+                while cx + 8 <= w {
+                    asm!("vmovdqu %ymm0, ({p})", p = in(reg) row.add(cx as usize), options(att_syntax, nostack));
+                    cx += 8;
+                }
+                while cx + 4 <= w {
+                    asm!("movdqu %xmm0, ({p})", p = in(reg) row.add(cx as usize), out("xmm0") _, options(att_syntax, nostack));
+                    cx += 4;
+                }
+                while cx < w {
+                    row.add(cx as usize).write_unaligned(rgb);
+                    cx += 1;
+                }
+            }
+            asm!("vzeroupper", options(att_syntax, nostack));
+            return;
+        }
+        if s.bpp == 4 {
+            for r in 0..h {
+                let row = (s.base.add((y + r) as usize * s.pitch as usize) as *mut u32).add(x as usize);
+                let mut cx = 0i32;
+                if w >= 4 {
+                    asm!("movd {v:e}, %xmm0", "pshufd $0, %xmm0, %xmm0",
+                         v = in(reg) rgb, out("xmm0") _, options(att_syntax, nostack));
+                }
+                while cx + 4 <= w {
+                    asm!("movdqu %xmm0, ({p})", p = in(reg) row.add(cx as usize), out("xmm0") _, options(att_syntax, nostack));
+                    cx += 4;
+                }
+                while cx < w {
+                    row.add(cx as usize).write_unaligned(rgb);
+                    cx += 1;
+                }
+            }
+        } else {
+            let b0 = rgb as u8;
+            let b1 = (rgb >> 8) as u8;
+            let b2 = (rgb >> 16) as u8;
+            for r in 0..h {
+                let row = s.base.add((y + r) as usize * s.pitch as usize).add((x as usize) * 3);
+                for cx in 0..w {
+                    row.add((cx as usize) * 3).write(b0);
+                    row.add((cx as usize) * 3 + 1).write(b1);
+                    row.add((cx as usize) * 3 + 2).write(b2);
+                }
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_clear(s: *mut FxSurface, rgb: u32) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        if (*s).mapped == 0 {
+            sys_fb_clear(rgb);
+            return;
+        }
+        fx_fill(s, 0, 0, (*s).w as i32, (*s).h as i32, rgb);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_rect(s: *mut FxSurface, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        if (*s).mapped == 0 {
+            sys_rect(x, y, w, h, rgb);
+            return;
+        }
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        fx_fill(s, x, y, w, 1, rgb);
+        fx_fill(s, x, y + h - 1, w, 1, rgb);
+        fx_fill(s, x, y, 1, h, rgb);
+        fx_fill(s, x + w - 1, y, 1, h, rgb);
+    }
+}
+
+fn fx_isqrt(v: i32) -> i32 {
+    let mut r: i64 = 0;
+    while (r + 1) * (r + 1) <= v as i64 {
+        r += 1;
+    }
+    r as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_fill_rounded(s: *mut FxSurface, x: i32, y: i32, w: i32, h: i32, r_in: i32, rgb: u32) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        let sref = &mut *s;
+        if sref.mapped == 0 {
+            let mut r = r_in;
+            if r > w / 2 { r = w / 2; }
+            if r > h / 2 { r = h / 2; }
+            if r < 0 { r = 0; }
+            if h - 2 * r > 0 {
+                sys_fill(x, y + r, w, h - 2 * r, rgb);
+            }
+            for i in 0..r {
+                let dy = r - i;
+                let inset = r - fx_isqrt(r.wrapping_mul(r).wrapping_sub(dy.wrapping_mul(dy)));
+                if w - 2 * inset > 0 {
+                    sys_fill(x + inset, y + i, w - 2 * inset, 1, rgb);
+                    sys_fill(x + inset, y + h - 1 - i, w - 2 * inset, 1, rgb);
+                }
+            }
+            return;
+        }
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let mut r = r_in;
+        if r < 0 { r = 0; }
+        if r * 2 > w { r = w / 2; }
+        if r * 2 > h { r = h / 2; }
+        if r == 0 {
+            fx_fill(s, x, y, w, h, rgb);
+            return;
+        }
+        fx_fill(s, x, y + r, w, h - 2 * r, rgb);
+        for dy in 0..r {
+            let d = r - dy;
+            let inset = r - fx_isqrt(r.wrapping_mul(r).wrapping_sub(d.wrapping_mul(d)));
+            let rw = w - inset * 2;
+            if rw <= 0 {
+                continue;
+            }
+            fx_fill(s, x + inset, y + dy, rw, 1, rgb);
+            fx_fill(s, x + inset, y + h - 1 - dy, rw, 1, rgb);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_put_pixel(s: *mut FxSurface, x: i32, y: i32, rgb: u32) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        let s = &mut *s;
+        if s.mapped == 0 {
+            sys_put_pixel(x, y, rgb);
+            return;
+        }
+        if x < 0 || y < 0 || x >= s.w as i32 || y >= s.h as i32 {
+            return;
+        }
+        if s.clip_on != 0 && (x < s.cx || y < s.cy || x >= s.cx + s.cw || y >= s.cy + s.ch) {
+            return;
+        }
+        gpu_flush();
+        dmg_add(s as *mut FxSurface, x, y, 1, 1);
+        px(s, x, y, rgb);
+    }
+}
+
+// ---------- texto ----------
+
+static mut GLYPHS: [[u8; 32]; 512] = [[0; 32]; 512];
+static mut PSF_MAP: [u16; 256] = [0xFFFF; 256];
+static mut GW: u32 = 0;
+static mut GH: u32 = 0;
+static mut FONT_READY: i32 = 0;
+static mut PSF_BUF: [u8; 128 * 1024] = [0; 128 * 1024];
+
+fn rd_u32le(p: *const u8, off: usize) -> u32 {
+    unsafe {
+        let b0 = p.add(off).read() as u32;
+        let b1 = p.add(off + 1).read() as u32;
+        let b2 = p.add(off + 2).read() as u32;
+        let b3 = p.add(off + 3).read() as u32;
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+}
+fn rd_u16le(p: *const u8, off: usize) -> u16 {
+    unsafe {
+        (p.add(off).read() as u16) | ((p.add(off + 1).read() as u16) << 8)
+    }
+}
+
+unsafe fn font_load() {
+    unsafe {
+        if FONT_READY != 0 {
+            return;
+        }
+        FONT_READY = 2;
+        GW = 8;
+        GH = 16;
+        let paths: [*const u8; 2] = [b"/system/fonts/font.psf\0".as_ptr(), b"/boot/font.psf\0".as_ptr()];
+        let buf = core::ptr::addr_of_mut!(PSF_BUF) as *mut u8;
+        for pi in 0..2 {
+            let rd = sys_vfs_read(paths[pi], buf, 128 * 1024);
+            if rd < 32 {
+                continue;
+            }
+            let magic = rd_u32le(buf, 0);
+            let headersize = rd_u32le(buf, 8);
+            let flags = rd_u32le(buf, 12);
+            let length = rd_u32le(buf, 16);
+            let charsize = rd_u32le(buf, 20);
+            let height = rd_u32le(buf, 24);
+            let width = rd_u32le(buf, 28);
+            if magic != 0x864ab572 || headersize < 32 {
+                continue;
+            }
+            if height == 0 || height > 32 || width == 0 || width > 8 {
+                continue;
+            }
+            if charsize < height || charsize > 32 || length == 0 || length > 512 {
+                continue;
+            }
+            let needed = headersize + length * charsize;
+            if needed > rd as u32 {
+                continue;
+            }
+            for i in 0..256 {
+                PSF_MAP[i] = 0xFFFF;
+            }
+            GW = width;
+            GH = height;
+            let ncopy = core::cmp::min(length, 512);
+            for i in 0..ncopy {
+                let src = buf.add(headersize as usize + i as usize * charsize as usize);
+                for k in 0..charsize as usize {
+                    GLYPHS[i as usize][k] = src.add(k).read();
+                }
+            }
+            if flags & 1 != 0 {
+                let mut off = needed;
+                let mut gi: u32 = 0;
+                while off + 1 < rd as u32 && gi < length {
+                    let uc = rd_u16le(buf, off as usize);
+                    off += 2;
+                    if uc == 0xFFFF {
+                        gi += 1;
+                        continue;
+                    }
+                    if uc == 0xFFFE {
+                        continue;
+                    }
+                    if uc < 256 && PSF_MAP[uc as usize] == 0xFFFF {
+                        PSF_MAP[uc as usize] = gi as u16;
+                    }
+                }
+            } else {
+                for i in 0..256 {
+                    if (i as u32) < length {
+                        PSF_MAP[i] = i as u16;
+                    }
+                }
+            }
+            FONT_READY = 1;
+            return;
+        }
+    }
+}
+
+unsafe fn draw_char(s: &FxSurface, x: i32, y: i32, cp_in: u32, fg: u32, bg: u32) {
+    unsafe {
+        let mut cp = cp_in;
+        let (glyph_row, gw, gh): (&[u8], u32, u32);
+        let mut fb_glyph: [u8; 16] = [0; 16];
+        if FONT_READY == 1 {
+            let mut gi: u16 = 0xFFFF;
+            if cp < 256 {
+                gi = PSF_MAP[cp as usize];
+            }
+            if gi == 0xFFFF && cp < 256 {
+                gi = PSF_MAP[b'?' as usize];
+            }
+            if gi == 0xFFFF {
+                gi = 0;
+            }
+            glyph_row = &GLYPHS[gi as usize][..];
+            gw = GW;
+            gh = GH;
+            let _ = &mut fb_glyph;
+            for row in 0..gh {
+                let yy = y + row as i32;
+                if yy < 0 || yy >= s.h as i32 {
+                    continue;
+                }
+                let bits = glyph_row[row as usize];
+                for col in 0..gw {
+                    let xx = x + col as i32;
+                    if xx < 0 || xx >= s.w as i32 {
+                        continue;
+                    }
+                    if s.clip_on != 0 && (xx < s.cx || yy < s.cy || xx >= s.cx + s.cw || yy >= s.cy + s.ch) {
+                        continue;
+                    }
+                    let colr = if (bits as u32) & (0x80u32 >> col) != 0 { fg } else { bg };
+                    px(s, xx, yy, colr);
+                }
+            }
+            return;
+        }
+        if cp > 255 {
+            cp = b'?' as u32;
+        }
+        if cp < 32 || (cp >= 127 && cp < 160) {
+            cp = b'?' as u32;
+        }
+        glyph_row = &FONT8X16[(cp & 0xFF) as usize][..];
+        gw = 8;
+        gh = 16;
+        let _ = (gw, gh);
+        for row in 0..gh {
+            let yy = y + row as i32;
+            if yy < 0 || yy >= s.h as i32 {
+                continue;
+            }
+            let bits = glyph_row[row as usize];
+            for col in 0..gw {
+                let xx = x + col as i32;
+                if xx < 0 || xx >= s.w as i32 {
+                    continue;
+                }
+                if s.clip_on != 0 && (xx < s.cx || yy < s.cy || xx >= s.cx + s.cw || yy >= s.cy + s.ch) {
+                    continue;
+                }
+                let colr = if (bits as u32) & (0x80u32 >> col) != 0 { fg } else { bg };
+                px(s, xx, yy, colr);
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_text(s: *mut FxSurface, x: i32, y_in: i32, strp: *const u8, fg: u32, bg: u32) {
+    if s.is_null() || strp.is_null() {
+        return;
+    }
+    unsafe {
+        let s = &mut *s;
+        if s.mapped == 0 {
+            sys_text(x, y_in, strp, fg, bg);
+            return;
+        }
+        gpu_flush();
+        font_load();
+        let mut y = y_in;
+        let mut cx = x;
+        let len = cstr_len(strp);
+        let mut i = 0usize;
+        while i < len {
+            let p0 = byte_cstr(strp, len, i);
+            if p0 == b'\n' {
+                cx = x;
+                y += 16;
+                i += 1;
+                continue;
+            }
+            let p1 = byte_cstr(strp, len, i + 1);
+            let p2 = byte_cstr(strp, len, i + 2);
+            let p3 = byte_cstr(strp, len, i + 3);
+            let (cp, adv): (u32, usize) = if p0 < 0x80 {
+                (p0 as u32, 1)
+            } else if (p0 & 0xE0) == 0xC0 && (p1 & 0xC0) == 0x80 {
+                ((((p0 & 0x1F) as u32) << 6) | ((p1 & 0x3F) as u32), 2)
+            } else if (p0 & 0xF0) == 0xE0 && (p1 & 0xC0) == 0x80 && (p2 & 0xC0) == 0x80 {
+                ((((p0 & 0x0F) as u32) << 12) | (((p1 & 0x3F) as u32) << 6) | ((p2 & 0x3F) as u32), 3)
+            } else if (p0 & 0xF8) == 0xF0 && (p1 & 0xC0) == 0x80 && (p2 & 0xC0) == 0x80 && (p3 & 0xC0) == 0x80 {
+                ((((p0 & 0x07) as u32) << 18) | (((p1 & 0x3F) as u32) << 12) | (((p2 & 0x3F) as u32) << 6) | ((p3 & 0x3F) as u32), 4)
+            } else {
+                (p0 as u32, 1)
+            };
+            i += adv;
+            dmg_add(s as *mut FxSurface, cx, y, 8, 32);
+            draw_char(s, cx, y, cp, fg, bg);
+            cx += 8;
+        }
+    }
+}
+
+// ---------- BMP ----------
+
+static mut FILEBUF: [u8; 2 * 1024 * 1024] = [0; 2 * 1024 * 1024];
+static mut RGBA_POOL: [[u8; 4 * 1024 * 1024]; 2] = [[0; 4 * 1024 * 1024]; 2];
+
+#[derive(Clone, Copy)]
+struct BmpEnt {
+    path: [u8; 64],
+    w: i32,
+    h: i32,
+    rgba: *mut u8,
+}
+static mut BMP_CACHE: [BmpEnt; 2] = [
+    BmpEnt { path: [0; 64], w: 0, h: 0, rgba: core::ptr::null_mut() },
+    BmpEnt { path: [0; 64], w: 0, h: 0, rgba: core::ptr::null_mut() },
+];
+static mut BMP_NEXT: i32 = 0;
+
+fn bmp_cache_idx(path: *const u8, path_len: usize) -> Option<usize> {
+    unsafe {
+        for i in 0..2 {
+            let e = &BMP_CACHE[i];
+            if e.rgba.is_null() {
+                continue;
+            }
+            // fx_seq(entry.path, path): iguais ate o NUL coincidente
+            let mut eq = false;
+            for j in 0..64 {
+                let a = e.path[j];
+                let b = byte_cstr(path, path_len, j);
+                if a != b {
+                    break;
+                }
+                if a == 0 {
+                    eq = true;
+                    break;
+                }
+            }
+            if eq {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+fn bmp_get(path: *const u8) -> Option<usize> {
+    unsafe {
+        if path.is_null() {
+            return None;
+        }
+        let plen = cstr_len(path);
+        if let Some(i) = bmp_cache_idx(path, plen) {
+            return Some(i);
+        }
+        let buf = core::ptr::addr_of_mut!(FILEBUF) as *mut u8;
+        let rd = sys_vfs_read(path, buf, 2 * 1024 * 1024);
+        if rd < 54 {
+            return None;
+        }
+        if buf.read() != b'B' || buf.add(1).read() != b'M' {
+            return None;
+        }
+        let data_off = rd_u32le(buf, 10);
+        let dib = rd_u32le(buf, 14);
+        if dib < 40 || data_off >= rd as u32 {
+            return None;
+        }
+        let mut bw = rd_i32le(buf, 18);
+        let mut bh = rd_i32le(buf, 22);
+        let bpp = rd_u16le(buf, 28) as u32;
+        let comp = rd_u32le(buf, 30);
+        if bw <= 0 || bh == 0 || comp != 0 || (bpp != 32 && bpp != 24) {
+            return None;
+        }
+        let mut top_down = false;
+        if bh < 0 {
+            bh = -bh;
+            top_down = true;
+        }
+        if (bw as u32 as u64) * (bh as u32 as u64) * 4 > (4 * 1024 * 1024) as u64 {
+            return None;
+        }
+        let slot = (BMP_NEXT & 1) as usize;
+        BMP_NEXT = BMP_NEXT.wrapping_add(1);
+        let rgba = RGBA_POOL[slot].as_mut_ptr();
+        let row_bytes = ((bw as u32 * (bpp / 8)) + 3) & !3u32;
+        if data_off.wrapping_add(row_bytes.wrapping_mul(bh as u32)) > rd as u32 {
+            return None;
+        }
+        let mut has_alpha = false;
+        if bpp == 32 {
+            let mut ry = 0i32;
+            while ry < bh && !has_alpha {
+                let row = buf.add(data_off as usize + ry as usize * row_bytes as usize);
+                let mut rx = 0i32;
+                while rx < bw {
+                    if row.add(rx as usize * 4 + 3).read() != 0 {
+                        has_alpha = true;
+                        break;
+                    }
+                    rx += 1;
+                }
+                ry += 1;
+            }
+        }
+        for syi in 0..bh {
+            let ry = if top_down { syi } else { bh - 1 - syi };
+            let row = buf.add(data_off as usize + ry as usize * row_bytes as usize);
+            for sxi in 0..bw {
+                let (b, g, r, a): (u8, u8, u8, u8) = if bpp == 32 {
+                    let bb = row.add(sxi as usize * 4).read();
+                    let gg = row.add(sxi as usize * 4 + 1).read();
+                    let rr = row.add(sxi as usize * 4 + 2).read();
+                    let mut aa = row.add(sxi as usize * 4 + 3).read();
+                    if !has_alpha {
+                        aa = 255;
+                    }
+                    (bb, gg, rr, aa)
+                } else {
+                    (
+                        row.add(sxi as usize * 3).read(),
+                        row.add(sxi as usize * 3 + 1).read(),
+                        row.add(sxi as usize * 3 + 2).read(),
+                        255,
+                    )
+                };
+                let o = (syi as usize * bw as usize + sxi as usize) * 4;
+                rgba.add(o).write(r);
+                rgba.add(o + 1).write(g);
+                rgba.add(o + 2).write(b);
+                rgba.add(o + 3).write(a);
+            }
+        }
+        let e = &mut BMP_CACHE[slot];
+        let mut i = 0usize;
+        while i < plen && i < 63 {
+            e.path[i] = byte_cstr(path, plen, i);
+            i += 1;
+        }
+        e.path[i] = 0;
+        e.w = bw;
+        e.h = bh;
+        e.rgba = rgba;
+        Some(slot)
+    }
+}
+
+fn rd_i32le(p: *const u8, off: usize) -> i32 {
+    rd_u32le(p, off) as i32
+}
+
+fn in_round(x: i32, y: i32, w: i32, h: i32, r: i32) -> bool {
+    if r <= 0 {
+        return true;
+    }
+    let mut cx = 0i32;
+    let mut cy = 0i32;
+    if x < r {
+        cx = (r - 1) - x;
+    } else if x >= w - r {
+        cx = x - (w - r);
+    }
+    if y < r {
+        cy = (r - 1) - y;
+    } else if y >= h - r {
+        cy = y - (h - r);
+    }
+    if cx != 0 && cy != 0 {
+        return cx.wrapping_mul(cx).wrapping_add(cy.wrapping_mul(cy)) < r.wrapping_mul(r);
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_draw_bmp_scaled(s: *mut FxSurface, path: *const u8, x: i32, y: i32, w: i32, h: i32, radius: i32) -> i32 {
+    if s.is_null() || path.is_null() {
+        return -1;
+    }
+    unsafe {
+        let s = &mut *s;
+        if s.mapped != 0 {
+            gpu_flush();
+        }
+        if s.kind == 1 && s.mapped != 0 {
+            if s.clip_on != 0 {
+                sys_fb_set_clip(s.cx, s.cy, s.cw, s.ch);
+            }
+            let r = sys_draw_bmp_scaled(path, x, y, w, h, radius);
+            if s.clip_on != 0 {
+                sys_fb_reset_clip();
+            }
+            {
+                let dw2 = if w > 0 { w } else { s.w as i32 };
+                let dh2 = if h > 0 { h } else { s.h as i32 };
+                let mut dx0 = x;
+                let mut dy0 = y;
+                let mut dx1 = x + dw2;
+                let mut dy1 = y + dh2;
+                if dx0 < 0 { dx0 = 0; }
+                if dy0 < 0 { dy0 = 0; }
+                if dx1 > s.w as i32 { dx1 = s.w as i32; }
+                if dy1 > s.h as i32 { dy1 = s.h as i32; }
+                if s.clip_on != 0 {
+                    if dx0 < s.cx { dx0 = s.cx; }
+                    if dy0 < s.cy { dy0 = s.cy; }
+                    if dx1 > s.cx + s.cw { dx1 = s.cx + s.cw; }
+                    if dy1 > s.cy + s.ch { dy1 = s.cy + s.ch; }
+                }
+                if dx1 > dx0 && dy1 > dy0 {
+                    dmg_add(s as *mut FxSurface, dx0, dy0, dx1 - dx0, dy1 - dy0);
+                }
+            }
+            return if r == 0 { 0 } else { -1 };
+        }
+        if s.mapped == 0 {
+            return if sys_draw_bmp_scaled(path, x, y, w, h, radius) == 0 { 0 } else { -1 };
+        }
+        let ci = match bmp_get(path) {
+            Some(i) => i,
+            None => return -1,
+        };
+        let (cw, ch, rgba) = {
+            let e = &BMP_CACHE[ci];
+            (e.w, e.h, e.rgba)
+        };
+        let outw = if w > 0 { w } else { cw };
+        let outh = if h > 0 { h } else { ch };
+        if outw <= 0 || outh <= 0 {
+            return -1;
+        }
+        for syi in 0..outh {
+            let dy = y + syi;
+            if dy < 0 || dy >= s.h as i32 {
+                continue;
+            }
+            let fy = ((syi as u32).wrapping_mul(ch as u32).wrapping_mul(256)) / outh as u32;
+            let mut y0 = fy >> 8;
+            let mut y1 = y0 + 1;
+            if y1 >= ch as u32 {
+                y1 = ch as u32 - 1;
+            }
+            let wy = fy & 0xFF;
+                let _ = (&mut y0, &mut y1);
+            for sxi in 0..outw {
+                let dx = x + sxi;
+                if dx < 0 || dx >= s.w as i32 {
+                    continue;
+                }
+                if s.clip_on != 0 && (dx < s.cx || dy < s.cy || dx >= s.cx + s.cw || dy >= s.cy + s.ch) {
+                    continue;
+                }
+                if radius > 0 && !in_round(sxi, syi, outw, outh, radius) {
+                    continue;
+                }
+                let fx = ((sxi as u32).wrapping_mul(cw as u32).wrapping_mul(256)) / outw as u32;
+                let x0 = fx >> 8;
+                let mut x1 = x0 + 1;
+                if x1 >= cw as u32 {
+                    x1 = cw as u32 - 1;
+                }
+                let wx = fx & 0xFF;
+                let o00 = (y0 * cw as u32 + x0) * 4;
+                let o10 = (y0 * cw as u32 + x1) * 4;
+                let o01 = (y1 * cw as u32 + x0) * 4;
+                let o11 = (y1 * cw as u32 + x1) * 4;
+                let w00 = (256 - wx) * (256 - wy);
+                let w10 = wx * (256 - wy);
+                let w01 = (256 - wx) * wy;
+                let w11 = wx * wy;
+                let ga = |o: u32| rgba.add(o as usize + 3).read() as u32;
+                let a = (ga(o00) * w00 + ga(o10) * w10 + ga(o01) * w01 + ga(o11) * w11) >> 16;
+                if a == 0 {
+                    continue;
+                }
+                let gc = |o: u32, c: usize| rgba.add(o as usize + c).read() as u32;
+                let r = (gc(o00, 0) * w00 + gc(o10, 0) * w10 + gc(o01, 0) * w01 + gc(o11, 0) * w11) >> 16;
+                let g = (gc(o00, 1) * w00 + gc(o10, 1) * w10 + gc(o01, 1) * w01 + gc(o11, 1) * w11) >> 16;
+                let b = (gc(o00, 2) * w00 + gc(o10, 2) * w10 + gc(o01, 2) * w01 + gc(o11, 2) * w11) >> 16;
+                if a == 255 {
+                    px(s, dx, dy, (r << 16) | (g << 8) | b);
+                } else {
+                    let dst = px_get(s, dx, dy);
+                    let dr = (dst >> 16) & 0xFF;
+                    let dg = (dst >> 8) & 0xFF;
+                    let db = dst & 0xFF;
+                    let ia = 255 - a;
+                    let nr = (r * a + dr * ia) / 255;
+                    let ng = (g * a + dg * ia) / 255;
+                    let nb = (b * a + db * ia) / 255;
+                    px(s, dx, dy, (nr << 16) | (ng << 8) | nb);
+                }
+            }
+        }
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_draw_bmp(s: *mut FxSurface, path: *const u8, x: i32, y: i32) -> i32 {
+    if s.is_null() || path.is_null() {
+        return -1;
+    }
+    unsafe {
+        if (*s).mapped == 0 {
+            return if sys_draw_bmp(path, x, y) == 0 { 0 } else { -1 };
+        }
+        fx_draw_bmp_scaled(s, path, x, y, 0, 0, 0)
+    }
+}
+
+// ---------- fila / present / GPU ----------
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_set_clip(s: *mut FxSurface, x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        if !s.is_null() && (*s).mapped != 0 {
+            let s = &mut *s;
+            s.clip_on = 1;
+            s.cx = x;
+            s.cy = y;
+            s.cw = w;
+            s.ch = h;
+            return;
+        }
+        sys_fb_set_clip(x, y, w, h);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_reset_clip(s: *mut FxSurface) {
+    unsafe {
+        if !s.is_null() && (*s).mapped != 0 {
+            (*s).clip_on = 0;
+            return;
+        }
+        sys_fb_reset_clip();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_damage(s: *mut FxSurface, x: i32, y: i32, w: i32, h: i32) {
+    unsafe { dmg_add(s, x, y, w, h) }
+}
+
+unsafe fn present_current(s: *mut FxSurface) {
+    unsafe {
+        let s = &mut *s;
+        for i in 0..(s.ncur.max(0) as usize) {
+            let r = s.cur[i];
+            if r.w <= 0 || r.h <= 0 {
+                continue;
+            }
+            if s.kind == 1 || s.kind == 3 {
+                sys_fx_desktop_present(s.handle, r.x, r.y, r.w, r.h);
+            } else {
+                sys_fx_damage(r.x, r.y, r.w, r.h);
+            }
+        }
+        s.cur_on = 0;
+        s.ncur = 0;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_present(s: *mut FxSurface) {
+    unsafe {
+        if !s.is_null() && (*s).mapped != 0 {
+            gpu_flush();
+            dmg_commit(s);
+            if (*s).cur_on != 0 {
+                present_current(s);
+            }
+            return;
+        }
+        sys_present();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_present_rect(s: *mut FxSurface, x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        if !s.is_null() && (*s).mapped != 0 {
+            gpu_flush();
+            dmg_add(s, x, y, w, h);
+            dmg_commit(s);
+            if (*s).cur_on != 0 {
+                present_current(s);
+            }
+            return;
+        }
+        sys_present();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_copy_gpu(dst_tid: i32, dx: i32, dy: i32, src_tid: i32, sx: i32, sy: i32, w: i32, h: i32) -> i32 {
+    unsafe {
+        gpu_flush();
+        let d = FxCopyDesc { dst_tid, dx, dy, src_tid, sx, sy, w, h };
+        if sys_fx_copy_gpu(&d) == 0 { 0 } else { -1 }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_copy_within(s: *mut FxSurface, dx: i32, dy: i32, sx: i32, sy: i32, w_in: i32, h_in: i32) -> i32 {
+    if s.is_null() {
+        return -1;
+    }
+    unsafe {
+        let s = &mut *s;
+        let mut w = w_in;
+        let mut h = h_in;
+        if s.mapped == 0 || w <= 0 || h <= 0 {
+            return -1;
+        }
+        gpu_flush();
+        if fx_copy_gpu(0, dx, dy, 0, sx, sy, w, h) == 0 {
+            return 0;
+        }
+        if dx < 0 || dy < 0 || sx < 0 || sy < 0 {
+            return -1;
+        }
+        if dx + w > s.w as i32 { w = s.w as i32 - dx; }
+        if dy + h > s.h as i32 { h = s.h as i32 - dy; }
+        if sx + w > s.w as i32 { w = s.w as i32 - sx; }
+        if sy + h > s.h as i32 { h = s.h as i32 - sy; }
+        if w <= 0 || h <= 0 {
+            return 0;
+        }
+        let rowb = (w as u32).wrapping_mul(s.bpp) as usize;
+        if dy <= sy {
+            for r in 0..h {
+                memmove_impl(
+                    s.base.add((dy + r) as usize * s.pitch as usize + dx as usize * s.bpp as usize),
+                    s.base.add((sy + r) as usize * s.pitch as usize + sx as usize * s.bpp as usize),
+                    rowb,
+                );
+            }
+        } else {
+            let mut r = h - 1;
+            while r >= 0 {
+                memmove_impl(
+                    s.base.add((dy + r) as usize * s.pitch as usize + dx as usize * s.bpp as usize),
+                    s.base.add((sy + r) as usize * s.pitch as usize + sx as usize * s.bpp as usize),
+                    rowb,
+                );
+                r -= 1;
+            }
+        }
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_commit_window(tid: i32) {
+    unsafe {
+        gpu_flush();
+        sys_win_blit(tid);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fx_warm_bmp(path: *const u8, w: i32, h: i32) {
+    unsafe { sys_fx_warm_bmp(path, w, h) };
+}

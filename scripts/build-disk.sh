@@ -26,8 +26,20 @@ objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 
 USER_CFLAGS="-std=c11 -ffreestanding -nostdlib -static -m64 -mcmodel=small -mno-red-zone -Os -Iuser -Wl,-e,_start -Wl,-Ttext-segment=0x1000000"
+export PATH="$HOME/.cargo/bin:$PATH"
+FX_RUST_LIB="user/rust/irongfx/target/x86_64-unknown-none/release/libtrixie_irongfx.a"
+build_irongfx_rs() {
+  command -v cargo >/dev/null 2>&1 || return 1
+  (cd user/rust/irongfx && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) || return 1
+  [ -f "$FX_RUST_LIB" ]
+}
 build_app() { # src dst
   mkdir -p "$(dirname "$2")"
+  # libirongfx em Rust (user/rust/irongfx, ABI fx_* identica);
+  # sem cargo ou se o link falhar, cai para o C original.
+  if build_irongfx_rs && gcc $USER_CFLAGS -o "$2" "$1" "$FX_RUST_LIB" 2>/dev/null; then
+    return 0
+  fi
   gcc $USER_CFLAGS -o "$2" "$1" user/libirongfx.c
 }
 build_app user/arquivos.c    "$STAGE/aplicativos/Arquivos/bin/arquivos"
@@ -40,7 +52,8 @@ build_app user/instalador.c  "$STAGE/aplicativos/Instalador/bin/instalador"
 # linkada quando cargo esta presente; senao, build C puro.
 if command -v cargo >/dev/null 2>&1; then
   (cd user/rust/serverlogic && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
-    && gcc $USER_CFLAGS -DTRIXIE_RS_SERVER -o "$STAGE/sistema/servidor-grafico/bin/servidor-grafico" user/servidor-grafico.c user/libirongfx.c user/rust/serverlogic/target/x86_64-unknown-none/release/libtrixie_serverlogic.a \
+    && build_irongfx_rs \
+    && gcc $USER_CFLAGS -DTRIXIE_RS_SERVER -o "$STAGE/sistema/servidor-grafico/bin/servidor-grafico" user/servidor-grafico.c "$FX_RUST_LIB" user/rust/serverlogic/target/x86_64-unknown-none/release/libtrixie_serverlogic.a \
     || build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
 else
   build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"

@@ -9,6 +9,8 @@ kernel/rust/keyboard/target/
 kernel/rust/bochs/target/
 kernel/rust/usb/target/
 user/rust/serverlogic/target/
+user/rust/irongfx/target/
+user/rust/irongfx/Cargo.lock
 user/rust/serverlogic/Cargo.lock
 user/rust/logsvc/Cargo.lock
 *.o

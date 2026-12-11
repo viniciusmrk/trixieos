@@ -1,0 +1,15 @@
+[package]
+name = "trixie-irongfx"
+version = "0.1.0"
+edition = "2021"
+description = "libirongfx do TrixieOS em Rust (API grafica 2D userspace, porta 1:1 do C)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+overflow-checks = false
