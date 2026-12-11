@@ -1244,10 +1244,13 @@ uint32_t gfx2d_width(void) { return front.width; }
 uint32_t gfx2d_height(void) { return front.height; }
 void gfx2d_get_fb(gfx_fb_t *out){ if(out) *out = front; }
 typedef struct { char path[64]; int32_t w,h; uint8_t *rgba; } bmp_cache_t;
-static bmp_cache_t bmp_cache[16];
+/* 48 entradas: com GBs de RAM sobrando, decodificar BMP de novo a
+ * cada draw (cache cheio sem eviction) era desperdicio puro. */
+#define BMP_CACHE_N 48
+static bmp_cache_t bmp_cache[BMP_CACHE_N];
 
 static bmp_cache_t *bmp_cache_find(const char *path) {
-    for (int i=0;i<16;++i) if (bmp_cache[i].rgba && strcmp(bmp_cache[i].path,path)==0) return &bmp_cache[i];
+    for (int i=0;i<BMP_CACHE_N;++i) if (bmp_cache[i].rgba && strcmp(bmp_cache[i].path,path)==0) return &bmp_cache[i];
     return 0;
 }
 /* Decodifica p/ buffer LOCAL (sem tocar os caches): permite IO+decode
@@ -1298,15 +1301,21 @@ static int bmp_decode_local(const char *path, uint8_t **out_rgba, int32_t *out_w
 static bmp_cache_t *bmp_cache_install(const char *path, uint8_t *rgba, int32_t bw, int32_t bh) {
     bmp_cache_t *hit = bmp_cache_find(path);
     if (hit) { kfree(rgba); return hit; }
-    for (int i=0;i<16;++i) {
+    for (int i=0;i<BMP_CACHE_N;++i) {
         if (bmp_cache[i].rgba) continue;
         strncpy(bmp_cache[i].path,path,63); bmp_cache[i].path[63]=0;
         bmp_cache[i].w=bw; bmp_cache[i].h=bh; bmp_cache[i].rgba=rgba;
         serial_write("[KLOG] BMP: cached "); serial_write(path); serial_write("\n");
         return &bmp_cache[i];
     }
-    kfree(rgba);
-    return 0;
+    /* Cheio: despeja round-robin (com RAM de sobra, quase nunca) */
+    { static int bmp_cache_next;
+      bmp_cache_t *e=&bmp_cache[bmp_cache_next++ % BMP_CACHE_N];
+      if(e->rgba) kfree(e->rgba);
+      strncpy(e->path,path,63); e->path[63]=0;
+      e->w=bw; e->h=bh; e->rgba=rgba;
+      serial_write("[KLOG] BMP: cached "); serial_write(path); serial_write("\n");
+      return e; }
 }
 /* Versao sob lock (desenhos): hit ou decode+instala. */
 static bmp_cache_t *bmp_cache_get(const char *path) {
@@ -1320,7 +1329,7 @@ static bmp_cache_t *bmp_cache_get(const char *path) {
 /* Cache do escalonamento: renderiza 1x para um buffer RGBA e depois
  * so faz blit com alpha (rapido o suficiente para icones por frame). */
 typedef struct { char path[64]; int tw,th; uint8_t *rgba; uint8_t opaque; uint8_t packed; uint32_t pitch; uint32_t ggtt; uint32_t npages; uint8_t pmm; } bmp_scaled_cache_t;
-static bmp_scaled_cache_t bmp_scaled_cache[16];
+static bmp_scaled_cache_t bmp_scaled_cache[64]; /* era 16: variantes de tamanho do tema estouravam e re-decodificavam */
 static int bmp_scaled_slot_next;
 static int bmp_in_round(int x,int y,int w,int h,int r){
     if(r<=0) return 1;
@@ -1522,7 +1531,7 @@ int gfx2d_draw_bmp_file(const char *path, int x, int y) {
  * O escalonamento bilinear e calculado uma vez por (path,w,h) e o
  * resultado fica em RAM; por frame so o blit com alpha (rapido). */
 static bmp_scaled_cache_t *bmp_scaled_find(const char *path, int outw, int outh){
-    for(int i=0;i<16;++i){
+    for(int i=0;i<64;++i){
         bmp_scaled_cache_t *e=&bmp_scaled_cache[i];
         if(e->rgba && e->tw==outw && e->th==outh && strcmp(e->path,path)==0) return e;
     }
@@ -1575,7 +1584,7 @@ static bmp_scaled_cache_t *bmp_scaled_install(const char *path, uint8_t *rgba, i
         else kfree(rgba);
         return hit;
     }
-    bmp_scaled_cache_t *e=&bmp_scaled_cache[bmp_scaled_slot_next++ & 15];
+    bmp_scaled_cache_t *e=&bmp_scaled_cache[bmp_scaled_slot_next++ & 63];
     if(e->rgba){
         if(e->ggtt!=~0u) igpu_ggtt_unmap(e->ggtt,e->npages);
         if(e->pmm) bmp_free_pmm_pages(e->rgba,e->npages ? e->npages : (e->pitch*(uint32_t)e->th+4095u)/4096u);
