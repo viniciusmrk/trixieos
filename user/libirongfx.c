@@ -8,39 +8,64 @@
  * chamadas para estes simbolos ao sintetizar copias.
  * SSE2 com dispatch CPUID (contexto seguro pelo lazy FPU do kernel:
  * a 1a instrucao SSE apos troca de tarefa carrega o estado via #NM). */
-static int fx_sse2_ok(void){
-    static int c = -1;
-    if(c < 0){
-        uint32_t eax, ebx, ecx, edx, maxleaf;
-        __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
-        c = 0;
-        if(maxleaf >= 1){
-            __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(1));
-            c = (int)((edx >> 26) & 1u);
+/* Nivel SIMD: 0=escalar, 1=SSE2, 2=AVX2 (SSE3/SSSE3 inclusos via
+ * o mesmo estado XMM que o lazy FPU salva; o salto p/ copia e' o
+ * loop de 32B do AVX2). */
+static int fx_cpu_level(void){
+    static int lvl = -1;
+    if(lvl >= 0) return lvl;
+    lvl = 0;
+    uint32_t eax, ebx, ecx, edx, maxleaf;
+    __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
+    if(maxleaf >= 1){
+        __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(1));
+        if((edx >> 26) & 1u){
+            lvl = 1;
+            if(((ecx >> 27) & 1u) && ((ecx >> 28) & 1u) && maxleaf >= 7){
+                uint32_t a7, b7, c7, d7;
+                __asm__ volatile("cpuid":"=a"(a7),"=b"(b7),"=c"(c7),"=d"(d7):"a"(7),"c"(0));
+                if((b7 >> 5) & 1u){
+                    uint32_t xlo, xhi;
+                    __asm__ volatile("xgetbv":"=a"(xlo),"=d"(xhi):"c"(0));
+                    if((xlo & 6u) == 6u) lvl = 2; /* XCR0 XMM+YMM ativos */
+                }
+            }
         }
     }
-    return c;
+    return lvl;
+}
+static void fx_memcpy_sse2(uint8_t *dd, const uint8_t *ss, unsigned long n){
+    unsigned long i = 0;
+    for(; i + 16 <= n; i += 16)
+        __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(dd+i),"r"(ss+i):"memory","xmm0");
+    for(; i < n; i++) dd[i] = ss[i];
+}
+static void fx_memcpy_avx2(uint8_t *dd, const uint8_t *ss, unsigned long n){
+    unsigned long i = 0;
+    for(; i + 32 <= n; i += 32)
+        __asm__ volatile("vmovdqu (%1),%%ymm0; vmovdqu %%ymm0,(%0)"::"r"(dd+i),"r"(ss+i):"memory","ymm0");
+    __asm__ volatile("vzeroupper");
+    if(i + 16 <= n){
+        __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(dd+i),"r"(ss+i):"memory","xmm0");
+        i += 16;
+    }
+    for(; i < n; i++) dd[i] = ss[i];
 }
 void *memcpy(void *d, const void *s, unsigned long n){
     uint8_t *dd=d; const uint8_t *ss=s;
-    if(n >= 32 && fx_sse2_ok()){
-        unsigned long i = 0;
-        for(; i + 16 <= n; i += 16)
-            __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(dd+i),"r"(ss+i):"memory","xmm0");
-        for(; i < n; i++) dd[i] = ss[i];
-        return d;
-    }
-    while(n--) *dd++=*ss++;
+    int lvl = fx_cpu_level();
+    if(n >= 64 && lvl == 2) fx_memcpy_avx2(dd, ss, n);
+    else if(n >= 32 && lvl >= 1) fx_memcpy_sse2(dd, ss, n);
+    else while(n--) *dd++=*ss++;
     return d;
 }
 void *memmove(void *d, const void *s, unsigned long n){
     uint8_t *dd=d; const uint8_t *ss=s;
-    if(n >= 32 && fx_sse2_ok()){
+    int lvl = fx_cpu_level();
+    if(n >= 32 && lvl >= 1){
         if(dd <= ss){
-            unsigned long i = 0;
-            for(; i + 16 <= n; i += 16)
-                __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(dd+i),"r"(ss+i):"memory","xmm0");
-            for(; i < n; i++) dd[i] = ss[i];
+            if(n >= 64 && lvl == 2) fx_memcpy_avx2(dd, ss, n);
+            else fx_memcpy_sse2(dd, ss, n);
         } else {
             unsigned long i = n;
             while(i >= 16){
@@ -56,11 +81,19 @@ void *memmove(void *d, const void *s, unsigned long n){
 }
 void *memset(void *d, int v, unsigned long n){
     uint8_t *dd=d;
-    if(n >= 32 && fx_sse2_ok()){
+    int lvl = fx_cpu_level();
+    if(n >= 32 && lvl >= 1){
         uint32_t p = (uint32_t)(uint8_t)v;
         p |= p << 8; p |= p << 16;
-        __asm__ volatile("movd %0,%%xmm0; pshufd $0,%%xmm0,%%xmm0"::"r"(p):"xmm0");
         unsigned long i = 0;
+        if(n >= 64 && lvl == 2){
+            __asm__ volatile("vpbroadcastd %0,%%ymm0"::"r"(p):"ymm0");
+            for(; i + 32 <= n; i += 32)
+                __asm__ volatile("vmovdqu %%ymm0,(%0)"::"r"(dd+i):"memory");
+            __asm__ volatile("vzeroupper");
+        } else {
+            __asm__ volatile("movd %0,%%xmm0; pshufd $0,%%xmm0,%%xmm0"::"r"(p):"xmm0");
+        }
         for(; i + 16 <= n; i += 16)
             __asm__ volatile("movdqu %%xmm0,(%0)"::"r"(dd+i):"memory");
         for(; i < n; i++) dd[i] = (uint8_t)v;

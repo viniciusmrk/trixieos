@@ -7,38 +7,72 @@ int errno = 0;
 /* ==================== memory ==================== */
 /* SSE2 com dispatch CPUID (leaf 1 EDX.26): o contexto XMM e'
  * protegido pelo lazy FPU do kernel (#NM na 1a SSE apos troca). */
-static int libc_sse2_ok(void){
-    static int c = -1;
-    if(c < 0){
-        uint32_t eax, ebx, ecx, edx, maxleaf;
-        __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
-        c = 0;
-        if(maxleaf >= 1){
-            __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(1));
-            c = (int)((edx >> 26) & 1u);
+/* Nivel SIMD: 0=escalar, 1=SSE2, 2=AVX2 (SSE3/SSSE3 inclusos via
+ * o mesmo estado XMM que o lazy FPU salva; o salto p/ copia e' o
+ * loop de 32B do AVX2). */
+static int libc_cpu_level(void){
+    static int lvl = -1;
+    if(lvl >= 0) return lvl;
+    lvl = 0;
+    uint32_t eax, ebx, ecx, edx, maxleaf;
+    __asm__ volatile("cpuid":"=a"(maxleaf),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(0));
+    if(maxleaf >= 1){
+        __asm__ volatile("cpuid":"=a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx):"a"(1));
+        if((edx >> 26) & 1u){
+            lvl = 1;
+            if(((ecx >> 27) & 1u) && ((ecx >> 28) & 1u) && maxleaf >= 7){
+                uint32_t a7, b7, c7, d7;
+                __asm__ volatile("cpuid":"=a"(a7),"=b"(b7),"=c"(c7),"=d"(d7):"a"(7),"c"(0));
+                if((b7 >> 5) & 1u){
+                    uint32_t xlo, xhi;
+                    __asm__ volatile("xgetbv":"=a"(xlo),"=d"(xhi):"c"(0));
+                    if((xlo & 6u) == 6u) lvl = 2;
+                }
+            }
         }
     }
-    return c;
+    return lvl;
+}
+static void libc_memcpy_sse2(uint8_t *d, const uint8_t *s, size_t n){
+    size_t i = 0;
+    for(; i + 16 <= n; i += 16)
+        __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(d+i),"r"(s+i):"memory","xmm0");
+    for(; i < n; i++) d[i] = s[i];
+}
+static void libc_memcpy_avx2(uint8_t *d, const uint8_t *s, size_t n){
+    size_t i = 0;
+    for(; i + 32 <= n; i += 32)
+        __asm__ volatile("vmovdqu (%1),%%ymm0; vmovdqu %%ymm0,(%0)"::"r"(d+i),"r"(s+i):"memory","ymm0");
+    __asm__ volatile("vzeroupper");
+    if(i + 16 <= n){
+        __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(d+i),"r"(s+i):"memory","xmm0");
+        i += 16;
+    }
+    for(; i < n; i++) d[i] = s[i];
 }
 void *memcpy(void *dst, const void *src, size_t n){
     uint8_t *d=(uint8_t*)dst; const uint8_t *s=(const uint8_t*)src;
-    if(n >= 32 && libc_sse2_ok()){
-        size_t i = 0;
-        for(; i + 16 <= n; i += 16)
-            __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(d+i),"r"(s+i):"memory","xmm0");
-        for(; i < n; i++) d[i] = s[i];
-        return dst;
-    }
-    for(size_t i=0;i<n;i++) d[i]=s[i];
+    int lvl = libc_cpu_level();
+    if(n >= 64 && lvl == 2) libc_memcpy_avx2(d, s, n);
+    else if(n >= 32 && lvl >= 1) libc_memcpy_sse2(d, s, n);
+    else for(size_t i=0;i<n;i++) d[i]=s[i];
     return dst;
 }
 void *memset(void *dst, int c, size_t n){
     uint8_t *d=(uint8_t*)dst;
-    if(n >= 32 && libc_sse2_ok()){
+    int lvl = libc_cpu_level();
+    if(n >= 32 && lvl >= 1){
         uint32_t p = (uint32_t)(uint8_t)c;
         p |= p << 8; p |= p << 16;
-        __asm__ volatile("movd %0,%%xmm0; pshufd $0,%%xmm0,%%xmm0"::"r"(p):"xmm0");
         size_t i = 0;
+        if(n >= 64 && lvl == 2){
+            __asm__ volatile("vpbroadcastd %0,%%ymm0"::"r"(p):"ymm0");
+            for(; i + 32 <= n; i += 32)
+                __asm__ volatile("vmovdqu %%ymm0,(%0)"::"r"(d+i):"memory");
+            __asm__ volatile("vzeroupper");
+        } else {
+            __asm__ volatile("movd %0,%%xmm0; pshufd $0,%%xmm0,%%xmm0"::"r"(p):"xmm0");
+        }
         for(; i + 16 <= n; i += 16)
             __asm__ volatile("movdqu %%xmm0,(%0)"::"r"(d+i):"memory");
         for(; i < n; i++) d[i] = (uint8_t)c;
@@ -49,12 +83,11 @@ void *memset(void *dst, int c, size_t n){
 void *memmove(void *dst, const void *src, size_t n){
     uint8_t *d=(uint8_t*)dst; const uint8_t *s=(const uint8_t*)src;
     if(d==s||n==0) return dst;
-    if(n >= 32 && libc_sse2_ok()){
+    int lvl = libc_cpu_level();
+    if(n >= 32 && lvl >= 1){
         if(d < s){
-            size_t i = 0;
-            for(; i + 16 <= n; i += 16)
-                __asm__ volatile("movdqu (%1),%%xmm0; movdqu %%xmm0,(%0)"::"r"(d+i),"r"(s+i):"memory","xmm0");
-            for(; i < n; i++) d[i] = s[i];
+            if(n >= 64 && lvl == 2) libc_memcpy_avx2(d, s, n);
+            else libc_memcpy_sse2(d, s, n);
         } else {
             size_t i = n;
             while(i >= 16){

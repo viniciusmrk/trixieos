@@ -79,8 +79,16 @@ static void fpu_load_from(task_t *t){
     }
     if(fpu_xsave_ok){
         fpu_ensure_osxsave();
+        /* Habilita XMM+YMM no XCR0 desta CPU: sem isso, AVX em
+         * user-space tomaria #UD (nao #NM) e o XRSTOR de estado
+         * YMM falharia. SSE3/SSSE3/AVX usam o mesmo estado. */
         uint32_t lo, hi;
         __asm__ volatile("xgetbv":"=a"(lo),"=d"(hi):"c"(0));
+        if( ((lo & 6u) != 6u) ){
+            uint32_t nlo = lo | 6u;
+            __asm__ volatile("xsetbv"::"c"(0),"a"(nlo),"d"(hi));
+            lo = nlo;
+        }
         __asm__ volatile("xrstor (%0)"::"r"(t->fpu_state),"a"(lo),"d"(hi):"memory");
     } else {
         __asm__ volatile("fxrstor (%0)"::"r"(t->fpu_state):"memory");
