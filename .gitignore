@@ -1,5 +1,7 @@
 build/
 user/rust/logsvc/target/
+kernel/rust/igpu/target/
+kernel/rust/gfx2d/target/
 user/rust/logsvc/Cargo.lock
 *.o
 *.d

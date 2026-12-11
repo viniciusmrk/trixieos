@@ -22,9 +22,27 @@ static uint32_t bppb;
 static uint32_t clip_x, clip_y, clip_w, clip_h;
 #define GFX_DIRTY_MAX 32
 typedef struct { uint32_t x0,y0,x1,y1; } dirty_rect_t;
+#ifdef TRIXIE_RS_GFX2D
+/* Damage em Rust (kernel/rust/gfx2d): lista com clip+merge 1:1.
+ * Acessores unicos abaixo; o estado vive na crate. */
+extern void rs_damage_clear(void);
+extern uint32_t rs_damage_count(void);
+extern int32_t rs_damage_full(void);
+extern void rs_damage_add(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t front_w, uint32_t front_h);
+extern void rs_damage_get(uint32_t i, uint32_t *out);
+static int dmg_count(void){ return (int)rs_damage_count(); }
+static int dmg_full(void){ return rs_damage_full(); }
+static void dmg_clear(void){ rs_damage_clear(); }
+static dirty_rect_t dmg_get(int i){ dirty_rect_t r={0,0,0,0}; rs_damage_get((uint32_t)i,(uint32_t*)&r); return r; }
+#else
 static dirty_rect_t dirty_rects[GFX_DIRTY_MAX];
 static int dirty_count;
 static int dirty_full;
+static int dmg_count(void){ return dirty_count; }
+static int dmg_full(void){ return dirty_full; }
+static void dmg_clear(void){ dmg_clear(); }
+static dirty_rect_t dmg_get(int i){ return dirty_rects[i]; }
+#endif
 static spinlock_t gfx_lock;
 static spinlock_t glyph_lock;
 static uint64_t gfx_lock_flags[32];
@@ -95,6 +113,10 @@ static inline uint32_t read_px(const uint8_t *p) {
 
 static void mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     if (rt_is_winbuf) { winbuf_dirty = 1; if (cur_wb) cur_wb->dirty = 1; return; }
+#ifdef TRIXIE_RS_GFX2D
+    rs_damage_add(x, y, w, h, front.width, front.height);
+    return;
+#else
     if (w == 0 || h == 0 || dirty_full) return;
     uint32_t x0=x, y0=y, x1=x+w, y1=y+h;
     if (x1 > front.width) x1 = front.width;
@@ -109,6 +131,7 @@ static void mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     }
     if (dirty_count < GFX_DIRTY_MAX) { dirty_rects[dirty_count++] = (dirty_rect_t){x0,y0,x1,y1}; }
     else { dirty_full = 1; }
+#endif
 }
 
 static int clip_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) {
@@ -262,7 +285,7 @@ void gfx2d_init(const gfx_fb_t *fb) {
     flip_disp = 0; flip_draw = 1; flip_free = 2; flip_enabled = 0; flip_last_tick = 0;
     flip_ready = (back && back2 && blt_back_ggtt != ~0u && blt_back2_ggtt != ~0u);
     clip_x = 0; clip_y = 0; clip_w = front.width; clip_h = front.height;
-    dirty_count=0; dirty_full=0;
+    dmg_clear();
     spinlock_init(&gfx_lock);
     spinlock_init(&glyph_lock);
     rt_buf = back; rt_pitch = front.pitch; rt_w = front.width; rt_h = front.height;
@@ -778,7 +801,7 @@ static void gfx2d_present_locked(void) {
         }
         present_pending_verified = 0;
     }
-    if (!back || (dirty_count==0 && !dirty_full)) return;
+    if (!back || (dmg_count()==0 && !dmg_full())) return;
     /* Degrau 2b em batch: 1 begin/end (1 wbinvd + 1 doorbell) e
      * 1 wait p/ todos os retangulos do frame (API igpu_blt_*).
      * Verificacao por amostragem 1x; falha desliga e CPU assume. */
@@ -824,15 +847,15 @@ static void gfx2d_present_locked(void) {
         bcs_tried = 1;
         uint32_t bx0 = front.width, by0 = front.height, bx1 = 0, by1 = 0;
         uint32_t fboff = flip_ggtt[flip_disp]; /* destino = buffer exibido atual */
-        if (dirty_full) {
+        if (dmg_full()) {
             irongfx_emit_copy(fboff, front.pitch, 0, 0,
                                blt_back_ggtt, front.pitch, 0, 0,
                                (int)front.width, (int)front.height);
             bx0 = 0; by0 = 0; bx1 = front.width; by1 = front.height;
         } else {
-            for (int i=0;i<dirty_count;i++) {
-                dirty_rect_t *r=&dirty_rects[i];
-                uint32_t x0=r->x0,y0=r->y0,x1=r->x1,y1=r->y1;
+            for (int i=0;i<dmg_count();i++) {
+                dirty_rect_t rr=dmg_get(i);
+                uint32_t x0=rr.x0,y0=rr.y0,x1=rr.x1,y1=rr.y1;
                 if (x1>front.width) x1=front.width; if (y1>front.height) y1=front.height;
                 if (x0<x1 && y0<y1) {
                     irongfx_emit_copy(fboff, front.pitch, (int)x0, (int)y0,
@@ -868,18 +891,18 @@ static void gfx2d_present_locked(void) {
     }
     if (!done) {
         if (bcs_tried) gpu_fallbacks++;
-        if (dirty_full) {
+        if (dmg_full()) {
             gfx_present_rect(0,0,front.width,front.height);
         } else {
-            for (int i=0;i<dirty_count;i++) {
-                dirty_rect_t *r=&dirty_rects[i];
-                uint32_t x0=r->x0,y0=r->y0,x1=r->x1,y1=r->y1;
+            for (int i=0;i<dmg_count();i++) {
+                dirty_rect_t rr=dmg_get(i);
+                uint32_t x0=rr.x0,y0=rr.y0,x1=rr.x1,y1=rr.y1;
                 if (x1>front.width) x1=front.width; if (y1>front.height) y1=front.height;
                 if (x0<x1 && y0<y1) gfx_present_rect(x0,y0,x1,y1);
             }
         }
     }
-    dirty_count=0; dirty_full=0;
+    dmg_clear();
 }
 void gfx2d_present(void) {
     uint64_t f; __asm__ volatile("pushfq; pop %0; cli":"=r"(f)::"memory");
@@ -1237,7 +1260,7 @@ void gfx2d_render_stats(gfx_render_stats_t *o){
 void gfx2d_sync_from_front(void) {
     if (!back) return;
     memcpy(back, front.addr, back_size_bytes);
-    dirty_count=0; dirty_full=0;
+    dmg_clear();
 }
 
 uint32_t gfx2d_width(void) { return front.width; }

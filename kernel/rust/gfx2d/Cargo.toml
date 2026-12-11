@@ -1,0 +1,15 @@
+[package]
+name = "trixie-gfx2d"
+version = "0.1.0"
+edition = "2021"
+description = "gfx2d do TrixieOS em Rust (migracao hibrida, incumbente C em gfx2d.c)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false

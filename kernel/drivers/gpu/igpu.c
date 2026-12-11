@@ -662,7 +662,16 @@ static void ggtt_invalidate(void){
 #define GGTT_MAX_ENTRIES 524288u
 #define GGTT_BITMAP_WORDS (GGTT_MAX_ENTRIES/64u)
 #define GGTT_FIRST_SLOT 8192u
+#ifdef TRIXIE_RS_IGPU
+/* Alocador bitmap da GGTT em Rust (kernel/rust/igpu): o C mantem
+ * lock, escrita de PTEs MMIO e invalidacao de TLB. */
+extern void rs_ggtt_init(uint32_t first_slot, uint32_t max_entries, const uint32_t *gtt_present);
+extern int64_t rs_ggtt_alloc_run(uint32_t npages);
+extern void rs_ggtt_free_run(uint32_t offset, uint32_t npages);
+extern uint32_t rs_ggtt_free_count(void);
+#else
 static uint64_t ggtt_bitmap[GGTT_BITMAP_WORDS];
+#endif
 static uint32_t ggtt_max_entries;
 static int ggtt_alloc_ready;
 static spinlock_t ggtt_lock;
@@ -670,6 +679,13 @@ static spinlock_t ggtt_lock;
 static void ggtt_alloc_init_locked(volatile uint32_t *gtt){
     ggtt_max_entries = (uint32_t)((mmio_size - 0x200000u) / 4u);
     if (ggtt_max_entries > GGTT_MAX_ENTRIES) ggtt_max_entries = GGTT_MAX_ENTRIES;
+#ifdef TRIXIE_RS_IGPU
+    rs_ggtt_init(GGTT_FIRST_SLOT, ggtt_max_entries, (const uint32_t *)gtt);
+    ggtt_alloc_ready = 1;
+    serial_write("[KLOG] IGPU: GGTT alocador bitmap (Rust): "); putdec32(rs_ggtt_free_count());
+    serial_write(" slots livres de "); putdec32(ggtt_max_entries-GGTT_FIRST_SLOT); serial_write("\n");
+    return;
+#else
     /* Ocupado: tudo abaixo de 64K entries com PTE valido (stolen e'
      * <8K; cursor/ring/firmware baixo vivem em [8K,64K)). Acima de
      * 64K: entradas do firmware sao stale pos-ExitBootServices e sao
@@ -689,6 +705,7 @@ static void ggtt_alloc_init_locked(volatile uint32_t *gtt){
     ggtt_alloc_ready = 1;
     serial_write("[KLOG] IGPU: GGTT alocador bitmap: "); putdec32(free_slots);
     serial_write(" slots livres de "); putdec32(ggtt_max_entries-GGTT_FIRST_SLOT); serial_write("\n");
+#endif
 }
 
 uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
@@ -697,6 +714,21 @@ uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
     volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
     uint64_t fl = spinlock_acquire_irqsave(&ggtt_lock);
     if (!ggtt_alloc_ready) ggtt_alloc_init_locked(gtt);
+#ifdef TRIXIE_RS_IGPU
+    { int64_t found_i = rs_ggtt_alloc_run(npages);
+      if (found_i < 0) {
+          spinlock_release_irqrestore(&ggtt_lock, fl);
+          serial_write("[KLOG] IGPU: GGTT: sem run contiguo de "); putdec32(npages); serial_write(" slots\n");
+          return ~0u;
+      }
+      uint32_t found = (uint32_t)found_i;
+      for (uint32_t k=0;k<npages;++k) gtt[found+k] = (uint32_t)phys[k] | 1u;
+      __asm__ volatile("sfence");
+      ggtt_invalidate();
+      spinlock_release_irqrestore(&ggtt_lock, fl);
+      return found << 12;
+    }
+#else
     /* first-fit por words: run de npages bits zerados consecutivos */
     uint32_t found = ~0u;
     uint32_t run_start = 0, run_len = 0;
@@ -733,6 +765,7 @@ uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages){
     ggtt_invalidate();
     spinlock_release_irqrestore(&ggtt_lock, fl);
     return found << 12;
+#endif
 }
 
 void igpu_ggtt_unmap(uint32_t ggtt_off, uint32_t npages){
@@ -743,9 +776,14 @@ void igpu_ggtt_unmap(uint32_t ggtt_off, uint32_t npages){
     for (uint32_t k=0;k<npages;++k){
         uint32_t idx = first + k;
         gtt[idx] = 0;
+#ifndef TRIXIE_RS_IGPU
         if (idx >= GGTT_FIRST_SLOT && idx < GGTT_MAX_ENTRIES)
             ggtt_bitmap[idx>>6] &= ~(1ull<<(idx&63));
+#endif
     }
+#ifdef TRIXIE_RS_IGPU
+    rs_ggtt_free_run(first, npages);
+#endif
     __asm__ volatile("sfence");
     ggtt_invalidate();
     spinlock_release_irqrestore(&ggtt_lock, fl);

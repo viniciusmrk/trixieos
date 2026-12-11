@@ -32,6 +32,23 @@ OBJS_NORAM := $(ASM_OBJS) $(C_OBJS) $(DRV_OBJS) $(BUILD)/trampoline.o
 OBJS     := $(OBJS_NORAM) $(INITRAMFS_OBJ)
 DEPS     := $(C_OBJS:.o=.d) $(DRV_OBJS:.o=.d)
 
+# Rust hibrido (opcional): com cargo disponivel, kernel/rust/igpu
+# entra linkado e o drv_igpu usa o alocador GGTT em Rust
+# (-DTRIXIE_RS_IGPU). Sem cargo, segue o C puro (fallback).
+CARGO_BIN := $(shell if [ -x $$HOME/.cargo/bin/cargo ]; then echo $$HOME/.cargo/bin/cargo; elif command -v cargo >/dev/null 2>&1; then command -v cargo; fi)
+RS_IGPU_DIR := kernel/rust/igpu
+RS_IGPU_LIB := $(RS_IGPU_DIR)/target/x86_64-unknown-none/release/libtrixie_igpu.a
+RS_GFX_DIR := kernel/rust/gfx2d
+RS_GFX_LIB := $(RS_GFX_DIR)/target/x86_64-unknown-none/release/libtrixie_gfx2d.a
+ifeq ($(strip $(CARGO_BIN)),)
+RS_DEFS :=
+else
+RS_DEFS := -DTRIXIE_RS_IGPU=1 -DTRIXIE_RS_GFX2D=1
+OBJS_NORAM += $(RS_IGPU_LIB) $(RS_GFX_LIB)
+OBJS += $(RS_IGPU_LIB) $(RS_GFX_LIB)
+endif
+CFLAGS += $(RS_DEFS)
+
 vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
 
 INITRAMFS_SRC := initramfs_root
@@ -105,6 +122,12 @@ $(BUILD)/drv_gfx2d.o: kernel/drivers/video/gfx2d.c | dirs $(BUILD)/buildnum.h
 
 $(BUILD)/drv_%.o: %.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(RS_IGPU_LIB): $(RS_IGPU_DIR)/src/lib.rs $(RS_IGPU_DIR)/Cargo.toml
+	cd $(RS_IGPU_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
+
+$(RS_GFX_LIB): $(RS_GFX_DIR)/src/lib.rs $(RS_GFX_DIR)/Cargo.toml
+	cd $(RS_GFX_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
 
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@
