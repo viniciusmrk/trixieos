@@ -594,12 +594,19 @@ void sched_block_current(void) {
 void sched_wake(int id) {
     uint64_t __slf4 = sched_lock_acquire();
     for (int i=0;i<MAX_TASKS;++i) {
-        if (tasks[i].id==id && tasks[i].state==TASK_BLOCKED) {
-            tasks[i].state=TASK_READY; tasks[i].wake_tick=0;
-            int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
-            int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
-            rq_push(target, &tasks[i]);
-            send_resched(target);
+        if (tasks[i].id==id && tasks[i].state!=TASK_DEAD) {
+            /* Marca pendente sempre: se a tarefa ainda nao bloqueou
+             * (corrida entre o recheck do chamador e o BLOCKED), o
+             * proximo sched_sleep_ms consome a flag e retorna cedo
+             * em vez de perder o wake ate o timeout. */
+            tasks[i].wake_pending = 1;
+            if (tasks[i].state==TASK_BLOCKED) {
+                tasks[i].state=TASK_READY; tasks[i].wake_tick=0;
+                int ncpu = worker_cpu_count(); if(ncpu<=0) ncpu=1;
+                int target = __atomic_fetch_add(&spawn_rr,1,__ATOMIC_RELAXED) % ncpu;
+                rq_push(target, &tasks[i]);
+                send_resched(target);
+            }
             break;
         }
     }
@@ -673,19 +680,31 @@ void sched_kill(int id) {
 /* Dorme bloqueando a tarefa ate o alvo (1 tick PIT = 10ms).
  * Nao usa hlt-spin nem pushfq: apos o yield a tarefa so volta quando o
  * tick a marca READY (wake_tick vencido); se voltar cedo (roubo de fila,
- * IPI), re-bloqueia no loop. Seguro em contexto de syscall de usuario. */
+ * IPI), re-bloqueia no loop. Seguro em contexto de syscall de usuario.
+ * Early-wake: se sched_wake (waitqueue) limpar wake_tick antes do alvo,
+ * retorna cedo — quem chamou recheca a condicao (padrao get_event).
+ * Chamadores de delay puro nao estao em waitqueue nenhuma, logo nunca
+ * recebem esse wake e mantem a semantica de dormir o prazo todo. */
 void sched_sleep_ms(uint32_t ms) {
     uint64_t target = timer_get_ticks() + (ms + 9) / 10;
+    int blocked_once = 0;
     for (;;) {
         uint64_t __slf8 = sched_lock_acquire();
         int cpu = smp_cpu_index();
         task_t *cur = current_cpu[cpu];
-        if (!cur || cur == idle_task[cpu] || timer_get_ticks() >= target) {
+        if (!cur || cur == idle_task[cpu] || timer_get_ticks() >= target ||
+            (blocked_once && cur->wake_tick == 0)) {
+            sched_lock_release(__slf8);
+            break;
+        }
+        if (cur->wake_pending) { /* wake chegou antes de bloquear: nao perde */
+            cur->wake_pending = 0;
             sched_lock_release(__slf8);
             break;
         }
         cur->wake_tick = target;
         cur->state = TASK_BLOCKED;
+        blocked_once = 1;
         sched_lock_release(__slf8);
         sched_yield(); /* int $48: troca para a proxima READY/idle */
     }

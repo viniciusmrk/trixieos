@@ -21,6 +21,7 @@ typedef struct task {
     int parent_id;
     int exit_code;
     uint64_t wake_tick;
+    int wake_pending; /* sched_wake chegou com a tarefa nao-BLOCKED (corrida pos-recheck) */
     uint64_t heap_brk;
     uint64_t stack_top_dyn;    /* topo da pilha de usuario (demand paging) */
     uint64_t stack_dyn_bottom; /* pagina mais baixa ja mapeada da pilha */

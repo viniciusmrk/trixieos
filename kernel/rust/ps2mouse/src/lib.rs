@@ -255,6 +255,7 @@ pub extern "C" fn ps2mouse_handle_irq() {
         return; // not from aux (igual ao C: exige o bit AUX)
     }
     let b = inb(0x60);
+    let obtn = rs_ps2_btn();
     let r = rs_ps2_feed(b, unsafe { gfx2d_width() }, unsafe { gfx2d_height() });
     if r < 1 {
         return;
@@ -286,7 +287,12 @@ pub extern "C" fn ps2mouse_handle_irq() {
         unsafe { serial_write_nolock(line.as_ptr()) };
     }
     if r == 1 {
-        unsafe { input_wake_all() };
+        // So acorda com delta pendente ou troca de botao: pacote
+        // parado (dx=dy=0, mesmo botao) nao deve girar o servidor.
+        let (pdx, pdy, btn) = unsafe { (PDX, PDY, MBTN) };
+        if pdx != 0 || pdy != 0 || btn != obtn {
+            unsafe { input_wake_all() };
+        }
     }
 }
 

@@ -413,7 +413,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                         input_waitqueue_remove(me);
                         break;
                     }
-                    sched_sleep_ms(10);
+                    /* Sono unico ate o restante do timeout (era: fatias
+                     * de 10ms acordando a tarefa 25x por espera). O
+                     * wake de entrada interrompe via sched_wake. */
+                    { uint64_t el = timer_get_ticks() - t0;
+                      uint32_t rem = (el >= tout_ticks) ? 0 : (uint32_t)(tout_ticks - el) * 10u;
+                      sched_sleep_ms(rem); }
                     input_waitqueue_remove(me);
                 }
             }

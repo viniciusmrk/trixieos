@@ -90,13 +90,15 @@ void ps2mouse_handle_irq(void){
     pkt_count++;
     if(pkt_count <= 4) { serial_write_nolock("[KLOG] PS2 mouse pkt "); p2dec(pkt_count); serial_write_nolock(" b0="); p2dec(pkt[0]); serial_write_nolock(" b1="); p2dec(pkt[1]); serial_write_nolock(" b2="); p2dec(pkt[2]); serial_write_nolock(" ready="); p2dec(ready); serial_write_nolock("\n"); }
     if(pkt[0]&0x40 || pkt[0]&0x80) return; /* overflow: pacote invalido */
+    int obtn = mbtn;
     mbtn = pkt[0] & 0x07;
     int dx = (int)pkt[1]; int dy = (int)pkt[2];
     if(pkt[0]&0x10) dx |= ~0xFF;
     if(pkt[0]&0x20) dy |= ~0xFF;
     pdx += dx; pdy -= dy;
     mx += dx; my -= dy; /* PS/2 Y is inverted */
-    input_wake_all(); /* acorda get_event bloqueante (servidor) */
+    /* pacote parado (dx=dy=0, mesmo botao) nao acorda o servidor */
+    if (dx || dy || mbtn != obtn) input_wake_all();
     if(mx<0) mx=0; if(my<0) my=0;
     uint32_t w=gfx2d_width(), h=gfx2d_height();
     if(w && (uint32_t)mx >= w) mx = (int)w-1;

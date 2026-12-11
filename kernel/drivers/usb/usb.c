@@ -1726,6 +1726,7 @@ static void ms_handle_report(const uint8_t *r) {
 #ifdef TRIXIE_RS_USB
     { int64_t pk = rs_usb_ms_decode(r);
       usb_mouse_reports++;
+      int obtn = ms_btn;
       ms_btn = (int)(pk & 7);
       if (ms_reports_logged < 4) { /* evidencia pre-ganho, como o C */
           serial_write("[KLOG] USB mouse event dx="); putdec((int8_t)r[1]); serial_write(" dy="); putdec((int8_t)r[2]);
@@ -1735,8 +1736,9 @@ static void ms_handle_report(const uint8_t *r) {
       { int dx = (int)(int16_t)((pk >> 8) & 0xFFFF);
         int dy = (int)(int16_t)((pk >> 32) & 0xFFFF);
         ms_x += dx; ms_y += dy;
-        ms_pdx += dx; ms_pdy += dy; }
-      input_wake_all(); /* acorda get_event bloqueante (servidor) */
+        ms_pdx += dx; ms_pdy += dy;
+        /* relatorio parado (delta 0, mesmo botao) nao acorda ninguem */
+        if (dx || dy || ms_btn != obtn) input_wake_all(); }
       gfx_fb_t fb; gfx2d_get_fb(&fb);
       int maxx = fb.width ? (int)fb.width-1 : 32767;
       int maxy = fb.height ? (int)fb.height-1 : 32767;
@@ -1746,6 +1748,7 @@ static void ms_handle_report(const uint8_t *r) {
     return;
 #else
     usb_mouse_reports++;
+    int obtn = ms_btn;
     ms_btn = r[0] & 7;
     int dx = (int8_t)r[1];
     int dy = (int8_t)r[2];
@@ -1766,7 +1769,10 @@ static void ms_handle_report(const uint8_t *r) {
       dx = adx; dy = ady; }
     ms_x += dx; ms_y += dy;
     ms_pdx += dx; ms_pdy += dy;
-    input_wake_all(); /* acorda get_event bloqueante (servidor) */
+    /* So acorda com movimento real ou troca de botao: mouses USB
+     * enviam relatorios identicos parados (polling 125-1000Hz) e
+     * acordar o servidor neles era CPU idle a toa. */
+    if (dx || dy || ms_btn != obtn) input_wake_all();
     gfx_fb_t fb; gfx2d_get_fb(&fb);
     int maxx = fb.width ? (int)fb.width-1 : 32767;
     int maxy = fb.height ? (int)fb.height-1 : 32767;
