@@ -171,9 +171,15 @@ static app_win_t *win_current(void){
     app_win_t *w=win_by_tid(tid);
     if(w) return w;
     if(pending_win_slot>=0 && app_wins[pending_win_slot].used && app_wins[pending_win_slot].tid==-1){
-        app_wins[pending_win_slot].tid=tid;
+        /* Salvar o indice ANTES de limpar: retornar
+         * &app_wins[pending_win_slot] apos zerar era
+         * &app_wins[-1] (slot errado -> janela preta quando
+         * o app recem-spawnado rodava na outra CPU e chamava
+         * fb_info/superficie antes do attach do launcher). */
+        int pi = pending_win_slot;
+        app_wins[pi].tid=tid;
         pending_win_slot=-1;
-        return &app_wins[pending_win_slot];
+        return &app_wins[pi];
     }
     return 0;
 }
@@ -204,7 +210,7 @@ int syscall_win_register(int tid, int x,int y,int w,int h, int wx,int wy,int ww2
     slot->wb=wb;
     if(tid==-1) pending_win_slot=slot_idx;
     else focused_app_tid = tid;
-    return 0;
+    return slot_idx;
 }
 void syscall_win_unregister(int tid){
     for(int i=0;i<MAX_APP_WINS;i++) if(app_wins[i].used && app_wins[i].tid==tid){ app_wins[i].used=0; app_wins[i].wb=0; }
@@ -238,6 +244,15 @@ void syscall_win_attach_pending(int tid){
         if(tid!=-1) app_wins[pending_win_slot].tid=tid;
     }
     pending_win_slot=-1;
+}
+/* Anexa o tid ao slot DESTE launch (nao ao pending global): com
+ * o AP como worker, o app spawnado pode rodar na outra CPU e
+ * reivindicar o slot pendente antes do attach; outro launch
+ * concorrente tambem pode ter sobrescrito pending_win_slot. */
+static void win_attach_slot(int slot,int tid){
+    if(slot<0||slot>=MAX_APP_WINS||!app_wins[slot].used) return;
+    if(tid>0) app_wins[slot].tid=tid;
+    if(pending_win_slot==slot) pending_win_slot=-1;
 }
 
 /* legacy compat for old single-window path */
@@ -545,7 +560,8 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
             gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch);
             if(!wb){ if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3); __asm__ volatile("sti"); return (uint64_t)-1; }
-            syscall_win_register(-1,cx,cy,cw,ch,wx,wy,ww,wh,tbuf,wb);
+            int win_slot = syscall_win_register(-1,cx,cy,cw,ch,wx,wy,ww,wh,tbuf,wb);
+            if(win_slot<0){ gfx2d_winbuf_destroy(wb); if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3); __asm__ volatile("sti"); return (uint64_t)-1; }
             /* Load do ELF (IO de disco) FORA do cli: com interrupts
              * desligados segurava a CPU por dezenas de ms e travava o
              * sistema ao abrir app. Apos o sti a preempcao pode trocar
@@ -556,13 +572,13 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(proc_exec_tid(pbuf,0,&spawned_tid)!=0){
                 __asm__ volatile("cli");
                 if(saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
-                syscall_win_attach_pending(-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb);
+                win_attach_slot(win_slot,-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb);
                 if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
                 __asm__ volatile("sti"); return (uint64_t)-1;
             }
             /* tid EXATO deste spawn (nao o global proc_last: outro
              * spawn durante o load trocava o dono da janela) */
-            syscall_win_attach_pending(spawned_tid>=0?spawned_tid:proc_last_task_id());
+            win_attach_slot(win_slot, spawned_tid>=0?spawned_tid:proc_last_task_id());
             if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
             __asm__ volatile("sti");
             return 0;

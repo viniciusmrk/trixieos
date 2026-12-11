@@ -212,7 +212,10 @@ static int ctx_hit(int x,int y,int n,int mx,int my,int W,int H){
     if(x<4) x=4;
     if(y<4) y=4;
     if(!inr(mx,my,x,y,w,h)) return -2;
-    int idx=(my-(y+5))/ih; if(idx>=0 && idx<n && inr(mx,my,x+4,y+5+idx*ih,w-8,ih-2)) return idx; return -1;
+    /* Hitbox = linha inteira do item (largura toda do menu): o
+     * inset x+4/y+5 do desenho fazia clique perto da borda do
+     * item fechar o menu sem acao nenhuma ("Abrir nao abre"). */
+    int idx=(my-(y+5))/ih; if(idx>=0 && idx<n && mx>=x && mx<x+w) return idx; return -1;
 }
 static void draw_modal(int W,int H,const char*title,const char*body,const char*input,int input_mode){
     int mw=420,mh=input_mode?150:170; int x=(W-mw)/2, y=(H-mh)/2;
