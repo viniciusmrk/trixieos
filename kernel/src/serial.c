@@ -114,12 +114,12 @@ void serial_bootlog_flush_delta(void) {
     bootlog_flushing = 0;
 }
 
-static void log_flush_task(void){
-    for (;;) { sched_sleep_ms(2000); serial_bootlog_flush_delta(); }
-}
-static int log_task_started;
+/* O flush do kernel foi DESLIGADO: dois escritores no mesmo
+ * boot.log (logsvc + esta task) disputavam AHCI com o warm do
+ * servidor no boot — um timeout de comando deixava o slot
+ * pendurado e o dreno segurava o vfs_lock por minutos (desktop
+ * nao entrava). Escritor unico = logsvc (userspace, adiado);
+ * serial_bootlog_flush* segue disponivel p/ shutdown futuro. */
 void log_service_start(void){
-    if (log_task_started) return;
-    log_task_started = 1;
-    sched_spawn(log_flush_task, "log-flush");
+    /* no-op intencional (ver comentario acima) */
 }

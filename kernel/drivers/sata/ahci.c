@@ -91,6 +91,19 @@ static int find_slot(hba_port_t *p){
     return -1;
 }
 
+/* COMRESET de recuperacao: usado apos timeout (slot pendurado
+ * seguraria o dreno do proximo comando por minutos com o
+ * vfs_lock tomado — o "freeze" de boot). Padrao do bloco ERR. */
+static void ahci_port_reset(hba_port_t *p){
+    uint32_t sctl = p->sctl & ~0x0Fu;
+    p->sctl = sctl | 1u;  /* DET=1 (COMRESET) */
+    for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
+    p->sctl = sctl;  /* DET=0 (normal) */
+    for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
+    p->serr = 0xFFFFFFFFu;
+    p->is   = 0xFFFFFFFFu;
+}
+
 static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count, void *buf, int write){
     if(port>31 || !hba) return -1;
     hba_port_t *p=&hba->ports[port];
@@ -104,13 +117,7 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     /* Se ERR bit está setado, tentar COMRESET */
     if(p->tfd & 0x01){
         serial_write("[KLOG] AHCI: ERR bit set, attempting COMRESET\n");
-        uint32_t sctl = p->sctl & ~0x0Fu;
-        p->sctl = sctl | 1u;  /* DET=1 (COMRESET) */
-        for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
-        p->sctl = sctl;  /* DET=0 (normal) */
-        for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
-        p->serr = 0xFFFFFFFFu;
-        p->is   = 0xFFFFFFFFu;
+        ahci_port_reset(p);
     }
 
     /* Drenar comando anterior antes de tocar nas tabelas: g_cmd_tbl_buf
@@ -120,7 +127,16 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
      * estourando busy timeout em cadeia). Uso e' single-thread (vfs_lock). */
     { uint32_t dw=50000000u;
       while(p->ci && dw--) __asm__ volatile("pause");
-      if(p->ci){ serial_write("[KLOG] AHCI: cmd anterior nao drenou\n"); return -6; } }
+      if(p->ci){
+          /* Slot fantasma de um timeout anterior: resetar a porta
+           * em vez de devolver erro e deixar todo mundo esperar o
+           * proximo dreno segurando o vfs_lock. */
+          serial_write("[KLOG] AHCI: dreno travado, COMRESET de recuperacao\n");
+          ahci_port_reset(p);
+          dw=5000000u;
+          while(p->ci && dw--) __asm__ volatile("pause");
+          if(p->ci){ serial_write("[KLOG] AHCI: cmd anterior nao drenou pos-reset\n"); return -6; }
+      } }
 
     int slot=find_slot(p);
     if(slot<0) return -3;
@@ -179,7 +195,11 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
         }
         __asm__ volatile("pause");
     }
-    if(p->ci & (1u<<slot)){ serial_write("[KLOG] AHCI: cmd timeout\n"); return -6; }
+    if(p->ci & (1u<<slot)){
+        serial_write("[KLOG] AHCI: cmd timeout, COMRESET de recuperacao\n");
+        ahci_port_reset(p);
+        return -6;
+    }
     if(p->is & (1u<<30)){ p->serr = 0xFFFFFFFFu; p->is = 0xFFFFFFFFu; return -7; }
 
     hdr->prdtl = 0;

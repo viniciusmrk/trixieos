@@ -4,6 +4,7 @@
 #include <kernel/serial.h>
 #include <kernel/heap.h>
 #include <kernel/spinlock.h>
+#include <kernel/sched.h>
 #include <kernel/drivers/usb/usb.h>
 
 #define EXT2_SUPER_MAGIC 0xEF53
@@ -845,17 +846,22 @@ int vfs_list(const char *path, vfs_node_t *out, int max) {
     return count;
 }
 
+volatile uint32_t vfs_dbg_owner_tid; /* diagnostico: dono atual do vfs_lock (HMP) */
+volatile uint32_t vfs_dbg_owner_line;
+#define VFS_LOCK(line) do { spinlock_acquire(&vfs_lock); vfs_dbg_owner_tid = (uint32_t)sched_current_id(); vfs_dbg_owner_line = (line); } while (0)
+#define VFS_UNLOCK() do { vfs_dbg_owner_tid = 0; spinlock_release(&vfs_lock); } while (0)
+
 int vfs_read_at(const char *path, void *buf, size_t max, size_t off) {
-    spinlock_acquire(&vfs_lock);
-    if (!dev || block_size == 0 || inodes_per_group == 0) { spinlock_release(&vfs_lock); return -1; }
+    VFS_LOCK(849);
+    if (!dev || block_size == 0 || inodes_per_group == 0) { VFS_UNLOCK(); return -1; }
     struct ext2_inode ino;
-    if (resolve_path(path, &ino, 0) != 0) { spinlock_release(&vfs_lock); return -1; }
-    if (off >= ino.i_size) { spinlock_release(&vfs_lock); return 0; }
+    if (resolve_path(path, &ino, 0) != 0) { VFS_UNLOCK(); return -1; }
+    if (off >= ino.i_size) { VFS_UNLOCK(); return 0; }
     uint32_t avail = ino.i_size - (uint32_t)off;
     uint32_t to_read = avail < (uint32_t)max ? avail : (uint32_t)max;
     uint8_t *out = (uint8_t *)buf;
     uint8_t *blkbuf = (uint8_t *)kmalloc(block_size);
-    if (!blkbuf) { spinlock_release(&vfs_lock); return -1; }
+    if (!blkbuf) { VFS_UNLOCK(); return -1; }
     uint32_t remaining = to_read, pos = 0;
     uint32_t bi = (uint32_t)(off / block_size);
     uint32_t boff = (uint32_t)(off % block_size);
@@ -871,7 +877,7 @@ int vfs_read_at(const char *path, void *buf, size_t max, size_t off) {
         /* poll USB: servico dedicado */
     }
     kfree(blkbuf);
-    spinlock_release(&vfs_lock);
+    VFS_UNLOCK();
     return (int)pos;
 }
 
@@ -976,21 +982,21 @@ int vfs_mkdir(const char *path) {
 }
 
 int vfs_write_at(const char *path, const void *buf, size_t len, size_t off) {
-    spinlock_acquire(&vfs_lock);
-    if (!dev || block_size == 0 || inodes_per_group == 0) { spinlock_release(&vfs_lock); return -1; }
+    VFS_LOCK(985);
+    if (!dev || block_size == 0 || inodes_per_group == 0) { VFS_UNLOCK(); return -1; }
     struct ext2_inode ino; uint32_t inum = 0;
     if (resolve_path(path, &ino, &inum) != 0) {
-        spinlock_release(&vfs_lock);
+        VFS_UNLOCK();
         if (vfs_create(path) != 0) return -1;
-        spinlock_acquire(&vfs_lock);
-        if (resolve_path(path, &ino, &inum) != 0) { spinlock_release(&vfs_lock); return -1; }
+        VFS_LOCK(991);
+        if (resolve_path(path, &ino, &inum) != 0) { VFS_UNLOCK(); return -1; }
     }
-    if ((ino.i_mode & 0xF000) == 0x4000) { spinlock_release(&vfs_lock); return -1; }
+    if ((ino.i_mode & 0xF000) == 0x4000) { VFS_UNLOCK(); return -1; }
     if (off > ino.i_size) off = ino.i_size; /* no sparse holes beyond simple case; clamp to EOF */
 
     const uint8_t *in = (const uint8_t *)buf;
     uint8_t *blkbuf = (uint8_t *)kmalloc(block_size);
-    if (!blkbuf) { spinlock_release(&vfs_lock); return -1; }
+    if (!blkbuf) { VFS_UNLOCK(); return -1; }
     uint32_t remaining = (uint32_t)len, pos = 0;
     uint32_t bi = (uint32_t)(off / block_size);
     uint32_t boff = (uint32_t)(off % block_size);
@@ -1021,7 +1027,7 @@ int vfs_write_at(const char *path, const void *buf, size_t len, size_t off) {
     ino.i_blocks = (data_blocks + overhead) * (block_size / 512);
     write_inode(inum, &ino);
     kfree(blkbuf);
-    spinlock_release(&vfs_lock);
+    VFS_UNLOCK();
     return ok ? (int)pos : (pos > 0 ? (int)pos : -1);
 }
 
