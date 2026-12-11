@@ -243,15 +243,20 @@ static void idle_fn(void) { for(;;) __asm__ volatile("hlt"); }
 
 static int worker_cpu_count(void){
     int n = acpi_cpu_count(); if(n<=0) n=1;
-    /* Ultimo nucleo reservado SO com a fila de render ativa
-     * (sem GPU/BCS): com GPU pronta a fila desliga e TODOS os
-     * nucleos viram workers. */
-    if(n > 1 && gfx2d_render_reserved()) n = n - 1;
+    /* Ultimo nucleo reservado INCONDICIONALMENTE por ora.
+     * Liberar todos os nucleos com GPU pronta (fila off)
+     * congelou o hardware real (desktop travado, sem log):
+     * o gfx2d ainda nao e concorrente-seguro entre CPUs
+     * (BMP cache sem lock, BCS/ring) e/ou a troca p/ o ultimo
+     * AP expoe corrupcao latente. Volta a reserva do build
+     * estavel (HW: 3 workers; QEMU 2vCPU: 1). Reabilitar so
+     * apos auditoria de locks do gfx2d + soak em hardware. */
+    if(n > 1) n = n - 1;
     return n;
 }
 static int is_render_cpu(int cpu){
     int n = acpi_cpu_count(); if(n<=0) n=1;
-    return (n>1 && cpu == n-1 && gfx2d_render_reserved());
+    return (n>1 && cpu == n-1);
 }
 
 
