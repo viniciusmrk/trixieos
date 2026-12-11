@@ -1,0 +1,13 @@
+[package]
+name = "logsvc"
+version = "0.1.0"
+edition = "2021"
+description = "logsvc TrixieOS em Rust (piloto hibrido): persiste o bootlog do kernel em /var/log/boot.log"
+license = "MIT"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1

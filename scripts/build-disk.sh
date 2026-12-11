@@ -37,7 +37,16 @@ build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app user/monitor.c     "$STAGE/aplicativos/Monitor/bin/monitor"
 build_app user/instalador.c  "$STAGE/aplicativos/Instalador/bin/instalador"
 build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
-build_app user/logsvc.c         "$STAGE/sistema/servidor-grafico/bin/logsvc"
+# logsvc: piloto hibrido em Rust (user/rust/logsvc, no_std) com
+# fallback para o C se o cargo nao estiver disponivel.
+export PATH="$HOME/.cargo/bin:$PATH"
+if command -v cargo >/dev/null 2>&1; then
+  (cd user/rust/logsvc && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
+    && cp user/rust/logsvc/target/x86_64-unknown-none/release/logsvc "$STAGE/sistema/servidor-grafico/bin/logsvc" \
+    || build_app user/logsvc.c "$STAGE/sistema/servidor-grafico/bin/logsvc"
+else
+  build_app user/logsvc.c "$STAGE/sistema/servidor-grafico/bin/logsvc"
+fi
 
 mkdir -p "$STAGE/system/kernel"
 cp build/kernel.stripped.elf "$STAGE/system/kernel/kernel.elf"

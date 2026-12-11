@@ -1,4 +1,6 @@
 build/
+user/rust/logsvc/target/
+user/rust/logsvc/Cargo.lock
 *.o
 *.d
 *.img

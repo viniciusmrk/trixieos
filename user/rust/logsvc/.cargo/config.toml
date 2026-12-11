@@ -1,0 +1,8 @@
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+# Base de carga dos apps (0x1000000): mesma do -Ttext-segment dos
+# apps C em scripts/build-disk.sh — a imagem do kernel termina
+# antes dela e os clones de PML4 nao sombreiam o ELF.
+rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--image-base=0x1000000"]
