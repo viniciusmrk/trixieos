@@ -1621,7 +1621,13 @@ gfx2d_winbuf_t *gfx2d_winbuf_create(uint32_t w, uint32_t h) {
     gfx2d_winbuf_t *wb = (gfx2d_winbuf_t*)kmalloc(sizeof(gfx2d_winbuf_t));
     if (!wb) return 0;
     memset(wb, 0, sizeof(*wb));
-    uint32_t sz = w * h * bppb;
+    /* Pitch alinhado a 64B: XY_SRC_COPY_BLT exige pitch multiplo de
+     * 16B — com pitch=w*4 cru, janelas padrao (conteudo 898px ->
+     * 3592B) eram rejeitadas e o blit caia sempre no memcpy CPU.
+     * Todos os usos sao por stride (wb->pitch), apps inclusos via
+     * fx_info: padding no fim da linha e invisivel. */
+    uint32_t pitch = (w * bppb + 63u) & ~63u;
+    uint32_t sz = pitch * h;
     /* Always use pmm-backed high VA to avoid user-CR3 low-half VA collisions. */
     wb->buf = winbuf_alloc_pmm(sz, &wb->pages);
     if (!wb->buf) { kfree(wb); return 0; }
@@ -1653,7 +1659,7 @@ gfx2d_winbuf_t *gfx2d_winbuf_create(uint32_t w, uint32_t h) {
             kfree(phys);
         }
     }
-    wb->w=w; wb->h=h; wb->pitch=w*bppb; wb->dirty=1;
+    wb->w=w; wb->h=h; wb->pitch=pitch; wb->dirty=1;
     return wb;
 }
 static void winbuf_destroy_real(gfx2d_winbuf_t *wb) {
@@ -1747,10 +1753,21 @@ static void gfx_clflush_range(const void *p, unsigned long len){
  * Chamado com gfx_lock adquirido; retorna 1 se submeteu a GPU,
  * 0 = chamador usa o memcpy CPU (fallback transparente). */
 int gfx2d_winbuf_blit_gpu(gfx2d_winbuf_t *wb, int x, int y) {
+    static int wb_gpu_logged_ok, wb_gpu_logged_fb;
     if (!wb || !wb->buf || !back) return 0;
     if (!irongfx_ready() || wb->ggtt_off == ~0u || blt_back_ggtt == ~0u ||
         bppb != 4 || (wb->pitch & 15u) || (front.pitch & 15u)) {
         gpu_win_cpu++;
+        if (!wb_gpu_logged_fb) { /* diagnostico unico: motivo do fallback */
+            wb_gpu_logged_fb = 1;
+            serial_write("[KLOG] gfx2d: win_blit GPU indisponivel ready=");
+            blt_putdec(irongfx_ready() ? 1u : 0u);
+            serial_write(" wggtt="); gfx_puthex32(wb->ggtt_off);
+            serial_write(" bggtt="); gfx_puthex32(blt_back_ggtt);
+            serial_write(" wpitch="); blt_putdec(wb->pitch);
+            serial_write(" bppb="); blt_putdec(bppb);
+            serial_write(" (CPU assume)\n");
+        }
         return 0;
     }
     int ix0 = x, iy0 = y;
@@ -1778,6 +1795,12 @@ int gfx2d_winbuf_blit_gpu(gfx2d_winbuf_t *wb, int x, int y) {
                       wb->ggtt_off, wb->pitch, sx, sy, iw, ih);
     if (!irongfx_end_fence()) { gpu_win_cpu++; return 0; }
     gpu_win_blits++;
+    if (!wb_gpu_logged_ok) {
+        wb_gpu_logged_ok = 1;
+        serial_write("[KLOG] gfx2d: win_blit via BCS ativo pitch=");
+        blt_putdec(wb->pitch);
+        serial_write("\n");
+    }
     mark_dirty((uint32_t)ix0, (uint32_t)iy0, (uint32_t)iw, (uint32_t)ih);
     return 1;
 }
