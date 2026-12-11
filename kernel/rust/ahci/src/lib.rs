@@ -117,6 +117,44 @@ pub extern "C" fn rs_ahci_find_slot(sact: u32, ci: u32) -> i32 {
     -1
 }
 
+/// Decodifica o ABAR a partir do BAR5 (logica do probe): mascara
+/// os 4 bits de tipo; se o tipo for 64-bit ((raw & 6) == 4),
+/// soma o dword superior deslocado. 0 = invalido (checado no C).
+#[no_mangle]
+pub extern "C" fn rs_ahci_decode_abar(bar_lo: u32, bar_hi: u32) -> u64 {
+    let mut abar = (bar_lo & 0xFFFFFFF0u32) as u64;
+    if (bar_lo & 0x6) == 0x4 {
+        abar |= (bar_hi as u64) << 32;
+    }
+    abar
+}
+
+/// Aceita a assinatura da porta? (logica do probe: SATA=0x101 ou
+/// SATAPI=0xEB140101).
+#[no_mangle]
+pub extern "C" fn rs_ahci_sig_ok(sig: u32) -> i32 {
+    if sig == 0x00000101u32 || sig == 0xEB140101u32 { 1 } else { 0 }
+}
+
+/// Limpa o header apos o comando completar (prdtl=0, ctba/ctbau=0,
+/// como no fim de ahci_cmd_exec).
+///
+/// # Safety
+/// `out` deve ser valido para 32 escritas.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_clear_header_exec(out: *mut u8) {
+    if out.is_null() {
+        return;
+    }
+    unsafe {
+        out.add(2).write(0);
+        out.add(3).write(0); // prdtl u16 em 2..4
+        for i in 8..16 {
+            out.add(i).write(0); // ctba/ctbau
+        }
+    }
+}
+
 /// Tamanho do proximo chunk DMA (bounce de 128 setores no C).
 #[no_mangle]
 pub extern "C" fn rs_ahci_chunk(remaining: u32) -> u16 {

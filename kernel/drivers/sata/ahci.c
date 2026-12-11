@@ -16,6 +16,10 @@ extern void rs_ahci_build_fis(uint8_t *out, uint8_t cmd, uint64_t lba, uint16_t 
 extern void rs_ahci_build_prdt(uint8_t *out, uint64_t dma_addr, uint16_t count);
 extern int32_t rs_ahci_find_slot(uint32_t sact, uint32_t ci);
 extern uint16_t rs_ahci_chunk(uint32_t remaining);
+/* Estagio 2: probe puros (ABAR/signature) e clear pos-exec */
+extern uint64_t rs_ahci_decode_abar(uint32_t bar_lo, uint32_t bar_hi);
+extern int32_t rs_ahci_sig_ok(uint32_t sig);
+extern void rs_ahci_clear_header_exec(uint8_t *out);
 #endif
 
 #define HBA_GHC_AE   (1u<<31)
@@ -236,8 +240,12 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     }
     if(p->is & (1u<<30)){ p->serr = 0xFFFFFFFFu; p->is = 0xFFFFFFFFu; return -7; }
 
+#ifdef TRIXIE_RS_AHCI
+    rs_ahci_clear_header_exec((uint8_t*)hdr);
+#else
     hdr->prdtl = 0;
     hdr->ctba = 0; hdr->ctbau = 0;
+#endif
 
     for(volatile int d=0; d<1000; d++) __asm__ volatile("pause");
     return 0;
@@ -293,9 +301,13 @@ static int ahci_probe(const pci_device_t *dev){
     serial_write("[KLOG] AHCI: probe iniciado\n");
 
     uint32_t bar5_raw=pci_read_config32(dev->bus,dev->slot,dev->func,0x24);
+#ifdef TRIXIE_RS_AHCI
+    uint64_t abar=rs_ahci_decode_abar(bar5_raw, pci_read_config32(dev->bus,dev->slot,dev->func,0x28));
+#else
     uint64_t abar=(uint64_t)(bar5_raw & 0xFFFFFFF0u);
     if((bar5_raw&0x6u)==0x4u)
         abar |= ((uint64_t)pci_read_config32(dev->bus,dev->slot,dev->func,0x28) << 32);
+#endif
     if(!abar){
         serial_write("[KLOG] AHCI: ABAR invalido\n");
         return -1;
@@ -350,7 +362,11 @@ static int ahci_probe(const pci_device_t *dev){
         if(det != 3) continue;
 
         uint32_t sig=p->sig;
+#ifdef TRIXIE_RS_AHCI
+        if(!rs_ahci_sig_ok(sig)) continue;
+#else
         if(sig!=0x00000101u && sig!=0xEB140101u) continue;
+#endif
 
         /* HBA init */
         if(!(hba->ghc & HBA_GHC_AE)) hba->ghc |= HBA_GHC_AE;

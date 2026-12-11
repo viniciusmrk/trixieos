@@ -30,6 +30,15 @@ extern uint32_t rs_damage_count(void);
 extern int32_t rs_damage_full(void);
 extern void rs_damage_add(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t front_w, uint32_t front_h);
 extern void rs_damage_get(uint32_t i, uint32_t *out);
+/* Estagio 2: clip/pack/unpack/blend/rr_dx puros na mesma crate */
+extern int32_t rs_gfx_clip_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                uint32_t cx, uint32_t cy, uint32_t cw, uint32_t ch, uint32_t *out);
+extern uint32_t rs_gfx_pack_rgb(uint32_t rgb, int32_t std32, uint32_t rsz, uint32_t gsz, uint32_t bsz,
+                                uint32_t rpos, uint32_t gpos, uint32_t bpos);
+extern uint32_t rs_gfx_unpack_rgb(uint32_t p, uint32_t rpos, uint32_t gpos, uint32_t bpos,
+                                  uint32_t rm, uint32_t gm, uint32_t bm);
+extern int32_t rs_gfx_rr_dx(int32_t r, int32_t dy);
+extern uint32_t rs_gfx_alpha_blend(uint32_t src, uint32_t dst, uint32_t alpha);
 static int dmg_count(void){ return (int)rs_damage_count(); }
 static int dmg_full(void){ return rs_damage_full(); }
 static void dmg_clear(void){ rs_damage_clear(); }
@@ -135,6 +144,10 @@ static void mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
 }
 
 static int clip_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) {
+#ifdef TRIXIE_RS_GFX2D
+    { uint32_t o[4]; int r = rs_gfx_clip_rect(*x, *y, *w, *h, rt_clip_x, rt_clip_y, rt_clip_w, rt_clip_h, o);
+      if (!r) return 0; *x=o[0]; *y=o[1]; *w=o[2]; *h=o[3]; return 1; }
+#else
     uint32_t x0=*x, y0=*y, x1=*x+*w, y1=*y+*h;
     uint32_t cx1=rt_clip_x+rt_clip_w, cy1=rt_clip_y+rt_clip_h;
     if (x0 < rt_clip_x) x0 = rt_clip_x;
@@ -143,14 +156,19 @@ static int clip_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) {
     if (y1 > cy1) y1 = cy1;
     if (x1 <= x0 || y1 <= y0) return 0;
     *x=x0; *y=y0; *w=x1-x0; *h=y1-y0; return 1;
+#endif
 }
 
 static int front_std32; /* formato padrao R16/G8/B0 8-bit: pack vira identidade */
 static inline uint32_t pack(uint32_t rgb) {
+#ifdef TRIXIE_RS_GFX2D
+    return rs_gfx_pack_rgb(rgb, front_std32, front.rsz, front.gsz, front.bsz, front.rpos, front.gpos, front.bpos);
+#else
     if (front_std32) return rgb & 0xFFFFFFu; /* sem 3 divisoes por pixel */
     uint32_t r=(rgb>>16)&0xFF,g=(rgb>>8)&0xFF,b=rgb&0xFF;
     uint32_t rm=(1u<<front.rsz)-1u, gm=(1u<<front.gsz)-1u, bm=(1u<<front.bsz)-1u;
     return ((r*rm/255u)<<front.rpos)|((g*gm/255u)<<front.gpos)|((b*bm/255u)<<front.bpos);
+#endif
 }
 
 #define GFX2D_MAX_BACKBUF (256u * 1024u * 1024u)
@@ -191,10 +209,14 @@ static inline void gfx2d_cache_unpack(void){
     um_rm=(1u<<front.rsz)-1u; um_gm=(1u<<front.gsz)-1u; um_bm=(1u<<front.bsz)-1u;
 }
 static inline uint32_t unpack_to_rgb(uint32_t p) {
+#ifdef TRIXIE_RS_GFX2D
+    return rs_gfx_unpack_rgb(p, front.rpos, front.gpos, front.bpos, um_rm, um_gm, um_bm);
+#else
     uint32_t r=((p>>front.rpos)&um_rm)*255u/(um_rm?um_rm:1);
     uint32_t g=((p>>front.gpos)&um_gm)*255u/(um_gm?um_gm:1);
     uint32_t b=((p>>front.bpos)&um_bm)*255u/(um_bm?um_bm:1);
     return (r<<16)|(g<<8)|b;
+#endif
 }
 
 static void gfx_puthex32(uint32_t v){
@@ -336,15 +358,22 @@ void gfx2d_put_pixel_alpha(uint32_t x, uint32_t y, uint32_t rgb, uint8_t alpha) 
     if (alpha == 0) return;
     uint8_t *p = rt_buf + (uint64_t)y * rt_pitch + x * bppb;
     uint32_t dst = unpack_to_rgb(read_px(p));
+#ifdef TRIXIE_RS_GFX2D
+    write_px(p, pack(rs_gfx_alpha_blend(rgb, dst, alpha)));
+#else
     uint32_t sr=(rgb>>16)&0xFF, sg=(rgb>>8)&0xFF, sb=rgb&0xFF;
     uint32_t dr=(dst>>16)&0xFF, dg=(dst>>8)&0xFF, db=dst&0xFF;
     uint32_t a=alpha, ia=255u-a;
     uint32_t r=(sr*a+dr*ia)/255u, g=(sg*a+dg*ia)/255u, b=(sb*a+db*ia)/255u;
     write_px(p, pack((r<<16)|(g<<8)|b));
+#endif
     mark_dirty(x,y,1,1);
 }
 
 static int rr_dx(int r, int dy){
+#ifdef TRIXIE_RS_GFX2D
+    return rs_gfx_rr_dx(r, dy);
+#else
     /* integer circle edge for rounded corners */
     /* dy is distance from corner center (0..r-1) */
     int y = r-1-dy;
@@ -352,6 +381,7 @@ static int rr_dx(int r, int dy){
     int dx=0;
     while((dx+1)*(dx+1) + y*y <= r*r) dx++;
     return r-1-dx;
+#endif
 }
 void gfx2d_fill_rounded_rect(int x,int y,int w,int h,int r,uint32_t rgb){
     if(w<=0||h<=0) return;

@@ -121,3 +121,110 @@ pub extern "C" fn rs_damage_add(x: u32, y: u32, w: u32, h: u32, front_w: u32, fr
         }
     }
 }
+
+// ---------------- estagio 2: clip/pack/blend puros ----------------
+
+/// Porta de `clip_rect`: intersecta [x,x+w)x[y,y+h) com o clip
+/// (cx,cy,cw,ch). Escreve {x,y,w,h} em `out` e retorna 1, ou 0
+/// se vazio (out intocado, como no C).
+///
+/// # Safety
+/// `out` valido para 4 escritas de u32.
+#[no_mangle]
+pub unsafe extern "C" fn rs_gfx_clip_rect(
+    x: u32, y: u32, w: u32, h: u32,
+    cx: u32, cy: u32, cw: u32, ch: u32,
+    out: *mut u32,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let mut x0 = x;
+    let mut y0 = y;
+    let mut x1 = x.wrapping_add(w);
+    let mut y1 = y.wrapping_add(h);
+    let cx1 = cx.wrapping_add(cw);
+    let cy1 = cy.wrapping_add(ch);
+    if x0 < cx { x0 = cx; }
+    if y0 < cy { y0 = cy; }
+    if x1 > cx1 { x1 = cx1; }
+    if y1 > cy1 { y1 = cy1; }
+    if x1 <= x0 || y1 <= y0 {
+        return 0;
+    }
+    unsafe {
+        out.write(x0);
+        out.add(1).write(y0);
+        out.add(2).write(x1 - x0);
+        out.add(3).write(y1 - y0);
+    }
+    1
+}
+
+/// Porta de `pack`: RGB 0xRRGGBB -> pixel no formato do framebuffer.
+/// Com formato padrao 32bpp (`std32`), e' identidade mascarada.
+#[no_mangle]
+pub extern "C" fn rs_gfx_pack_rgb(
+    rgb: u32, std32: i32,
+    rsz: u32, gsz: u32, bsz: u32,
+    rpos: u32, gpos: u32, bpos: u32,
+) -> u32 {
+    if std32 != 0 {
+        return rgb & 0xFFFFFFu32;
+    }
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    let rm = (1u32 << rsz).wrapping_sub(1);
+    let gm = (1u32 << gsz).wrapping_sub(1);
+    let bm = (1u32 << bsz).wrapping_sub(1);
+    ((r.wrapping_mul(rm) / 255) << rpos)
+        | ((g.wrapping_mul(gm) / 255) << gpos)
+        | ((b.wrapping_mul(bm) / 255) << bpos)
+}
+
+/// Porta de `unpack_to_rgb`: pixel -> 0xRRGGBB reescalando cada
+/// canal pela mascara do campo (mascara 0 -> fator 1, como no C).
+#[no_mangle]
+pub extern "C" fn rs_gfx_unpack_rgb(
+    p: u32,
+    rpos: u32, gpos: u32, bpos: u32,
+    rm: u32, gm: u32, bm: u32,
+) -> u32 {
+    let r = (((p >> rpos) & rm).wrapping_mul(255)) / if rm != 0 { rm } else { 1 };
+    let g = (((p >> gpos) & gm).wrapping_mul(255)) / if gm != 0 { gm } else { 1 };
+    let b = (((p >> bpos) & bm).wrapping_mul(255)) / if bm != 0 { bm } else { 1 };
+    (r << 16) | (g << 8) | b
+}
+
+/// Porta de `rr_dx`: inset horizontal da linha `dy` de um canto
+/// arredondado de raio `r` (circulo inteiro via i64; o C usava
+/// i32 — identico para raios saneaveis).
+#[no_mangle]
+pub extern "C" fn rs_gfx_rr_dx(r: i32, dy: i32) -> i32 {
+    let y = (r as i64) - 1 - (dy as i64);
+    let rr = (r as i64) * (r as i64);
+    let mut dx: i64 = 0;
+    while (dx + 1) * (dx + 1) + y * y <= rr {
+        dx += 1;
+    }
+    ((r as i64) - 1 - dx) as i32
+}
+
+/// Blend alfa sobre RGB desempatado (a matematica de
+/// gfx2d_put_pixel_alpha, sem ler/escrever pixel).
+#[no_mangle]
+pub extern "C" fn rs_gfx_alpha_blend(src: u32, dst: u32, alpha: u32) -> u32 {
+    let sr = (src >> 16) & 0xFF;
+    let sg = (src >> 8) & 0xFF;
+    let sb = src & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let a = alpha;
+    let ia = 255u32.wrapping_sub(a);
+    let r = (sr.wrapping_mul(a).wrapping_add(dr.wrapping_mul(ia))) / 255;
+    let g = (sg.wrapping_mul(a).wrapping_add(dg.wrapping_mul(ia))) / 255;
+    let b = (sb.wrapping_mul(a).wrapping_add(db.wrapping_mul(ia))) / 255;
+    (r << 16) | (g << 8) | b
+}
