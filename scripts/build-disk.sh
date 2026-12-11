@@ -36,7 +36,15 @@ build_app user/editor.c      "$STAGE/aplicativos/Bloco de Notas/bin/editor"
 build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app user/monitor.c     "$STAGE/aplicativos/Monitor/bin/monitor"
 build_app user/instalador.c  "$STAGE/aplicativos/Instalador/bin/instalador"
-build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
+# Servidor grafico: logica pura em Rust (user/rust/serverlogic)
+# linkada quando cargo esta presente; senao, build C puro.
+if command -v cargo >/dev/null 2>&1; then
+  (cd user/rust/serverlogic && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
+    && gcc $USER_CFLAGS -DTRIXIE_RS_SERVER -o "$STAGE/sistema/servidor-grafico/bin/servidor-grafico" user/servidor-grafico.c user/libirongfx.c user/rust/serverlogic/target/x86_64-unknown-none/release/libtrixie_serverlogic.a \
+    || build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
+else
+  build_app user/servidor-grafico.c "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
+fi
 # logsvc: piloto hibrido em Rust (user/rust/logsvc, no_std) com
 # fallback para o C se o cargo nao estiver disponivel.
 export PATH="$HOME/.cargo/bin:$PATH"

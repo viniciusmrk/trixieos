@@ -1,0 +1,15 @@
+[package]
+name = "trixie-serverlogic"
+version = "0.1.0"
+edition = "2021"
+description = "Logica pura do servidor grafico TrixieOS em Rust (migracao hibrida)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false

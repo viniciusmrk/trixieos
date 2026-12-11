@@ -12,6 +12,16 @@
 #include <stddef.h>
 #include "sys.h"
 #include "libirongfx.h"
+#ifdef TRIXIE_RS_SERVER
+/* Logica pura em Rust (user/rust/serverlogic); sem a crate o
+ * build cai para as implementacoes C identicas abaixo. */
+extern void rs_srv_fmt_clock(uint32_t sec, char *out);
+extern int32_t rs_srv_title_hit(int32_t mx, int32_t my, int32_t wx, int32_t wy, int32_t ww, int32_t wh);
+extern int32_t rs_srv_dock_slot(int32_t mx, int32_t my, int32_t dock_x, int32_t dock_y, int32_t n);
+extern void rs_srv_drag_clamp(int32_t mx, int32_t my, int32_t dx, int32_t dy, int32_t ww, int32_t wh, int32_t W, int32_t H, int32_t *nwx, int32_t *nwy);
+extern uint32_t rs_srv_drv_sig_one(uint32_t sig, const char *name, uint64_t sectors);
+extern void rs_srv_drv_size_str(uint64_t sectors, uint32_t sector_size, char *out);
+#endif
 static fx_surface_t desk; /* IronGFX modo fila/desktop (composicao ordenada) */
 static int cur_drawn_x = -999, cur_drawn_y = -999; /* ultima posicao do cursor desenhada */
 
@@ -164,6 +174,54 @@ static int ndrv = 0, drv_changed = 0;
 static uint32_t drv_sig = 0xFFFFFFFFu;
 static long drv_last = -1000;
 
+/* Wrappers da logica pura (Rust se TRIXIE_RS_SERVER, senao C 1:1) */
+static int srv_title_hit(int mx, int my, int wx, int wy, int ww, int wh){
+#ifdef TRIXIE_RS_SERVER
+    return rs_srv_title_hit(mx, my, wx, wy, ww, wh);
+#else
+    if (my >= wy+8 && my < wy+24) {
+        if (mx >= wx+10 && mx < wx+24) return 1;
+        if (mx >= wx+28 && mx < wx+42) return 2;
+        if (mx >= wx+46 && mx < wx+60) return 3;
+    }
+    if (mx >= wx && mx < wx+ww && my >= wy && my < wy+wh) {
+        if (my >= wy && my < wy+34 && mx >= wx+64) return 5;
+        return 4;
+    }
+    return 0;
+#endif
+}
+static int srv_dock_slot(int mx, int my, int dock_x, int dock_y, int n){
+#ifdef TRIXIE_RS_SERVER
+    return rs_srv_dock_slot(mx, my, dock_x, dock_y, n);
+#else
+    for (int i = 0; i < n; i++) {
+        int sx = dock_x + 6 + i*SLOT_W;
+        if (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H) return i;
+    }
+    return -1;
+#endif
+}
+static void srv_drag_clamp(int mx, int my, int dx, int dy, int ww, int wh, int W, int H, int *nwx, int *nwy){
+#ifdef TRIXIE_RS_SERVER
+    rs_srv_drag_clamp(mx, my, dx, dy, ww, wh, W, H, nwx, nwy);
+#else
+    int x = mx - dx, y = my - dy;
+    if (x < 0) x = 0; if (y < TOPBAR_H) y = TOPBAR_H;
+    if (x > W - ww) x = W - ww;
+    if (y > H - wh) y = H - wh;
+    *nwx = x; *nwy = y;
+#endif
+}
+static uint32_t srv_drv_sig_one(uint32_t sig, const char *name, uint64_t sectors){
+#ifdef TRIXIE_RS_SERVER
+    return rs_srv_drv_sig_one(sig, name, sectors);
+#else
+    for (int j = 0; j < 16 && name[j]; j++) sig = sig*31u + (uint8_t)name[j];
+    return sig*31u + (uint32_t)sectors;
+#endif
+}
+
 static void drive_scan(void){
     long now = sys_ticks();
     if (now - drv_last < 200) return; /* ticks de 10ms: 200 = 2s */
@@ -175,8 +233,7 @@ static void drive_scan(void){
     for (int i = 0; i < n; i++) {
         if (!all[i].removable || !all[i].online) continue;
         if (k < DRV_MAX) drv[k++] = all[i];
-        for (int j = 0; j < 16 && all[i].name[j]; j++) sig = sig*31u + (uint8_t)all[i].name[j];
-        sig = sig*31u + (uint32_t)all[i].sectors;
+        sig = srv_drv_sig_one(sig, all[i].name, all[i].sectors);
     }
     if (sig != drv_sig) { drv_sig = sig; ndrv = k; drv_changed = 1; }
 }
@@ -189,6 +246,9 @@ static int drv_wr_u(char *o, uint64_t v){
     return m;
 }
 static void drv_size_str(const blk_info_t *d, char *out){
+#ifdef TRIXIE_RS_SERVER
+    rs_srv_drv_size_str(d->sectors, d->sector_size, out); return;
+#else
     uint64_t mb = (d->sectors * (uint64_t)d->sector_size) >> 20;
     int n;
     if (mb >= 1024) {
@@ -200,6 +260,7 @@ static void drv_size_str(const blk_info_t *d, char *out){
         n = drv_wr_u(out, mb);
         out[n++] = ' '; out[n++] = 'M'; out[n++] = 'B'; out[n] = 0;
     }
+#endif
 }
 static void draw_drive_icon(int i, int W){
     int x = W - 84, y = TOPBAR_H + 18 + i*90;
@@ -251,9 +312,13 @@ static void draw_app_icon(int idx, int x, int y, int hov){
 }
 
 static void fmt_clock(char out[6], uint32_t sec){
+#ifdef TRIXIE_RS_SERVER
+    rs_srv_fmt_clock(sec, out);
+#else
     uint32_t hh = (sec/3600)%24, mm = (sec/60)%60;
     out[0]='0'+hh/10; out[1]='0'+hh%10; out[2]=':';
     out[3]='0'+mm/10; out[4]='0'+mm%10; out[5]=0;
+#endif
 }
 
 static void scpy2(char *d, const char *s, int n){ int i=0; if(n<=0) return; for(;i<n-1&&s&&s[i];i++) d[i]=s[i]; d[i]=0; }
@@ -489,9 +554,8 @@ void _start(void){
                 }
                 menu_open = 0; last_mx = -999;
             }
-            for (int i = 0; i < dyn_n && !handled; i++) {
-                int sx = dock_x + 6 + i*SLOT_W;
-                if (mx >= sx && mx < sx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H) {
+            { int dslot = srv_dock_slot(mx, my, dock_x, dock_y, dyn_n);
+              if (!handled && dslot >= 0) { int i = dslot;
                     /* App ja aberto: restaura (se minimizado) e foca; senao abre */
                     int found_tid = 0, was_min = 0;
                     for (int wi = 0; wi < nwin; wi++) if (seqs2(wins[wi].title, dyn[i].title)) { found_tid = wins[wi].tid; was_min = wins[wi].minimized; break; }
@@ -515,20 +579,21 @@ void _start(void){
                 if (wn->minimized) continue; /* janela oculta: sem cliques na decoracao */
                 int focwn = (wn->tid == focused_tid);
                 if ((pass == 1) == focwn) continue; /* passe 0: so a focada; passe 1: as demais */
+                int hit = srv_title_hit(mx, my, wn->wx, wn->wy, wn->ww, wn->wh);
                 /* Botao fechar (vermelho) */
-                if (mx >= wn->wx+10 && mx < wn->wx+24 && my >= wn->wy+8 && my < wn->wy+24) {
+                if (hit == 1) {
                     sys_kill(wn->tid);
                     if (focused_tid == wn->tid) focused_tid = 0;
                     handled = 1; break;
                 }
                 /* Botao minimizar (amarelo) */
-                if (mx >= wn->wx+28 && mx < wn->wx+42 && my >= wn->wy+8 && my < wn->wy+24) {
+                if (hit == 2) {
                     sys_win_minimize(wn->tid, 1);
                     if (focused_tid == wn->tid) focused_tid = 0;
                     handled = 1; break;
                 }
                 /* Botao maximizar (verde): maximiza na area util ou restaura */
-                if (mx >= wn->wx+46 && mx < wn->wx+60 && my >= wn->wy+8 && my < wn->wy+24) {
+                if (hit == 3) {
                     if (wn->maximized) {
                         sys_win_resize(wn->tid, wn->rx, wn->ry, wn->rw, wn->rh, 0);
                     } else {
@@ -539,11 +604,11 @@ void _start(void){
                     focused_tid = wn->tid; sys_win_focus(wn->tid);
                     handled = 1; break;
                 }
-                if (mx >= wn->wx && mx < wn->wx+wn->ww && my >= wn->wy && my < wn->wy+wn->wh) {
+                if (hit == 4 || hit == 5) {
                     focused_tid = wn->tid;
                     sys_win_focus(wn->tid);
                     /* Barra de titulo: duplo clique maximiza/restaura; simples arrasta */
-                    if (my >= wn->wy && my < wn->wy+34 && mx >= wn->wx+64) {
+                    if (hit == 5) {
                         static int last_title_tid = 0; static long last_title_tick = 0;
                         long now = sys_ticks();
                         if (wn->tid == last_title_tid && now - last_title_tick < 120) {
@@ -573,10 +638,8 @@ void _start(void){
             } else {
                 for (int wi = 0; wi < nwin; wi++) if (wins[wi].tid == drag_tid) {
                     win_info_t *wn = &wins[wi];
-                    int nwx = mx - drag_dx, nwy = my - drag_dy;
-                    if (nwx < 0) nwx = 0; if (nwy < TOPBAR_H) nwy = TOPBAR_H;
-                    if (nwx > W - wn->ww) nwx = W - wn->ww;
-                    if (nwy > H - wn->wh) nwy = H - wn->wh;
+                    int nwx, nwy;
+                    srv_drag_clamp(mx, my, drag_dx, drag_dy, wn->ww, wn->wh, W, H, &nwx, &nwy);
                     if (nwx != wn->wx || nwy != wn->wy) {
                         wn->wx = nwx; wn->wy = nwy; wn->x = nwx + 1; wn->y = nwy + 34;
                         sys_win_move(drag_tid, nwx, nwy);
@@ -670,11 +733,7 @@ void _start(void){
              * hov_prev e' do loop e atualiza TODO ciclo (inclusive
              * nos que dormem): static aninhado so atualizava em frame
              * desenhado e a 1a entrada era tratada como init. */
-            int hov_now = -1;
-            for (int di2 = 0; di2 < dyn_n; di2++) {
-                int hsx = dock_x + 6 + di2*SLOT_W;
-                if (mx >= hsx && mx < hsx+SLOT_W && my >= dock_y && my < dock_y+DOCK_H) { hov_now = di2; break; }
-            }
+            int hov_now = srv_dock_slot(mx, my, dock_x, dock_y, dyn_n);
             int hov_changed = (hov_now != hov_prev);
             if (hov_prev == -2) hov_changed = (hov_now >= 0);
             int hov_old = hov_prev;
