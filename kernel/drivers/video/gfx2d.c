@@ -1412,7 +1412,15 @@ static void bmp_blit_cached(bmp_scaled_cache_t *e,int x,int y,int radius){
         if (e->ggtt!=~0u && irongfx_begin()==0) {
             irongfx_emit_copy(blt_back_ggtt, front.pitch, x+sx0, y+sy0,
                               e->ggtt, e->pitch, sx0, sy0, sx1-sx0, sy1-sy0);
-            if (irongfx_end_fence()) {
+            uint32_t bfence = irongfx_end_fence();
+            /* SINCRONO de proposito: a copia e assincrona deixava a
+             * GPU terminar DEPOIS das escritas CPU do mesmo pass
+             * (decoracao/texto/dock desenhados em seguida no mesmo
+             * rect clipado) — o HW mostrava dock/menu/info
+             * sumindo ou pela metade. Espera curta na fence (a
+             * copia e' sub-ms; teto interno do wait e' curto);
+             * falhou, refaz em CPU abaixo (fonte imutavel). */
+            if (bfence && irongfx_wait_fence(bfence)) {
                 gpu_done=1; gpu_bmp_blits++;
                 static int bmp_gpu_logged;
                 if(!bmp_gpu_logged){ bmp_gpu_logged=1; serial_write("[KLOG] gfx2d: BMP tema/wallpaper via BCS ativo\n"); }

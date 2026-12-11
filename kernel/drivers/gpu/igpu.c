@@ -51,6 +51,18 @@ static const char *igpu_name(uint16_t id){
         if (haswell_ids[i].id==id) return haswell_ids[i].name;
     return "Intel VGA (geracao nao catalogada)";
 }
+/* So a familia Haswell/CrystalWell tem offsets validados aqui
+ * (planes 0x70000, BCS ring, GGTT 32-bit, GDRST...). Outras
+ * geracoes (Broadwell+ trocou planes/GGTT; pre-Sandy outra
+ * familia) NAO sao programadas: probe reporta, driver cala —
+ * gfx2d segue no framebuffer GOP via CPU. (O i915 cobre Gen2..12
+ * com tabelas por plataforma; aqui cada geracao nova exige
+ * conferir o mapa de registradores antes de habilitar.) */
+static int igpu_id_supported(uint16_t id){
+    for (unsigned i=0;i<sizeof(haswell_ids)/sizeof(haswell_ids[0]);++i)
+        if (haswell_ids[i].id==id) return 1;
+    return 0;
+}
 
 static uint32_t mmio_rd(uint32_t reg){
     return *(volatile uint32_t*)(mmio_base + reg);
@@ -997,6 +1009,10 @@ void igpu_init(int blt_test) {
             serial_write(" bar0="); puthex32((uint32_t)(bar0_addr>>32)); puthex32((uint32_t)bar0_addr);
             serial_write(" size="); puthex32((uint32_t)mmio_size); serial_write("\n");
 
+            if (!igpu_id_supported(dev_id)) {
+                serial_write("[KLOG] IGPU: geracao nao suportada (so Haswell/CrystalWell por enquanto) — fallback software total, nenhum registrador programado\n");
+                return;
+            }
             /* Dumps do estado herdado; Degrau 4a adota o plane primario
              * reaplicando os mesmos valores antes de cursor/blitter. */
             dump_pci_config();

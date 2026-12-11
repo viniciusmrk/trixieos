@@ -280,7 +280,7 @@ static void stress_task(void) { for(int i=0;i<100;++i){ __atomic_fetch_add(&stre
 
 /* Servidor grafico mora no disco (HD/USB), como no Linux:
  * o kernel so fornece drivers + syscalls. Retorna quando ele sai. */
-static int launch_graphics_server(void){
+static int launch_graphics_server(int wait_dead){
     if (!vfs_is_mounted()) return -1;
     if (proc_exec("/sistema/servidor-grafico/bin/servidor-grafico", 0) != 0) return -1;
     /* tid do servidor registrado em proc_exec (por construcao);
@@ -289,11 +289,27 @@ static int launch_graphics_server(void){
     char nb[16]; nb[0]=0; u32_to_dec(nb, (uint32_t)srv);
     serial_write("[KLOG] servidor grafico iniciado do disco tid=");
     serial_write(nb); serial_write("\n");
-    /* Dormir de verdade (nao polling): o idle roda no BSP e o CPU%
-     * do nucleo 0 reflete carga real, nao o loop de espera. */
-    while (sched_task_alive(srv)) { sched_sleep_ms(50); }
-    serial_write("[KLOG] servidor grafico saiu\n");
+    /* wait_dead=1 (shell de debug "desktop"): dorme de verdade ate
+     * o servidor sair. wait_dead=0 (boot): NAO espera — esperar aqui
+     * prendia o kmain para sempre e logsvc/log-flush nunca nasciam
+     * (boot.log nao salvava nunca no uso normal). */
+    if (wait_dead) {
+        while (sched_task_alive(srv)) { sched_sleep_ms(50); }
+        serial_write("[KLOG] servidor grafico saiu\n");
+    }
     return 0;
+}
+
+/* Adiado de proposito: o load do logsvc e o flush de seguranca
+ * disputavam vfs_lock/AHCI com o warm de BMPs do servidor
+ * recem-nascido e os dois loads travavam (desktop nao entrava,
+ * boot.log nao salvava). 3s bastam no HW (warm e' sub-segundo);
+ * o logsvc ainda dorme 5s internos antes do primeiro flush. */
+static void logsvc_launcher(void){
+    sched_sleep_ms(3000);
+    if (proc_exec("/sistema/servidor-grafico/bin/logsvc", 0) == 0)
+        serial_write("[KLOG] logsvc iniciado (disco)\n");
+    log_service_start();
 }
 
 void kmain(uint32_t magic, uint32_t info_addr) {
@@ -584,18 +600,16 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     serial_write("[KLOG] Kernel base inicializado.\n");
     /* Sem desktop no kernel: servidor grafico vem do disco (HD/USB),
      * como no Linux. Se nao existir, cai para o shell de texto. */
+    /* (logsvc adiado abaixo: ver logsvc_launcher) */
     if (vfs_is_mounted()) {
         serial_write("[KLOG] Iniciando servidor grafico (disco)...\n");
         boot_step("start desktop", 0x00FFD700);
-        if (launch_graphics_server() != 0)
+        if (launch_graphics_server(0) != 0)
             serial_write("[KLOG] servidor grafico nao encontrado no disco\n");
-        /* logsvc DEPOIS do servidor: sem disputa de VFS/AHCI com o
-         * load do ELF (era a causa do 'desktop nao entrou'). */
-        if (proc_exec("/sistema/servidor-grafico/bin/logsvc", 0) == 0)
-            serial_write("[KLOG] logsvc iniciado (disco)\n");
-        /* Rede de seguranca do kernel entra SO agora (pos-servidor):
-         * flush de delta de 2s sem competir com os loads do boot. */
-        log_service_start();
+        /* logsvc + flush de seguranca adiados (task propria):
+         * concorrencia com o warm do servidor travava os dois
+         * loads no vfs_lock/AHCI. */
+        sched_spawn(logsvc_launcher, "logsvc-launch");
     }
 
     /* Simple early shell (Fase 0 debug) */
@@ -770,7 +784,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
                     cy+=16;
                 } else if (strcmp(line, "desktop") == 0) {
                     /* Relanca o servidor grafico do disco */
-                    if (launch_graphics_server() != 0)
+                    if (launch_graphics_server(1) != 0)
                         serial_write("servidor grafico nao encontrado no disco\n");
                     fb_fill_rect(0, shell_y, g_fb.width, g_fb.height - shell_y, 0x00101828);
                     cy = shell_y; cx = 16;
