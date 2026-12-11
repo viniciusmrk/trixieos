@@ -184,3 +184,198 @@ pub extern "C" fn rs_kbd_pop() -> i32 {
         c as i32
     }
 }
+
+// ---------------- driver completo (init + IRQ + getchar) ----------------
+
+extern "C" {
+    fn serial_write(s: *const u8);
+    fn usb_poll();
+    fn sched_current_id() -> i32;
+    fn sched_sleep_ms(ms: u32);
+    fn waitqueue_init(wq: *mut u8);
+    fn waitqueue_add(wq: *mut u8, id: i32);
+    fn waitqueue_remove(wq: *mut u8, id: i32);
+    fn waitqueue_wake_one(wq: *mut u8);
+    fn waitqueue_wake_all(wq: *mut u8);
+}
+
+static KBD_LOCK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+// waitqueue_t do C (72 bytes) como armazenamento opaco: o layout
+// pertence ao sched.c; so passamos o ponteiro de volta.
+static mut KBD_WQ: [u32; 18] = [0; 18];
+
+fn wq_ptr() -> *mut u8 {
+    unsafe { core::ptr::addr_of_mut!(KBD_WQ) as *mut u8 }
+}
+fn lock_acquire() {
+    use core::sync::atomic::Ordering;
+    loop {
+        if KBD_LOCK
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+        while KBD_LOCK.load(Ordering::Relaxed) != 0 {
+            unsafe { core::arch::asm!("pause") };
+        }
+    }
+}
+fn lock_release() {
+    KBD_LOCK.store(0, core::sync::atomic::Ordering::Release);
+}
+fn irq_save() -> u64 {
+    let f: u64;
+    unsafe { core::arch::asm!("pushfq; pop {}", out(reg) f, options(nomem, nostack)) };
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    f
+}
+fn irq_restore(f: u64) {
+    unsafe { core::arch::asm!("push {}; popfq", in(reg) f, options(nomem, nostack)) };
+}
+#[inline]
+fn inb(port: u16) -> u8 {
+    let v: u8;
+    unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack)) }
+    v
+}
+#[inline]
+fn outb(port: u16, val: u8) {
+    unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack)) }
+}
+fn ps2_wait_w() -> i32 {
+    for _ in 0..100000 {
+        if inb(0x64) & 2 == 0 {
+            return 0;
+        }
+    }
+    -1
+}
+fn ps2_wait_r() -> i32 {
+    for _ in 0..100000 {
+        if inb(0x64) & 1 != 0 {
+            return 0;
+        }
+    }
+    -1
+}
+
+#[no_mangle]
+pub extern "C" fn keyboard_init() {
+    rs_kbd_init_state();
+    KBD_LOCK.store(0, core::sync::atomic::Ordering::Release);
+    unsafe { waitqueue_init(wq_ptr()) };
+    // basic i8042 init (mesma sequencia do C)
+    ps2_wait_w();
+    outb(0x64, 0xAD); // disable keyboard
+    ps2_wait_w();
+    outb(0x64, 0xA7); // disable aux
+    while inb(0x64) & 1 != 0 {
+        inb(0x60);
+    }
+    ps2_wait_w();
+    outb(0x64, 0x20);
+    if ps2_wait_r() == 0 {
+        let mut cfg = inb(0x60);
+        cfg |= 1; // keyboard interrupt enable
+        cfg &= !(1u8 << 4); // enable keyboard clock
+        cfg |= 1u8 << 6; // scancode translation
+        ps2_wait_w();
+        outb(0x64, 0x60);
+        ps2_wait_w();
+        outb(0x60, cfg);
+    }
+    ps2_wait_w();
+    outb(0x64, 0xAE); // enable keyboard
+    unsafe { serial_write(b"[KLOG] Teclado PS/2 inicializado\n\0".as_ptr()) };
+}
+
+#[no_mangle]
+pub extern "C" fn keyboard_handle_irq() {
+    let st = inb(0x64);
+    if st & 0x01 == 0 {
+        return;
+    }
+    if st & 0x20 != 0 {
+        return; // AUX/mouse data, leave for IRQ12 handler
+    }
+    let sc = inb(0x60);
+    let f = irq_save();
+    lock_acquire();
+    let queued = rs_kbd_feed(sc);
+    lock_release();
+    irq_restore(f);
+    if queued == 1 {
+        unsafe { waitqueue_wake_one(wq_ptr()) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn keyboard_push(c: u8) {
+    if c == 0 {
+        return;
+    }
+    let f = irq_save();
+    lock_acquire();
+    let queued = rs_kbd_push(c);
+    lock_release();
+    irq_restore(f);
+    if queued == 1 {
+        unsafe { waitqueue_wake_one(wq_ptr()) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn input_wake_all() {
+    unsafe { waitqueue_wake_all(wq_ptr()) };
+}
+#[no_mangle]
+pub extern "C" fn input_waitqueue_add(id: i32) {
+    unsafe { waitqueue_add(wq_ptr(), id) };
+}
+#[no_mangle]
+pub extern "C" fn input_waitqueue_remove(id: i32) {
+    unsafe { waitqueue_remove(wq_ptr(), id) };
+}
+
+#[no_mangle]
+pub extern "C" fn keyboard_try_getchar() -> i32 {
+    let f = irq_save();
+    lock_acquire();
+    let c = rs_kbd_pop();
+    lock_release();
+    irq_restore(f);
+    c
+}
+
+#[no_mangle]
+pub extern "C" fn keyboard_getchar() -> i32 {
+    let id = unsafe { sched_current_id() };
+    loop {
+        unsafe { usb_poll() };
+        let f = irq_save();
+        lock_acquire();
+        if rs_kbd_peek() >= 0 {
+            let c = rs_kbd_pop();
+            lock_release();
+            irq_restore(f);
+            unsafe { waitqueue_remove(wq_ptr(), id) };
+            return c;
+        }
+        lock_release();
+        irq_restore(f);
+        // enqueue then recheck to avoid lost wakeup
+        unsafe { waitqueue_add(wq_ptr(), id) };
+        unsafe { usb_poll() };
+        let f2 = irq_save();
+        lock_acquire();
+        let has = rs_kbd_peek() >= 0;
+        lock_release();
+        irq_restore(f2);
+        if has {
+            unsafe { waitqueue_remove(wq_ptr(), id) };
+            continue;
+        }
+        unsafe { sched_sleep_ms(10) };
+    }
+}

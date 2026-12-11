@@ -1,12 +1,12 @@
-//! Mouse PS/2 em Rust — estagio 1: decode de pacotes.
+//! Mouse PS/2 em Rust — driver completo (init + IRQ via portas).
 //!
-//! Porta 1:1 do handler em `kernel/drivers/input/ps2mouse.c`:
-//! sync pelo bit3 do primeiro byte, pacote de 3 bytes, overflow
-//! (bits 6/7 do byte0) descarta delta, sign-extension de dx/dy
-//! pelos bits 4/5, Y invertido, clamp na tela. A E/S de porta
-//! (0x60/0x64), a sequencia de init do dispositivo e o wakeup
-//! (`input_wake_all`) ficam no C, que chama `rs_ps2_feed` por
-//! byte lido e acorda leitores quando o retorno e' 1.
+//! Porta 1:1 do antigo `kernel/drivers/input/ps2mouse.c`: sync
+//! pelo bit3 do byte0, pacote de 3 bytes, overflow (bits 6/7)
+//! descarta delta, sign-extension dx/dy (bits 4/5), Y invertido,
+//! clamp na tela, sequencia de init do aux (settle + defaults/
+//! taxa/resolucao/escala/enable) e log dos primeiros pacotes.
+//! Com TRIXIE_RS_PS2, expoe ps2mouse_init/handle_irq/getters;
+//! sem a define, o .c original volta.
 
 #![no_std]
 
@@ -130,6 +130,189 @@ pub unsafe extern "C" fn rs_ps2_last_pkt(out: *mut u8) {
             out.add(i).write(PKT[i]);
         }
     }
+}
+
+// ---------------- driver completo (init + IRQ via portas) ----------------
+
+extern "C" {
+    fn serial_write(s: *const u8);
+    fn serial_write_nolock(s: *const u8);
+    fn gfx2d_width() -> u32;
+    fn gfx2d_height() -> u32;
+    fn input_wake_all();
+}
+
+#[inline]
+fn inb(port: u16) -> u8 {
+    let v: u8;
+    unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack)) }
+    v
+}
+#[inline]
+fn outb(port: u16, val: u8) {
+    unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack)) }
+}
+fn ps2_wait_write() -> i32 {
+    for _ in 0..100000 {
+        if inb(0x64) & 2 == 0 {
+            return 0;
+        }
+    }
+    -1
+}
+fn ps2_wait_read() -> i32 {
+    for _ in 0..100000 {
+        if inb(0x64) & 1 != 0 {
+            return 0;
+        }
+    }
+    -1
+}
+fn ps2_send_cmd(cmd: u8) {
+    ps2_wait_write();
+    outb(0x64, cmd);
+}
+fn ps2_send_mouse(cmd: u8) {
+    ps2_wait_write();
+    outb(0x64, 0xD4);
+    ps2_wait_write();
+    outb(0x60, cmd);
+}
+
+#[no_mangle]
+pub extern "C" fn ps2mouse_init() {
+    rs_ps2_init_state();
+    // enable aux device
+    ps2_send_cmd(0xA8);
+    // enable IRQ12 in controller config byte
+    ps2_send_cmd(0x20);
+    if ps2_wait_read() == 0 {
+        let mut cfg = inb(0x60);
+        cfg |= 2; // enable IRQ12
+        cfg &= !(1u8 << 5); // enable aux clock
+        ps2_send_cmd(0x60);
+        ps2_wait_write();
+        outb(0x60, cfg);
+    }
+    // Touchpads reais sao lentos apos enable: settle + sequencia
+    // completa (defaults, taxa 100/s, resolucao 4/mm, escala 1:1,
+    // enable por ultimo) — mesma do C.
+    for _ in 0..800000 {
+        unsafe { core::arch::asm!("pause") };
+    }
+    const SEQ: [(u8, i32); 5] = [(0xF6, -1), (0xF3, 100), (0xE8, 2), (0xE6, -1), (0xF4, -1)];
+    for &(cmd, param) in SEQ.iter() {
+        ps2_send_mouse(cmd);
+        if ps2_wait_read() == 0 {
+            inb(0x60);
+        }
+        if param >= 0 {
+            ps2_wait_write();
+            outb(0x60, param as u8);
+            if ps2_wait_read() == 0 {
+                inb(0x60);
+            }
+        }
+    }
+    rs_ps2_set_ready(1);
+    unsafe { serial_write(b"[KLOG] PS/2 mouse inicializado\n\0".as_ptr()) };
+}
+
+fn p2dec_to(v: i32, out: *mut u8) -> usize {
+    let mut t = [0u8; 12];
+    let mut j = 0usize;
+    let mut x = v;
+    let mut n = 0usize;
+    if x == 0 {
+        unsafe { out.write(b'0') };
+        return 1;
+    }
+    if x < 0 {
+        unsafe { out.write(b'-') };
+        n += 1;
+        x = -x;
+    }
+    while x > 0 {
+        t[j] = b'0' + (x % 10) as u8;
+        j += 1;
+        x /= 10;
+    }
+    while j > 0 {
+        j -= 1;
+        unsafe { out.add(n).write(t[j]) };
+        n += 1;
+    }
+    n
+}
+
+#[no_mangle]
+pub extern "C" fn ps2mouse_handle_irq() {
+    let st = inb(0x64);
+    if st & 0x01 == 0 {
+        return;
+    }
+    if st & 0x20 == 0 {
+        return; // not from aux (igual ao C: exige o bit AUX)
+    }
+    let b = inb(0x60);
+    let r = rs_ps2_feed(b, unsafe { gfx2d_width() }, unsafe { gfx2d_height() });
+    if r < 1 {
+        return;
+    }
+    let pc = rs_ps2_packet_count();
+    if pc <= 4 {
+        let mut line = [0u8; 96];
+        let mut n = 0usize;
+        let put = |line: &mut [u8; 96], n: &mut usize, s: &[u8]| {
+            for &c in s {
+                if *n < line.len() - 1 {
+                    line[*n] = c;
+                    *n += 1;
+                }
+            }
+        };
+        put(&mut line, &mut n, b"[KLOG] PS2 mouse pkt ");
+        n += p2dec_to(pc as i32, unsafe { line.as_mut_ptr().add(n) });
+        put(&mut line, &mut n, b" b0=");
+        n += p2dec_to(unsafe { PKT[0] as i32 }, unsafe { line.as_mut_ptr().add(n) });
+        put(&mut line, &mut n, b" b1=");
+        n += p2dec_to(unsafe { PKT[1] as i32 }, unsafe { line.as_mut_ptr().add(n) });
+        put(&mut line, &mut n, b" b2=");
+        n += p2dec_to(unsafe { PKT[2] as i32 }, unsafe { line.as_mut_ptr().add(n) });
+        put(&mut line, &mut n, b" ready=");
+        n += p2dec_to(rs_ps2_ready(), unsafe { line.as_mut_ptr().add(n) });
+        put(&mut line, &mut n, b"\n");
+        line[n] = 0;
+        unsafe { serial_write_nolock(line.as_ptr()) };
+    }
+    if r == 1 {
+        unsafe { input_wake_all() };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ps2mouse_ready() -> i32 {
+    rs_ps2_ready()
+}
+#[no_mangle]
+pub extern "C" fn ps2mouse_x() -> i32 {
+    rs_ps2_x()
+}
+#[no_mangle]
+pub extern "C" fn ps2mouse_y() -> i32 {
+    rs_ps2_y()
+}
+#[no_mangle]
+pub extern "C" fn ps2mouse_btn() -> i32 {
+    rs_ps2_btn()
+}
+#[no_mangle]
+pub unsafe extern "C" fn ps2mouse_get_delta(dx: *mut i32, dy: *mut i32) -> i32 {
+    rs_ps2_get_delta(dx, dy)
+}
+#[no_mangle]
+pub extern "C" fn ps2mouse_packet_count() -> u32 {
+    rs_ps2_packet_count()
 }
 
 #[no_mangle]

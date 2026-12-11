@@ -1,3 +1,4 @@
+#ifndef TRIXIE_RS_KEYBOARD
 #include <kernel/drivers/input/keyboard.h>
 #include <kernel/port.h>
 #include <kernel/serial.h>
@@ -213,3 +214,4 @@ int keyboard_try_getchar(void) {
     irq_restore(f);
     return c;
 }
+#endif /* !TRIXIE_RS_KEYBOARD — com a define, quem prove os simbolos e' kernel/rust/keyboard */

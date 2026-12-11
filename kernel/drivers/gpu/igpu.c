@@ -6,6 +6,13 @@
 #include <kernel/string.h>
 #include <kernel/spinlock.h>
 
+#ifdef TRIXIE_RS_IGPU
+/* Builders BCS em Rust (kernel/rust/igpu): montam os dwords do
+ * XY_COLOR_BLT/XY_SRC_COPY_BLT; ring, fence e MMIO ficam aqui. */
+extern void rs_blt_color_cmd(uint32_t *out, uint32_t dst_ggtt, uint32_t pitch, int x, int y, int w, int h, uint32_t cor);
+extern void rs_blt_src_copy_cmd(uint32_t *out, uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy, uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h);
+#endif
+
 /* Driver Intel iGPU (Gen7/7.5 Haswell) — retomada em degraus:
  *   Degrau 0: probe PCI + dump de MMIO do estado que BIOS/GOP deixou.
  *   Degrau 1: cursor HW (plane CUR) sobre o pipe que o GOP ja ligou.
@@ -503,18 +510,25 @@ static int blt_wait_fence_fwd(uint32_t seq){ return blt_wait_fence(seq); }
 
 static void emit_color_blt(uint32_t dst_ggtt, uint32_t pitch, int x,int y,int w,int h,uint32_t cor){
     uint32_t d[6];
+#ifdef TRIXIE_RS_IGPU
+    rs_blt_color_cmd(d, dst_ggtt, pitch, x, y, w, h, cor);
+#else
     d[0] = (2u<<29)|(0x50u<<22)|0x300000u|4u;            /* XY_COLOR_BLT len=6-2 */
     d[1] = pitch | (0xF0u<<16) | (1u<<24)|(1u<<25); /* 32bpp SRCCOPY; pitch linear em BYTES (vol10) */
     d[2] = ((uint32_t)y<<16)|(uint32_t)x;
     d[3] = ((uint32_t)(y+h)<<16)|(uint32_t)(x+w);        /* XY2 exclusivo */
     d[4] = dst_ggtt; /* base = origem da superficie (engine soma o rect) */
     d[5] = cor;
+#endif
     blt_emit(d,6);
 }
 
 static void emit_src_copy_blt(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int dy,
                               uint32_t src_ggtt, uint32_t src_pitch, int sx,int sy,int w,int h){
     uint32_t d[8];
+#ifdef TRIXIE_RS_IGPU
+    rs_blt_src_copy_cmd(d, dst_ggtt, dst_pitch, dx, dy, src_ggtt, src_pitch, sx, sy, w, h);
+#else
     d[0] = (2u<<29)|(0x53u<<22)|0x300000u|6u;            /* XY_SRC_COPY_BLT len=8-2 */
     d[1] = dst_pitch | (0xCCu<<16) | (1u<<24)|(1u<<25); /* ROP3 0xCC = saida S (i915); pitch em bytes */
     d[2] = ((uint32_t)dy<<16)|(uint32_t)dx;
@@ -523,6 +537,7 @@ static void emit_src_copy_blt(uint32_t dst_ggtt, uint32_t dst_pitch, int dx,int 
     d[5] = ((uint32_t)sy<<16)|(uint32_t)sx;
     d[6] = src_pitch;                                    /* DW6: pitch em BYTES (provado pelo diag: 236 = stride 16B) */
     d[7] = src_ggtt; /* base = origem da superficie src */
+#endif
     blt_emit(d,8);
 }
 

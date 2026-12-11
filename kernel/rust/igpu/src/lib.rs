@@ -56,6 +56,69 @@ fn bit_is_free(word: u64, b: u32) -> bool {
     word & (1u64 << b) == 0
 }
 
+/// Monta os 6 dwords de um XY_COLOR_BLT (fill solido 32bpp),
+/// identico ao emit_color_blt do C.
+///
+/// # Safety
+/// `out` valido para 6 escritas de u32.
+#[no_mangle]
+pub unsafe extern "C" fn rs_blt_color_cmd(
+    out: *mut u32,
+    dst_ggtt: u32,
+    pitch: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    cor: u32,
+) {
+    if out.is_null() {
+        return;
+    }
+    unsafe {
+        out.add(0).write((2u32 << 29) | (0x50u32 << 22) | 0x300000u32 | 4u32);
+        out.add(1).write(pitch | (0xF0u32 << 16) | (1u32 << 24) | (1u32 << 25));
+        out.add(2).write(((y as u32) << 16) | (x as u32));
+        out.add(3).write((((y.wrapping_add(h)) as u32) << 16) | ((x.wrapping_add(w)) as u32));
+        out.add(4).write(dst_ggtt);
+        out.add(5).write(cor);
+    }
+}
+
+/// Monta os 8 dwords de um XY_SRC_COPY_BLT (ROP3 0xCC = saida S),
+/// identico ao emit_src_copy_blt do C.
+///
+/// # Safety
+/// `out` valido para 8 escritas de u32.
+#[no_mangle]
+pub unsafe extern "C" fn rs_blt_src_copy_cmd(
+    out: *mut u32,
+    dst_ggtt: u32,
+    dst_pitch: u32,
+    dx: i32,
+    dy: i32,
+    src_ggtt: u32,
+    src_pitch: u32,
+    sx: i32,
+    sy: i32,
+    w: i32,
+    h: i32,
+) {
+    if out.is_null() {
+        return;
+    }
+    unsafe {
+        out.add(0).write((2u32 << 29) | (0x53u32 << 22) | 0x300000u32 | 6u32);
+        out.add(1).write(dst_pitch | (0xCCu32 << 16) | (1u32 << 24) | (1u32 << 25));
+        out.add(2).write(((dy as u32) << 16) | (dx as u32));
+        out.add(3).write((((dy.wrapping_add(h)) as u32) << 16) | ((dx.wrapping_add(w)) as u32));
+        out.add(4).write(dst_ggtt);
+        out.add(5).write(((sy as u32) << 16) | (sx as u32));
+        out.add(6).write(src_pitch);
+        out.add(7).write(src_ggtt);
+    }
+}
+
 /// Aloca run contiguo de `npages` slots. Retorna offset ou -1.
 #[no_mangle]
 pub extern "C" fn rs_ggtt_alloc_run(npages: u32) -> i64 {
