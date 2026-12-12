@@ -569,13 +569,22 @@ pub unsafe extern "C" fn rs_igpu_wait_vblank(mmio: *mut u8, frame_now: u32) -> i
     if mmio.is_null() || frame_now == 0 {
         return -1;
     }
-    for _ in 0..20000 {
+    // Deadline por tempo (~40ms+): um frame a 60Hz leva 16.7ms e o
+    // poll antigo (20k leituras MMIO) cobria so poucos ms — a
+    // precopia do flip comecava ANTES do latch, escrevendo no
+    // buffer ainda escaneado (fragmentacao/info sumindo no HW).
+    let t0 = rdtsc();
+    let mut i = 0u32;
+    loop {
         if rs_igpu_frame_counter(mmio) != frame_now {
             return 0;
         }
+        if i & 63 == 0 && rdtsc().wrapping_sub(t0) > 150_000_000 {
+            return -1;
+        }
+        i += 1;
         pause();
     }
-    -1
 }
 
 /// Invalida a TLB da GT (GFX_FLSH_CNTL_GEN6 bit0 + posting read).

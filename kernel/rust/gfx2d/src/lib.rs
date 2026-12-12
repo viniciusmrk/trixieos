@@ -2897,7 +2897,8 @@ fn bmp_blit_cached(e: *mut BmpScaledCache, x: i32, y: i32, radius: i32) {
             if (*e).ggtt != !0u32 && irongfx_begin() == 0 {
                 irongfx_emit_copy(BLT_BACK_GGTT, FRONT.pitch, x + sx0, y + sy0, (*e).ggtt, (*e).pitch, sx0, sy0, sx1 - sx0, sy1 - sy0);
                 let bfence = irongfx_end_fence();
-                if bfence != 0 && irongfx_wait_fence(bfence) != 0 {
+                let bw_ok = bfence != 0 && irongfx_wait_fence(bfence) != 0;
+                if bw_ok {
                     gpu_done = 1;
                     GPU_BMP_BLITS += 1;
                     static mut BMP_GPU_LOGGED: i32 = 0;
