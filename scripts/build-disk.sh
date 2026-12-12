@@ -52,7 +52,9 @@ build_app_rs calculadora calculadora "$STAGE/aplicativos/Calculadora/bin/calcula
 build_app user/editor.c      "$STAGE/aplicativos/Bloco de Notas/bin/editor"
 build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app_rs monitor monitor "$STAGE/aplicativos/Monitor/bin/monitor" || build_app user/monitor.c "$STAGE/aplicativos/Monitor/bin/monitor"
-build_app user/instalador.c  "$STAGE/aplicativos/Instalador/bin/instalador"
+build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador" || build_app user/instalador.c "$STAGE/aplicativos/Instalador/bin/instalador"
+# Pacote de exemplo p/ testar o Instalador (TXPK da Calculadora)
+python3 scripts/mk-txpk.py "$STAGE/usuario/exemplo.txpk" "$STAGE/aplicativos/Calculadora/bin/calculadora" calculadora || echo "aviso: exemplo.txpk nao gerado"
 build_app user/configuracoes.c "$STAGE/aplicativos/Configuracoes/bin/configuracoes"
 # Servidor grafico: binario completo em Rust (user/rust/server)
 # quando cargo esta presente; senao, servidor C + logica Rust

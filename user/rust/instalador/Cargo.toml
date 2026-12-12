@@ -1,0 +1,20 @@
+[package]
+name = "instalador"
+version = "0.1.0"
+edition = "2021"
+description = "Instalador de pacotes TXPK em Rust (porta 1:1 do C)"
+
+[[bin]]
+name = "instalador"
+path = "src/main.rs"
+
+[dependencies]
+trixie-irongfx = { path = "../irongfx" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+overflow-checks = false
+strip = true

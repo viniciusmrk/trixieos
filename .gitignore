@@ -32,3 +32,5 @@ user/rust/calculadora/target/
 user/rust/calculadora/Cargo.lock
 user/rust/monitor/target/
 user/rust/monitor/Cargo.lock
+user/rust/instalador/target/
+user/rust/instalador/Cargo.lock
