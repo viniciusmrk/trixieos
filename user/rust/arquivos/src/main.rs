@@ -142,7 +142,7 @@ fn scpy(d: &mut [u8], s: &[u8]) {
 fn scat(d: &mut [u8], src: &[u8]) {
     let mut i = slen(d) as usize;
     let mut j = 0;
-    while src[j] != 0 && i < d.len() - 1 {
+    while j < src.len() && src[j] != 0 && i < d.len() - 1 {
         d[i] = src[j];
         i += 1;
         j += 1;
@@ -165,10 +165,12 @@ fn sncpy(d: &mut [u8], s: &[u8], outsz: usize) {
 fn seqs(a: &[u8], b: &[u8]) -> bool {
     let mut i = 0;
     loop {
-        if a[i] != b[i] {
+        let ca = if i < a.len() { a[i] } else { 0 };
+        let cb = if i < b.len() { b[i] } else { 0 };
+        if ca != cb {
             return false;
         }
-        if a[i] == 0 {
+        if ca == 0 {
             return true;
         }
         i += 1;
