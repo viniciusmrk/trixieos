@@ -36,3 +36,5 @@ user/rust/instalador/target/
 user/rust/instalador/Cargo.lock
 user/rust/terminal/target/
 user/rust/terminal/Cargo.lock
+user/rust/editor/target/
+user/rust/editor/Cargo.lock

@@ -49,7 +49,7 @@ build_app_rs() { # crate binname dst (0 ok; 1 = caller cai p/ build_app C)
 }
 build_app user/arquivos.c    "$STAGE/aplicativos/Arquivos/bin/arquivos"
 build_app_rs calculadora calculadora "$STAGE/aplicativos/Calculadora/bin/calculadora" || build_app user/calculadora.c "$STAGE/aplicativos/Calculadora/bin/calculadora"
-build_app user/editor.c      "$STAGE/aplicativos/Bloco de Notas/bin/editor"
+build_app_rs editor editor "$STAGE/aplicativos/Bloco de Notas/bin/editor" || build_app user/editor.c "$STAGE/aplicativos/Bloco de Notas/bin/editor"
 build_app_rs terminal terminal "$STAGE/aplicativos/Terminal/bin/terminal" || build_app user/terminal.c "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app_rs monitor monitor "$STAGE/aplicativos/Monitor/bin/monitor" || build_app user/monitor.c "$STAGE/aplicativos/Monitor/bin/monitor"
 build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador" || build_app user/instalador.c "$STAGE/aplicativos/Instalador/bin/instalador"
