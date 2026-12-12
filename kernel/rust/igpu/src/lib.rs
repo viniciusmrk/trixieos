@@ -1,10 +1,10 @@
-//! Driver Intel iGPU em Rust — estagio 1: alocador bitmap da GGTT.
+//! Driver Intel iGPU em Rust - estagio 1: alocador bitmap da GGTT.
 //!
 //! Porta 1:1 da logica de `kernel/drivers/gpu/igpu.c`
 //! (`ggtt_alloc_init_locked` / `igpu_ggtt_map_pages` / unmap):
 //! bitmap de 524288 slots com first-fit por runs contiguos.
 //! A escrita dos PTEs e a invalidacao de TLB continuam no C
-//! (MMIO), que chama estas primitivas — fase seguinte move o
+//! (MMIO), que chama estas primitivas - fase seguinte move o
 //! acesso MMIO para ca (volatile_read/write atras de UnsafeCell).
 #![no_std]
 
@@ -26,7 +26,7 @@ static mut READY: bool = false;
 
 /// Inicializa o bitmap. `gtt_present` aponta para os PTEs vivos
 /// da GGTT (MMIO lido pelo C); marca ocupados os slots abaixo de
-/// `first_slot` e os vivos em [first_slot, 65536) — mesma politica
+/// `first_slot` e os vivos em [first_slot, 65536) - mesma politica
 /// do C (entradas do firmware acima de 64K sao stale pos-EBS).
 ///
 /// # Safety
@@ -294,7 +294,7 @@ pub extern "C" fn rs_ggtt_free_count() -> u32 {
 // ---------- estagio 2: sequenciamento MMIO (display/cursor/backlight) ----------
 // Transcritos 1:1 de igpu.c; a base MMIO vem do C (mmio_base) e os
 // logs/decisoes ficam no C. So validavel em HW Intel (QEMU nao
-// emula a iGPU) — de proposito identico ao codigo C removido.
+// emula a iGPU) - de proposito identico ao codigo C removido.
 
 unsafe fn mrd(base: *const u8, reg: u32) -> u32 {
     unsafe { core::ptr::read_volatile(base.add(reg as usize) as *const u32) }
@@ -515,7 +515,7 @@ pub unsafe extern "C" fn rs_igpu_pw_get(mmio: *mut u8) -> i32 {
 }
 
 /// Libera uma ref; 1 quando a ultima saiu (well desligado pelo
-/// driver — fontes BIOS/KVMR/DEBUG podem manter ligado via OR).
+/// driver - fontes BIOS/KVMR/DEBUG podem manter ligado via OR).
 #[no_mangle]
 pub unsafe extern "C" fn rs_igpu_pw_put(mmio: *mut u8) -> i32 {
     if mmio.is_null() {
@@ -628,3 +628,1503 @@ pub unsafe extern "C" fn rs_igpu_blt_wait_head(mmio: *mut u8, target: u32) -> i3
         0
     }
 }
+
+// ---------- estagio 3: driver completo (probe/BCS/GGTT/cursor) ----------
+// Estado, orquestracao, self-test e recovery do igpu.c vivem
+// aqui; o igpu.c vira shim (ops PCI/serial/PMM) com o C original
+// como fallback em #else. Transcricao 1:1 (inclui a correcao de
+// cascata de fence do recovery e a mascara do HEAD ao ring).
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+#[repr(C)]
+pub struct IgpuOps {
+    pub serial: unsafe extern "C" fn(*const u8),
+    pub pci_rd32: unsafe extern "C" fn(u8, u8, u8, u8) -> u32,
+    pub pci_wr32: unsafe extern "C" fn(u8, u8, u8, u8, u32),
+    pub pci_dev_count: unsafe extern "C" fn() -> i32,
+    pub pci_dev_at: unsafe extern "C" fn(i32, *mut u8),
+    pub pci_bar_size: unsafe extern "C" fn(u8, u8, u8, i32) -> u64,
+    pub map_mmio: unsafe extern "C" fn(u64, u64),
+    pub alloc_page: unsafe extern "C" fn() -> *mut u8,
+    pub free_page: unsafe extern "C" fn(*mut u8),
+}
+static mut IOPS: Option<IgpuOps> = None;
+fn iops() -> &'static IgpuOps {
+    unsafe { IOPS.as_ref().unwrap() }
+}
+fn sl2(s: &[u8]) {
+    unsafe { (iops().serial)(s.as_ptr()) }
+}
+fn shex(v: u32) {
+    let hex = b"0123456789ABCDEF";
+    let mut h = [0u8; 11];
+    h[0] = b'0';
+    h[1] = b'x';
+    let mut i = 7i32;
+    while i >= 0 {
+        h[(2 + (7 - i)) as usize] = hex[((v >> (i as u32 * 4)) & 0xF) as usize];
+        i -= 1;
+    }
+    h[10] = 0;
+    sl2(&h[..11]);
+}
+fn sdec2(v_in: u32) {
+    let mut v = v_in;
+    let mut t = [0u8; 16];
+    let mut j = 0usize;
+    if v == 0 {
+        sl2(b"0\0");
+        return;
+    }
+    while v > 0 {
+        t[j] = b'0' + (v % 10) as u8;
+        j += 1;
+        v /= 10;
+    }
+    while j > 0 {
+        j -= 1;
+        sl2(&[t[j], 0]);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PciDev16 {
+    bus: u8,
+    slot: u8,
+    func: u8,
+    vendor: u16,
+    device: u16,
+    class_id: u8,
+    subclass: u8,
+    progif: u8,
+    header_type: u8,
+    irq_line: u8,
+    irq_pin: u8,
+}
+
+static mut FOUND: i32 = 0;
+static mut DEV_ID: u16 = 0;
+static mut STOLEN_MB: u32 = 0;
+static mut BAR0_ADDR: u64 = 0;
+static mut MMIO_BASE: *mut u8 = core::ptr::null_mut();
+static mut MMIO_SIZE: u64 = 0;
+static mut GPU_BUS: u8 = 0;
+static mut GPU_DEV: u8 = 0;
+static mut GPU_FUNC: u8 = 0;
+static mut CUR_PG: [*mut u8; 4] = [core::ptr::null_mut(); 4];
+static mut CUR_ACTIVE: i32 = 0;
+static mut FB_GGTT_OFF: u32 = 0;
+static mut PRI_ADOPTED: i32 = 0;
+static mut GGTT_ALLOC_READY: i32 = 0;
+static GGTT_LOCK: AtomicU32 = AtomicU32::new(0);
+
+#[repr(align(4096))]
+struct Page4096([u32; 1024]);
+static mut BLT_RING: Page4096 = Page4096([0; 1024]);
+static mut BLT_SCRATCH: Page4096 = Page4096([0; 1024]);
+static mut BLT_FENCE: Page4096 = Page4096([0; 1024]);
+static mut BLT_FENCE_SRC_GGTT: u32 = 0;
+static mut BLT_FENCE_DST_GGTT: u32 = 0;
+static mut BLT_FENCE_SEQ: u32 = 0;
+static mut BLT_OK: i32 = 0;
+static mut BLT_DEAD: i32 = 0;
+static mut BLT_TAIL_OFF: u32 = 0;
+static mut BLT_SCRATCH_GGTT: u32 = 0;
+static mut BLT_RING_GGTT: u32 = 0;
+static mut BLT_RECOVERING: i32 = 0;
+static mut BLT_RECOVER_COUNT: i32 = 0;
+static mut BLT_OK_SINCE_RECOVER: u32 = 0;
+static mut BLT_CS_OFF: u32 = 0;
+static mut BLT_BATCH_START: u32 = 0;
+static mut BLT_HEAD_OFF: u32 = 0;
+static mut BLT_PREV_FENCE: u32 = 0;
+static mut BLT_BUSY_CYCLES: u64 = 0;
+static mut BLT_BUSY_START: u64 = 0;
+static mut BLT_BUSY_ACTIVE: i32 = 0;
+static mut BLT_LAST_FENCE: u32 = 0;
+
+const BCS_TAIL: u32 = 0x22030;
+const BCS_HEAD: u32 = 0x22034;
+const BCS_BASE: u32 = 0x22038;
+const BCS_CTL: u32 = 0x2203C;
+const BCS_MI_MODE: u32 = 0x2209C;
+
+unsafe fn rd(reg: u32) -> u32 {
+    unsafe { mrd(MMIO_BASE, reg) }
+}
+unsafe fn wr(reg: u32, v: u32) {
+    unsafe { mwr(MMIO_BASE, reg, v) }
+}
+unsafe fn pci32(off: u8) -> u32 {
+    unsafe { (iops().pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, off) }
+}
+fn clflush_range(p: *const u8, len: usize) {
+    unsafe {
+        let mut a = (p as u64) & !63u64;
+        let e = (p as u64) + len as u64;
+        while a < e {
+            core::arch::asm!("clflush [{a}]", a = in(reg) a, options(nostack));
+            a += 64;
+        }
+        core::arch::asm!("sfence", options(nostack));
+    }
+}
+fn sfence() {
+    unsafe { core::arch::asm!("sfence", options(nostack)) };
+}
+fn ggtt_lock_acquire() -> u64 {
+    let f: u64;
+    unsafe { core::arch::asm!("pushfq; pop {}", out(reg) f, options(nostack)) };
+    unsafe { core::arch::asm!("cli", options(nostack)) };
+    loop {
+        if GGTT_LOCK.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            break;
+        }
+        while GGTT_LOCK.load(Ordering::Relaxed) != 0 {
+            pause();
+        }
+    }
+    f
+}
+fn ggtt_lock_release(f: u64) {
+    GGTT_LOCK.store(0, Ordering::Release);
+    unsafe { core::arch::asm!("push {}; popfq", in(reg) f, options(nostack)) };
+}
+unsafe fn gt_fifo_wait() {
+    unsafe {
+        for _ in 0..20000 {
+            if mrd(MMIO_BASE, 0x120008) & 0x7F > 20 {
+                break;
+            }
+            pause();
+        }
+    }
+}
+unsafe fn gt_wr(off: u32, v: u32) {
+    unsafe {
+        gt_fifo_wait();
+        mwr(MMIO_BASE, off, v);
+    }
+}
+fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack, preserves_flags)) };
+    ((hi as u64) << 32) | lo as u64
+}
+
+const HASWELL_IDS: [(u16, &str); 15] = [
+    (0x0402, "Haswell GT2 Desktop\0"),
+    (0x0406, "Haswell GT1 Desktop\0"),
+    (0x0412, "Haswell GT2 Desktop\0"),
+    (0x0416, "Haswell GT2 Desktop\0"),
+    (0x0A06, "Haswell-ULT GT1 (HD 4200)\0"),
+    (0x0A16, "Haswell-ULT GT2 (HD 4400)\0"),
+    (0x0A22, "Haswell-ULT GT2 (HD 4600)\0"),
+    (0x0A26, "Haswell-ULT GT1\0"),
+    (0x0A2A, "Haswell-ULT GT2 (HD 4600)\0"),
+    (0x0A2E, "Haswell-ULT GT2 (HD 4600)\0"),
+    (0x0D12, "CrystalWell GT2 (Iris 5100)\0"),
+    (0x0D16, "CrystalWell GT2\0"),
+    (0x0D22, "CrystalWell Iris Pro 5200\0"),
+    (0x0D26, "CrystalWell GT2\0"),
+    (0x0D36, "CrystalWell GT3 (Iris Pro 5200)\0"),
+];
+fn model_name(id: u16) -> &'static str {
+    for (i, n) in HASWELL_IDS {
+        if i == id {
+            return n;
+        }
+    }
+    "Intel VGA (geracao nao catalogada)\0"
+}
+fn id_supported(id: u16) -> i32 {
+    for (i, _) in HASWELL_IDS {
+        if i == id {
+            return 1;
+        }
+    }
+    0
+}
+
+fn dump_pci_config() {
+    unsafe {
+        const GMS_MB: [u32; 17] = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512];
+        let ggc = pci32(0x50);
+        let bdsm = pci32(0x5C);
+        let msac = pci32(0x62);
+        let bgsm = pci32(0x70);
+        let gms = ((ggc >> 3) & 0x1F) as usize;
+        let gms_mb = if gms <= 16 { GMS_MB[gms] } else { 512 };
+        STOLEN_MB = gms_mb;
+        let ggms = (ggc >> 8) & 0x3;
+        sl2(b"[KLOG] IGPU: GGC=\0");
+        shex(ggc);
+        sl2(b" GMS(stolen)=\0");
+        sdec2(gms_mb);
+        sl2(b"MB GGMS(GTT)=\0");
+        sdec2(ggms);
+        sl2(b"MB\n\0");
+        sl2(b"[KLOG] IGPU: BDSM=\0");
+        shex(bdsm);
+        sl2(b" stolen_phys=\0");
+        shex(bdsm & 0xFFF0_0000);
+        sl2(b" MSAC=\0");
+        shex(msac);
+        sl2(b" BGSM(pci)=\0");
+        shex(bgsm);
+        sl2(b"\n\0");
+        let b2lo = pci32(0x18);
+        let b2hi = pci32(0x1C);
+        sl2(b"[KLOG] IGPU: BAR2 aperture hi=\0");
+        shex(b2hi);
+        sl2(b" lo=\0");
+        shex(b2lo);
+        sl2(b"\n\0");
+    }
+}
+fn dump_gt_regs() {
+    unsafe {
+        sl2(b"[KLOG] IGPU: GMD_ID=\0");
+        shex(rd(0x51000));
+        sl2(b" GFX_MODE=\0");
+        shex(rd(0x229C));
+        sl2(b" BGSM(mmio)=\0");
+        shex(rd(0x108100));
+        sl2(b"\n\0");
+    }
+}
+fn dump_pipe_full(tag: &[u8], tbase: u32, base: u32, has_plane: i32) -> u32 {
+    unsafe {
+        let conf = rd(base + 0x008);
+        let htot = rd(tbase);
+        let hblk = rd(tbase + 4);
+        let hsyn = rd(tbase + 8);
+        let vtot = rd(tbase + 0xC);
+        let vblk = rd(tbase + 0x10);
+        sl2(b"[KLOG] IGPU: PIPE\0");
+        sl2(tag);
+        sl2(b" CONF=\0");
+        shex(conf);
+        sl2(b" HTOT=\0");
+        shex(htot);
+        sl2(b" HBLK=\0");
+        shex(hblk);
+        sl2(b" VTOT=\0");
+        shex(vtot);
+        sl2(b" VBLK=\0");
+        shex(vblk);
+        sl2(b" HSYNC=\0");
+        shex(hsyn);
+        sl2(b"\n\0");
+        if has_plane == 0 {
+            return 0;
+        }
+        let cntr = rd(base + 0x180);
+        let strd = rd(base + 0x188);
+        let pos = rd(base + 0x190);
+        let size = rd(base + 0x194);
+        let surf = rd(base + 0x19C);
+        let off = rd(base + 0x1A4);
+        let curc = rd(base + 0x080);
+        let curb = rd(base + 0x084);
+        let curp = rd(base + 0x088);
+        let curs = rd(base + 0x08C);
+        sl2(b"[KLOG] IGPU: PLANE\0");
+        sl2(tag);
+        sl2(b" CNTR=\0");
+        shex(cntr);
+        sl2(b" STRIDE=\0");
+        shex(strd);
+        sl2(b" POS=\0");
+        shex(pos);
+        sl2(b" SIZE=\0");
+        shex(size);
+        sl2(b" OFF=\0");
+        shex(off);
+        sl2(b" SURF=\0");
+        shex(surf);
+        sl2(b"\n\0");
+        sl2(b"[KLOG] IGPU: CUR\0");
+        sl2(tag);
+        sl2(b" CTL=\0");
+        shex(curc);
+        sl2(b" BASE=\0");
+        shex(curb);
+        sl2(b" POS=\0");
+        shex(curp);
+        sl2(b" SZ=\0");
+        shex(curs);
+        sl2(b"\n\0");
+        surf
+    }
+}
+fn dump_transcoders() {
+    unsafe {
+        sl2(b"[KLOG] IGPU: TRANS_CONF A=\0");
+        shex(rd(0xF0008));
+        sl2(b" B=\0");
+        shex(rd(0xF1008));
+        sl2(b" C=\0");
+        shex(rd(0xF2008));
+        sl2(b" EDP=\0");
+        shex(rd(0xF0808));
+        sl2(b"\n\0");
+        sl2(b"[KLOG] IGPU: DDI_BUF_CTL A=\0");
+        shex(rd(0x64000));
+        sl2(b" B=\0");
+        shex(rd(0x64100));
+        sl2(b" C=\0");
+        shex(rd(0x64200));
+        sl2(b" D=\0");
+        shex(rd(0x64300));
+        sl2(b"\n\0");
+        sl2(b"[KLOG] IGPU: PWR_WELL 0x45400=\0");
+        shex(rd(0x45400));
+        sl2(b" 04=\0");
+        shex(rd(0x45404));
+        sl2(b" 08=\0");
+        shex(rd(0x45408));
+        sl2(b" 0C=\0");
+        shex(rd(0x4540C));
+        sl2(b"\n\0");
+    }
+}
+fn dump_ggtt_summary(dspsurf: u32) {
+    unsafe {
+        if MMIO_BASE.is_null() || MMIO_SIZE < 0x200000 + 8192 * 4 {
+            sl2(b"[KLOG] IGPU: GGTT: BAR0 pequeno demais para varrer\n\0");
+            return;
+        }
+        let gtt = MMIO_BASE.add(0x200000) as *const u32;
+        let (mut valid, mut nf) = (0u32, 0usize);
+        let (mut fidx, mut fval) = ([0u32; 4], [0u32; 4]);
+        let mut i = 0u32;
+        while i < 8192 {
+            let v = gtt.add(i as usize).read_volatile();
+            if v & 1 != 0 {
+                valid += 1;
+                if nf < 4 {
+                    fidx[nf] = i;
+                    fval[nf] = v;
+                    nf += 1;
+                }
+            }
+            i += 1;
+        }
+        sl2(b"[KLOG] IGPU: GGTT validas(0..8191)=\0");
+        sdec2(valid);
+        for k in 0..nf {
+            sl2(b" [\0");
+            sdec2(fidx[k]);
+            sl2(b"]=\0");
+            shex(fval[k]);
+        }
+        sl2(b"\n\0");
+        if dspsurf != 0 {
+            let idx = dspsurf >> 12;
+            if idx < 65536 {
+                sl2(b"[KLOG] IGPU: GGTT[DSPSURF>>12=\0");
+                sdec2(idx);
+                sl2(b"]=\0");
+                shex(gtt.add(idx as usize).read_volatile());
+                sl2(b"\n\0");
+            }
+        }
+    }
+}
+
+const CURSOR_COV: [[u8; 10]; 16] = [
+    [233, 116, 0, 0, 0, 0, 0, 0, 0, 0],
+    [255, 255, 111, 0, 0, 0, 0, 0, 0, 0],
+    [255, 255, 254, 108, 0, 0, 0, 0, 0, 0],
+    [255, 255, 255, 254, 106, 0, 0, 0, 0, 0],
+    [255, 255, 255, 255, 254, 101, 0, 0, 0, 0],
+    [255, 255, 255, 255, 255, 254, 101, 0, 0, 0],
+    [255, 255, 255, 255, 255, 255, 253, 94, 0, 0],
+    [255, 255, 255, 255, 255, 255, 255, 253, 94, 0],
+    [255, 255, 255, 255, 255, 255, 255, 255, 253, 88],
+    [255, 255, 255, 255, 255, 255, 255, 255, 255, 240],
+    [255, 255, 255, 255, 255, 255, 165, 40, 40, 24],
+    [255, 255, 227, 182, 255, 255, 238, 10, 0, 0],
+    [255, 211, 29, 45, 255, 255, 255, 100, 0, 0],
+    [79, 15, 0, 0, 192, 255, 255, 207, 0, 0],
+    [0, 0, 0, 0, 84, 255, 255, 255, 40, 0],
+    [0, 0, 0, 0, 4, 221, 176, 65, 0, 0],
+];
+const CURSOR_OUTLINE: [[u8; 10]; 16] = [[0; 10]; 16];
+
+fn alloc_low_page(out: *mut *mut u8) -> i32 {
+    unsafe {
+        for _ in 0..64 {
+            let cand = (iops().alloc_page)();
+            if cand.is_null() {
+                let _ = out;
+                return 0;
+            }
+            // endereço "virtual" do PMM e' o fisico (identity heap)
+            if (cand as u64) < 0x8000_0000 {
+                *out = cand;
+                return 1;
+            }
+            (iops().free_page)(cand);
+        }
+        0
+    }
+}
+unsafe fn cur_pixel(x: i32, y: i32) -> *mut u32 {
+    unsafe {
+        let off = (y as u32) * (64 * 4) + (x as u32) * 4;
+        (CUR_PG[(off >> 12) as usize].add((off & 0xFFF) as usize)) as *mut u32
+    }
+}
+fn cursor_init() {
+    unsafe {
+        if MMIO_BASE.is_null() || MMIO_SIZE < 0x200000 {
+            return;
+        }
+        let gtt = MMIO_BASE.add(0x200000) as *mut u32;
+        let slot = rs_igpu_cursor_find_slot(MMIO_BASE);
+        if slot == 0 {
+            sl2(b"[KLOG] IGPU: cursor HW: sem 4 slots GGTT livres\n\0");
+            return;
+        }
+        for k in 0..4 {
+            if alloc_low_page(&mut *(&raw mut CUR_PG[k])) == 0 {
+                sl2(b"[KLOG] IGPU: cursor HW: sem pagina baixa p/ superficie\n\0");
+                return;
+            }
+            core::ptr::write_bytes(CUR_PG[k], 0, 4096);
+        }
+        for y in 0..16i32 {
+            for x in 0..10i32 {
+                let c = CURSOR_COV[y as usize][x as usize] as u32;
+                if c == 0 {
+                    continue;
+                }
+                cur_pixel(x + 2, y + 2).write_volatile(((c * 3 / 5) << 24) | 0x05070A);
+            }
+        }
+        for y in 0..16i32 {
+            for x in 0..10i32 {
+                let c = CURSOR_COV[y as usize][x as usize] as u32;
+                if c == 0 {
+                    continue;
+                }
+                let v = 255u32 - CURSOR_OUTLINE[y as usize][x as usize] as u32;
+                let rgb = (v << 16) | (v << 8) | v;
+                cur_pixel(x, y).write_volatile((c << 24) | rgb);
+            }
+        }
+        core::arch::asm!("sfence", options(nostack));
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        for k in 0..4 {
+            clflush_range(CUR_PG[k] as *const u8, 4096);
+        }
+        for k in 0..4 {
+            gtt.add((slot + k as u32) as usize).write_volatile((CUR_PG[k] as u32) | 1);
+        }
+        core::arch::asm!("sfence", options(nostack));
+        rs_igpu_ggtt_invalidate(MMIO_BASE);
+        rs_igpu_cursor_regs(MMIO_BASE, slot);
+        CUR_ACTIVE = 1;
+        sl2(b"[KLOG] IGPU: cursor HW ativo slot=\0");
+        sdec2(slot);
+        sl2(b" CTL=\0");
+        shex(rd(0x70080));
+        sl2(b" BASE=\0");
+        shex(rd(0x70084));
+        sl2(b"\n\0");
+    }
+}
+
+// ---- BCS batch ----
+fn ring_ptr() -> *mut u32 {
+    unsafe { (&raw mut BLT_RING) as *mut u32 }
+}
+fn scratch_ptr() -> *mut u32 {
+    unsafe { (&raw mut BLT_SCRATCH) as *mut u32 }
+}
+fn fence_ptr() -> *mut u32 {
+    unsafe { (&raw mut BLT_FENCE) as *mut u32 }
+}
+fn account_busy() {
+    unsafe {
+        if BLT_BUSY_ACTIVE == 0 {
+            return;
+        }
+        if BLT_LAST_FENCE == 0 {
+            BLT_BUSY_ACTIVE = 0;
+            return;
+        }
+        clflush_range(fence_ptr().add(1) as *const u8, 4);
+        let got = fence_ptr().add(1).read_volatile();
+        if (got.wrapping_sub(BLT_LAST_FENCE) as i32) >= 0 {
+            let mut d = rdtsc().wrapping_sub(BLT_BUSY_START);
+            if d > 3000000000 {
+                d = 3000000000;
+            }
+            BLT_BUSY_CYCLES += d;
+            BLT_BUSY_ACTIVE = 0;
+        }
+    }
+}
+fn blt_wait(target: u32) -> i32 {
+    unsafe {
+        if rs_igpu_blt_wait_head(MMIO_BASE, target) != 0 {
+            return 1;
+        }
+        BLT_DEAD = 1;
+        try_recover();
+        0
+    }
+}
+fn blt_begin() -> i32 {
+    unsafe {
+        if BLT_DEAD != 0 {
+            return -1;
+        }
+        account_busy();
+        // mascara ao ring de 16KB (HEAD volta com bits altos no HW)
+        let mut head = rd(BCS_HEAD) & 0x3FFF & !7u32;
+        BLT_HEAD_OFF = head / 4;
+        if BLT_TAIL_OFF >= 4096 {
+            BLT_TAIL_OFF = 0;
+        }
+        let free_dw = rs_blt_free_dw(BLT_HEAD_OFF, BLT_TAIL_OFF, 4096);
+        if free_dw < 512 && BLT_PREV_FENCE != 0 {
+            if wait_fence(BLT_PREV_FENCE) == 0 {
+                return -1;
+            }
+            head = rd(BCS_HEAD) & 0x3FFF & !7u32;
+            BLT_HEAD_OFF = head / 4;
+        }
+        BLT_BATCH_START = BLT_TAIL_OFF;
+        BLT_CS_OFF = BLT_TAIL_OFF;
+        0
+    }
+}
+fn blt_emit(dws: &[u32]) {
+    unsafe {
+        let off = rs_blt_ring_emit(ring_ptr(), BLT_CS_OFF, dws.as_ptr(), dws.len() as u32, 4096);
+        // rs_blt_ring_emit devolve o novo indice (ou o consumido):
+        // a versao do crate retorna o proximo offset de escrita.
+        BLT_CS_OFF = off;
+    }
+}
+fn emit_src_copy_blt(dst: u32, dpitch: u32, dx: i32, dy: i32, src: u32, spitch: u32, sx: i32, sy: i32, w: i32, h: i32) {
+    let mut d = [0u32; 8];
+    unsafe { rs_blt_src_copy_cmd(d.as_mut_ptr(), dst, dpitch, dx, dy, src, spitch, sx, sy, w, h) };
+    blt_emit(&d);
+}
+fn emit_color_blt(dst: u32, pitch: u32, x: i32, y: i32, w: i32, h: i32, cor: u32) {
+    let mut d = [0u32; 6];
+    unsafe { rs_blt_color_cmd(d.as_mut_ptr(), dst, pitch, x, y, w, h, cor) };
+    blt_emit(&d);
+}
+fn blt_end() -> i32 {
+    unsafe {
+        account_busy();
+        BLT_FENCE_SEQ = rs_blt_fence_next(BLT_FENCE_SEQ);
+        BLT_LAST_FENCE = BLT_FENCE_SEQ;
+        BLT_PREV_FENCE = BLT_LAST_FENCE;
+        fence_ptr().write_volatile(BLT_FENCE_SEQ);
+        emit_src_copy_blt(BLT_FENCE_DST_GGTT, 64, 0, 0, BLT_FENCE_SRC_GGTT, 64, 0, 0, 1, 1);
+        BLT_TAIL_OFF = BLT_CS_OFF;
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let rp = ring_ptr() as *const u8;
+        if BLT_BATCH_START <= BLT_TAIL_OFF {
+            clflush_range(rp.add((BLT_BATCH_START * 4) as usize), ((BLT_TAIL_OFF - BLT_BATCH_START) * 4) as usize);
+        } else {
+            clflush_range(rp.add((BLT_BATCH_START * 4) as usize), ((4096 - BLT_BATCH_START) * 4) as usize);
+            clflush_range(rp, (BLT_TAIL_OFF * 4) as usize);
+        }
+        clflush_range(fence_ptr() as *const u8, 8);
+        gt_wr(BCS_TAIL, BLT_TAIL_OFF * 4);
+        if BLT_BUSY_ACTIVE == 0 {
+            BLT_BUSY_ACTIVE = 1;
+            BLT_BUSY_START = rdtsc();
+        }
+        0
+    }
+}
+fn wait_fence(seq_in: u32) -> i32 {
+    unsafe {
+        let mut seq = seq_in;
+        if seq == 0 {
+            seq = BLT_LAST_FENCE;
+        }
+        if seq == 0 {
+            return blt_wait(BLT_TAIL_OFF * 4);
+        }
+        for i in 0..100000 {
+            if i & 31 == 0 {
+                clflush_range(fence_ptr().add(1) as *const u8, 4);
+            }
+            let got = fence_ptr().add(1).read_volatile();
+            if got == seq || (got.wrapping_sub(seq) as i32) > 0 {
+                account_busy();
+                BLT_OK_SINCE_RECOVER += 1;
+                return 1;
+            }
+            pause();
+        }
+        sl2(b"[KLOG] BCS fence timeout seq=\0");
+        sdec2(seq);
+        clflush_range(fence_ptr().add(1) as *const u8, 4);
+        sl2(b" got=\0");
+        sdec2(fence_ptr().add(1).read_volatile());
+        sl2(b" HEAD=\0");
+        shex(rd(BCS_HEAD));
+        sl2(b" TAIL=\0");
+        shex(rd(BCS_TAIL));
+        sl2(b"\n\0");
+        BLT_DEAD = 1;
+        try_recover();
+        0
+    }
+}
+fn blt_fill(dst: u32, pitch: u32, x: i32, y: i32, w: i32, h: i32, cor: u32) -> i32 {
+    unsafe {
+        if blt_begin() != 0 {
+            return -1;
+        }
+        emit_color_blt(dst, pitch, x, y, w, h, cor);
+        let _ = blt_end();
+        if wait_fence(0) == 0 {
+            return -1;
+        }
+        clflush_range(scratch_ptr() as *const u8, 4096);
+        0
+    }
+}
+fn blt_copy(dst: u32, dpitch: u32, dx: i32, dy: i32, src: u32, spitch: u32, sx: i32, sy: i32, w: i32, h: i32) -> i32 {
+    unsafe {
+        if blt_begin() != 0 {
+            return -1;
+        }
+        emit_src_copy_blt(dst, dpitch, dx, dy, src, spitch, sx, sy, w, h);
+        let _ = blt_end();
+        if wait_fence(0) == 0 {
+            return -1;
+        }
+        clflush_range(scratch_ptr() as *const u8, 4096);
+        0
+    }
+}
+fn verify_region(x0: i32, val: u32) -> i32 {
+    unsafe {
+        for t in 0..3000 {
+            if t & 31 == 0 {
+                clflush_range(scratch_ptr() as *const u8, 4096);
+            }
+            let mut bad = 0;
+            let mut y = 0;
+            while y < 16 && bad == 0 {
+                let mut x = 0;
+                while x < 16 {
+                    if scratch_ptr().add((y * 16 + x0 + x) as usize).read_volatile() != val {
+                        bad = 1;
+                        break;
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+            if bad == 0 {
+                return 0;
+            }
+            pause();
+        }
+        -1
+    }
+}
+fn diag_region(x0: i32, val: u32) {
+    unsafe {
+        clflush_range(scratch_ptr() as *const u8, 4096);
+        let (mut cnt, mut fx, mut fy, mut fv) = (0i32, -1i32, -1i32, 0u32);
+        for y in 0..16 {
+            for x in 0..16 {
+                let got = scratch_ptr().add((y * 16 + x0 + x) as usize).read_volatile();
+                if got != val {
+                    if cnt == 0 {
+                        fx = x;
+                        fy = y;
+                        fv = got;
+                    }
+                    cnt += 1;
+                }
+            }
+        }
+        sl2(b"[KLOG] IGPU: blitter diag x0=\0");
+        sdec2(x0 as u32);
+        sl2(b" mismatches=\0");
+        sdec2(cnt as u32);
+        sl2(b" first=(\0");
+        sdec2(fx as u32);
+        sl2(b",\0");
+        sdec2(fy as u32);
+        sl2(b")= \0");
+        shex(fv);
+        sl2(b"\n\0");
+    }
+}
+fn self_test() -> i32 {
+    unsafe {
+        for i in 0..1024 {
+            scratch_ptr().add(i).write_volatile(0);
+        }
+        sfence();
+        if blt_fill(BLT_SCRATCH_GGTT, 64, 0, 0, 16, 16, 0xDEAD_BEEF) != 0 {
+            return -1;
+        }
+        if verify_region(0, 0xDEAD_BEEF) != 0 {
+            diag_region(0, 0xDEAD_BEEF);
+            return -2;
+        }
+        sl2(b"[KLOG] IGPU: blitter: fill ok\n\0");
+        for i in 256..1024 {
+            if scratch_ptr().add(i).read_volatile() != 0 {
+                return -3;
+            }
+        }
+        for i in 0..1024 {
+            scratch_ptr().add(i).write_volatile(0);
+        }
+        sfence();
+        clflush_range(scratch_ptr() as *const u8, 4096);
+        for r in 0..16i32 {
+            if blt_fill(BLT_SCRATCH_GGTT, 64, 0, r, 16, 1, 0x1101_0000u32.wrapping_add((r as u32) * 0x0001_0101)) != 0 {
+                return -1;
+            }
+        }
+        if blt_copy(BLT_SCRATCH_GGTT + 1024, 64, 0, 0, BLT_SCRATCH_GGTT, 64, 0, 0, 16, 16) != 0 {
+            return -4;
+        }
+        let mut ok = 0;
+        for t in 0..3000 {
+            if ok != 0 {
+                break;
+            }
+            if t & 31 == 0 {
+                clflush_range(scratch_ptr() as *const u8, 4096);
+            }
+            ok = 1;
+            let mut y = 0;
+            while y < 16 && ok != 0 {
+                let mut x = 0;
+                while x < 16 {
+                    let want = 0x1101_0000u32.wrapping_add((y as u32) * 0x0001_0101);
+                    if scratch_ptr().add((256 + y * 16 + x) as usize).read_volatile() != want {
+                        ok = 0;
+                        break;
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+            if ok == 0 {
+                pause();
+            }
+        }
+        if ok == 0 {
+            clflush_range(scratch_ptr() as *const u8, 4096);
+            let (mut cnt, mut fx, mut fy, mut fv) = (0i32, -1i32, -1i32, 0u32);
+            for y in 0..16i32 {
+                for x in 0..16i32 {
+                    let want = 0x1101_0000u32.wrapping_add((y as u32) * 0x0001_0101);
+                    let got = scratch_ptr().add((256 + y * 16 + x) as usize).read_volatile();
+                    if got != want {
+                        if cnt == 0 {
+                            fx = x;
+                            fy = y;
+                            fv = got;
+                        }
+                        cnt += 1;
+                    }
+                }
+            }
+            sl2(b"[KLOG] IGPU: blitter diagcopy mismatches=\0");
+            sdec2(cnt as u32);
+            sl2(b" first=(\0");
+            sdec2(fx as u32);
+            sl2(b",\0");
+            sdec2(fy as u32);
+            sl2(b")= \0");
+            shex(fv);
+            sl2(b"\n\0");
+            return -5;
+        }
+        0
+    }
+}
+fn ring_start() -> i32 {
+    unsafe {
+        rs_igpu_gt_forcewake(MMIO_BASE);
+        gt_wr(0x229C, 0x0200_0000);
+        sl2(b"[KLOG] IGPU: blitter: GFX_MODE lido=\0");
+        shex(rd(0x229C));
+        sl2(b"\n\0");
+        sl2(b"[KLOG] IGPU: blitter: BCS_MODE antes=\0");
+        shex(rd(0x2229C));
+        gt_wr(0x2229C, 0x0200_0000);
+        sl2(b" lido=\0");
+        shex(rd(0x2229C));
+        sl2(b"\n\0");
+        gt_wr(BCS_HEAD, rd(BCS_TAIL));
+        gt_wr(BCS_CTL, 0);
+        gt_wr(BCS_HEAD, 0);
+        gt_wr(BCS_TAIL, 0);
+        core::ptr::write_bytes(ring_ptr() as *mut u8, 0, 16384);
+        clflush_range(ring_ptr() as *const u8, 16384);
+        sfence();
+        gt_wr(BCS_BASE, BLT_RING_GGTT);
+        let mut ok = 0;
+        for _ in 0..200000 {
+            gt_wr(BCS_HEAD, 0);
+            if rd(BCS_HEAD) == 0 {
+                ok = 1;
+                break;
+            }
+        }
+        if ok == 0 {
+            return -1;
+        }
+        gt_wr(BCS_TAIL, 0);
+        if rd(BCS_HEAD) != rd(BCS_TAIL) {
+            return -1;
+        }
+        gt_wr(BCS_CTL, ((4u32 - 1) << 12) | 1);
+        ok = 0;
+        for _ in 0..500000 {
+            if rd(BCS_CTL) & 1 == 1 {
+                ok = 1;
+                break;
+            }
+            pause();
+        }
+        if ok == 0 {
+            return -1;
+        }
+        gt_wr(BCS_MI_MODE, 1u32 << 24);
+        sl2(b"[KLOG] IGPU: blitter: ring ok BASE=\0");
+        shex(rd(BCS_BASE));
+        sl2(b" HEAD=\0");
+        shex(rd(BCS_HEAD));
+        sl2(b" TAIL=\0");
+        shex(rd(BCS_TAIL));
+        sl2(b" CTL=\0");
+        shex(rd(BCS_CTL));
+        sl2(b"\n\0");
+        0
+    }
+}
+fn try_recover() {
+    unsafe {
+        if BLT_RECOVERING != 0 || BLT_RING_GGTT == 0 {
+            return;
+        }
+        // geracao da fence continua (sem cascata de timeout fantasma)
+        let seq_save = BLT_LAST_FENCE;
+        if BLT_OK_SINCE_RECOVER > 1000 {
+            BLT_RECOVER_COUNT = 0;
+        }
+        BLT_OK_SINCE_RECOVER = 0;
+        BLT_RECOVER_COUNT += 1;
+        if BLT_RECOVER_COUNT > 3 {
+            if BLT_RECOVER_COUNT == 4 {
+                sl2(b"[KLOG] IronGFX: BCS desabilitado apos wedges repetidos - fallback CPU estavel\n\0");
+            }
+            BLT_OK = 0;
+            BLT_DEAD = 1;
+            return;
+        }
+        BLT_RECOVERING = 1;
+        BLT_OK = 0;
+        BLT_DEAD = 0;
+        sl2(b"[KLOG] IronGFX: ring BCS travado - reset+reinit\n\0");
+        rs_igpu_gt_forcewake(MMIO_BASE);
+        gt_wr(BCS_TAIL, rd(BCS_HEAD) & !7u32);
+        for _ in 0..200000 {
+            if rd(BCS_HEAD) & !7u32 == rd(BCS_TAIL) & !7u32 {
+                break;
+            }
+            pause();
+        }
+        gt_wr(BCS_CTL, 0);
+        let _ = rd(BCS_CTL);
+        let mut rst_ok = 0;
+        for _lap in 0..2 {
+            if rst_ok != 0 {
+                break;
+            }
+            gt_wr(0x941C, 1u32 << 3);
+            let mut done = 0;
+            for _ in 0..200000 {
+                if rd(0x941C) & (1u32 << 3) == 0 {
+                    done = 1;
+                    break;
+                }
+                pause();
+            }
+            for _ in 0..20000 {
+                pause();
+            }
+            rst_ok = done;
+        }
+        BLT_TAIL_OFF = 0;
+        BLT_FENCE_SEQ = seq_save;
+        fence_ptr().write_volatile(seq_save);
+        fence_ptr().add(1).write_volatile(seq_save);
+        BLT_LAST_FENCE = seq_save;
+        BLT_PREV_FENCE = seq_save;
+        let mut ok: i32 = if rst_ok != 0 && ring_start() == 0 { 1 } else { 0 };
+        if ok != 0 {
+            if self_test() == 0 {
+                BLT_OK = 1;
+                BLT_DEAD = 0;
+            } else {
+                ok = 0;
+            }
+        }
+        if ok == 0 {
+            BLT_OK = 0;
+            BLT_DEAD = 1;
+            sl2(b"[KLOG] IronGFX: recuperacao do ring FALHOU - fallback CPU ate reboot\n\0");
+        } else {
+            sl2(b"[KLOG] IronGFX: ring BCS recuperado (GPU ativa de novo)\n\0");
+        }
+        BLT_RECOVERING = 0;
+    }
+}
+fn blt_init() {
+    unsafe {
+        BLT_OK = 0;
+        BLT_DEAD = 0;
+        BLT_TAIL_OFF = 0;
+        sl2(b"[KLOG] IGPU: blitter BCS: init (self-test)\n\0");
+        let gtt = MMIO_BASE.add(0x200000) as *mut u32;
+        let mut slot = 0u32;
+        let mut i = 8192u32;
+        while i + 5 < 65536 {
+            let mut livres = 1;
+            for k in 0..6 {
+                if gtt.add((i + k) as usize).read_volatile() & 1 != 0 {
+                    livres = 0;
+                    break;
+                }
+            }
+            if livres != 0 {
+                slot = i;
+                break;
+            }
+            i += 1;
+        }
+        if slot == 0 {
+            sl2(b"[KLOG] IGPU: blitter: sem 6 slots GGTT livres\n\0");
+            return;
+        }
+        let ring_phys = ring_ptr() as u64;
+        for k in 0..4u32 {
+            gtt.add((slot + k) as usize).write_volatile(((ring_phys + (k as u64) * 4096) as u32) | 1);
+        }
+        gtt.add((slot + 4) as usize).write_volatile((scratch_ptr() as u32) | 1);
+        gtt.add((slot + 5) as usize).write_volatile((fence_ptr() as u32) | 1);
+        sfence();
+        rs_igpu_ggtt_invalidate(MMIO_BASE);
+        BLT_RING_GGTT = slot << 12;
+        BLT_SCRATCH_GGTT = (slot + 4) << 12;
+        BLT_FENCE_SRC_GGTT = (slot + 5) << 12;
+        BLT_FENCE_DST_GGTT = BLT_FENCE_SRC_GGTT + 4;
+        BLT_FENCE_SEQ = 0;
+        fence_ptr().write_volatile(0);
+        fence_ptr().add(1).write_volatile(0);
+        if ring_start() == 0 {
+            let st = self_test();
+            if st == 0 {
+                BLT_OK = 1;
+                sl2(b"[KLOG] IGPU: blitter BCS OK (fill+copy verificados)\n\0");
+                return;
+            }
+            sl2(b"[KLOG] IGPU: blitter self-test FALHOU st=\0");
+            sdec2((-st) as u32);
+            sl2(b" scratch[0]=\0");
+            shex(scratch_ptr().read_volatile());
+            sl2(b" [1]=\0");
+            shex(scratch_ptr().add(1).read_volatile());
+            sl2(b" [16]=\0");
+            shex(scratch_ptr().add(16).read_volatile());
+            sl2(b" [32]=\0");
+            shex(scratch_ptr().add(32).read_volatile());
+            sl2(b" [15]=\0");
+            shex(scratch_ptr().add(15).read_volatile());
+            sl2(b" [255]=\0");
+            shex(scratch_ptr().add(255).read_volatile());
+            sl2(b"\n\0");
+        }
+        gt_wr(0x229C, 0x0200_0200);
+        gt_wr(0x2229C, 0x0200_0200);
+        BLT_OK = 0;
+        sl2(b"[KLOG] IGPU: blitter: fallback software (nada integrado)\n\0");
+    }
+}
+
+// ---- GGTT map/unmap (bitmap em Rust, PTEs aqui) ----
+fn ggtt_alloc_init_locked(gtt: *mut u32) {
+    unsafe {
+        let mut max_entries = ((MMIO_SIZE - 0x200000) / 4) as u32;
+        if max_entries > GGTT_MAX_ENTRIES {
+            max_entries = GGTT_MAX_ENTRIES;
+        }
+        rs_ggtt_init(8192, max_entries, gtt as *const u32);
+        GGTT_ALLOC_READY = 1;
+        sl2(b"[KLOG] IGPU: GGTT alocador bitmap (Rust): \0");
+        sdec2(rs_ggtt_free_count());
+        sl2(b" slots livres de \0");
+        sdec2(max_entries - 8192);
+        sl2(b"\n\0");
+    }
+}
+fn drv_ggtt_map_pages(phys: *const u64, npages: u32) -> u32 {
+    unsafe {
+        if MMIO_BASE.is_null() || phys.is_null() || npages == 0 || MMIO_SIZE <= 0x200000 {
+            return !0u32;
+        }
+        let gtt = MMIO_BASE.add(0x200000) as *mut u32;
+        let fl = ggtt_lock_acquire();
+        if GGTT_ALLOC_READY == 0 {
+            ggtt_alloc_init_locked(gtt);
+        }
+        let found_i = rs_ggtt_alloc_run(npages);
+        if found_i < 0 {
+            ggtt_lock_release(fl);
+            sl2(b"[KLOG] IGPU: GGTT: sem run contiguo de \0");
+            sdec2(npages);
+            sl2(b" slots\n\0");
+            return !0u32;
+        }
+        let found = found_i as u32;
+        for k in 0..npages {
+            gtt.add((found + k) as usize).write_volatile((phys.add(k as usize).read() as u32) | 1);
+        }
+        sfence();
+        rs_igpu_ggtt_invalidate(MMIO_BASE);
+        ggtt_lock_release(fl);
+        found << 12
+    }
+}
+fn drv_ggtt_unmap(ggtt_off: u32, npages: u32) {
+    unsafe {
+        if MMIO_BASE.is_null() || ggtt_off == !0u32 || npages == 0 {
+            return;
+        }
+        let first = ggtt_off >> 12;
+        let gtt = MMIO_BASE.add(0x200000) as *mut u32;
+        let fl = ggtt_lock_acquire();
+        for k in 0..npages {
+            gtt.add((first + k) as usize).write_volatile(0);
+        }
+        rs_ggtt_free_run(first, npages);
+        sfence();
+        rs_igpu_ggtt_invalidate(MMIO_BASE);
+        ggtt_lock_release(fl);
+    }
+}
+
+// ---- plane adopt (wrapper do estagio 2b com logs) ----
+fn plane_adopt() {
+    unsafe {
+        let mut o10 = [0u32; 10];
+        let ar = rs_igpu_plane_adopt(MMIO_BASE, o10.as_mut_ptr());
+        FB_GGTT_OFF = o10[5];
+        sl2(b"[KLOG] IGPU: plane primario CTL=\0");
+        shex(o10[0]);
+        sl2(b" STRIDE=\0");
+        shex(o10[1]);
+        sl2(b" pitch=\0");
+        sdec2(o10[2]);
+        sl2(b" OFF=\0");
+        shex(o10[3]);
+        sl2(b" SURF=\0");
+        shex(o10[4]);
+        sl2(b" fb_ggtt=\0");
+        shex(FB_GGTT_OFF);
+        sl2(b"\n\0");
+        if ar == 1 {
+            sl2(b"[KLOG] IGPU: plane primario nao adotado (config inesperada)\n\0");
+            return;
+        }
+        if ar == 0 {
+            PRI_ADOPTED = 1;
+            sl2(b"[KLOG] IGPU: plane primario adotado (mesmos valores do GOP)\n\0");
+        } else {
+            sl2(b"[KLOG] IGPU: plane primario: readback difere (ctl=\0");
+            shex(o10[6]);
+            sl2(b" stride=\0");
+            shex(o10[7]);
+            sl2(b" off=\0");
+            shex(o10[8]);
+            sl2(b" surf=\0");
+            shex(o10[9]);
+            sl2(b")\n\0");
+        }
+    }
+}
+
+fn pw_get_wrap() -> i32 {
+    unsafe {
+        if FOUND == 0 || MMIO_BASE.is_null() || id_supported(DEV_ID) == 0 {
+            return -1;
+        }
+        if rs_igpu_pw_get(MMIO_BASE) == 1 {
+            sl2(b"[KLOG] IGPU: power well display ON (driver req)\n\0");
+        }
+        0
+    }
+}
+fn backlight_get_wrap() -> i32 {
+    unsafe {
+        if FOUND == 0 || MMIO_BASE.is_null() || id_supported(DEV_ID) == 0 {
+            return -1;
+        }
+        rs_igpu_backlight_get(MMIO_BASE)
+    }
+}
+
+fn drv_init(blt_test: i32) {
+    unsafe {
+        FOUND = 0;
+        DEV_ID = 0;
+        BAR0_ADDR = 0;
+        MMIO_BASE = core::ptr::null_mut();
+        MMIO_SIZE = 0;
+        let o = iops();
+        let n = (o.pci_dev_count)();
+        let mut i = 0;
+        while i < n {
+            let mut raw = [0u8; 16];
+            (o.pci_dev_at)(i, raw.as_mut_ptr());
+            let d = core::ptr::read(raw.as_ptr() as *const PciDev16);
+            if d.class_id == 0x03 && d.vendor == 0x8086 {
+                FOUND = 1;
+                DEV_ID = d.device;
+                GPU_BUS = d.bus;
+                GPU_DEV = d.slot;
+                GPU_FUNC = d.func;
+                let mut cmd = (o.pci_rd32)(d.bus, d.slot, d.func, 0x04);
+                cmd |= 0x6;
+                (o.pci_wr32)(d.bus, d.slot, d.func, 0x04, cmd);
+                let b0 = (o.pci_rd32)(d.bus, d.slot, d.func, 0x10);
+                let b1 = (o.pci_rd32)(d.bus, d.slot, d.func, 0x14);
+                BAR0_ADDR = (b0 & !0xFu32) as u64;
+                if b0 & 0x6 == 0x4 {
+                    BAR0_ADDR |= (b1 as u64) << 32;
+                }
+                MMIO_SIZE = (o.pci_bar_size)(d.bus, d.slot, d.func, 0);
+                if MMIO_SIZE == 0 {
+                    MMIO_SIZE = 4 * 1024 * 1024;
+                }
+                if MMIO_SIZE > 16 * 1024 * 1024 {
+                    MMIO_SIZE = 16 * 1024 * 1024;
+                }
+                (o.map_mmio)(BAR0_ADDR, MMIO_SIZE);
+                MMIO_BASE = BAR0_ADDR as *mut u8;
+                sl2(b"[KLOG] IGPU: Intel encontrada: \0");
+                sl2(model_name(DEV_ID).as_bytes());
+                sl2(b" devid=\0");
+                shex(DEV_ID as u32);
+                sl2(b" bar0=\0");
+                shex((BAR0_ADDR >> 32) as u32);
+                shex(BAR0_ADDR as u32);
+                sl2(b" size=\0");
+                shex(MMIO_SIZE as u32);
+                sl2(b"\n\0");
+                if id_supported(DEV_ID) == 0 {
+                    sl2(b"[KLOG] IGPU: geracao nao suportada (so Haswell/CrystalWell por enquanto) - fallback software total, nenhum registrador programado\n\0");
+                    return;
+                }
+                dump_pci_config();
+                if !MMIO_BASE.is_null() {
+                    dump_gt_regs();
+                    let surf = dump_pipe_full(b"A\0", 0x60000, 0x70000, 1);
+                    dump_pipe_full(b"B\0", 0x61000, 0x71000, 1);
+                    dump_pipe_full(b"C\0", 0x62000, 0x72000, 1);
+                    dump_pipe_full(b"EDP\0", 0x6F000, 0x7F000, 0);
+                    dump_transcoders();
+                    dump_ggtt_summary(surf);
+                    if blt_test != 0 {
+                        plane_adopt();
+                    } else {
+                        sl2(b"[KLOG] IGPU: plane primario nao adotado (cmdline igpu_blt=0)\n\0");
+                    }
+                    cursor_init();
+                    if blt_test != 0 {
+                        blt_init();
+                    } else {
+                        sl2(b"[KLOG] IGPU: blitter BCS desativado (cmdline igpu_blt=0)\n\0");
+                    }
+                }
+                {
+                    let bc1 = rd(0xC8250);
+                    let bc2 = rd(0xC8254);
+                    sl2(b"[KLOG] IGPU: backlight PCH CTL1=\0");
+                    shex(bc1);
+                    sl2(b" CTL2=\0");
+                    shex(bc2);
+                    sl2(b" brilho=\0");
+                    sdec2(backlight_get_wrap() as u32);
+                    sl2(b"%\n\0");
+                }
+                let _ = pw_get_wrap();
+                sl2(b"[KLOG] IGPU: probe (degrau 0) + adocao do plane concluidos\n\0");
+                return;
+            }
+            i += 1;
+        }
+        sl2(b"[KLOG] IGPU: nenhuma Intel VGA encontrada\n\0");
+    }
+}
+
+fn ready() -> i32 {
+    unsafe { if FOUND != 0 && BLT_OK != 0 && BLT_DEAD == 0 { 1 } else { 0 } }
+}
+
+// ---- exports p/ o shim ----
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_init(ops_in: *const IgpuOps, blt_test: i32) {
+    unsafe { IOPS = Some(core::ptr::read(ops_in)) };
+    drv_init(blt_test);
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_present() -> i32 {
+    unsafe { FOUND }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_device_id() -> u16 {
+    unsafe { DEV_ID }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_model_name() -> *const u8 {
+    unsafe {
+        if DEV_ID != 0 {
+            model_name(DEV_ID).as_ptr()
+        } else {
+            core::ptr::null()
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_backlight_set(pct: i32) -> i32 {
+    unsafe {
+        if FOUND == 0 || MMIO_BASE.is_null() || id_supported(DEV_ID) == 0 {
+            return -1;
+        }
+        rs_igpu_backlight_set(MMIO_BASE, pct)
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_backlight_get() -> i32 {
+    backlight_get_wrap()
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_ggtt_stats(free_out: *mut u32, total_out: *mut u32, stolen_out: *mut u32) {
+    unsafe {
+        let mut fr = 0u32;
+        if FOUND != 0 && GGTT_ALLOC_READY != 0 {
+            fr = rs_ggtt_free_count();
+        }
+        if !free_out.is_null() {
+            *free_out = fr;
+        }
+        if !total_out.is_null() {
+            *total_out = if FOUND != 0 { MAX_ENTRIES } else { 0 };
+        }
+        if !stolen_out.is_null() {
+            *stolen_out = if FOUND != 0 { STOLEN_MB } else { 0 };
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_pw_get() -> i32 {
+    pw_get_wrap()
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_pw_put() {
+    unsafe {
+        if FOUND == 0 || MMIO_BASE.is_null() {
+            return;
+        }
+        if rs_igpu_pw_put(MMIO_BASE) == 1 {
+            sl2(b"[KLOG] IGPU: power well display OFF (driver req removido)\n\0");
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_frame_counter() -> u32 {
+    unsafe {
+        if FOUND == 0 || MMIO_BASE.is_null() {
+            0
+        } else {
+            rs_igpu_frame_counter(MMIO_BASE)
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_wait_vblank(frame_now: u32) -> i32 {
+    unsafe {
+        if FOUND == 0 || MMIO_BASE.is_null() || frame_now == 0 {
+            -1
+        } else {
+            rs_igpu_wait_vblank(MMIO_BASE, frame_now)
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_bar0() -> u64 {
+    unsafe { BAR0_ADDR }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_mmio() -> *mut u8 {
+    unsafe { MMIO_BASE }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_mmio_read32(reg: u32) -> u32 {
+    unsafe {
+        if MMIO_BASE.is_null() {
+            0
+        } else {
+            mrd(MMIO_BASE, reg)
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_mmio_write32(reg: u32, val: u32) {
+    unsafe {
+        if !MMIO_BASE.is_null() {
+            mwr(MMIO_BASE, reg, val);
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_cursor_active() -> i32 {
+    unsafe { CUR_ACTIVE }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_cursor_set_pos(x: i32, y: i32) {
+    unsafe {
+        if CUR_ACTIVE != 0 && !MMIO_BASE.is_null() {
+            rs_igpu_cursor_set_pos(MMIO_BASE, x, y);
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_ready() -> i32 {
+    ready()
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_recover() -> i32 {
+    try_recover();
+    ready()
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_fb_ggtt_offset() -> u32 {
+    unsafe { FB_GGTT_OFF }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_plane_set_surf(ggtt_off: u32) -> i32 {
+    unsafe {
+        if MMIO_BASE.is_null() {
+            -1
+        } else {
+            rs_igpu_plane_set_surf(MMIO_BASE, ggtt_off)
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_plane_adopted() -> i32 {
+    unsafe { PRI_ADOPTED }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_ggtt_map_pages(phys: *const u64, npages: u32) -> u32 {
+    drv_ggtt_map_pages(phys, npages)
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_ggtt_unmap(ggtt_off: u32, npages: u32) {
+    drv_ggtt_unmap(ggtt_off, npages);
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_copy_rect(dst: u32, dpitch: u32, dx: i32, dy: i32, src: u32, spitch: u32, sx: i32, sy: i32, w: i32, h: i32) -> i32 {
+    if ready() == 0 {
+        return -1;
+    }
+    blt_copy(dst, dpitch, dx, dy, src, spitch, sx, sy, w, h)
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_begin() -> i32 {
+    if ready() == 0 {
+        return -1;
+    }
+    blt_begin()
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_emit_copy(dst: u32, dpitch: u32, dx: i32, dy: i32, src: u32, spitch: u32, sx: i32, sy: i32, w: i32, h: i32) {
+    emit_src_copy_blt(dst, dpitch, dx, dy, src, spitch, sx, sy, w, h);
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_emit_fill(dst: u32, pitch: u32, x: i32, y: i32, w: i32, h: i32, cor: u32) {
+    emit_color_blt(dst, pitch, x, y, w, h, cor);
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_end_fence() -> u32 {
+    unsafe {
+        if blt_end() != 0 {
+            0
+        } else {
+            BLT_LAST_FENCE
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_end() -> i32 {
+    blt_end()
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_wait_idle() -> i32 {
+    if ready() == 0 {
+        -1
+    } else {
+        wait_fence(0)
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_wait_fence(seq: u32) -> i32 {
+    if ready() == 0 {
+        -1
+    } else {
+        wait_fence(seq)
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_fence_done(seq: u32) -> i32 {
+    unsafe {
+        if seq == 0 {
+            return 1;
+        }
+        if ready() == 0 {
+            return 0;
+        }
+        clflush_range(fence_ptr().add(1) as *const u8, 4);
+        let got = fence_ptr().add(1).read_volatile();
+        if (got.wrapping_sub(seq) as i32) >= 0 { 1 } else { 0 }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_busy_cycles() -> u64 {
+    unsafe {
+        account_busy();
+        BLT_BUSY_CYCLES
+    }
+}
+
