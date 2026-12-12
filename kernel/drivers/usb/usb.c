@@ -298,14 +298,14 @@ static void hid_handle_report(const uint8_t *r);
 static void ms_handle_report(const uint8_t *r);
 static void hid_rearm(void);
 static void ms_rearm(void);
-static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc);
+static int usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc);
 static uint32_t usb_ep_state(uint8_t slot, uint8_t dci);
 static uint32_t kbd_stall_ticks, ms_stall_ticks;
 /* Recovery do mouse (modelo Linux, pos-fix): cooldown por tempo +
  * deferral p/ contexto do poll; contadores p/ diagnostico no HW. */
 static int ms_recover_due;
 static uint64_t ms_last_recover_tick, ms_last_ms_tick;
-static uint32_t ms_cc4_streak;
+static uint32_t ms_cc4_streak, ms_recover_fails;
 static uint32_t dbg_evt_total, dbg_evt_unknown, dbg_ms_cc1, dbg_ms_cc4, dbg_ms_cc6, dbg_ms_cc13, dbg_ms_ccother, dbg_ms_recoveries;
 
 /* Portas com evento PSC (tipo 34) pendente, bit p-1 = porta p.
@@ -1803,8 +1803,8 @@ static uint32_t usb_ep_state(uint8_t slot, uint8_t dci){
     return ((uint32_t*)(devctx + xhci_ctx_size * dci))[0] & 0x7;
 }
 
-static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc){
-    if(!ring) return;
+static int usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx, uint8_t cyc){
+    if(!ring) return -1;
     /* Dirigido por estado (spec xHCI): ResetEP so vale de Halted/Error;
      * SetTRDequeue so de Stopped/Error. Running: Stop primeiro.
      * Stopped: so SetTR. Disabled: nada adianta (log p/ diagnostico).
@@ -1823,12 +1823,13 @@ static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx,
         if (xhci_cmd_reset_ep(slot, dci)!=0) (void)xhci_cmd_reset_ep(slot, dci);
     } else {
         serial_write("[KLOG] USB: recover epstate invalido p/ recovery — ignorando\n");
-        return;
+        return -1;
     }
     uint64_t deq = (uint64_t)(uintptr_t)&ring[idx];
-    (void)xhci_cmd_set_tr_dequeue(slot, dci, deq, cyc);
+    int rr = xhci_cmd_set_tr_dequeue(slot, dci, deq, cyc);
     { uint32_t st2 = usb_ep_state(slot, dci);
       if (st2 != 1) { serial_write("[KLOG] USB: recover pos-SetTR epstate="); putdec(st2); serial_write("\n"); } }
+    return rr;
 }
 
 static uint32_t kbd_stall_ticks;
@@ -1942,8 +1943,19 @@ void usb_poll(void) {
             if (ms_last_ms_tick) ms_last_ms_tick = nt;
             dbg_ms_recoveries++;
             serial_write("[KLOG] USB mouse: recuperando endpoint (due/watchdog)\n");
-            usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle);
-            ms_rearm();
+            if (usb_recover_ep(ms_slot,ms_dci,ms_ring,ms_idx,ms_cycle)==0) {
+                ms_recover_fails=0;
+                ms_rearm();
+            } else if (++ms_recover_fails >= 2) {
+                /* SetTR recusado 2x (HW: cc19 com epstate=0): o EP
+                 * nao sai do buraco por recovery — re-enumerar a
+                 * porta do zero (o hotplug fazia isso sozinho). */
+                uint8_t port = ms_port;
+                ms_recover_fails=0;
+                serial_write("[KLOG] USB mouse: re-enumeracao apos falhas de recovery\n");
+                ms_ready=0; ms_port=0; ms_recover_due=0;
+                (void)xhci_enumerate_port(port);
+            }
         }
     }
     /* Hotplug xHCI somente por evento PSC (tipo 34): o controlador ja
