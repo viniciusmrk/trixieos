@@ -1271,7 +1271,7 @@ fn wait_fence(seq_in: u32) -> i32 {
             if i & 63 == 0 {
                 clflush_range(fence_ptr().add(1) as *const u8, 4);
             }
-            if rdtsc().wrapping_sub(t_start) > 200_000_000 {
+            if rdtsc().wrapping_sub(t_start) > 600_000_000 {
                 break;
             }
             i += 1;
@@ -1540,7 +1540,9 @@ fn try_recover() {
         }
         // geracao da fence continua (sem cascata de timeout fantasma)
         let seq_save = BLT_LAST_FENCE;
-        if BLT_OK_SINCE_RECOVER > 1000 {
+        // Wedges isolados sob carga (centenas de waits bons entre eles)
+        // nao contam como tempestade: reseta com bem menos waits bons.
+        if BLT_OK_SINCE_RECOVER > 64 {
             BLT_RECOVER_COUNT = 0;
         }
         BLT_OK_SINCE_RECOVER = 0;
