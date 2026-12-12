@@ -1,0 +1,1340 @@
+//! Configuracoes em Rust — porta 1:1 de user/configuracoes.c.
+//! Abas Tela | Dock | Rede | Sobre (sidebar estilo Win11),
+//! brilho via syscalls 101/102, pin de dock via syscall 104.
+#![no_std]
+#![no_main]
+
+use core::arch::asm;
+use trixie_irongfx::{FxRect, FxSurface};
+
+// ---------- syscalls ----------
+#[inline(always)]
+unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+unsafe fn sys_exit() -> ! {
+    unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
+    loop {
+        unsafe { asm!("hlt") }
+    }
+}
+#[repr(C)]
+struct FbInfo {
+    w: u32,
+    h: u32,
+    pitch: u32,
+    bpp: u32,
+}
+unsafe fn sys_fb_info(o: &mut FbInfo) -> i64 {
+    unsafe { sc(10, o as *mut FbInfo as i64, 0, 0, 0, 0, 0) }
+}
+#[repr(C)]
+struct AppEvent {
+    ty: i32,
+    key: i32,
+    mx: i32,
+    my: i32,
+    mb: i32,
+}
+unsafe fn sys_get_event(e: &mut AppEvent) -> i64 {
+    unsafe { sc(16, e as *mut AppEvent as i64, 0, 0, 0, 0, 0) }
+}
+unsafe fn sys_sleep(ms: i64) {
+    unsafe { sc(17, ms, 0, 0, 0, 0, 0) };
+}
+unsafe fn sys_vfs_read(path: &[u8], buf: &mut [u8]) -> i64 {
+    unsafe { sc(30, path.as_ptr() as i64, buf.as_mut_ptr() as i64, buf.len() as i64, 0, 0, 0) }
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VfsNode {
+    name: [u8; 64],
+    inode: u32,
+    ty: u8,
+    size: u32,
+}
+unsafe fn sys_vfs_list(path: &[u8], buf: &mut [VfsNode], max: i32) -> i64 {
+    unsafe { sc(32, path.as_ptr() as i64, buf.as_mut_ptr() as i64, max as i64, 0, 0, 0) }
+}
+unsafe fn sys_meminfo() -> u64 {
+    unsafe { sc(69, 0, 0, 0, 0, 0, 0) as u64 }
+}
+#[repr(C)]
+struct RenderStats {
+    ops: u64,
+    timeouts: u64,
+    max_backlog: u64,
+    drain_cycles: u64,
+    flush_seq: u64,
+    done_seq: u64,
+    backlog: u64,
+    tsc_hz: u64,
+    flips: u64,
+    flip_on: u32,
+    pad: u32,
+    gpu_batches: u64,
+    gpu_fallbacks: u64,
+    present_rechecks: u64,
+    gpu_win_blits: u64,
+    gpu_win_cpu: u64,
+    gpu_busy_tsc: u64,
+    gpu_bmp_blits: u64,
+    ggtt_free_slots: u64,
+    ggtt_total_slots: u64,
+    stolen_mb: u64,
+}
+unsafe fn sys_render_stats(st: &mut RenderStats) -> i64 {
+    unsafe { sc(73, st as *mut RenderStats as i64, 0, 0, 0, 0, 0) }
+}
+unsafe fn sys_vfs_read_at(path: &[u8], buf: &mut [u8], off: u64) -> i64 {
+    unsafe {
+        sc(
+            75,
+            path.as_ptr() as i64,
+            buf.as_mut_ptr() as i64,
+            buf.len() as i64,
+            off as i64,
+            0,
+            0,
+        )
+    }
+}
+unsafe fn sys_bootlog_read(buf: &mut [u8], off: u64) -> i64 {
+    unsafe { sc(90, buf.as_mut_ptr() as i64, buf.len() as i64, off as i64, 0, 0, 0) }
+}
+#[repr(C)]
+struct FxCaps {
+    abi_major: u32,
+    abi_minor: u32,
+    engines: u32,
+    max_queues: u32,
+    max_surf_w: u32,
+    max_surf_h: u32,
+    formats: u32,
+    reserved: [u32; 2],
+}
+unsafe fn sys_fx_caps_query(o: &mut FxCaps) -> i64 {
+    unsafe { sc(94, o as *mut FxCaps as i64, 0, 0, 0, 0, 0) }
+}
+unsafe fn sys_gpu_name(buf: &mut [u8]) -> i64 {
+    unsafe { sc(100, buf.as_mut_ptr() as i64, buf.len() as i64, 0, 0, 0, 0) }
+}
+unsafe fn sys_backlight_set(pct: i32) -> i64 {
+    unsafe { sc(101, pct as i64, 0, 0, 0, 0, 0) }
+}
+unsafe fn sys_backlight_get() -> i64 {
+    unsafe { sc(102, 0, 0, 0, 0, 0, 0) }
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NetDevInfo {
+    vendor: u16,
+    device: u16,
+    bus: u8,
+    slot: u8,
+    func: u8,
+    class_id: u8,
+    subclass: u8,
+    irq: u8,
+    pad: [u8; 2],
+}
+unsafe fn sys_net_info(buf: &mut [NetDevInfo], max: i32) -> i64 {
+    unsafe { sc(103, buf.as_mut_ptr() as i64, max as i64, 0, 0, 0, 0) }
+}
+unsafe fn sys_dock_set_hidden(dir: &[u8], hidden: i32) -> i64 {
+    unsafe { sc(104, dir.as_ptr() as i64, hidden as i64, 0, 0, 0, 0) }
+}
+
+// ---------- helpers ----------
+fn slen(s: &[u8]) -> i32 {
+    let mut n = 0;
+    while n < s.len() as i32 && s[n as usize] != 0 {
+        n += 1;
+    }
+    n
+}
+fn scat(d: &mut [u8], src: &[u8]) {
+    let mut i = slen(d) as usize;
+    let mut j = 0;
+    while src[j] != 0 && i < d.len() - 1 {
+        d[i] = src[j];
+        i += 1;
+        j += 1;
+    }
+    d[i] = 0;
+}
+fn scpy(d: &mut [u8], s: &[u8]) {
+    if d.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    while i < s.len() && s[i] != 0 && i < d.len() - 1 {
+        d[i] = s[i];
+        i += 1;
+    }
+    d[i] = 0;
+}
+fn seq_str(a: &[u8], b: &[u8]) -> bool {
+    // bytes ate o NUL dos dois lados
+    let mut i = 0;
+    loop {
+        if a[i] != b[i] {
+            return false;
+        }
+        if a[i] == 0 {
+            return true;
+        }
+        i += 1;
+    }
+}
+fn u2s(v: u32, b: &mut [u8]) {
+    let mut t = [0u8; 16];
+    let mut i = 0;
+    let mut v = v;
+    if v == 0 {
+        b[0] = b'0';
+        b[1] = 0;
+        return;
+    }
+    while v > 0 {
+        t[i] = b'0' + (v % 10) as u8;
+        i += 1;
+        v /= 10;
+    }
+    let mut j = 0;
+    while i > 0 {
+        i -= 1;
+        b[j] = t[i];
+        j += 1;
+    }
+    b[j] = 0;
+}
+fn hex4(v: u32, b: &mut [u8]) {
+    const H: &[u8] = b"0123456789ABCDEF";
+    for i in 0..4i32 {
+        let d = ((v >> ((3 - i) * 4)) & 15) as usize;
+        b[i as usize] = H[d];
+    }
+    b[4] = 0;
+}
+fn inr(mx: i32, my: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
+    mx >= x && mx < x + w && my >= y && my < y + h
+}
+fn hash_mix(h_in: u32, v: u32) -> u32 {
+    let mut h = h_in;
+    h ^= v;
+    h.wrapping_mul(16777619)
+}
+
+// ---------- CPUID ----------
+fn fill_cpu_model(out: &mut [u8; 64]) {
+    out[0] = 0;
+    let cpuid = |leaf: u32| -> [u32; 4] {
+        let r = unsafe { core::arch::x86_64::__cpuid(leaf) };
+        [r.eax, r.ebx, r.ecx, r.edx]
+    };
+    let maxext = cpuid(0x80000000)[0];
+    if maxext >= 0x80000004 {
+        let mut regs = [[0u32; 4]; 3];
+        for leaf in 0..3 {
+            regs[leaf] = cpuid(0x80000002u32 + leaf as u32);
+        }
+        let p = unsafe { &*regs.as_ptr().cast::<[u8; 48]>() };
+        out[..48].copy_from_slice(p);
+        out[48] = 0;
+        let mut s = 0;
+        while out[s] == b' ' {
+            s += 1;
+        }
+        if s > 0 {
+            let mut j = 0;
+            while out[s] != 0 {
+                out[j] = out[s];
+                j += 1;
+                s += 1;
+            }
+            out[j] = 0;
+        }
+        let mut e = slen(out) as usize;
+        while e > 0 && out[e - 1] == b' ' {
+            e -= 1;
+            out[e] = 0;
+        }
+    }
+    if out[0] == 0 {
+        scpy(out, b"CPU desconhecida\0");
+    }
+}
+
+// ---------- bootlog ----------
+struct LogInfo {
+    build: [u8; 24],
+    scr_w: i32,
+    scr_h: i32,
+    scr_pitch: i32,
+    cpus: i32,
+}
+fn find_sub(buf: &[u8], n: i32, needle: &[u8]) -> i32 {
+    let m = slen(needle) as usize;
+    let mut i = 0usize;
+    while i + m <= n as usize {
+        let mut ok = true;
+        for j in 0..m {
+            if buf[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return i as i32;
+        }
+        i += 1;
+    }
+    -1
+}
+fn parse_uint_at(buf: &[u8], n: i32, pos_in: i32) -> i32 {
+    let mut pos = pos_in;
+    while pos < n && buf[pos as usize] != b'-' && !buf[pos as usize].is_ascii_digit() {
+        pos += 1;
+    }
+    let mut neg = false;
+    if pos < n && buf[pos as usize] == b'-' {
+        neg = true;
+        pos += 1;
+    }
+    let (mut v, mut any) = (0i32, false);
+    while pos < n && buf[pos as usize].is_ascii_digit() {
+        v = v * 10 + (buf[pos as usize] - b'0') as i32;
+        pos += 1;
+        any = true;
+    }
+    if any {
+        if neg {
+            -v
+        } else {
+            v
+        }
+    } else {
+        -1
+    }
+}
+fn scan_log_chunk(info: &mut LogInfo, buf: &[u8], n: i32) {
+    if info.build[0] == 0 {
+        let bi = find_sub(buf, n, b"BUILD #\0");
+        if bi >= 0 {
+            let mut p = bi + 7;
+            let mut j = 0usize;
+            while p < n && buf[p as usize].is_ascii_digit() && j < 20 {
+                info.build[j] = buf[p as usize];
+                j += 1;
+                p += 1;
+            }
+            info.build[j] = 0;
+        }
+    }
+    if info.scr_w <= 0 {
+        let fi = find_sub(buf, n, b"FB masks\0");
+        if fi >= 0 {
+            let sub = &buf[fi as usize..];
+            let sn = n - fi;
+            let wi = find_sub(sub, sn, b"w=\0");
+            let hi = find_sub(sub, sn, b"h=\0");
+            let pi = find_sub(sub, sn, b"pitch=\0");
+            if wi >= 0 {
+                info.scr_w = parse_uint_at(buf, n, fi + wi + 2);
+            }
+            if hi >= 0 {
+                info.scr_h = parse_uint_at(buf, n, fi + hi + 2);
+            }
+            if pi >= 0 {
+                info.scr_pitch = parse_uint_at(buf, n, fi + pi + 6);
+            }
+        }
+    }
+    if info.cpus <= 0 {
+        let ci = find_sub(buf, n, b"CPUs online:\0");
+        if ci >= 0 {
+            info.cpus = parse_uint_at(buf, n, ci + 13);
+        }
+    }
+}
+fn parse_bootlog(info: &mut LogInfo) {
+    unsafe {
+        let mut buf = [0u8; 8192];
+        let mut off = 0u64;
+        while off < 128 * 1024 {
+            let n = sys_vfs_read_at(b"/var/log/boot.log\0", &mut buf[..8191], off);
+            if n <= 0 {
+                break;
+            }
+            let n = (n as usize).min(8191) as i32;
+            buf[n as usize] = 0;
+            scan_log_chunk(info, &buf, n);
+            if info.build[0] != 0 && info.scr_w > 0 && info.cpus > 0 {
+                return;
+            }
+            if n < 8191 {
+                break;
+            }
+            off += 4096;
+        }
+        let mut off = 0u64;
+        while off < 128 * 1024 {
+            let n = sys_bootlog_read(&mut buf[..8191], off);
+            if n <= 0 {
+                break;
+            }
+            let n = (n as usize).min(8191) as i32;
+            buf[n as usize] = 0;
+            scan_log_chunk(info, &buf, n);
+            if info.build[0] != 0 && info.scr_w > 0 && info.cpus > 0 {
+                return;
+            }
+            if n < 8191 {
+                break;
+            }
+            off += 4096;
+        }
+    }
+}
+
+// ---------- dock ----------
+#[derive(Clone, Copy)]
+struct DockRow {
+    title: [u8; 48],
+    path: [u8; 128],
+    dir: [u8; 64],
+    hidden: bool,
+}
+const ZERO_ROW: DockRow = DockRow {
+    title: [0; 48],
+    path: [0; 128],
+    dir: [0; 64],
+    hidden: false,
+};
+const DOCK_CFG_PATH: &[u8] = b"/usuario/trixie/.config/gui/dock.cfg\0";
+
+fn manifest_get(buf: &[u8], n: i32, key: &[u8], out: &mut [u8]) {
+    let klen = slen(key) as usize;
+    out[0] = 0;
+    let mut i = 0i32;
+    while i < n {
+        let ls = i;
+        while i < n && buf[i as usize] != b'\n' {
+            i += 1;
+        }
+        let le = i;
+        if i < n {
+            i += 1;
+        }
+        if (le - ls) as usize > klen && buf[(ls as usize + klen)] == b'=' {
+            let mut m = true;
+            for j in 0..klen {
+                if buf[(ls as usize + j)] != key[j] {
+                    m = false;
+                    break;
+                }
+            }
+            if m {
+                let mut vs = ls as usize + klen + 1;
+                let mut ve = le as usize;
+                while vs < ve && (buf[ve - 1] == b'\r' || buf[ve - 1] == b' ') {
+                    ve -= 1;
+                }
+                let mut o = 0usize;
+                while vs < ve && o < out.len() - 1 {
+                    out[o] = buf[vs];
+                    o += 1;
+                    vs += 1;
+                }
+                out[o] = 0;
+                return;
+            }
+        }
+    }
+}
+
+fn dock_cfg_apply(rows: &mut [DockRow], dock_n: i32) {
+    unsafe {
+        let mut buf = [0u8; 2048];
+        let n = sys_vfs_read(DOCK_CFG_PATH, &mut buf[..2047]);
+        if n <= 0 {
+            return;
+        }
+        let n = n as i32;
+        buf[n as usize] = 0;
+        let mut i = 0i32;
+        while i < n {
+            let ls = i;
+            while i < n && buf[i as usize] != b'\n' {
+                i += 1;
+            }
+            let mut le = i;
+            if i < n {
+                i += 1;
+            }
+            while le > ls && (buf[(le - 1) as usize] == b'\r' || buf[(le - 1) as usize] == b' ') {
+                le -= 1;
+            }
+            if le <= ls {
+                continue;
+            }
+            buf[le as usize] = 0;
+            for r in 0..dock_n as usize {
+                if seq_str(&rows[r].dir, &buf[ls as usize..]) {
+                    rows[r].hidden = true;
+                }
+            }
+            buf[le as usize] = b'\n';
+        }
+    }
+}
+
+fn scan_dock_apps(rows: &mut [DockRow; 16]) -> i32 {
+    unsafe {
+        let mut dock_n = 0i32;
+        let mut nodes = [VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 }; 32];
+        let n = sys_vfs_list(b"/aplicativos\0", &mut nodes, 32) as i32;
+        if n <= 0 {
+            return 0;
+        }
+        let mut mbuf = [0u8; 2048];
+        for i in 0..n as usize {
+            if dock_n >= 16 {
+                break;
+            }
+            if nodes[i].ty != 2 {
+                continue;
+            }
+            if nodes[i].name[0] == b'.' {
+                continue;
+            }
+            let mut mpath = [0u8; 192];
+            scat(&mut mpath, b"/aplicativos/\0");
+            scat(&mut mpath, &nodes[i].name);
+            scat(&mut mpath, b"/manifest.txpk\0");
+            let r = sys_vfs_read(&mpath, &mut mbuf[..2047]);
+            if r <= 0 {
+                continue;
+            }
+            mbuf[r as usize] = 0;
+            let mut nm = [0u8; 48];
+            let mut ex = [0u8; 96];
+            manifest_get(&mbuf, r as i32, b"name\0", &mut nm);
+            manifest_get(&mbuf, r as i32, b"exec\0", &mut ex);
+            if ex[0] == 0 {
+                continue;
+            }
+            let row = &mut rows[dock_n as usize];
+            *row = ZERO_ROW;
+            scpy(&mut row.dir, &nodes[i].name);
+            scpy(&mut row.title, if nm[0] != 0 { &nm } else { &nodes[i].name });
+            scat(&mut row.path, b"/aplicativos/\0");
+            scat(&mut row.path, &nodes[i].name);
+            scat(&mut row.path, b"/\0");
+            scat(&mut row.path, &ex);
+            dock_n += 1;
+        }
+        dock_cfg_apply(rows, dock_n);
+        dock_n
+    }
+}
+
+const COL_BG: u32 = 0x14171D;
+const COL_PANEL: u32 = 0x1B1F27;
+const COL_TEXT: u32 = 0xE8EDF3;
+const COL_DIM: u32 = 0x8892A0;
+const COL_ACCENT: u32 = 0x2B7FFF;
+const COL_GREEN: u32 = 0x34C759;
+const COL_LINE: u32 = 0x2A3038;
+
+const ZERO_SURFACE: FxSurface = FxSurface {
+    base: core::ptr::null_mut(),
+    w: 0,
+    h: 0,
+    pitch: 0,
+    bpp: 4,
+    gen: 0,
+    mapped: 0,
+    gpu: 0,
+    kind: 2,
+    handle: 0,
+    format: 0,
+    clip_on: 0,
+    cx: 0,
+    cy: 0,
+    cw: 0,
+    ch: 0,
+    pend: [FxRect { x: 0, y: 0, w: 0, h: 0 }; 16],
+    npend: 0,
+    cur: [FxRect { x: 0, y: 0, w: 0, h: 0 }; 16],
+    ncur: 0,
+    dmg_on: 0,
+    dx0: 0,
+    dy0: 0,
+    dx1: 0,
+    dy1: 0,
+    cur_on: 0,
+    ux0: 0,
+    uy0: 0,
+    ux1: 0,
+    uy1: 0,
+};
+
+fn spec_row(fxs: &mut FxSurface, y: i32, label: &[u8], value: &[u8]) {
+    unsafe {
+        trixie_irongfx::fx_text(fxs, 196, y, label.as_ptr(), COL_DIM, COL_BG);
+        trixie_irongfx::fx_text(fxs, 330, y, value.as_ptr(), COL_TEXT, COL_BG);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    unsafe {
+        let mut fxs = ZERO_SURFACE;
+        let mut fb = FbInfo { w: 0, h: 0, pitch: 0, bpp: 0 };
+        sys_fb_info(&mut fb);
+        trixie_irongfx::fx_check(&mut fxs);
+        let mut cpu_model = [0u8; 64];
+        fill_cpu_model(&mut cpu_model);
+        let mut gpu_model = [0u8; 64];
+        if sys_gpu_name(&mut gpu_model) <= 0 {
+            scpy(&mut gpu_model, b"GPU desconhecida\0");
+        }
+        let mut gfx_engines = 0u32;
+        {
+            let mut caps = FxCaps {
+                abi_major: 0,
+                abi_minor: 0,
+                engines: 0,
+                max_queues: 0,
+                max_surf_w: 0,
+                max_surf_h: 0,
+                formats: 0,
+                reserved: [0; 2],
+            };
+            if sys_fx_caps_query(&mut caps) == 0 {
+                gfx_engines = caps.engines;
+            }
+        }
+        let mut info = LogInfo { build: [0; 24], scr_w: 0, scr_h: 0, scr_pitch: 0, cpus: 0 };
+        parse_bootlog(&mut info);
+        let mut dock_rows = [ZERO_ROW; 16];
+        let dock_n = scan_dock_apps(&mut dock_rows);
+        let mut nets = [NetDevInfo {
+            vendor: 0,
+            device: 0,
+            bus: 0,
+            slot: 0,
+            func: 0,
+            class_id: 0,
+            subclass: 0,
+            irq: 0,
+            pad: [0; 2],
+        }; 8];
+        let n_nets = {
+            let r = sys_net_info(&mut nets, 8);
+            if r > 0 {
+                r as i32
+            } else {
+                0
+            }
+        };
+        let mut bright = {
+            let g = sys_backlight_get();
+            if g >= 0 {
+                g as i32
+            } else {
+                -1
+            }
+        };
+        let mut ram_tot_mb = 0u32;
+        let mut ram_free_mb = 0u32;
+        let (mut ggtt_free_s, mut ggtt_tot_s, mut stolen_mb_v) = (0u64, 0u64, 0u64);
+        let mut tab = 0i32;
+        let mut scr_row = 0i32;
+        let tab_names: [&[u8]; 4] = [b"Tela\0", b"Dock\0", b"Rede\0", b"Sobre\0"];
+        let mut last_hash = 0u32;
+        let mut have_hash = false;
+        let mut prev_mb = 0i32;
+        loop {
+            sys_fb_info(&mut fb);
+            trixie_irongfx::fx_check(&mut fxs);
+            let w = fb.w as i32;
+            let h = fb.h as i32;
+            let (w, h) = if w <= 0 || h <= 0 { (800, 600) } else { (w, h) };
+
+            let mut ev = AppEvent { ty: 0, key: 0, mx: 0, my: 0, mb: 0 };
+            let (mut key, mut mx, mut my, mut mb) = (0i32, 0i32, 0i32, 0i32);
+            loop {
+                let eret = sys_get_event(&mut ev);
+                if ev.ty == 1 {
+                    key = ev.key;
+                }
+                mx = ev.mx;
+                my = ev.my;
+                mb = ev.mb;
+                if eret != 1 {
+                    break;
+                }
+            }
+            if key == 27 {
+                sys_exit();
+            }
+            if ('1' as i32..='4' as i32).contains(&key) {
+                tab = key - '1' as i32;
+                scr_row = 0;
+            }
+            if tab == 1 || tab == 3 {
+                if key == 0x81 {
+                    scr_row += 1;
+                }
+                if key == 0x80 && scr_row > 0 {
+                    scr_row -= 1;
+                }
+            }
+            if bright >= 0 {
+                if key == '+' as i32 || key == '=' as i32 {
+                    let p = if bright + 5 > 100 { 100 } else { bright + 5 };
+                    if sys_backlight_set(p) == 0 {
+                        bright = p;
+                    }
+                }
+                if key == '-' as i32 {
+                    let p = if bright - 5 < 0 { 0 } else { bright - 5 };
+                    if sys_backlight_set(p) == 0 {
+                        bright = p;
+                    }
+                }
+            }
+
+            let lclick = (mb & 1) != 0 && (prev_mb & 1) == 0;
+            let track_x = 254;
+            let mut track_w = w - 354;
+            if track_w < 120 {
+                track_w = 120;
+            }
+            let track_y = 170;
+            let content_h = if tab == 1 {
+                26 + dock_n * 20 + 26
+            } else if tab == 3 {
+                382
+            } else {
+                0
+            };
+            let mut view_h = h - 100;
+            if view_h < 40 {
+                view_h = 40;
+            }
+            let total_rows = (content_h + 19) / 20;
+            let mut vis_rows = view_h / 20;
+            if vis_rows < 1 {
+                vis_rows = 1;
+            }
+            let max_row = if total_rows > vis_rows {
+                total_rows - vis_rows
+            } else {
+                0
+            };
+            if scr_row > max_row {
+                scr_row = max_row;
+            }
+            if scr_row < 0 {
+                scr_row = 0;
+            }
+            let sb_track_y = 84;
+            let mut sb_track_h = h - 104;
+            if sb_track_h < 40 {
+                sb_track_h = 40;
+            }
+            let mut sb_thumb_h = if total_rows > 0 {
+                sb_track_h * vis_rows / total_rows
+            } else {
+                sb_track_h
+            };
+            if sb_thumb_h < 20 {
+                sb_thumb_h = 20;
+            }
+            if sb_thumb_h > sb_track_h {
+                sb_thumb_h = sb_track_h;
+            }
+            let sb_thumb_y = sb_track_y
+                + if max_row > 0 {
+                    (sb_track_h - sb_thumb_h) * scr_row / max_row
+                } else {
+                    0
+                };
+            if (tab == 1 || tab == 3) && max_row > 0 && (mb & 1) != 0 && mx >= w - 22 {
+                if my < sb_thumb_y {
+                    scr_row -= vis_rows;
+                } else if my > sb_thumb_y + sb_thumb_h {
+                    scr_row += vis_rows;
+                } else if sb_track_h > sb_thumb_h {
+                    scr_row = (my - sb_track_y - sb_thumb_h / 2) * max_row / (sb_track_h - sb_thumb_h);
+                }
+                if scr_row > max_row {
+                    scr_row = max_row;
+                }
+                if scr_row < 0 {
+                    scr_row = 0;
+                }
+            }
+            if bright >= 0 && (mb & 1) != 0 && inr(mx, my, track_x - 6, track_y - 8, track_w + 12, 36) {
+                if !(bright < 0 && sys_backlight_get() < 0) {
+                    let mut pct = (mx - track_x) * 100 / track_w;
+                    if pct < 0 {
+                        pct = 0;
+                    }
+                    if pct > 100 {
+                        pct = 100;
+                    }
+                    if sys_backlight_set(pct) == 0 {
+                        bright = pct;
+                    }
+                }
+            }
+            if lclick {
+                for i in 0..4 {
+                    if inr(mx, my, 10, 56 + i * 44, 156, 38) {
+                        tab = i as i32;
+                        scr_row = 0;
+                    }
+                }
+                if tab == 1 && mx >= 196 && mx < 214 {
+                    let ri = scr_row + (my - 110) / 20;
+                    if ri >= 0
+                        && ri < dock_n
+                        && my >= 110 + ri * 20 - scr_row * 20
+                        && my < 110 + ri * 20 - scr_row * 20 + 20
+                    {
+                        let nh = if dock_rows[ri as usize].hidden { 0 } else { 1 };
+                        if sys_dock_set_hidden(&dock_rows[ri as usize].dir.clone(), nh) == 0 {
+                            dock_rows[ri as usize].hidden = nh != 0;
+                        }
+                    }
+                }
+                if bright >= 0 {
+                    if inr(mx, my, track_x - 38, track_y - 6, 26, 22) {
+                        let p = if bright - 5 < 0 { 0 } else { bright - 5 };
+                        if sys_backlight_set(p) == 0 {
+                            bright = p;
+                        }
+                    } else if inr(mx, my, track_x + track_w + 12, track_y - 6, 26, 22) {
+                        let p = if bright + 5 > 100 { 100 } else { bright + 5 };
+                        if sys_backlight_set(p) == 0 {
+                            bright = p;
+                        }
+                    }
+                }
+            }
+            prev_mb = mb;
+
+            let mut hov = -1i32;
+            for i in 0..4 {
+                if inr(mx, my, 10, 56 + i * 44, 156, 38) {
+                    hov = 100 + i as i32;
+                }
+            }
+            if inr(mx, my, track_x - 6, track_y - 8, track_w + 12, 36) {
+                hov = 200;
+            }
+            if inr(mx, my, track_x - 38, track_y - 6, 26, 22) {
+                hov = 210;
+            }
+            if inr(mx, my, track_x + track_w + 12, track_y - 6, 26, 22) {
+                hov = 211;
+            }
+            if tab == 1 {
+                for i in 0..dock_n as usize {
+                    if inr(mx, my, 196, 110 + (i as i32 - scr_row) * 20, 18, 18) {
+                        hov = 300 + i as i32;
+                    }
+                }
+            }
+            if (tab == 1 || tab == 3)
+                && max_row > 0
+                && mx >= w - 22
+                && my >= sb_track_y
+                && my < sb_track_y + sb_track_h
+            {
+                hov = 400;
+            }
+            if tab == 3 {
+                let mut rs = RenderStats {
+                    ops: 0,
+                    timeouts: 0,
+                    max_backlog: 0,
+                    drain_cycles: 0,
+                    flush_seq: 0,
+                    done_seq: 0,
+                    backlog: 0,
+                    tsc_hz: 0,
+                    flips: 0,
+                    flip_on: 0,
+                    pad: 0,
+                    gpu_batches: 0,
+                    gpu_fallbacks: 0,
+                    present_rechecks: 0,
+                    gpu_win_blits: 0,
+                    gpu_win_cpu: 0,
+                    gpu_busy_tsc: 0,
+                    gpu_bmp_blits: 0,
+                    ggtt_free_slots: 0,
+                    ggtt_total_slots: 0,
+                    stolen_mb: 0,
+                };
+                if sys_render_stats(&mut rs) == 0 {
+                    ggtt_free_s = rs.ggtt_free_slots;
+                    ggtt_tot_s = rs.ggtt_total_slots;
+                    stolen_mb_v = rs.stolen_mb;
+                }
+                let mi = sys_meminfo();
+                ram_tot_mb = (((mi & 0xFFFF_FFFF) * 4096) / (1024 * 1024)) as u32;
+                ram_free_mb = ((((mi >> 32) & 0xFFFF_FFFF) * 4096) / (1024 * 1024)) as u32;
+            }
+            let mut hh = 2166136261u32;
+            hh = hash_mix(hh, tab as u32);
+            hh = hash_mix(hh, bright as u32);
+            hh = hash_mix(hh, hov as u32);
+            hh = hash_mix(hh, (mx * (mb & 1)) as u32);
+            hh = hash_mix(hh, w as u32);
+            hh = hash_mix(hh, h as u32);
+            hh = hash_mix(hh, dock_n as u32);
+            hh = hash_mix(hh, n_nets as u32);
+            for i in 0..dock_n as usize {
+                hh = hash_mix(hh, dock_rows[i].hidden as u32);
+            }
+            hh = hash_mix(hh, ram_free_mb);
+            hh = hash_mix(hh, ggtt_free_s as u32);
+            hh = hash_mix(hh, scr_row as u32);
+            if have_hash && hh == last_hash {
+                sys_sleep(33);
+                continue;
+            }
+            last_hash = hh;
+            have_hash = true;
+
+            trixie_irongfx::fx_fill(&mut fxs, 0, 0, w, h, COL_BG);
+            trixie_irongfx::fx_fill(&mut fxs, 0, 0, 176, h, COL_PANEL);
+            trixie_irongfx::fx_text(&mut fxs, 14, 16, b"Configuracoes\0".as_ptr(), COL_TEXT, COL_PANEL);
+            for i in 0..4 {
+                let ny = 56 + i * 44;
+                let mut bgc = if tab == i as i32 { 0x2B5EA8 } else { COL_PANEL };
+                let fg = if tab == i as i32 { 0xFFFFFF } else { COL_DIM };
+                if hov == 100 + i as i32 && tab != i as i32 {
+                    bgc = 0x252B35;
+                }
+                trixie_irongfx::fx_fill(&mut fxs, 10, ny, 156, 38, bgc);
+                let ic = if tab == i as i32 { 0xFFFFFF } else { COL_DIM };
+                if i == 0 {
+                    trixie_irongfx::fx_rect(&mut fxs, 18, ny + 10, 18, 13, ic);
+                    trixie_irongfx::fx_fill(&mut fxs, 25, ny + 23, 4, 4, ic);
+                } else if i == 1 {
+                    trixie_irongfx::fx_fill(&mut fxs, 19, ny + 11, 4, 4, ic);
+                    trixie_irongfx::fx_fill(&mut fxs, 25, ny + 11, 4, 4, ic);
+                    trixie_irongfx::fx_fill(&mut fxs, 31, ny + 11, 4, 4, ic);
+                    trixie_irongfx::fx_fill(&mut fxs, 18, ny + 20, 18, 4, ic);
+                } else if i == 2 {
+                    for dy in -5i32..=5 {
+                        let hw = 5 - dy.abs() * 2 / 3;
+                        trixie_irongfx::fx_fill(&mut fxs, 27 - hw, ny + 15 + dy, hw * 2 + 1, 1, ic);
+                    }
+                    trixie_irongfx::fx_fill(
+                        &mut fxs,
+                        26,
+                        ny + 10,
+                        1,
+                        11,
+                        if bgc == COL_PANEL { COL_PANEL } else { bgc },
+                    );
+                } else {
+                    for dy in -5i32..=5 {
+                        let hw = 5 - dy.abs() * 2 / 3;
+                        if dy > -5 && dy < 5 {
+                            trixie_irongfx::fx_fill(&mut fxs, 25 - hw, ny + 15 + dy, 1, 1, ic);
+                            trixie_irongfx::fx_fill(&mut fxs, 29 + hw, ny + 15 + dy, 1, 1, ic);
+                        } else {
+                            trixie_irongfx::fx_fill(&mut fxs, 27 - hw, ny + 15 + dy, hw * 2 + 1, 1, ic);
+                        }
+                    }
+                    trixie_irongfx::fx_text(&mut fxs, 25, ny + 11, b"i\0".as_ptr(), ic, bgc);
+                }
+                trixie_irongfx::fx_text(&mut fxs, 44, ny + 14, tab_names[i as usize].as_ptr(), fg, bgc);
+            }
+            trixie_irongfx::fx_fill(&mut fxs, 176, 0, 1, h, COL_LINE);
+            let mut y = 84i32;
+            if tab == 1 || tab == 3 {
+                trixie_irongfx::fx_set_clip(&mut fxs, 186, 80, w - 186, h - 96);
+            }
+            let mut ln = [0u8; 200];
+            let mut nb = [0u8; 24];
+
+            if tab == 0 {
+                trixie_irongfx::fx_text(&mut fxs, 192, y, b"Tela\0".as_ptr(), COL_ACCENT, COL_BG);
+                y += 26;
+                ln = [0u8; 200];
+                scat(&mut ln, b"Resolucao: \0");
+                if info.scr_w > 0 && info.scr_h > 0 {
+                    u2s(info.scr_w as u32, &mut nb);
+                    scat(&mut ln, &nb);
+                    scat(&mut ln, b"x\0");
+                    u2s(info.scr_h as u32, &mut nb);
+                    scat(&mut ln, &nb);
+                } else {
+                    scat(&mut ln, b"-\0");
+                }
+                if info.scr_pitch > 0 {
+                    scat(&mut ln, b"  (pitch \0");
+                    u2s(info.scr_pitch as u32, &mut nb);
+                    scat(&mut ln, &nb);
+                    scat(&mut ln, b")\0");
+                }
+                trixie_irongfx::fx_text(&mut fxs, 196, y, ln.as_ptr(), COL_TEXT, COL_BG);
+                y += 22;
+                ln = [0u8; 200];
+                scat(&mut ln, b"GPU: \0");
+                scat(&mut ln, &gpu_model);
+                trixie_irongfx::fx_text(&mut fxs, 196, y, ln.as_ptr(), COL_DIM, COL_BG);
+                y += 34;
+                trixie_irongfx::fx_text(&mut fxs, 196, track_y - 20, b"Brilho do painel\0".as_ptr(), COL_TEXT, COL_BG);
+                let track_col = if bright >= 0 { COL_PANEL } else { 0x1A1E26 };
+                trixie_irongfx::fx_fill(&mut fxs, track_x - 38, track_y - 6, 26, 22, COL_PANEL);
+                trixie_irongfx::fx_rect(
+                    &mut fxs,
+                    track_x - 38,
+                    track_y - 6,
+                    26,
+                    22,
+                    if hov == 210 { COL_ACCENT } else { COL_LINE },
+                );
+                trixie_irongfx::fx_text(
+                    &mut fxs,
+                    track_x - 29,
+                    track_y - 2,
+                    b"-\0".as_ptr(),
+                    if bright >= 0 { COL_TEXT } else { COL_DIM },
+                    COL_PANEL,
+                );
+                trixie_irongfx::fx_fill(&mut fxs, track_x + track_w + 12, track_y - 6, 26, 22, COL_PANEL);
+                trixie_irongfx::fx_rect(
+                    &mut fxs,
+                    track_x + track_w + 12,
+                    track_y - 6,
+                    26,
+                    22,
+                    if hov == 211 { COL_ACCENT } else { COL_LINE },
+                );
+                trixie_irongfx::fx_text(
+                    &mut fxs,
+                    track_x + track_w + 21,
+                    track_y - 2,
+                    b"+\0".as_ptr(),
+                    if bright >= 0 { COL_TEXT } else { COL_DIM },
+                    COL_PANEL,
+                );
+                trixie_irongfx::fx_fill(&mut fxs, track_x, track_y, track_w, 10, track_col);
+                if bright >= 0 {
+                    let fillw = track_w * bright / 100;
+                    trixie_irongfx::fx_fill(&mut fxs, track_x, track_y, fillw, 10, COL_ACCENT);
+                    let mut kx = track_x + fillw - 5;
+                    if kx < track_x {
+                        kx = track_x;
+                    }
+                    trixie_irongfx::fx_fill(&mut fxs, kx, track_y - 4, 10, 18, 0xFFFFFF);
+                }
+                ln = [0u8; 200];
+                if bright >= 0 {
+                    u2s(bright as u32, &mut nb);
+                    scat(&mut ln, &nb);
+                    scat(&mut ln, b"%\0");
+                } else {
+                    scat(&mut ln, b"-\0");
+                }
+                trixie_irongfx::fx_text(
+                    &mut fxs,
+                    track_x + track_w + 46,
+                    track_y + 2,
+                    ln.as_ptr(),
+                    if bright >= 0 { COL_GREEN } else { COL_DIM },
+                    COL_BG,
+                );
+                y = track_y + 36;
+                if bright >= 0 {
+                    trixie_irongfx::fx_text(
+                        &mut fxs,
+                        196,
+                        y,
+                        b"Arraste o controle ou use as teclas + e -\0".as_ptr(),
+                        COL_DIM,
+                        COL_BG,
+                    );
+                } else {
+                    trixie_irongfx::fx_text(
+                        &mut fxs,
+                        196,
+                        y,
+                        b"Brilho: nao suportado neste hardware\0".as_ptr(),
+                        COL_DIM,
+                        COL_BG,
+                    );
+                }
+                y += 22;
+                trixie_irongfx::fx_text(
+                    &mut fxs,
+                    196,
+                    y,
+                    b"Modo de video: GOP herdado (modesetting pendente)\0".as_ptr(),
+                    COL_DIM,
+                    COL_BG,
+                );
+            } else if tab == 1 {
+                y -= scr_row * 20;
+                trixie_irongfx::fx_text(&mut fxs, 192, y, b"Aplicativos no Dock\0".as_ptr(), COL_ACCENT, COL_BG);
+                ln = [0u8; 200];
+                scat(&mut ln, b"  \0");
+                u2s(dock_n as u32, &mut nb);
+                scat(&mut ln, &nb);
+                scat(&mut ln, b" app(s)\0");
+                trixie_irongfx::fx_text(&mut fxs, 372, y, ln.as_ptr(), COL_DIM, COL_BG);
+                y += 26;
+                if dock_n == 0 {
+                    trixie_irongfx::fx_text(
+                        &mut fxs,
+                        196,
+                        y,
+                        b"Nenhum app encontrado em /aplicativos.\0".as_ptr(),
+                        COL_DIM,
+                        COL_BG,
+                    );
+                }
+                for i in 0..dock_n as usize {
+                    if y >= h - 40 {
+                        break;
+                    }
+                    {
+                        let (bx, by) = (196, y + 1);
+                        if dock_rows[i].hidden {
+                            trixie_irongfx::fx_rect(&mut fxs, bx, by, 14, 14, COL_DIM);
+                        } else {
+                            trixie_irongfx::fx_fill(&mut fxs, bx, by, 14, 14, COL_ACCENT);
+                            for d in 0..8 {
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, 0xFFFFFF);
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, 0xFFFFFF);
+                            }
+                        }
+                    }
+                    trixie_irongfx::fx_text(
+                        &mut fxs,
+                        220,
+                        y,
+                        dock_rows[i].title.as_ptr(),
+                        if dock_rows[i].hidden { COL_DIM } else { COL_TEXT },
+                        COL_BG,
+                    );
+                    let mut maxc = (w - 396) / 8;
+                    if maxc < 10 {
+                        maxc = 10;
+                    }
+                    let mut p = [0u8; 160];
+                    scpy(&mut p, &dock_rows[i].path);
+                    if slen(&p) > maxc {
+                        p[(maxc - 2) as usize] = b'.';
+                        p[(maxc - 1) as usize] = b'.';
+                        p[maxc as usize] = 0;
+                    }
+                    trixie_irongfx::fx_text(&mut fxs, 376, y, p.as_ptr(), COL_DIM, COL_BG);
+                    y += 20;
+                }
+                y += 6;
+                trixie_irongfx::fx_text(
+                    &mut fxs,
+                    196,
+                    y,
+                    b"Desmarcar oculta o app do dock (salva em dock.cfg).\0".as_ptr(),
+                    COL_DIM,
+                    COL_BG,
+                );
+            } else if tab == 2 {
+                trixie_irongfx::fx_text(&mut fxs, 192, y, b"Rede\0".as_ptr(), COL_ACCENT, COL_BG);
+                y += 26;
+                if n_nets == 0 {
+                    trixie_irongfx::fx_text(
+                        &mut fxs,
+                        196,
+                        y,
+                        b"Nenhuma interface de rede detectada no PCI.\0".as_ptr(),
+                        COL_DIM,
+                        COL_BG,
+                    );
+                } else {
+                    trixie_irongfx::fx_text(
+                        &mut fxs,
+                        196,
+                        y,
+                        b"Dispositivo        Barramento     IRQ\0".as_ptr(),
+                        COL_DIM,
+                        COL_BG,
+                    );
+                    y += 20;
+                    for i in 0..n_nets as usize {
+                        let mut h1 = [0u8; 8];
+                        let mut h2 = [0u8; 8];
+                        ln = [0u8; 200];
+                        hex4(nets[i].vendor as u32, &mut h1);
+                        hex4(nets[i].device as u32, &mut h2);
+                        scat(&mut ln, &h1);
+                        scat(&mut ln, b":\0");
+                        scat(&mut ln, &h2);
+                        scat(&mut ln, b"   \0");
+                        u2s(nets[i].bus as u32, &mut nb);
+                        scat(&mut ln, &nb);
+                        scat(&mut ln, b":\0");
+                        u2s(nets[i].slot as u32, &mut nb);
+                        scat(&mut ln, &nb);
+                        scat(&mut ln, b".\0");
+                        u2s(nets[i].func as u32, &mut nb);
+                        scat(&mut ln, &nb);
+                        scat(&mut ln, b"   IRQ \0");
+                        u2s(nets[i].irq as u32, &mut nb);
+                        scat(&mut ln, &nb);
+                        trixie_irongfx::fx_text(&mut fxs, 196, y, ln.as_ptr(), COL_TEXT, COL_BG);
+                        y += 20;
+                    }
+                }
+                y += 8;
+                trixie_irongfx::fx_text(
+                    &mut fxs,
+                    196,
+                    y,
+                    b"Driver de rede: pendente (sem stack IP ainda).\0".as_ptr(),
+                    COL_DIM,
+                    COL_BG,
+                );
+            } else {
+                y -= scr_row * 20;
+                trixie_irongfx::fx_text(&mut fxs, 192, y, b"Sobre\0".as_ptr(), COL_ACCENT, COL_BG);
+                y += 26;
+                trixie_irongfx::fx_text(&mut fxs, 196, y, b"Sistema\0".as_ptr(), COL_DIM, COL_BG);
+                y += 20;
+                ln = [0u8; 200];
+                scat(&mut ln, b"TrixieOS BUILD #\0");
+                scat(&mut ln, if info.build[0] != 0 { &info.build } else { b"-\0" });
+                spec_row(&mut fxs, y, b"Versao\0", &ln);
+                y += 20;
+                spec_row(&mut fxs, y, b"Kernel\0", b"x86_64\0");
+                y += 28;
+                trixie_irongfx::fx_text(&mut fxs, 196, y, b"Hardware\0".as_ptr(), COL_DIM, COL_BG);
+                y += 20;
+                spec_row(&mut fxs, y, b"CPU\0", &cpu_model);
+                y += 20;
+                ln = [0u8; 200];
+                if info.cpus > 0 {
+                    u2s(info.cpus as u32, &mut nb);
+                    scat(&mut ln, &nb);
+                    scat(&mut ln, b" nucleos\0");
+                } else {
+                    scat(&mut ln, b"-\0");
+                }
+                spec_row(&mut fxs, y, b"Nucleos\0", &ln);
+                y += 20;
+                ln = [0u8; 200];
+                u2s(ram_tot_mb, &mut nb);
+                scat(&mut ln, &nb);
+                scat(&mut ln, b" MiB (\0");
+                u2s(ram_free_mb, &mut nb);
+                scat(&mut ln, &nb);
+                scat(&mut ln, b" MiB livres)\0");
+                spec_row(&mut fxs, y, b"Memoria RAM\0", &ln);
+                y += 20;
+                spec_row(&mut fxs, y, b"GPU\0", &gpu_model);
+                y += 20;
+                ln = [0u8; 200];
+                if ggtt_tot_s != 0 {
+                    let tot_mb = (ggtt_tot_s * 4096 / (1024 * 1024)) as u32;
+                    let used_mb = ((ggtt_tot_s - ggtt_free_s) * 4096 / (1024 * 1024)) as u32;
+                    u2s(used_mb, &mut nb);
+                    scat(&mut ln, &nb);
+                    scat(&mut ln, b" de \0");
+                    u2s(tot_mb, &mut nb);
+                    scat(&mut ln, &nb);
+                    scat(&mut ln, b" MiB (GGTT)\0");
+                    if stolen_mb_v != 0 {
+                        scat(&mut ln, b" + \0");
+                        u2s(stolen_mb_v as u32, &mut nb);
+                        scat(&mut ln, &nb);
+                        scat(&mut ln, b" MiB stolen\0");
+                    }
+                } else {
+                    scat(&mut ln, b"- (sem iGPU)\0");
+                }
+                spec_row(&mut fxs, y, b"Memoria de video\0", &ln);
+                y += 28;
+                trixie_irongfx::fx_text(&mut fxs, 196, y, b"Graficos\0".as_ptr(), COL_DIM, COL_BG);
+                y += 20;
+                spec_row(
+                    &mut fxs,
+                    y,
+                    b"API grafica\0",
+                    if gfx_engines & 1 != 0 {
+                        b"IronGFX 2D (BCS)\0"
+                    } else {
+                        b"IronGFX 2D (software)\0"
+                    },
+                );
+                y += 20;
+                ln = [0u8; 200];
+                if info.scr_w > 0 && info.scr_h > 0 {
+                    u2s(info.scr_w as u32, &mut nb);
+                    scat(&mut ln, &nb);
+                    scat(&mut ln, b"x\0");
+                    u2s(info.scr_h as u32, &mut nb);
+                    scat(&mut ln, &nb);
+                    if info.scr_pitch > 0 {
+                        scat(&mut ln, b" (pitch \0");
+                        u2s(info.scr_pitch as u32, &mut nb);
+                        scat(&mut ln, &nb);
+                        scat(&mut ln, b")\0");
+                    }
+                } else {
+                    scat(&mut ln, b"-\0");
+                }
+                spec_row(&mut fxs, y, b"Tela\0", &ln);
+                y += 20;
+                spec_row(&mut fxs, y, b"Modo de video\0", b"GOP herdado\0");
+                y += 28;
+                trixie_irongfx::fx_text(&mut fxs, 196, y, b"Configuracoes v1.0\0".as_ptr(), COL_DIM, COL_BG);
+            }
+
+            trixie_irongfx::fx_reset_clip(&mut fxs);
+            if (tab == 1 || tab == 3) && max_row > 0 {
+                trixie_irongfx::fx_fill(&mut fxs, w - 16, sb_track_y, 10, sb_track_h, 0x1F242E);
+                trixie_irongfx::fx_fill(
+                    &mut fxs,
+                    w - 16,
+                    sb_thumb_y,
+                    10,
+                    sb_thumb_h,
+                    if hov == 400 { COL_ACCENT } else { COL_DIM },
+                );
+            }
+            trixie_irongfx::fx_present(&mut fxs);
+            sys_sleep(33);
+        }
+    }
+}
