@@ -51,6 +51,8 @@ typedef struct { uint32_t w,h,format,flags; } fx_surf_desc_t;
 static inline long sys_fx_surf_create2(fx_surf_desc_t*d, fx_info_t*o){ return _sc(99,(long)d,(long)o,0,0,0,0); }
 static inline long sys_render_stats(render_stats_t*st){ return _sc(73,(long)st,0,0,0,0,0); }
 static inline long sys_gpu_name(char*buf,long cap){ return _sc(100,(long)buf,cap,0,0,0,0); }
+static inline long sys_backlight_set(int pct){ return _sc(101,pct,0,0,0,0,0); }
+static inline long sys_backlight_get(void){ return _sc(102,0,0,0,0,0,0); }
 static inline long sys_app_install(const char*path){ return _sc(74,(long)path,0,0,0,0,0); }
 static inline long sys_get_event(app_event_t*e){ return _sc(16,(long)e,0,0,0,0,0); }
 /* Bloqueante: dorme ate evento ou timeout_ms (0 = nao-bloqueante). */

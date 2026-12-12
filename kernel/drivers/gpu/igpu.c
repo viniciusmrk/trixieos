@@ -1129,6 +1129,10 @@ void igpu_init(int blt_test) {
                 if (blt_test) igpu_blt_init();
                 else serial_write("[KLOG] IGPU: blitter BCS desativado (cmdline igpu_blt=0)\n");
             }
+            { uint32_t bc1 = mmio_rd(0xC8250u), bc2 = mmio_rd(0xC8254u);
+              serial_write("[KLOG] IGPU: backlight PCH CTL1="); puthex32(bc1);
+              serial_write(" CTL2="); puthex32(bc2);
+              serial_write(" brilho="); putdec32((uint32_t)igpu_backlight_get()); serial_write("%\n"); }
             serial_write("[KLOG] IGPU: probe (degrau 0) + adocao do plane concluidos\n");
             return;
         }
@@ -1139,6 +1143,34 @@ void igpu_init(int blt_test) {
 int igpu_present(void){ return found; }
 uint16_t igpu_device_id(void){ return dev_id; }
 const char *igpu_model_name(void){ return dev_id ? igpu_name(dev_id) : 0; }
+
+/* Degrau 3: backlight via PWM do PCH (LPT-LP Haswell-ULT).
+ * O firmware/GOP ja programa o periodo (200Hz neste painel —
+ * VBT block43: LED PWM, active_low=nao, min=0, level=255);
+ * aqui so ajustamos o duty lendo o periodo do registrador.
+ * Mesmo caminho validado no projeto anterior neste HW
+ * (blink OFF/ON + duty 50% com readback). CTL1=0xC8250
+ * (enable/polaridade), CTL2=0xC8254 (periodo[31:16]/duty[15:0]). */
+int igpu_backlight_set(int percent){
+    if (!found || !mmio_base || !igpu_id_supported(dev_id)) return -1;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    uint32_t ctl2 = mmio_rd(0xC8254u);
+    uint32_t period = (ctl2 >> 16) & 0xFFFFu;
+    if (!period) return -1;
+    uint32_t duty = (uint32_t)(((uint64_t)period * (uint32_t)percent) / 100u);
+    if (duty > period) duty = period;
+    mmio_wr(0xC8254u, (ctl2 & 0xFFFF0000u) | (duty & 0xFFFFu));
+    return 0;
+}
+int igpu_backlight_get(void){
+    if (!found || !mmio_base || !igpu_id_supported(dev_id)) return -1;
+    uint32_t ctl2 = mmio_rd(0xC8254u);
+    uint32_t period = (ctl2 >> 16) & 0xFFFFu;
+    uint32_t duty = ctl2 & 0xFFFFu;
+    if (!period) return -1;
+    return (int)((duty * 100u) / period);
+}
 uint64_t igpu_bar0(void){ return bar0_addr; }
 volatile uint32_t *igpu_mmio(void){ return (volatile uint32_t*)mmio_base; }
 

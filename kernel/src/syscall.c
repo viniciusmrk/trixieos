@@ -976,6 +976,8 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             buf[i]=0;
             return (uint64_t)i;
         }
+        case 101: /* backlight_set(percent) */ return igpu_backlight_set((int)f->rdi)==0 ? 0 : (uint64_t)(int64_t)-1;
+        case 102: { /* backlight_get() -> % */ int r=igpu_backlight_get(); return r<0 ? (uint64_t)(int64_t)-1 : (uint64_t)r; }
         case 93: { /* fx_surface_destroy(handle): libera superficie arbitrária */
             fx_surf_t *sf = fx_surf_find((uint32_t)f->rdi);
             if(!sf) return (uint64_t)-1;

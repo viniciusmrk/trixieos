@@ -126,7 +126,7 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
         pushc("Comandos:",0x7DCFFF);
         push("  help clear exit pwd cd ls cat echo mkdir touch stat rm cp mv install");
         push("  rmdir head tail wc grep env export unset history");
-        push("  uname whoami uptime ticks ps kill reboot poweroff");
+        push("  uname whoami uptime ticks ps kill reboot poweroff brilho");
     } else if(seqs(cmd,"clear")){
         lcount=0; view=0; follow_tail=1;
     } else if(seqs(cmd,"exit")){
@@ -340,6 +340,19 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
         scat(ln," MiB  usado "); u2s(tot-fre,nb); scat(ln,nb);
         scat(ln," MiB  livre "); u2s(fre,nb); scat(ln,nb); scat(ln," MiB");
         push(ln);
+    } else if(seqs(cmd,"brilho")){
+        long cur=sys_backlight_get();
+        if(cur<0) pusherr("brilho: sem backlight PWM (GPU nao Intel?)");
+        else { char ln[80], nb[16]; ln[0]=0; scat(ln,"Brilho: "); u2s((unsigned int)cur,nb); scat(ln,nb); scat(ln,"% — uso: brilho <0-100>"); push(ln); }
+    } else if(sstarts(cmd,"brilho ")){
+        char *arg=cmd+7; while(*arg==' ') arg++;
+        int pct=0, neg=0, any=0; if(*arg=='-'){neg=1;arg++;} while(*arg>='0'&&*arg<='9'){pct=pct*10+(*arg-'0');arg++;any=1;} if(neg) pct=-pct;
+        if(!any) pusherr("brilho: numero invalido (uso: brilho <0-100>)");
+        else if(sys_backlight_set(pct)==0){
+            char ln[80], nb[16]; long cur=sys_backlight_get(); ln[0]=0; scat(ln,"Brilho ajustado: ");
+            u2s((unsigned int)(cur<0?(pct<0?0:pct>100?100:pct):cur),nb); scat(ln,nb); scat(ln,"%"); pushok(ln);
+        }
+        else pusherr("brilho: falha (sem GPU Intel/PWM)");
     } else if(seqs(cmd,"poweroff") || seqs(cmd,"shutdown")){
         pushc("Desligando...",0xF7768E); sys_shutdown();
     } else {

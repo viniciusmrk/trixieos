@@ -10,6 +10,8 @@ void igpu_init(int blt_test); /* blt_test!=0 roda self-test do BCS (padrao; igpu
 int igpu_present(void);
 uint16_t igpu_device_id(void);
 const char *igpu_model_name(void); /* nome comercial (HD 4400 etc) ou 0 sem Intel */
+int igpu_backlight_set(int percent); /* Degrau 3: PWM PCH 0..100 -> 0 ok, -1 sem suporte */
+int igpu_backlight_get(void);        /* % atual ou -1 sem suporte */
 uint64_t igpu_bar0(void);
 volatile uint32_t *igpu_mmio(void);
 uint32_t igpu_mmio_read32(uint32_t reg);
