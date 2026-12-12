@@ -16,6 +16,21 @@ extern uint32_t rs_blt_ring_emit(uint32_t *ring, uint32_t idx, const uint32_t *d
 extern uint32_t rs_blt_free_dw(uint32_t head_off, uint32_t tail_off, uint32_t size);
 extern uint32_t rs_blt_fence_next(uint32_t seq);
 extern uint32_t rs_igpu_cursor_pos_pack(int x, int y);
+/* Estagio 2b: sequenciamento MMIO de display em Rust */
+extern int rs_igpu_plane_set_surf(uint8_t *mmio, uint32_t ggtt_off);
+extern int rs_igpu_plane_adopt(uint8_t *mmio, uint32_t *out);
+extern uint32_t rs_igpu_cursor_find_slot(uint8_t *mmio);
+extern void rs_igpu_cursor_regs(uint8_t *mmio, uint32_t slot);
+extern void rs_igpu_cursor_set_pos(uint8_t *mmio, int x, int y);
+extern int rs_igpu_backlight_set(uint8_t *mmio, int percent);
+extern int rs_igpu_backlight_get(uint8_t *mmio);
+extern int rs_igpu_pw_get(uint8_t *mmio);
+extern int rs_igpu_pw_put(uint8_t *mmio);
+extern uint32_t rs_igpu_frame_counter(uint8_t *mmio);
+extern int rs_igpu_wait_vblank(uint8_t *mmio, uint32_t frame_now);
+extern void rs_igpu_ggtt_invalidate(uint8_t *mmio);
+extern void rs_igpu_gt_forcewake(uint8_t *mmio);
+extern int rs_igpu_blt_wait_head(uint8_t *mmio, uint32_t target);
 #endif
 
 /* Driver Intel iGPU (Gen7/7.5 Haswell) — retomada em degraus:
@@ -253,10 +268,14 @@ static uint32_t *cur_pixel(int x,int y){
 static void igpu_cursor_init(void){
     if (!mmio_base || mmio_size < 0x200000u) return;
     volatile uint32_t *gtt = (volatile uint32_t*)(mmio_base + 0x200000u);
+#ifdef TRIXIE_RS_IGPU
+    uint32_t slot = rs_igpu_cursor_find_slot((uint8_t*)mmio_base);
+#else
     uint32_t slot = 0;
     for (uint32_t i=8192u;i+3u<65536u;++i){
         if (!(gtt[i]&1u) && !(gtt[i+1]&1u) && !(gtt[i+2]&1u) && !(gtt[i+3]&1u)){ slot=i; break; }
     }
+#endif
     if (!slot){ serial_write("[KLOG] IGPU: cursor HW: sem 4 slots GGTT livres\n"); return; }
     for (int k=0;k<4;++k){
         if (!alloc_low_page(&cur_pg[k])){
@@ -288,11 +307,15 @@ static void igpu_cursor_init(void){
     __asm__ volatile("sfence");
     ggtt_invalidate();
 
+#ifdef TRIXIE_RS_IGPU
+    rs_igpu_cursor_regs((uint8_t*)mmio_base, slot);
+#else
     volatile uint32_t *r = (volatile uint32_t*)mmio_base;
     r[0x70084u/4u] = slot << 12;            /* CUR_BASE_A (offset GGTT) */
     r[0x70088u/4u] = (100u<<16) | 100u;     /* CUR_POS_A inicial (servidor reposiciona) */
     r[0x70080u/4u] = 0x27u;                 /* CUR_CTL_A: modo ARGB 64x64 */
     (void)r[0x70080u/4u];                   /* posting read */
+#endif
     cur_active = 1;
 
     serial_write("[KLOG] IGPU: cursor HW ativo slot="); putdec32(slot);
@@ -305,15 +328,15 @@ int igpu_cursor_active(void){ return cur_active; }
 void igpu_cursor_set_pos(int x,int y){
     if (!cur_active || !mmio_base) return;
 #ifdef TRIXIE_RS_IGPU
-    uint32_t v = rs_igpu_cursor_pos_pack(x, y);
+    rs_igpu_cursor_set_pos((uint8_t*)mmio_base, x, y);
 #else
     uint32_t v = 0;
     if (y<0){ v |= (1u<<31); v |= (uint32_t)((-y) & 0xFFF) << 16; }
     else    { v |= (uint32_t)(y & 0xFFF) << 16; }
     if (x<0){ v |= (1u<<15); v |= (uint32_t)((-x) & 0x1FFF); }
     else    { v |= (uint32_t)(x & 0x1FFF); }
-#endif
     *(volatile uint32_t*)(mmio_base + 0x70088u) = v;  /* CUR_POS_A */
+#endif
 }
 
 /* --- Degrau 2a: Blitter BCS (ring + self-test atras de flag) ---
@@ -350,6 +373,9 @@ static int blt_recover_count;
 static uint32_t blt_ok_since_recover;
 
 static void gt_forcewake(void){
+#ifdef TRIXIE_RS_IGPU
+    rs_igpu_gt_forcewake((uint8_t*)mmio_base); return;
+#endif
     volatile uint32_t *fw = (volatile uint32_t*)(mmio_base + 0xA188u);
     volatile uint32_t *ack = (volatile uint32_t*)(mmio_base + 0x130044u);
     *fw = 0x00010001u; /* render: mask bit0 | valor bit0 */
@@ -364,11 +390,15 @@ static int blt_wait(uint32_t target){
      * Antes eram 5M (segundos de spin segurando o gfx_lock = sistema
      * congelado com render a 100% se o ring travasse). Conclusao
      * normal e <<1ms, entao o limite curto so pega wedge real. */
+#ifdef TRIXIE_RS_IGPU
+    if (rs_igpu_blt_wait_head((uint8_t*)mmio_base, target)) return 1;
+#else
     for (uint32_t i=0;i<300000u;++i){
         uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD);
         if ((head & ~7u) == (target & ~7u)) return 1;
         __asm__ volatile("pause");
     }
+#endif
     blt_dead = 1;
     blt_try_recover(); /* wedge nao e mais fatal: reset+reinit+self-test */
     return 0;
@@ -638,10 +668,14 @@ uint32_t igpu_fb_ggtt_offset(void){ return fb_ggtt_off; }
  * no proximo vblank). Offset GGTT mascarado em bits31:12 + readback. */
 int igpu_plane_set_surf(uint32_t ggtt_off){
     if (!mmio_base) return -1;
+#ifdef TRIXIE_RS_IGPU
+    return rs_igpu_plane_set_surf((uint8_t*)mmio_base, ggtt_off);
+#else
     uint32_t v = ggtt_off & 0xFFFFF000u;
     mmio_wr(0x7019Cu, v);
     (void)mmio_rd(0x7019Cu);
     return (mmio_rd(0x7019Cu) & 0xFFFFF000u) == v ? 0 : -1;
+#endif
 }
 
 /* Degrau 4a: adocao do plane primario A.
@@ -655,6 +689,28 @@ int igpu_plane_set_surf(uint32_t ggtt_off){
 static int pri_adopted;
 static void igpu_primary_plane_adopt(void){
     if (!mmio_base) return;
+#ifdef TRIXIE_RS_IGPU
+    uint32_t o10[10]={0,0,0,0,0,0,0,0,0,0};
+    int ar = rs_igpu_plane_adopt((uint8_t*)mmio_base, o10);
+    fb_ggtt_off = o10[5];
+    serial_write("[KLOG] IGPU: plane primario CTL="); puthex32(o10[0]);
+    serial_write(" STRIDE="); puthex32(o10[1]); serial_write(" pitch="); putdec32(o10[2]);
+    serial_write(" OFF="); puthex32(o10[3]); serial_write(" SURF="); puthex32(o10[4]);
+    serial_write(" fb_ggtt="); puthex32(fb_ggtt_off); serial_write("\n");
+    if (ar==1) {
+        serial_write("[KLOG] IGPU: plane primario nao adotado (config inesperada)\n");
+        return;
+    }
+    if (ar==0) {
+        pri_adopted = 1;
+        serial_write("[KLOG] IGPU: plane primario adotado (mesmos valores do GOP)\n");
+    } else {
+        serial_write("[KLOG] IGPU: plane primario: readback difere (ctl="); puthex32(o10[6]);
+        serial_write(" stride="); puthex32(o10[7]); serial_write(" off="); puthex32(o10[8]);
+        serial_write(" surf="); puthex32(o10[9]); serial_write(")\n");
+    }
+    return;
+#endif
     uint32_t ctl    = mmio_rd(0x70180u); /* PRI_CTL_A */
     uint32_t stride = mmio_rd(0x70188u); /* PRI_STRIDE_A: campo bits15:6, unidades de 64B */
     uint32_t off    = mmio_rd(0x701A4u); /* PRI_OFFSET_A */
@@ -703,6 +759,9 @@ int igpu_primary_plane_adopted(void){ return pri_adopted; }
  * ja acessados pelo firmware mantem traducao stale na TLB — o
  * sintoma era BCS copiando de paginas erradas (tela pixelada). */
 static void ggtt_invalidate(void){
+#ifdef TRIXIE_RS_IGPU
+    rs_igpu_ggtt_invalidate((uint8_t*)mmio_base); return;
+#endif
     volatile uint32_t *r = (volatile uint32_t*)(mmio_base + 0x101008u);
     *r = 1u; (void)*r;
 }
@@ -1156,6 +1215,9 @@ const char *igpu_model_name(void){ return dev_id ? igpu_name(dev_id) : 0; }
  * (enable/polaridade), CTL2=0xC8254 (periodo[31:16]/duty[15:0]). */
 int igpu_backlight_set(int percent){
     if (!found || !mmio_base || !igpu_id_supported(dev_id)) return -1;
+#ifdef TRIXIE_RS_IGPU
+    return rs_igpu_backlight_set((uint8_t*)mmio_base, percent);
+#else
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     uint32_t ctl2 = mmio_rd(0xC8254u);
@@ -1165,14 +1227,19 @@ int igpu_backlight_set(int percent){
     if (duty > period) duty = period;
     mmio_wr(0xC8254u, (ctl2 & 0xFFFF0000u) | (duty & 0xFFFFu));
     return 0;
+#endif
 }
 int igpu_backlight_get(void){
     if (!found || !mmio_base || !igpu_id_supported(dev_id)) return -1;
+#ifdef TRIXIE_RS_IGPU
+    return rs_igpu_backlight_get((uint8_t*)mmio_base);
+#else
     uint32_t ctl2 = mmio_rd(0xC8254u);
     uint32_t period = (ctl2 >> 16) & 0xFFFFu;
     uint32_t duty = ctl2 & 0xFFFFu;
     if (!period) return -1;
     return (int)((duty * 100u) / period);
+#endif
 }
 
 /* Power well de display HSW: existe UM well so (GLOBAL, idx15,
@@ -1184,6 +1251,12 @@ int igpu_backlight_get(void){
 static int pw_disp_refs;
 int igpu_power_well_get_display(void){
     if (!found || !mmio_base || !igpu_id_supported(dev_id)) return -1;
+#ifdef TRIXIE_RS_IGPU
+    /* Refcount vive no Rust (rs_igpu_pw_get); log so na transicao. */
+    if (rs_igpu_pw_get((uint8_t*)mmio_base) == 1)
+        serial_write("[KLOG] IGPU: power well display ON (driver req)\n");
+    return 0;
+#else
     if (pw_disp_refs++ == 0) {
         gt_wr32(0x45404u, mmio_rd(0x45404u) | (2u<<30));
         for (int i=0;i<200000;i++){
@@ -1193,9 +1266,15 @@ int igpu_power_well_get_display(void){
         serial_write("[KLOG] IGPU: power well display ON (driver req)\n");
     }
     return 0;
+#endif
 }
 void igpu_power_well_put_display(void){
     if (!found || !mmio_base) return;
+#ifdef TRIXIE_RS_IGPU
+    if (rs_igpu_pw_put((uint8_t*)mmio_base) == 1)
+        serial_write("[KLOG] IGPU: power well display OFF (driver req removido)\n");
+    return;
+#endif
     if (--pw_disp_refs <= 0) {
         pw_disp_refs = 0;
         gt_wr32(0x45404u, mmio_rd(0x45404u) & ~(2u<<30));
@@ -1212,6 +1291,9 @@ void igpu_power_well_put_display(void){
  * high1==high2 do i915). 0 = sem GPU/pipe desligado. */
 uint32_t igpu_frame_counter(void){
     if (!found || !mmio_base) return 0;
+#ifdef TRIXIE_RS_IGPU
+    return rs_igpu_frame_counter((uint8_t*)mmio_base);
+#else
     uint32_t hi1, lo, hi2;
     do {
         hi1 = mmio_rd(0x70040u) & 0xFFFFu;
@@ -1219,14 +1301,19 @@ uint32_t igpu_frame_counter(void){
         hi2 = mmio_rd(0x70040u) & 0xFFFFu;
     } while (hi1 != hi2);
     return (hi1 << 8) | lo;
+#endif
 }
 int igpu_wait_vblank(uint32_t frame_now){
     if (!found || !mmio_base || !frame_now) return -1;
+#ifdef TRIXIE_RS_IGPU
+    return rs_igpu_wait_vblank((uint8_t*)mmio_base, frame_now);
+#else
     for (int i=0;i<20000;i++){
         if (igpu_frame_counter() != frame_now) return 0;
         __asm__ volatile("pause");
     }
     return -1;
+#endif
 }
 
 /* Telemetria de memoria da GPU p/ o Monitor: slots GGTT livres/
