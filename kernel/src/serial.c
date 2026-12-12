@@ -39,14 +39,21 @@ static void bootlog_put(char c) {
     if (bootlog_len + 1 < BOOTLOG_MAX) { bootlog[bootlog_len++] = c; bootlog[bootlog_len] = 0; }
 }
 
-void serial_write(const char *s) {
-    /* irqsave: se uma IRQ logar no meio (nolock), nao ha deadlock de lock */
-    uint64_t fl = spinlock_acquire_irqsave(&serial_lock);
+void serial_write_raw(const char *s) {
+    /* UART + bootlog, SEM lock: o chamador segura serial_lock
+     * (serial_lock_begin) p/ a linha inteira sair atomica. */
     for (const char *p = s; *p; ++p) {
         if (*p == '\n') { serial_write_char('\r'); bootlog_put('\r'); }
         serial_write_char(*p);
         bootlog_put(*p);
     }
+}
+void serial_lock_begin(uint64_t *fl){ *fl = spinlock_acquire_irqsave(&serial_lock); }
+void serial_lock_end(uint64_t fl){ spinlock_release_irqrestore(&serial_lock, fl); }
+void serial_write(const char *s) {
+    /* irqsave: se uma IRQ logar no meio (nolock), nao ha deadlock de lock */
+    uint64_t fl = spinlock_acquire_irqsave(&serial_lock);
+    serial_write_raw(s);
     spinlock_release_irqrestore(&serial_lock, fl);
 }
 

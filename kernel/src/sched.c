@@ -356,17 +356,19 @@ static task_t *pick_next(int cpu) {
     return idle_task[cpu];
 }
 
+/* log_dec/log_hex: SO sob serial_lock (serial_lock_begin) —
+ * usam _raw p/ a linha inteira sair atomica entre CPUs. */
 static void log_hex(const char *tag, uint64_t v){
     char hx[17]; for (int i = 15; i >= 0; i--) { int d = (int)(v & 0xF); hx[i] = d < 10 ? '0' + d : 'a' + d - 10; v >>= 4; } hx[16] = 0;
-    serial_write(tag); serial_write(hx);
+    serial_write_raw(tag); serial_write_raw(hx);
 }
 static void log_dec(const char *tag, int v){
     char nb[16]; int ni = 0; char tmp[12]; int tj = 0;
-    serial_write(tag);
-    if (v < 0) { serial_write("-"); v = -v; }
+    serial_write_raw(tag);
+    if (v < 0) { serial_write_raw("-"); v = -v; }
     if (!v) tmp[tj++] = '0';
     while (v > 0) { tmp[tj++] = '0' + (v % 10); v /= 10; }
-    while (tj > 0) nb[ni++] = tmp[--tj]; nb[ni] = 0; serial_write(nb);
+    while (tj > 0) nb[ni++] = tmp[--tj]; nb[ni] = 0; serial_write_raw(nb);
 }
 /* Se o frame salvo de t estiver fora da stack do kernel de t, reconstrói
  * um frame limpo de entrada (rip/rsp/cs/ss de spawn) no topo da stack. */
@@ -377,8 +379,10 @@ static uint64_t fix_frame(task_t *t){
     if ((t->rsp >= lo && t->rsp < hi) || smp_rsp_in_syscall_stack(t->rsp)) return t->rsp;
     static volatile int ff_left = 12;
     if (__atomic_sub_fetch(&ff_left, 1, __ATOMIC_RELAXED) >= 0) {
-        serial_write("[KLOG] FIXFRAME tid="); log_dec("", t->id);
-        log_hex(" rsp=", t->rsp); log_hex(" stack=", lo); serial_write("\n");
+        uint64_t sfl; serial_lock_begin(&sfl);
+        serial_write_raw("[KLOG] FIXFRAME tid="); log_dec("", t->id);
+        log_hex(" rsp=", t->rsp); log_hex(" stack=", lo); serial_write_raw("\n");
+        serial_lock_end(sfl);
     }
     struct interrupt_frame *nf = (struct interrupt_frame*)(uintptr_t)(hi - sizeof(struct interrupt_frame));
     memset(nf, 0, sizeof(*nf));
@@ -416,13 +420,15 @@ static uint64_t sched_tick_common(struct interrupt_frame *f, int charge_stats) {
         static volatile int busy_log_left = 6;
         if (__atomic_sub_fetch(&busy_log_left, 1, __ATOMIC_RELAXED) >= 0) {
             char nb[24]; int ni = 0;
-            serial_write("[KLOG] tick pula: sched_lock ocupado owner_cpu=");
+            uint64_t sfl; serial_lock_begin(&sfl);
+            serial_write_raw("[KLOG] tick pula: sched_lock ocupado owner_cpu=");
             int oc = sched_lock_owner_cpu;
-            if (oc < 0) serial_write("-1");
-            else { char tmp[12]; int tj = 0; int v = oc; if (!v) tmp[tj++] = '0'; while (v > 0) { tmp[tj++] = '0' + (v % 10); v /= 10; } while (tj > 0) nb[ni++] = tmp[--tj]; nb[ni] = 0; serial_write(nb); }
-            serial_write(" owner_rip=");
-            { uint64_t r = sched_lock_owner_rip; char hx[17]; for (int hi = 15; hi >= 0; hi--) { int d = (int)(r & 0xF); hx[hi] = d < 10 ? '0' + d : 'a' + d - 10; r >>= 4; } hx[16] = 0; serial_write(hx); }
-            serial_write("\n");
+            if (oc < 0) serial_write_raw("-1");
+            else { char tmp[12]; int tj = 0; int v = oc; if (!v) tmp[tj++] = '0'; while (v > 0) { tmp[tj++] = '0' + (v % 10); v /= 10; } while (tj > 0) nb[ni++] = tmp[--tj]; nb[ni] = 0; serial_write_raw(nb); }
+            serial_write_raw(" owner_rip=");
+            { uint64_t r = sched_lock_owner_rip; char hx[17]; for (int hi = 15; hi >= 0; hi--) { int d = (int)(r & 0xF); hx[hi] = d < 10 ? '0' + d : 'a' + d - 10; r >>= 4; } hx[16] = 0; serial_write_raw(hx); }
+            serial_write_raw("\n");
+            serial_lock_end(sfl);
         }
         return (uint64_t)f;
     }
@@ -470,10 +476,12 @@ static uint64_t sched_tick_common(struct interrupt_frame *f, int charge_stats) {
             static volatile int bf2_left = 8;
             if (__atomic_sub_fetch(&bf2_left, 1, __ATOMIC_RELAXED) >= 0) {
                 uint64_t g8; __asm__ volatile("mov %%gs:8, %0" : "=r"(g8));
-                serial_write("[KLOG] BADF2 cpu="); log_dec("", cpu);
+                uint64_t sfl; serial_lock_begin(&sfl);
+                serial_write_raw("[KLOG] BADF2 cpu="); log_dec("", cpu);
                 log_dec(" tid=", cur->id);
                 log_hex(" cs=", f->cs); log_hex(" rip=", f->rip); log_hex(" gs8=", g8);
-                serial_write("\n");
+                serial_write_raw("\n");
+                serial_lock_end(sfl);
             }
         }
     }
