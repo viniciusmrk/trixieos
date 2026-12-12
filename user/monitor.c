@@ -312,24 +312,7 @@ void _start(void){
             if(r_stolen_mb){ scat(ln," - stolen "); u2s((unsigned int)r_stolen_mb,nb); scat(ln,nb); scat(ln," MiB"); }
           } else scat(ln,"Memoria GPU: - (sem iGPU/GGTT)");
           fx_text(&fxs,12,258,ln,0x8892A0,bg); }
-        { char ln[160], nb[24]; ln[0]=0;
-          scat(ln,"present ok "); u2s((unsigned int)r_gpub,nb); scat(ln,nb);
-          scat(ln,"  fallbacks "); u2s((unsigned int)r_gpuf,nb); scat(ln,nb);
-          scat(ln,"  flips "); u2s((unsigned int)r_flips,nb); scat(ln,nb);
-          scat(ln, r_flipon?" (on)":" (off)");
-          fx_text(&fxs,12,276,ln,0x8892A0,bg); }
-        { char ln[160], nb[24]; ln[0]=0;
-          scat(ln,"win blit GPU "); u2s((unsigned int)r_wb_gpu,nb); scat(ln,nb);
-          scat(ln,"  CPU "); u2s((unsigned int)r_wb_cpu,nb); scat(ln,nb);
-          scat(ln,"  bmp GPU "); u2s((unsigned int)r_bmp_gpu,nb); scat(ln,nb);
-          fx_text(&fxs,12,292,ln,0x8892A0,bg); }
-        { char ln[160], nb[24]; ln[0]=0;
-          scat(ln,"fila "); u2s((unsigned int)r_backlog,nb); scat(ln,nb);
-          scat(ln,"/"); u2s((unsigned int)r_maxbacklog,nb); scat(ln,nb);
-          scat(ln,"  timeouts "); u2s((unsigned int)r_timeouts,nb); scat(ln,nb);
-          fx_text(&fxs,12,308,ln,0x8892A0,bg); }
-        if(r_gpub==0 && r_wb_gpu==0 && r_bmp_gpu==0)
-          fx_text(&fxs,12,324,"sem acelerador 2D aqui: render por CPU, GPU% = 0 honesto",0x8892A0,bg);
+        fx_text(&fxs,12,276,(r_gpub+r_wb_gpu+r_bmp_gpu)>0?"Aceleracao 2D: ativa (GPU)":"Aceleracao 2D: nao disponivel (CPU)",(r_gpub+r_wb_gpu+r_bmp_gpu)>0?0x34C759:0x8892A0,bg);
         y=330;
         }
 
@@ -339,14 +322,20 @@ void _start(void){
           unsigned long used_pages = mem_total_p>mem_free_p ? mem_total_p-mem_free_p : 0;
           unsigned long proc_kib = proc_pages*4UL;
           unsigned long kern_mb = used_pages>proc_pages ? (used_pages-proc_pages)*4096UL/(1024*1024) : 0;
-          scat(ln,"usado "); u2s((unsigned int)used_mb,nb); scat(ln,nb); scat(ln," MiB (proc ");
-          if (proc_kib < 1024) { u2s((unsigned int)proc_kib,nb); scat(ln,nb); scat(ln," KiB"); }
-          else { u2s((unsigned int)(proc_kib/1024),nb); scat(ln,nb); scat(ln," MiB"); }
-          scat(ln," + kernel/res ");
-          u2s((unsigned int)kern_mb,nb); scat(ln,nb); scat(ln,")  livre ");
-          u2s((unsigned int)fre_mb,nb); scat(ln,nb); scat(ln," MiB  total ");
+          scat(ln,"usado "); u2s((unsigned int)used_mb,nb); scat(ln,nb); scat(ln," de ");
           u2s((unsigned int)tot_mb,nb); scat(ln,nb); scat(ln," MiB");
           fx_text(&fxs,12,246,ln,0x8892A0,bg); }
+        { char ln[160], nb[24]; ln[0]=0;
+          unsigned long proc_pages=0; for(int i=0;i<nproc;i++) proc_pages+=(unsigned long)(procs[i].mem/4096);
+          unsigned long used_pages = mem_total_p>mem_free_p ? mem_total_p-mem_free_p : 0;
+          unsigned long proc_kib = proc_pages*4UL;
+          unsigned long kern_mb = used_pages>proc_pages ? (used_pages-proc_pages)*4096UL/(1024*1024) : 0;
+          scat(ln,"de apps ");
+          if (proc_kib < 1024) { u2s((unsigned int)proc_kib,nb); scat(ln,nb); scat(ln," KiB"); }
+          else { u2s((unsigned int)(proc_kib/1024),nb); scat(ln,nb); scat(ln," MiB"); }
+          scat(ln," - sistema ");
+          u2s((unsigned int)kern_mb,nb); scat(ln,nb); scat(ln," MiB");
+          fx_text(&fxs,12,262,ln,0x8892A0,bg); }
 
         /* CPU por nucleo estilo Windows (Gerenciador de Tarefas >
          * Desempenho): SEM barras — um mini-grafico por core com o
@@ -390,10 +379,7 @@ void _start(void){
         y+=4;
         { char lb[96]; lb[0]=0; char nb[16];
           scat(lb,sort_mem?"Tarefas por memoria":"Tarefas por CPU");
-          scat(lb,"  [m]ordem [k]kernel:"); scat(lb,show_kernel?"mostrando":"oculto");
-          scat(lb,"  total "); u2s((unsigned int)nproc,nb); scat(lb,nb);
-          scat(lb," ("); u2s((unsigned int)nuser,nb); scat(lb,nb); scat(lb," usr + ");
-          u2s((unsigned int)nkern,nb); scat(lb,nb); scat(lb," kernel)");
+          scat(lb,"  [m]ordem [k]kernel: "); scat(lb,show_kernel?"mostrando":"oculto");
           fx_text(&fxs,12,y,lb,0xE8EDF3,bg); }
         y+=18;
         fx_text(&fxs,12,y,"PID",0x7DCFFF,bg);
@@ -443,14 +429,8 @@ void _start(void){
             fx_text(&fxs,12,y,ln,0x8892A0,bg); y+=16;
         }
         } /* fim tab Processos */
-        { char ln[128], nb[24]; ln[0]=0; scat(ln,"Render: fila "); u2s((unsigned int)r_backlog,nb); scat(ln,nb);
-          scat(ln,"  max "); u2s((unsigned int)r_maxbacklog,nb); scat(ln,nb);
-          scat(ln,"  timeouts "); u2s((unsigned int)r_timeouts,nb); scat(ln,nb);
-          scat(ln,"  flip "); scat(ln, r_flipon?"on ":"off "); u2s((unsigned int)r_flips,nb); scat(ln,nb);
-          scat(ln,"  inp "); u2s(in_usb,nb); scat(ln,nb); scat(ln,"/"); u2s(in_ps2,nb); scat(ln,nb);
-          scat(ln,"  gpu "); u2s((unsigned int)r_gpub,nb); scat(ln,nb); scat(ln,"/"); u2s((unsigned int)r_gpuf,nb); scat(ln,nb);
-          scat(ln,"  wb "); u2s((unsigned int)r_wb_gpu,nb); scat(ln,nb); scat(ln,"/"); u2s((unsigned int)r_wb_cpu,nb); scat(ln,nb);
-          fx_text(&fxs,12,y+16,ln,0x8892A0,bg); }
+        /* simplificacao: linha de debug "Render: ..." removida
+         * (contadores uteis vivem na aba GPU, resumidos) */
 
         /* salva snapshot do que foi desenhado */
         drawn_valid=1; drawn_ncpus=ncpus; drawn_total=total_pct; drawn_nproc=nproc; drawn_gpu_pct=gpu_pct; drawn_tab=tab;

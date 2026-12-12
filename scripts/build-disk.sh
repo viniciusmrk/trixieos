@@ -51,7 +51,7 @@ build_app user/arquivos.c    "$STAGE/aplicativos/Arquivos/bin/arquivos"
 build_app_rs calculadora calculadora "$STAGE/aplicativos/Calculadora/bin/calculadora" || build_app user/calculadora.c "$STAGE/aplicativos/Calculadora/bin/calculadora"
 build_app user/editor.c      "$STAGE/aplicativos/Bloco de Notas/bin/editor"
 build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
-build_app user/monitor.c     "$STAGE/aplicativos/Monitor/bin/monitor"
+build_app_rs monitor monitor "$STAGE/aplicativos/Monitor/bin/monitor" || build_app user/monitor.c "$STAGE/aplicativos/Monitor/bin/monitor"
 build_app user/instalador.c  "$STAGE/aplicativos/Instalador/bin/instalador"
 build_app user/configuracoes.c "$STAGE/aplicativos/Configuracoes/bin/configuracoes"
 # Servidor grafico: binario completo em Rust (user/rust/server)
