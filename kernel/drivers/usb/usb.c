@@ -12,6 +12,141 @@
 #include <kernel/spinlock.h>
 
 #ifdef TRIXIE_RS_USB
+/* Shim do driver USB completo em Rust (kernel/rust/usb, estagio 5):
+ * este arquivo so fornece as primitivas de kernel via UsbOps e
+ * expoe a API publica de usb.h. Estado, orquestracao, polling,
+ * recovery e EHCI vivem no crate; sem cargo, o driver C inteiro
+ * volta na branch #else abaixo. */
+typedef struct {
+    void (*serial)(const uint8_t *s);
+    uint64_t (*ticks)(void);
+    void (*sleep_ms)(uint32_t ms);
+    void (*yield_)(void);
+    int (*sched_running)(void);
+    uint8_t *(*alloc_page)(void);
+    void (*free_page)(uint8_t *p);
+    void (*map_mmio)(uint64_t addr, uint64_t sz);
+    uint32_t (*pci_rd32)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off);
+    uint16_t (*pci_rd16)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off);
+    void (*pci_wr32)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off, uint32_t v);
+    uint64_t (*bar_size)(uint8_t bus, uint8_t slot, uint8_t func, int idx);
+    void (*enable_mmio)(uint8_t bus, uint8_t slot, uint8_t func);
+    int (*blk_register)(void *bd);
+    void (*keyboard_push)(uint8_t c);
+    void (*input_wake)(void);
+    uint64_t (*gfx_fb_wh)(void);
+} usb_ops_t;
+
+static void op_serial(const uint8_t *s){ serial_write((const char*)s); }
+static uint64_t op_ticks(void){ return timer_get_ticks(); }
+static void op_sleep_ms(uint32_t ms){ sched_sleep_ms(ms); }
+static void op_yield(void){ sched_yield(); }
+static int op_running(void){ return sched_is_running(); }
+static uint8_t *op_alloc(void){ return (uint8_t*)pmm_alloc_page(); }
+static void op_free(uint8_t *p){ pmm_free_page(p); }
+static void op_map_mmio(uint64_t addr, uint64_t sz){ (void)vmm_map_mmio(addr, sz); }
+static uint64_t op_bar_size(uint8_t bus, uint8_t slot, uint8_t func, int idx){
+    pci_device_t d; memset(&d,0,sizeof(d)); d.bus=bus; d.slot=slot; d.func=func;
+    return pci_bar_size(&d, idx);
+}
+static void op_enable_mmio(uint8_t bus, uint8_t slot, uint8_t func){
+    pci_device_t d; memset(&d,0,sizeof(d)); d.bus=bus; d.slot=slot; d.func=func;
+    pci_enable_mmio(&d);
+}
+static int op_blk_register(void *bd){ return blk_register((block_device_t*)bd); }
+static void op_kbd(uint8_t c){ keyboard_push((char)c); }
+static void op_wake(void){ input_wake_all(); }
+static uint64_t op_fb_wh(void){ gfx_fb_t fb; gfx2d_get_fb(&fb); return ((uint64_t)fb.height<<32) | fb.width; }
+
+static const usb_ops_t usb_ops = {
+    .serial = op_serial,
+    .ticks = op_ticks,
+    .sleep_ms = op_sleep_ms,
+    .yield_ = op_yield,
+    .sched_running = op_running,
+    .alloc_page = op_alloc,
+    .free_page = op_free,
+    .map_mmio = op_map_mmio,
+    .pci_rd32 = pci_read_config32,
+    .pci_rd16 = pci_read_config16,
+    .pci_wr32 = pci_write_config32,
+    .bar_size = op_bar_size,
+    .enable_mmio = op_enable_mmio,
+    .blk_register = op_blk_register,
+    .keyboard_push = op_kbd,
+    .input_wake = op_wake,
+    .gfx_fb_wh = op_fb_wh,
+};
+
+extern void rs_usb_drv_init(const usb_ops_t *ops);
+extern void rs_usb_drv_poll(void);
+extern void rs_usb_drv_service_fn(void);
+extern void rs_usb_drv_set_enabled(int en);
+extern int rs_usb_drv_is_enabled(void);
+extern void rs_usb_drv_kbd_set_enabled(int en);
+extern int rs_usb_drv_xhci_present(void);
+extern int rs_usb_drv_ehci_present(void);
+extern int rs_usb_drv_uhci_present(void);
+extern int rs_usb_drv_xhci_ports(void);
+extern int rs_usb_drv_ehci_ports(void);
+extern int rs_usb_drv_xhci_ready(void);
+extern int rs_usb_drv_xhci_connected(void);
+extern int rs_usb_drv_hid_ready(void);
+extern int rs_usb_drv_mouse_ready(void);
+extern int rs_usb_drv_mouse_x(void);
+extern int rs_usb_drv_mouse_y(void);
+extern int rs_usb_drv_mouse_btn(void);
+extern void rs_usb_drv_mouse_get_delta(int *dx, int *dy);
+extern uint32_t rs_usb_drv_mouse_report_count(void);
+
+void usb_init(void){ rs_usb_drv_init(&usb_ops); }
+void usb_poll(void){ rs_usb_drv_poll(); }
+void usb_auto_detect(void){ /* sem scan: hotplug e' dirigido a evento (PSC) no driver Rust */ }
+void usb_set_enabled(int en){ rs_usb_drv_set_enabled(en); }
+int usb_is_enabled(void){ return rs_usb_drv_is_enabled(); }
+void usb_kbd_set_enabled(int en){ rs_usb_drv_kbd_set_enabled(en); }
+int usb_xhci_present(void){ return rs_usb_drv_xhci_present(); }
+int usb_ehci_present(void){ return rs_usb_drv_ehci_present(); }
+int usb_uhci_present(void){ return rs_usb_drv_uhci_present(); }
+int usb_xhci_ports(void){ return rs_usb_drv_xhci_ports(); }
+int usb_ehci_ports(void){ return rs_usb_drv_ehci_ports(); }
+int usb_xhci_ready(void){ return rs_usb_drv_xhci_ready(); }
+int usb_xhci_connected(void){ return rs_usb_drv_xhci_connected(); }
+int usb_hid_ready(void){ return rs_usb_drv_hid_ready(); }
+int usb_mouse_ready(void){ return rs_usb_drv_mouse_ready(); }
+int usb_mouse_x(void){ return rs_usb_drv_mouse_x(); }
+int usb_mouse_y(void){ return rs_usb_drv_mouse_y(); }
+int usb_mouse_btn(void){ return rs_usb_drv_mouse_btn(); }
+void usb_mouse_get_delta(int *dx,int *dy){ rs_usb_drv_mouse_get_delta(dx,dy); }
+uint32_t usb_mouse_report_count(void){ return rs_usb_drv_mouse_report_count(); }
+static int usb_service_started;
+void usb_service_start(void){
+    if (usb_service_started) return;
+    usb_service_started = 1;
+    sched_spawn(rs_usb_drv_service_fn, "usb-service");
+}
+
+#else
+/* ---- driver C original (fallback sem cargo) ---- */
+#include <kernel/drivers/usb/usb.h>
+#include <kernel/pci.h>
+#include <kernel/vmm.h>
+#include <kernel/pmm.h>
+#include <kernel/serial.h>
+#include <kernel/string.h>
+#include <kernel/timer.h>
+#include <kernel/drivers/input/keyboard.h>
+#include <kernel/drivers/video/gfx2d.h>
+#include <kernel/blk.h>
+#include <kernel/sched.h>
+#include <kernel/spinlock.h>
+
+#ifndef USB_PORT_ACTIVATE
+#define USB_PORT_ACTIVATE 1u
+#define USB_PORT_DEACTIVATE 2u
+#endif
+
+#ifdef TRIXIE_RS_USB
 /* Partes puras em Rust (kernel/rust/usb): decode HID (mouse com
  * ganho, teclado), encoders TRB/qTD e builder CBW do MSC.
  * MMIO, doorbells, polling e recuperacao seguem neste C. */
@@ -50,6 +185,12 @@ extern void rs_usb_ehci_async_on(uint8_t *op);
 extern void rs_usb_ehci_iaad(uint8_t *op);
 #define USB_PORT_ACTIVATE 1u
 #define USB_PORT_DEACTIVATE 2u
+/* Estagio 4: decisoes puras + next_event em Rust */
+extern uint64_t rs_usb_ms_cc_decide(uint32_t cc, uint32_t streak_in);
+extern uint32_t rs_usb_kbd_cc_decide(uint32_t cc, int32_t from_submit);
+extern uint32_t rs_usb_recover_plan(uint32_t epstate);
+extern int32_t rs_usb_ms_watchdog_due(int32_t due_in, uint64_t now, uint64_t last_ms_tick, uint32_t epstate, uint64_t dq, uint64_t expected);
+extern int32_t rs_usb_xhci_next_event(uint8_t *ring, uint32_t ring_size, uint32_t *idx, uint8_t *cyc, uint8_t *rt, uint32_t *out);
 #endif
 
 /*
@@ -392,20 +533,28 @@ static uint32_t xhci_psc_take(void){
 
 static int xhci_next_event(uint32_t *type,uint32_t *cc,uint32_t *slot,uint32_t *epid){
     uint64_t fl=spinlock_acquire_irqsave(&evt_lock);
+#ifdef TRIXIE_RS_USB
+    /* Avanco de idx/ciclo + ack no Rust; mailbox/mascara PSC abaixo. */
+    uint32_t o5[5]={0,0,0,0,0};
+    if(!rs_usb_xhci_next_event((uint8_t*)evt_ring, EVT_RING_SIZE, &evt_idx, &evt_cycle, (uint8_t*)(uintptr_t)xhci_rt, o5)){
+        spinlock_release_irqrestore(&evt_lock,fl); return 0;
+    }
+    *type=o5[0]; *cc=o5[1]; *slot=o5[2]; *epid=o5[3];
+#else
     trb_t *ev=&evt_ring[evt_idx];
     if((ev->control&1)!=evt_cycle){ spinlock_release_irqrestore(&evt_lock,fl); return 0; }
-#ifdef TRIXIE_RS_USB
-    { uint64_t pk = rs_usb_evt_decode(ev->lo, ev->status, ev->control);
-      *type=(uint32_t)(pk&0x3F); *cc=(uint32_t)((pk>>8)&0xFF); *slot=(uint32_t)((pk>>16)&0xFF); *epid=(uint32_t)((pk>>24)&0x1F); }
-#else
     *type=(ev->control>>10)&0x3F; *cc=(ev->status>>24)&0xFF; *slot=(ev->control>>24)&0xFF; *epid=(ev->control>>16)&0x1F;
-#endif
     evt_idx++; if(evt_idx>=EVT_RING_SIZE){evt_idx=0; evt_cycle^=1;}
     xhci_ack_event();
+#endif
     if(*type==32){ xfer_last_slot=*slot; xfer_last_ep=*epid; xfer_last_cc=*cc; xfer_done_counter++; }
     else if(*type==33){ cmd_last_slot=*slot; cmd_last_cc=*cc; cmd_done_counter++; }
     else if(*type==34){ /* Port Status Change: porta no bits 31:24 do DW0 */
+#ifdef TRIXIE_RS_USB
+        uint32_t pid=o5[4];
+#else
         uint32_t pid=(ev->lo>>24)&0xFFu;
+#endif
         if(pid>=1 && pid<=32) xhci_psc_mask |= 1u<<(pid-1);
     }
     spinlock_release_irqrestore(&evt_lock,fl);
@@ -415,8 +564,14 @@ static int xhci_next_event(uint32_t *type,uint32_t *cc,uint32_t *slot,uint32_t *
 static void xhci_handle_transfer(uint32_t slot,uint32_t epid,uint32_t cc,int from_submit){
     if (hid_ready && slot==hid_slot && epid==hid_dci) {
         xhci_got_kbd=1; kbd_stall_ticks=0;
+#ifdef TRIXIE_RS_USB
+        { uint32_t ka = rs_usb_kbd_cc_decide(cc, from_submit);
+          if (ka==0) hid_handle_report(hid_buf);
+          else if (ka==1) usb_recover_ep(hid_slot,hid_dci,hid_ring,hid_idx,hid_cycle); }
+#else
         if (cc==1||cc==13) hid_handle_report(hid_buf);
         else if ((cc==6 || cc==4) && !from_submit) { usb_recover_ep(hid_slot,hid_dci,hid_ring,hid_idx,hid_cycle); }
+#endif
         hid_rearm();
     } else if (ms_ready && slot==ms_slot && epid==ms_dci) {
         /* Completion-driven (Linux): cc1/cc13 reporta+rearmeia;
@@ -426,6 +581,27 @@ static void xhci_handle_transfer(uint32_t slot,uint32_t epid,uint32_t cc,int fro
          * cc4 (Transaction Error) so acumula streak (-> due em 8). */
         xhci_got_ms=1; ms_last_ms_tick = timer_get_ticks();
         int rearme = 1;
+#ifdef TRIXIE_RS_USB
+        { uint64_t pk = rs_usb_ms_cc_decide(cc, ms_cc4_streak);
+          uint32_t act=(uint32_t)(pk&0xFFu), dbgi=(uint32_t)((pk>>8)&0xFFu);
+          ms_cc4_streak=(uint32_t)((pk>>16)&0xFFu);
+          if (dbgi==0) dbg_ms_cc1++; else if (dbgi==1) dbg_ms_cc13++;
+          else if (dbgi==2) dbg_ms_cc6++; else if (dbgi==3) dbg_ms_cc4++;
+          else dbg_ms_ccother++;
+          if (act==0) { ms_handle_report(ms_buf); ms_recover_due=0; }
+          else if (act==1 || act==2) { ms_recover_due=1; rearme=0; }
+          else if (act==3) {
+            rearme=0; ms_recover_due=1;
+            static uint64_t last_cc_log;
+            uint64_t nt2 = timer_get_ticks();
+            if (nt2 - last_cc_log > 1000) {
+                last_cc_log = nt2;
+                serial_write("[KLOG] USB mouse: completion cc="); putdec(cc);
+                serial_write(" (outro) epstate="); putdec(usb_ep_state(slot, epid)); serial_write("\n");
+            }
+          }
+          /* act==4: cc4 em streak (<8) — so rearmeia, sem due */ }
+#else
         if (cc==1) { dbg_ms_cc1++; ms_handle_report(ms_buf); ms_cc4_streak=0; ms_recover_due=0; }
         else if (cc==13) { dbg_ms_cc13++; ms_handle_report(ms_buf); ms_cc4_streak=0; ms_recover_due=0; }
         else if (cc==6) { dbg_ms_cc6++; ms_recover_due=1; rearme=0; }
@@ -440,6 +616,7 @@ static void xhci_handle_transfer(uint32_t slot,uint32_t epid,uint32_t cc,int fro
                 serial_write(" (outro) epstate="); putdec(usb_ep_state(slot, epid)); serial_write("\n");
             }
         }
+#endif
         if (rearme) ms_rearm();
     }
     /* SEM rearm aqui: rearmer a cada evento de OUTRO dispositivo
@@ -2156,3 +2333,4 @@ int usb_mouse_y(void){ return ms_y; }
 int usb_mouse_btn(void){ return ms_btn; }
 void usb_mouse_get_delta(int *dx,int *dy){ *dx=ms_pdx; *dy=ms_pdy; ms_pdx=0; ms_pdy=0; }
 uint32_t usb_mouse_report_count(void){ return usb_mouse_reports; }
+#endif /* TRIXIE_RS_USB */
