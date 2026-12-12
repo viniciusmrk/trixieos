@@ -20,6 +20,12 @@ extern uint16_t rs_ahci_chunk(uint32_t remaining);
 extern uint64_t rs_ahci_decode_abar(uint32_t bar_lo, uint32_t bar_hi);
 extern int32_t rs_ahci_sig_ok(uint32_t sig);
 extern void rs_ahci_clear_header_exec(uint8_t *out);
+/* Estagio 3: sequenciamento MMIO (HBA/porta) em Rust */
+extern void rs_ahci_hba_init(uint8_t *abar);
+extern void rs_ahci_port_stop(uint8_t *abar, uint8_t port);
+extern void rs_ahci_port_start(uint8_t *abar, uint8_t port);
+extern void rs_ahci_port_reset(uint8_t *abar, uint8_t port);
+extern void rs_ahci_port_init(uint8_t *abar, uint8_t port, uint64_t clb, uint64_t fb);
 #endif
 
 #define HBA_GHC_AE   (1u<<31)
@@ -75,21 +81,32 @@ static char g_names[8][8];
 static inline uint64_t v2p(void *p){ return vmm_virt_to_phys((uint64_t)(uintptr_t)p); }
 
 static void port_stop(hba_port_t *p){
+#ifdef TRIXIE_RS_AHCI
+    if(hba) rs_ahci_port_stop((uint8_t*)hba, (uint8_t)(p - hba->ports));
+#else
     p->cmd &= ~((1u<<0)|(1u<<4));
     for(int i=0;i<50000;i++){
         if(!(p->cmd & ((1u<<15)|(1u<<14)))) break;
         __asm__ volatile("pause");
     }
+#endif
 }
 
 static void port_start(hba_port_t *p){
+#ifdef TRIXIE_RS_AHCI
+    if(hba) rs_ahci_port_start((uint8_t*)hba, (uint8_t)(p - hba->ports));
+#else
     for(int i=0;i<50000 && (p->cmd & (1u<<15)); i++) __asm__ volatile("pause");
     p->cmd |= (1u<<4)|(1u<<0);
     for(int i=0;i<50000 && (p->cmd & (1u<<15)); i++) __asm__ volatile("pause");
+#endif
 }
 
 static void port_reset(hba_port_t *p){
     /* COMRESET */
+#ifdef TRIXIE_RS_AHCI
+    if(hba) rs_ahci_port_reset((uint8_t*)hba, (uint8_t)(p - hba->ports));
+#else
     uint32_t sctl = p->sctl & ~0x0Fu;
     p->sctl = sctl | 1u;
     for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
@@ -97,6 +114,7 @@ static void port_reset(hba_port_t *p){
     for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
     p->serr = 0xFFFFFFFFu;
     p->is   = 0xFFFFFFFFu;
+#endif
 }
 
 static int find_slot(hba_port_t *p){
@@ -121,6 +139,9 @@ static uint16_t ahci_chunk(uint32_t remaining){
  * seguraria o dreno do proximo comando por minutos com o
  * vfs_lock tomado — o "freeze" de boot). Padrao do bloco ERR. */
 static void ahci_port_reset(hba_port_t *p){
+#ifdef TRIXIE_RS_AHCI
+    if(hba) rs_ahci_port_reset((uint8_t*)hba, (uint8_t)(p - hba->ports));
+#else
     uint32_t sctl = p->sctl & ~0x0Fu;
     p->sctl = sctl | 1u;  /* DET=1 (COMRESET) */
     for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
@@ -128,6 +149,7 @@ static void ahci_port_reset(hba_port_t *p){
     for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
     p->serr = 0xFFFFFFFFu;
     p->is   = 0xFFFFFFFFu;
+#endif
 }
 
 static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count, void *buf, int write){
@@ -320,8 +342,12 @@ static int ahci_probe(const pci_device_t *dev){
     hba=(hba_mem_t*)(uintptr_t)abar;
 
     /* HBA init (sem hard reset - pode perder signature no QEMU) */
+#ifdef TRIXIE_RS_AHCI
+    rs_ahci_hba_init((uint8_t*)hba);
+#else
     if(!(hba->ghc & HBA_GHC_AE)) hba->ghc |= HBA_GHC_AE;
     hba->ghc |= HBA_GHC_IE;
+#endif
     serial_write("[KLOG] AHCI: HBA ok\n");
 
     uint32_t pi=hba->pi;
@@ -369,19 +395,25 @@ static int ahci_probe(const pci_device_t *dev){
 #endif
 
         /* HBA init */
+#ifdef TRIXIE_RS_AHCI
+        rs_ahci_hba_init((uint8_t*)hba);
+#else
         if(!(hba->ghc & HBA_GHC_AE)) hba->ghc |= HBA_GHC_AE;
         hba->ghc |= HBA_GHC_IE;
+#endif
 
-        /* Limpar erros */
-        p->serr = 0xFFFFFFFFu;
-        p->is   = 0xFFFFFFFFu;
-
-        /* Configurar ponteiros */
+        /* Configurar ponteiros (buffers no C; sequencia MMIO no Rust) */
         memset(g_cmd_list,0,1024);
         memset(g_cmd_tbl_buf,0,256);
         uint64_t cl=v2p(g_cmd_list);
-        p->clb=(uint32_t)cl; p->clbu=(uint32_t)(cl>>32);
         uint64_t fb=v2p(g_fis_buf);
+#ifdef TRIXIE_RS_AHCI
+        rs_ahci_port_init((uint8_t*)hba, (uint8_t)i, cl, fb);
+#else
+        /* Limpar erros */
+        p->serr = 0xFFFFFFFFu;
+        p->is   = 0xFFFFFFFFu;
+        p->clb=(uint32_t)cl; p->clbu=(uint32_t)(cl>>32);
         p->fb =(uint32_t)fb; p->fbu =(uint32_t)(fb>>32);
         p->serr = 0xFFFFFFFFu;
         p->is   = 0xFFFFFFFFu;
@@ -394,6 +426,7 @@ static int ahci_probe(const pci_device_t *dev){
 
         /* Delay maior para port estar pronta */
         for(volatile int d=0; d<500000; d++) __asm__ volatile("pause");
+#endif
 
         /* Usar setores padrão sem tentar IDENTIFY (QEMU não responde bem) */
         uint64_t sectors = 1228800; /* valor padrão do full-now.img */

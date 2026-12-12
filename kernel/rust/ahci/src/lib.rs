@@ -164,3 +164,138 @@ pub extern "C" fn rs_ahci_chunk(remaining: u32) -> u16 {
         remaining as u16
     }
 }
+
+// ---------- estagio 3: sequenciamento MMIO (probe/porta) ----------
+// Offsets dos registradores HBA/porta (spec AHCI): GHC=0x04,
+// porta n em 0x100+n*0x100: CLB+0x00 CLBU+0x04 FB+0x08 FBU+0x0C
+// IS+0x10 IE+0x14 CMD+0x18 TFD+0x20 SIG+0x24 SSTS+0x28 SCTL+0x2C
+// SERR+0x30 SACT+0x34 CI+0x38. Sequencia identica a do C
+// (port_stop/port_start/port_reset/ahci_port_reset/probe_so).
+
+unsafe fn rd32(base: *const u8, off: usize) -> u32 {
+    unsafe { core::ptr::read_volatile(base.add(off) as *const u32) }
+}
+unsafe fn wr32(base: *mut u8, off: usize, v: u32) {
+    unsafe { core::ptr::write_volatile(base.add(off) as *mut u32, v) }
+}
+fn pause() {
+    unsafe { core::arch::asm!("pause", options(nostack)) }
+}
+const fn poff(port: u8, reg: usize) -> usize {
+    0x100 + port as usize * 0x100 + reg
+}
+
+/// HBA init: AE (bit31) + IE (bit1) no GHC — como no probe C.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_hba_init(abar: *mut u8) {
+    if abar.is_null() {
+        return;
+    }
+    unsafe {
+        let ghc = rd32(abar, 0x04);
+        let mut v = ghc;
+        if v & (1u32 << 31) == 0 {
+            v |= 1u32 << 31;
+        }
+        v |= 1u32 << 1;
+        if v != ghc {
+            wr32(abar, 0x04, v);
+        }
+    }
+}
+
+/// port_stop: limpa ST|FRE e espera CR|FR cairem (50k polls).
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_port_stop(abar: *mut u8, port: u8) {
+    if abar.is_null() {
+        return;
+    }
+    unsafe {
+        let o = poff(port, 0x18);
+        wr32(abar, o, rd32(abar, o) & !((1u32 << 0) | (1u32 << 4)));
+        for _ in 0..50000 {
+            if rd32(abar, o) & ((1u32 << 15) | (1u32 << 14)) == 0 {
+                break;
+            }
+            pause();
+        }
+    }
+}
+
+/// port_start: espera CR cair, liga FRE|ST, espera CR assentar.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_port_start(abar: *mut u8, port: u8) {
+    if abar.is_null() {
+        return;
+    }
+    unsafe {
+        let o = poff(port, 0x18);
+        for _ in 0..50000 {
+            if rd32(abar, o) & (1u32 << 15) == 0 {
+                break;
+            }
+            pause();
+        }
+        wr32(abar, o, rd32(abar, o) | (1u32 << 4) | (1u32 << 0));
+        for _ in 0..50000 {
+            if rd32(abar, o) & (1u32 << 15) == 0 {
+                break;
+            }
+            pause();
+        }
+    }
+}
+
+/// COMRESET (port_reset/ahci_port_reset do C): DET=1, delay,
+/// DET=0, delay, limpa SERR/IS.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_port_reset(abar: *mut u8, port: u8) {
+    if abar.is_null() {
+        return;
+    }
+    unsafe {
+        let sctl_o = poff(port, 0x2C);
+        let sctl = rd32(abar, sctl_o) & !0x0Fu32;
+        wr32(abar, sctl_o, sctl | 1);
+        for _ in 0..200000 {
+            pause();
+        }
+        wr32(abar, sctl_o, sctl);
+        for _ in 0..200000 {
+            pause();
+        }
+        wr32(abar, poff(port, 0x30), 0xFFFF_FFFF);
+        wr32(abar, poff(port, 0x10), 0xFFFF_FFFF);
+    }
+}
+
+/// Init da porta no probe: limpa erros, aponta CLB/FB (fisicos
+/// do C), IE=0, FRE|ST, espera CR cair, delay de estabilizacao.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_port_init(abar: *mut u8, port: u8, clb: u64, fb: u64) {
+    if abar.is_null() {
+        return;
+    }
+    unsafe {
+        wr32(abar, poff(port, 0x30), 0xFFFF_FFFF); // serr
+        wr32(abar, poff(port, 0x10), 0xFFFF_FFFF); // is
+        wr32(abar, poff(port, 0x00), clb as u32);
+        wr32(abar, poff(port, 0x04), (clb >> 32) as u32);
+        wr32(abar, poff(port, 0x08), fb as u32);
+        wr32(abar, poff(port, 0x0C), (fb >> 32) as u32);
+        wr32(abar, poff(port, 0x30), 0xFFFF_FFFF);
+        wr32(abar, poff(port, 0x10), 0xFFFF_FFFF);
+        wr32(abar, poff(port, 0x14), 0); // ie
+        let o = poff(port, 0x18);
+        wr32(abar, o, rd32(abar, o) | (1u32 << 4) | (1u32 << 0));
+        for _ in 0..100000 {
+            if rd32(abar, o) & (1u32 << 15) == 0 {
+                break;
+            }
+            pause();
+        }
+        for _ in 0..500000 {
+            pause();
+        }
+    }
+}
