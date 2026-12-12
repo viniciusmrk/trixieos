@@ -475,7 +475,7 @@ void igpu_cursor_set_pos(int x,int y){
 #define BCS_MI_MODE 0x2209Cu
 static uint32_t blt_ring[4096] __attribute__((aligned(4096)));
 static uint32_t blt_scratch[1024] __attribute__((aligned(4096)));
-static uint32_t blt_fence[1024] __attribute__((aligned(4096))); /* [0]=src seq, [1]=dst mailbox */
+static uint32_t blt_fence[1024] __attribute__((aligned(4096))); /* [0]=src seq, [16]=dst mailbox (linha de cache separada) */
 static uint32_t blt_fence_src_ggtt, blt_fence_dst_ggtt, blt_fence_seq;
 static int blt_ok, blt_dead;
 static uint32_t blt_tail_off;
@@ -556,8 +556,8 @@ static inline uint64_t blt_rdtsc(void){
 static void blt_account_busy(void){
     if (!blt_busy_active) return;
     if (!blt_last_fence) { blt_busy_active = 0; return; } /* pos-recover: descarta */
-    clflush_range(&blt_fence[1], 4);
-    uint32_t got = blt_fence[1];
+    clflush_range(&blt_fence[16], 4);
+    uint32_t got = blt_fence[16];
     if ((int32_t)(got - blt_last_fence) >= 0) {
         uint64_t d = blt_rdtsc() - blt_busy_start;
         if (d > 3000000000ull) d = 3000000000ull; /* teto anti-wedge (~1s) */
@@ -676,8 +676,8 @@ static int blt_wait_fence(uint32_t seq){
     if (!seq) seq = blt_last_fence;
     if (!seq) return blt_wait(blt_tail_off*4u);
     for (int i=0;i<100000;++i){
-        if ((i & 31) == 0) clflush_range(&blt_fence[1], 4);
-        uint32_t got = blt_fence[1];
+        if ((i & 31) == 0) clflush_range(&blt_fence[16], 4);
+        uint32_t got = blt_fence[16];
         if (got == seq) { blt_account_busy(); blt_ok_since_recover++; return 1; }
         /* seqs sao monoticas (wrap 2^32 desprezivel aqui): fence
          * mais nova que a pedida tambem satisfaz. */
@@ -685,8 +685,8 @@ static int blt_wait_fence(uint32_t seq){
         __asm__ volatile("pause");
     }
     serial_write("[KLOG] BCS fence timeout seq="); putdec32(seq);
-    clflush_range(&blt_fence[1], 4);
-    serial_write(" got="); putdec32(blt_fence[1]);
+    clflush_range(&blt_fence[16], 4);
+    serial_write(" got="); putdec32(blt_fence[16]);
     serial_write(" HEAD="); puthex32(*(volatile uint32_t*)(mmio_base + BCS_HEAD));
     serial_write(" TAIL="); puthex32(*(volatile uint32_t*)(mmio_base + BCS_TAIL));
     serial_write("\n");
@@ -770,8 +770,8 @@ int irongfx_wait_fence(uint32_t seq){ return irongfx_ready() ? blt_wait_fence(se
 int irongfx_fence_done(uint32_t seq){
     if (!seq) return 1;
     if (!irongfx_ready()) return 0;
-    clflush_range(&blt_fence[1], 4);
-    uint32_t got = blt_fence[1];
+    clflush_range(&blt_fence[16], 4);
+    uint32_t got = blt_fence[16];
     return (int32_t)(got - seq) >= 0;
 }
 
@@ -1199,7 +1199,8 @@ static void blt_try_recover(void){
         rst_ok = done;
     }
     blt_tail_off = 0;
-    blt_fence_seq = seq_save; blt_fence[0] = seq_save; blt_fence[1] = seq_save;
+    blt_fence_seq = seq_save; blt_fence[0] = seq_save; blt_fence[16] = seq_save;
+    clflush_range(&blt_fence[16], 4);
     blt_last_fence = seq_save; blt_prev_fence = seq_save;
     int ok = rst_ok && (blt_ring_start() == 0);
     if (ok){
@@ -1238,8 +1239,9 @@ static void igpu_blt_init(void){
     blt_ring_ggtt = slot<<12;
     blt_scratch_ggtt = (slot+4u)<<12;
     blt_fence_src_ggtt = (slot+5u)<<12;
-    blt_fence_dst_ggtt = blt_fence_src_ggtt + 4u;
-    blt_fence_seq = 0; blt_fence[0] = 0; blt_fence[1] = 0;
+    blt_fence_dst_ggtt = blt_fence_src_ggtt + 64u; /* linha separada do src */
+    blt_fence_seq = 0; blt_fence[0] = 0; blt_fence[16] = 0;
+    clflush_range(&blt_fence[16], 4);
 
     if (blt_ring_start() != 0) goto fail;
 

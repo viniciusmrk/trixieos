@@ -1170,8 +1170,8 @@ fn account_busy() {
             BLT_BUSY_ACTIVE = 0;
             return;
         }
-        clflush_range(fence_ptr().add(1) as *const u8, 4);
-        let got = fence_ptr().add(1).read_volatile();
+        clflush_range(fence_ptr().add(16) as *const u8, 4);
+        let got = fence_ptr().add(16).read_volatile();
         if (got.wrapping_sub(BLT_LAST_FENCE) as i32) >= 0 {
             let mut d = rdtsc().wrapping_sub(BLT_BUSY_START);
             if d > 3000000000 {
@@ -1278,13 +1278,13 @@ fn wait_fence(seq_in: u32) -> i32 {
         let mut i = 0u32;
         loop {
             if i & 63 == 0 {
-                clflush_range(fence_ptr().add(1) as *const u8, 4);
+                clflush_range(fence_ptr().add(16) as *const u8, 4);
             }
             if rdtsc().wrapping_sub(t_start) > 600_000_000 {
                 break;
             }
             i += 1;
-            let got = fence_ptr().add(1).read_volatile();
+            let got = fence_ptr().add(16).read_volatile();
             if got == seq || (got.wrapping_sub(seq) as i32) > 0 {
                 account_busy();
                 BLT_OK_SINCE_RECOVER += 1;
@@ -1294,9 +1294,9 @@ fn wait_fence(seq_in: u32) -> i32 {
         }
         sl2(b"[KLOG] BCS fence timeout seq=\0");
         sdec2(seq);
-        clflush_range(fence_ptr().add(1) as *const u8, 4);
+        clflush_range(fence_ptr().add(16) as *const u8, 4);
         sl2(b" got=\0");
-        sdec2(fence_ptr().add(1).read_volatile());
+        sdec2(fence_ptr().add(16).read_volatile());
         sl2(b" HEAD=\0");
         shex(rd(BCS_HEAD));
         sl2(b" TAIL=\0");
@@ -1600,7 +1600,8 @@ fn try_recover() {
         BLT_TAIL_OFF = 0;
         BLT_FENCE_SEQ = seq_save;
         fence_ptr().write_volatile(seq_save);
-        fence_ptr().add(1).write_volatile(seq_save);
+        fence_ptr().add(16).write_volatile(seq_save);
+        clflush_range(fence_ptr().add(16) as *const u8, 4);
         BLT_LAST_FENCE = seq_save;
         BLT_PREV_FENCE = seq_save;
         let mut ok: i32 = if rst_ok != 0 && ring_start() == 0 { 1 } else { 0 };
@@ -1660,10 +1661,14 @@ fn blt_init() {
         BLT_RING_GGTT = slot << 12;
         BLT_SCRATCH_GGTT = (slot + 4) << 12;
         BLT_FENCE_SRC_GGTT = (slot + 5) << 12;
-        BLT_FENCE_DST_GGTT = BLT_FENCE_SRC_GGTT + 4;
+        // dst em +64B: linha de cache separada do src (+0B). Na mesma
+        // linha, a escrita do proximo seq sujava o L2 com got velho e o
+        // clflush do poll sobrescrevia o valor da GPU -> timeout fantasma
+        BLT_FENCE_DST_GGTT = BLT_FENCE_SRC_GGTT + 64;
         BLT_FENCE_SEQ = 0;
         fence_ptr().write_volatile(0);
-        fence_ptr().add(1).write_volatile(0);
+        fence_ptr().add(16).write_volatile(0);
+        clflush_range(fence_ptr().add(16) as *const u8, 4);
         if ring_start() == 0 {
             let st = self_test();
             if st == 0 {
@@ -2138,8 +2143,8 @@ pub extern "C" fn rs_igpu_drv_fence_done(seq: u32) -> i32 {
         if ready() == 0 {
             return 0;
         }
-        clflush_range(fence_ptr().add(1) as *const u8, 4);
-        let got = fence_ptr().add(1).read_volatile();
+        clflush_range(fence_ptr().add(16) as *const u8, 4);
+        let got = fence_ptr().add(16).read_volatile();
         if (got.wrapping_sub(seq) as i32) >= 0 { 1 } else { 0 }
     }
 }
