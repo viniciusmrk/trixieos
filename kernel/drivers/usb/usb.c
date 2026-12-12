@@ -1811,8 +1811,11 @@ static void usb_recover_ep(uint8_t slot, uint8_t dci, trb_t *ring, uint32_t idx,
      * Se o Reset falhar cc19 (estado lido stale), tenta Stop+Reset. */
     uint32_t epstate = usb_ep_state(slot, dci);
     serial_write("[KLOG] USB: recover epstate="); putdec(epstate); serial_write("\n");
-    if (epstate==4) {
-        /* Stopped: direto p/ SetTR abaixo */
+    if (epstate==0) {
+        /* Stopped (spec xHCI: 0=Stopped, 4=Reserved — o codigo
+         * tratava 4 como Stopped e 0 caia no "invalido": EP saido
+         * de um Reset+SetTR ficava preso em Stopped ate hotplug).
+         * Direto p/ SetTR abaixo; o rearme do chamador doorbella. */
     } else if (epstate==2 || epstate==3) {
         if (xhci_cmd_reset_ep(slot, dci)!=0) { (void)xhci_cmd_stop_ep(slot, dci); (void)xhci_cmd_reset_ep(slot, dci); }
     } else if (epstate==1) {
@@ -1883,7 +1886,7 @@ void usb_poll(void) {
      * do xHCI a 1x por tick PIT (10ms) reduz o custo em idle. */
     static uint64_t last_poll_tick = 0;
     uint64_t now_tick = timer_get_ticks();
-    if (now_tick - last_poll_tick < 1) return;
+    if (now_tick - last_poll_tick < 1 && !ms_ready) return; /* mouse armado: sem rate-limit (latencia) */
     last_poll_tick = now_tick;
     if (!usb_enabled) return;
     if (ehci_ms_ready && !ms_ready) ehci_ms_poll();
@@ -1972,7 +1975,10 @@ void usb_poll(void) {
  * mais com enumeracao inline). */
 static int usb_service_started;
 static void usb_service_fn(void){
-    for(;;){ usb_poll(); sched_sleep_ms(10); }
+    /* Em rajada (mouse movendo: got_ms a cada poll) nao dorme:
+     * colhe cada relatorio assim que completa, sem o quanta de
+     * 10ms do sleep+rate-limit. Parado, volta a dormir 10ms. */
+    for(;;){ usb_poll(); if(!xhci_got_ms) sched_sleep_ms(10); }
 }
 void usb_service_start(void){
     if (usb_service_started) return;
