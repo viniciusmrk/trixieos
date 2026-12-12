@@ -1261,10 +1261,20 @@ fn wait_fence(seq_in: u32) -> i32 {
         if seq == 0 {
             return blt_wait(BLT_TAIL_OFF * 4);
         }
-        for i in 0..100000 {
-            if i & 31 == 0 {
+        // Orcamento por TEMPO (~50ms+ por rdtsc), nao por iteracao:
+        // 100k polls com clflush a cada 32 giravam so ~1-3ms —
+        // timeout espurio sob carga (got=seq-1, HEAD==TAIL drenado)
+        // disparava recovery/breaker em sequencia no burst do boot.
+        let t_start = rdtsc();
+        let mut i = 0u32;
+        loop {
+            if i & 63 == 0 {
                 clflush_range(fence_ptr().add(1) as *const u8, 4);
             }
+            if rdtsc().wrapping_sub(t_start) > 200_000_000 {
+                break;
+            }
+            i += 1;
             let got = fence_ptr().add(1).read_volatile();
             if got == seq || (got.wrapping_sub(seq) as i32) > 0 {
                 account_busy();

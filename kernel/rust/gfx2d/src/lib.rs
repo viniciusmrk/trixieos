@@ -1865,6 +1865,15 @@ fn draw_string(mut x: u32, mut y: u32, s: *const u8, fg: u32, bgc: u32) {
 }
 
 // ---- present ----
+fn sync_draw_from_displayed() {
+    unsafe {
+        let dst = FLIP_CPU[FLIP_DRAW as usize];
+        let src = FLIP_CPU[FLIP_DISP as usize];
+        if !dst.is_null() && !src.is_null() && dst != src {
+            core::ptr::copy_nonoverlapping(src, dst, BACK_SIZE as usize);
+        }
+    }
+}
 fn present_rect_copy(x0: u32, y0: u32, x1: u32, y1: u32) {
     unsafe {
         let bytes = (x1 - x0) * BPPB;
@@ -1902,7 +1911,15 @@ fn present_locked() {
             } else {
                 GPU_FALLBACKS += 1;
                 BLT_PRESENT_VERIFIED = 0;
-                FLIP_ENABLED = 0;
+                if FLIP_ENABLED != 0 {
+                    // Flip desligando apos dreno falho: o buffer de
+                    // desenho pode estar atrasado (precopia perdida
+                    // no reset). Ressincroniza draw := exibido para o
+                    // present por copia CPU/damage seguir coerente
+                    // (sem isto, mover janela fragmenta a tela).
+                    FLIP_ENABLED = 0;
+                    sync_draw_from_displayed();
+                }
                 sl(b"[KLOG] gfx2d: fence do present anterior timeout - CPU assume\n\0");
             }
             PRESENT_PENDING_VERIFIED = 0;
@@ -1961,6 +1978,10 @@ fn present_locked() {
                         let _ = irongfx_end();
                         if irongfx_wait_idle() == 0 {
                             FLIP_ENABLED = 0;
+                            // Precopia BCS falhou (recovery no caminho):
+                            // o novo buffer de desenho esta parcial —
+                            // ressincroniza por copia CPU do exibido.
+                            sync_draw_from_displayed();
                             sl(b"[KLOG] gfx2d: precopia do flip falhou, copia assume\n\0");
                         }
                     } else {
