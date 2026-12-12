@@ -40,3 +40,5 @@ user/rust/editor/target/
 user/rust/editor/Cargo.lock
 user/rust/configuracoes/target/
 user/rust/configuracoes/Cargo.lock
+user/rust/arquivos/target/
+user/rust/arquivos/Cargo.lock
