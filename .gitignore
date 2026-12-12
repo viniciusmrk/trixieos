@@ -34,3 +34,5 @@ user/rust/monitor/target/
 user/rust/monitor/Cargo.lock
 user/rust/instalador/target/
 user/rust/instalador/Cargo.lock
+user/rust/terminal/target/
+user/rust/terminal/Cargo.lock
