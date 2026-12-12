@@ -619,7 +619,8 @@ pub unsafe extern "C" fn rs_igpu_blt_wait_head(mmio: *mut u8, target: u32) -> i3
     unsafe {
         for _ in 0..300000u32 {
             let head = mrd(mmio, 0x22034);
-            if head & !7u32 == target & !7u32 {
+            // mascara ao ring de 16KB: o HW devolve bits altos no HEAD
+            if head & 0x3FFF & !7u32 == target & 0x3FFF & !7u32 {
                 return 1;
             }
             pause();

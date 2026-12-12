@@ -459,7 +459,9 @@ static int blt_begin(void){
      * caso (e so nele) espera a fence anterior, com teto curto.
      * O freeze anterior vinha de drenar SEMPRE sob gfx_lock+cli:
      * ring lento virava segundos de spin sem timer nem log. */
-    uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & ~7u;
+    /* Mascara ao tamanho do ring (16KB): no HW o HEAD volta com bits
+     * altos (wrap) sujando o head_off e a estimativa de espaco livre. */
+    uint32_t head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & 0x3FFFu & ~7u;
     blt_head_off = head / 4u;
     if (blt_tail_off >= 4096u) blt_tail_off = 0;
     /* Espaco livre ate o HEAD (com wrap): se < 512 dwords, drena. */
@@ -474,7 +476,7 @@ static int blt_begin(void){
 #endif
         if (free_dw < 512u && blt_prev_fence) {
             if (!blt_wait_fence_fwd(blt_prev_fence)) return -1;
-            head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & ~7u;
+            head = *(volatile uint32_t*)(mmio_base + BCS_HEAD) & 0x3FFFu & ~7u;
             blt_head_off = head / 4u;
         }
     }
@@ -1039,6 +1041,13 @@ static int blt_ring_start(void){
  * (o self-test interno tambem passa pelos waits). */
 static void blt_try_recover(void){
     if (blt_recovering || !blt_ring_ggtt) return;
+    /* A geracao da fence NAO reinicia: quem esperava a fence anterior
+     * (pipeline de present do gfx2d, win_blit sincrono) compararia com
+     * a mailbox zerada do self-test e timeoutaria em cascata — cada
+     * wedge real custava 2 recoveries e o breaker caia com 2 wedges.
+     * Publicar seq_save na mailbox apos o reset satisfaz esses waits
+     * antigos na hora (o frame perdido e' redesenhado no present seguinte). */
+    uint32_t seq_save = blt_last_fence;
     if (blt_ok_since_recover > 1000u) blt_recover_count = 0; /* rajada antiga nao conta */
     blt_ok_since_recover = 0;
     if (++blt_recover_count > 3) {
@@ -1070,7 +1079,9 @@ static void blt_try_recover(void){
         for (volatile int d=0; d<20000; d++) __asm__ volatile("pause"); /* settle ~50us */
         rst_ok = done;
     }
-    blt_tail_off = 0; blt_fence_seq = 0; blt_fence[0] = 0; blt_fence[1] = 0;
+    blt_tail_off = 0;
+    blt_fence_seq = seq_save; blt_fence[0] = seq_save; blt_fence[1] = seq_save;
+    blt_last_fence = seq_save; blt_prev_fence = seq_save;
     int ok = rst_ok && (blt_ring_start() == 0);
     if (ok){
         int st = blt_self_test();
