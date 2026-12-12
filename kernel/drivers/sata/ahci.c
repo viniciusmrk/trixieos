@@ -26,6 +26,13 @@ extern void rs_ahci_port_stop(uint8_t *abar, uint8_t port);
 extern void rs_ahci_port_start(uint8_t *abar, uint8_t port);
 extern void rs_ahci_port_reset(uint8_t *abar, uint8_t port);
 extern void rs_ahci_port_init(uint8_t *abar, uint8_t port, uint64_t clb, uint64_t fb);
+/* Estagio 4: execucao (dreno/issue/poll) em Rust */
+extern void rs_ahci_clear_errors(uint8_t *abar, uint8_t port);
+extern int32_t rs_ahci_clear_errors_if_err(uint8_t *abar, uint8_t port);
+extern int32_t rs_ahci_drain_ci(uint8_t *abar, uint8_t port);
+extern int32_t rs_ahci_wait_ready(uint8_t *abar, uint8_t port, uint32_t budget);
+extern void rs_ahci_issue(uint8_t *abar, uint8_t port, uint8_t slot);
+extern int32_t rs_ahci_poll_complete(uint8_t *abar, uint8_t port, uint8_t slot);
 #endif
 
 #define HBA_GHC_AE   (1u<<31)
@@ -159,8 +166,12 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     if(!(p->cmd & (1u<<0)) || !(p->cmd & (1u<<4))){ serial_write("[KLOG] AHCI: port not started cmd="); { char nb[12]; uint32_t v=p->cmd; for(int i=7;i>=0;i--){ nb[7-i]="0123456789ABCDEF"[(v>>(i*4))&0xF]; } nb[8]=0; serial_write(nb); } serial_write("\n"); return -2; }
 
     /* Limpar SERR e IS */
+#ifdef TRIXIE_RS_AHCI
+    rs_ahci_clear_errors((uint8_t*)hba, port);
+#else
     p->serr = 0xFFFFFFFFu;
     p->is   = 0xFFFFFFFFu;
+#endif
 
     /* Se ERR bit está setado, tentar COMRESET */
     if(p->tfd & 0x01){
@@ -173,6 +184,11 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
      * anterior deixa o HW executando sobre eles, e o memset abaixo
      * corromperia o descritor em voo (porta pendurada, reads seguintes
      * estourando busy timeout em cadeia). Uso e' single-thread (vfs_lock). */
+#ifdef TRIXIE_RS_AHCI
+    { int dr = rs_ahci_drain_ci((uint8_t*)hba, port);
+      if(dr==1) serial_write("[KLOG] AHCI: dreno travado, COMRESET de recuperacao\n");
+      else if(dr<0){ serial_write("[KLOG] AHCI: cmd anterior nao drenou pos-reset\n"); return -6; } }
+#else
     { uint32_t dw=50000000u;
       while(p->ci && dw--) __asm__ volatile("pause");
       if(p->ci){
@@ -185,6 +201,7 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
           while(p->ci && dw--) __asm__ volatile("pause");
           if(p->ci){ serial_write("[KLOG] AHCI: cmd anterior nao drenou pos-reset\n"); return -6; }
       } }
+#endif
 
     int slot=find_slot(p);
     if(slot<0) return -3;
@@ -229,14 +246,28 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
 #endif
 
     /* Se ERR bit setado, limpar SERR */
+#ifdef TRIXIE_RS_AHCI
+    (void)rs_ahci_clear_errors_if_err((uint8_t*)hba, port);
+#else
     if(p->tfd & 0x01){
         p->serr = 0xFFFFFFFFu;
         p->is   = 0xFFFFFFFFu;
         for(volatile int d=0; d<100000; d++) __asm__ volatile("pause");
     }
+#endif
 
     /* Esperar disco não estar ocupado (orcamento p/ wake de link/disco:
      * 2M pauses era curto demais e gerava 'cmd timeout' falso). */
+#ifdef TRIXIE_RS_AHCI
+    if(rs_ahci_wait_ready((uint8_t*)hba, port, 50000000u)!=0){ serial_write("[KLOG] AHCI: busy timeout\n"); return -4; }
+
+    /* Emitir comando + poll de conclusao (Rust; codigos -4..-7 iguais) */
+    rs_ahci_issue((uint8_t*)hba, port, (uint8_t)slot);
+    { int pr = rs_ahci_poll_complete((uint8_t*)hba, port, (uint8_t)slot);
+      if(pr==2){ serial_write("[KLOG] AHCI: TFES\n"); return -5; }
+      if(pr==3){ serial_write("[KLOG] AHCI: cmd timeout, COMRESET de recuperacao\n"); ahci_port_reset(p); return -6; }
+      if(pr==1){ return -7; } }
+#else
     uint32_t t=50000000u;
     while((p->tfd & (0x80|0x08)) && t--) __asm__ volatile("pause");
     if(!t){ serial_write("[KLOG] AHCI: busy timeout\n"); return -4; }
@@ -261,6 +292,7 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
         return -6;
     }
     if(p->is & (1u<<30)){ p->serr = 0xFFFFFFFFu; p->is = 0xFFFFFFFFu; return -7; }
+#endif
 
 #ifdef TRIXIE_RS_AHCI
     rs_ahci_clear_header_exec((uint8_t*)hdr);

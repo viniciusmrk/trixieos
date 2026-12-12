@@ -299,3 +299,140 @@ pub unsafe extern "C" fn rs_ahci_port_init(abar: *mut u8, port: u8, clb: u64, fb
         }
     }
 }
+
+// ---------- estagio 4: execucao de comando (dreno/issue/poll) ----------
+
+/// Limpa SERR+IS da porta (escrita de 1s nos bits RW1C).
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_clear_errors(abar: *mut u8, port: u8) {
+    if abar.is_null() {
+        return;
+    }
+    unsafe {
+        wr32(abar, poff(port, 0x30), 0xFFFF_FFFF);
+        wr32(abar, poff(port, 0x10), 0xFFFF_FFFF);
+    }
+}
+
+/// Se TFD.ERR estiver setado: limpa erros + delay curto (100k pauses)
+/// como no pre-issue do C. Retorna 1 se limpou, 0 se nao havia erro.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_clear_errors_if_err(abar: *mut u8, port: u8) -> i32 {
+    if abar.is_null() {
+        return 0;
+    }
+    unsafe {
+        if rd32(abar, poff(port, 0x20)) & 0x01 == 0 {
+            return 0;
+        }
+        rs_ahci_clear_errors(abar, port);
+        for _ in 0..100000 {
+            pause();
+        }
+        1
+    }
+}
+
+/// Drena o CI antes de reusar os buffers unicos: orcamento 50M;
+/// travado -> COMRESET (interno) + novo orcamento 5M.
+/// Retorno: 0 drenou direto, 1 drenou apos COMRESET, -1 continua ocupado.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_drain_ci(abar: *mut u8, port: u8) -> i32 {
+    if abar.is_null() {
+        return -1;
+    }
+    unsafe {
+        let o = poff(port, 0x38); // CI
+        for _ in 0..50000000u32 {
+            if rd32(abar, o) == 0 {
+                return 0;
+            }
+            pause();
+        }
+        if rd32(abar, o) == 0 {
+            return 0;
+        }
+        rs_ahci_port_reset(abar, port);
+        for _ in 0..5000000u32 {
+            if rd32(abar, o) == 0 {
+                return 1;
+            }
+            pause();
+        }
+        if rd32(abar, o) == 0 {
+            1
+        } else {
+            -1
+        }
+    }
+}
+
+/// Espera o disco sair de BSY|DRQ (TFD bits 7|3) ate `budget` pauses.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_wait_ready(abar: *mut u8, port: u8, budget: u32) -> i32 {
+    if abar.is_null() {
+        return -1;
+    }
+    unsafe {
+        let o = poff(port, 0x20); // TFD
+        for _ in 0..budget {
+            if rd32(abar, o) & (0x80 | 0x08) == 0 {
+                return 0;
+            }
+            pause();
+        }
+        if rd32(abar, o) & (0x80 | 0x08) == 0 {
+            0
+        } else {
+            -1
+        }
+    }
+}
+
+/// Emite o comando: CI = 1<<slot.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_issue(abar: *mut u8, port: u8, slot: u8) {
+    if abar.is_null() {
+        return;
+    }
+    unsafe { wr32(abar, poff(port, 0x38), 1u32 << slot) }
+}
+
+/// Poll de conclusao apos o issue (orcamento 50M).
+/// Retorno: 0 concluido limpo; 1 TFES apos a conclusao (caminho -7
+/// do C); 2 TFES durante o poll (caminho -5); 3 timeout (caminho
+/// -6, COMRESET fica no C). Nos caminhos TFES limpa SERR+IS aqui.
+#[no_mangle]
+pub unsafe extern "C" fn rs_ahci_poll_complete(abar: *mut u8, port: u8, slot: u8) -> i32 {
+    if abar.is_null() {
+        return 3;
+    }
+    unsafe {
+        let ci_o = poff(port, 0x38);
+        let is_o = poff(port, 0x10);
+        let bit = 1u32 << slot;
+        let mut done = false;
+        for _ in 0..50000000u32 {
+            if rd32(abar, ci_o) & bit == 0 {
+                done = true;
+                break;
+            }
+            if rd32(abar, is_o) & (1u32 << 30) != 0 {
+                rs_ahci_clear_errors(abar, port);
+                return 2;
+            }
+            pause();
+        }
+        if !done && rd32(abar, ci_o) & bit == 0 {
+            done = true;
+        }
+        if !done {
+            return 3;
+        }
+        if rd32(abar, is_o) & (1u32 << 30) != 0 {
+            rs_ahci_clear_errors(abar, port);
+            return 1;
+        }
+        0
+    }
+}
