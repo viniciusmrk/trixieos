@@ -3824,8 +3824,19 @@ pub extern "C" fn rs_gfx_drv_render_reset_clip() {
     unsafe { RQ_CLIP_ON = 0 }
 }
 #[no_mangle]
-pub extern "C" fn rs_gfx_drv_render_clip_state(out: *mut i32) -> i32 {
-    render_clip_state(out)
+pub extern "C" fn rs_gfx_drv_render_clip_state(x0: *mut i32, y0: *mut i32, x1: *mut i32, y1: *mut i32) -> i32 {
+    // 4 ponteiros separados (ABI do shim): NAO assumir contiguidade
+    unsafe {
+        let mut tmp = [0i32; 4];
+        let r = render_clip_state(tmp.as_mut_ptr());
+        if r != 0 {
+            *x0 = tmp[0];
+            *y0 = tmp[1];
+            *x1 = tmp[2];
+            *y1 = tmp[3];
+        }
+        r
+    }
 }
 #[no_mangle]
 pub extern "C" fn rs_gfx_drv_render_stats(o: *mut RenderStats) { render_stats(o) }
