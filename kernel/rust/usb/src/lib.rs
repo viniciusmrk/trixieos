@@ -454,3 +454,523 @@ pub unsafe extern "C" fn rs_usb_parse_config(buf: *const u8, tot: u16, out: *mut
         out.add(24).write((mps_out >> 8) as u8);
     }
 }
+
+// ---------------- estagio 3: sequenciamento MMIO + comandos de porta ----------------
+// Bases (cap/op/rt/db) sao passadas pelo C (globais xhci_*); este
+// estagio faz os acessos volatile e as polls identicos aos do C.
+// Logs, alocacao DMA, spinlocks/eventos e orquestracao ficam no C.
+
+unsafe fn rd32(base: *const u8, off: usize) -> u32 {
+    unsafe { core::ptr::read_volatile(base.add(off) as *const u32) }
+}
+unsafe fn wr32(base: *mut u8, off: usize, v: u32) {
+    unsafe { core::ptr::write_volatile(base.add(off) as *mut u32, v) }
+}
+unsafe fn wr64(base: *mut u8, off: usize, v: u64) {
+    unsafe {
+        wr32(base, off, v as u32);
+        wr32(base, off + 4, (v >> 32) as u32);
+    }
+}
+fn pause() {
+    unsafe { core::arch::asm!("pause", options(nostack)) }
+}
+
+/// Espera USBSTS(op+0x04): (v&mask)==want; 0 ok, -1 timeout.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_spin_wait_usbsts(op: *mut u8, mask: u32, want: u32, loops: i32) -> i32 {
+    if op.is_null() {
+        return -1;
+    }
+    unsafe {
+        for _ in 0..loops {
+            if rd32(op, 0x04) & mask == want {
+                return 0;
+            }
+            pause();
+        }
+    }
+    -1
+}
+
+/// Espera USBCMD(op+0x00): (v&mask)==want; 0 ok, -1 timeout.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_spin_wait_usbcmd(op: *mut u8, mask: u32, want: u32, loops: i32) -> i32 {
+    if op.is_null() {
+        return -1;
+    }
+    unsafe {
+        for _ in 0..loops {
+            if rd32(op, 0x00) & mask == want {
+                return 0;
+            }
+            pause();
+        }
+    }
+    -1
+}
+
+/// Doorbell xHCI: db + slot*4 = target.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_doorbell(db: *mut u8, slot: u8, target: u8) {
+    if db.is_null() {
+        return;
+    }
+    unsafe { wr32(db, slot as usize * 4, target as u32) }
+}
+
+/// Ack de evento: ERDP do interrupter 0 (rt+0x38) com EHB=0.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_ack_event(rt: *mut u8, erdp: u64) {
+    if rt.is_null() {
+        return;
+    }
+    unsafe { wr64(rt, 0x38, erdp & !(1u64 << 3)) }
+}
+
+pub const USB_PORT_ACTIVATE: u32 = 1;
+pub const USB_PORT_DEACTIVATE: u32 = 2;
+
+/// Comando de porta xHCI (substitui o scan: quem decide e' o evento
+/// PSC de connect/disconnect no C; aqui so a sequencia de registradores).
+/// ACTIVATE = reset (PR, espera PRC, re-afirma PP) + esperas via
+/// callback do C (xhci_wait_ticks pode ceder a CPU). DEACTIVATE =
+/// PP=0 + limpa os bits RW1C de mudanca (CSC/PEC/OCC/PRC/WRC/PLC).
+/// Retorno: ret i32 em 0..32 (0 ok / -1 erro), PORTSC final em 32..64.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_xhci_port_command(
+    op: *mut u8,
+    nports: u8,
+    port1: u8,
+    cmd: u32,
+    wait: Option<unsafe extern "C" fn(i32)>,
+) -> u64 {
+    if op.is_null() || port1 < 1 || port1 > nports {
+        return u64::MAX;
+    }
+    unsafe {
+        let off = 0x400usize + (port1 as usize - 1) * 0x10;
+        let mut sc = rd32(op, off);
+        if cmd == USB_PORT_ACTIVATE {
+            if sc & 1 == 0 {
+                return (0xFFFF_FFFFu64) | ((sc as u64) << 32);
+            }
+            let mut w = (sc & 0x0E00_C3E0u32) & !(1u32 << 1);
+            w |= (1u32 << 9) | (1u32 << 4);
+            w |= (1u32 << 17) | (1u32 << 18) | (1u32 << 20) | (1u32 << 21) | (1u32 << 22) | (1u32 << 23);
+            wr32(op, off, w);
+            for _ in 0..500000 {
+                sc = rd32(op, off);
+                if sc & (1u32 << 21) != 0 {
+                    break;
+                }
+                pause();
+            }
+            sc = rd32(op, off);
+            wr32(op, off, ((sc & 0x0E00_C3E0u32) & !(1u32 << 1)) | (1u32 << 21));
+            sc = rd32(op, off);
+            wr32(op, off, (sc & 0x0E00_C3E0u32) | (1u32 << 9));
+            if let Some(f) = wait {
+                f(5);
+            }
+            sc = rd32(op, off);
+            if let Some(f) = wait {
+                f(2);
+            }
+            sc = rd32(op, off);
+            let ret: i32 = if sc & (1u32 << 1) != 0 { 0 } else { -1 };
+            ((sc as u64) << 32) | (ret as u32 as u64)
+        } else {
+            // DEACTIVATE: PP=0 (bit9 fora), PED=0 na escrita (RW1C),
+            // limpa CSC/PEC/OCC/PRC/WRC/PLC.
+            let w = ((sc & 0x0E00_C3E0u32) & !(1u32 << 9) & !(1u32 << 1))
+                | (1u32 << 17) | (1u32 << 18) | (1u32 << 20) | (1u32 << 21) | (1u32 << 22) | (1u32 << 23);
+            wr32(op, off, w);
+            sc = rd32(op, off);
+            ((sc as u64) << 32)
+        }
+    }
+}
+
+/// Decode dos caps xHCI: out = [ports, slots_raw, ctx_size, op_off,
+/// db_off, rt_off, hcs1, hcc1].
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_xhci_caps(mmio: *mut u8, out: *mut u32) {
+    if mmio.is_null() || out.is_null() {
+        return;
+    }
+    unsafe {
+        let caplen = mmio.read() as u32;
+        let hcs1 = rd32(mmio, 0x04);
+        let hcc1 = rd32(mmio, 0x10);
+        out.write((hcs1 >> 24) & 0xFF);
+        out.add(1).write(hcs1 & 0xFF);
+        out.add(2).write(if hcc1 & (1u32 << 2) != 0 { 64 } else { 32 });
+        out.add(3).write(caplen);
+        out.add(4).write(rd32(mmio, 0x14) & !0x3u32);
+        out.add(5).write(rd32(mmio, 0x18) & !0x1Fu32);
+        out.add(6).write(hcs1);
+        out.add(7).write(hcc1);
+    }
+}
+
+/// Sequencia de probe xHCI pos-BAR: handoff BIOS (cadeia xECP),
+/// stop se rodando, reset, CONFIG finito. out[0] = USBSTS final.
+/// Retorno flags: bit0 handoff, bit1 stop timeout, bit2 reset
+/// timeout, bit3 CNR timeout, bit4 ready (CNR limpo).
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_xhci_probe_seq(mmio: *mut u8, op: *mut u8, max_slots: u32, out: *mut u32) -> u32 {
+    let mut flags = 0u32;
+    if mmio.is_null() || op.is_null() {
+        return 0;
+    }
+    unsafe {
+        let hcc1 = rd32(mmio, 0x10);
+        let mut xecp = ((hcc1 >> 16) & 0xFFFF) * 4;
+        let mut guard = 0;
+        while xecp >= 0x40 && guard < 32 {
+            guard += 1;
+            let capv = rd32(mmio, xecp as usize);
+            let id = capv & 0xFF;
+            let next = (capv >> 8) & 0xFF;
+            if id == 1 {
+                flags |= 1;
+                wr32(mmio, xecp as usize, capv | (1u32 << 24));
+                for _ in 0..1500000 {
+                    if rd32(mmio, xecp as usize) & (1u32 << 16) == 0 {
+                        break;
+                    }
+                    pause();
+                }
+                wr32(mmio, xecp as usize + 4, 0);
+                break;
+            }
+            if next == 0 {
+                break;
+            }
+            xecp += next * 4;
+        }
+        let usbcmd = rd32(op, 0x00);
+        if rd32(op, 0x04) & 1 == 0 {
+            wr32(op, 0x00, usbcmd & !1u32);
+            if rs_usb_spin_wait_usbsts(op, 1, 1, 500000) != 0 {
+                flags |= 2;
+            }
+        }
+        wr32(op, 0x00, rd32(op, 0x00) | (1u32 << 1));
+        if rs_usb_spin_wait_usbcmd(op, 1u32 << 1, 0, 1000000) != 0 {
+            flags |= 4;
+        }
+        if rs_usb_spin_wait_usbsts(op, 1u32 << 11, 0, 1000000) != 0 {
+            flags |= 8;
+        }
+        let usbsts = rd32(op, 0x04);
+        let config = rd32(op, 0x38);
+        wr32(op, 0x38, (config & !0xFFu32) | (max_slots & 0xFF));
+        let ready = usbsts & (1u32 << 11) == 0;
+        if ready {
+            flags |= 16;
+        }
+        if !out.is_null() {
+            out.write(usbsts);
+        }
+        flags
+    }
+}
+
+/// Programacao de arranque do xhci_start apos as alocacoes do C:
+/// DCBAA, CRCR, ERST[0..2], interrupter 0 (ERSTSZ/BA/D EDP+EHB),
+/// RUN sem INTE e espera HCHalted cair. out = [cmd0, sts0, cmd1,
+/// sts1] (antes/depois do RUN). Retorno 0 ok / -1 halt preso.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_xhci_start_regs(
+    op: *mut u8,
+    rt: *mut u8,
+    dcbaa_phys: u64,
+    crcr: u64,
+    erst: *mut u64,
+    erst_phys: u64,
+    evt_phys: u64,
+    out: *mut u32,
+) -> i32 {
+    if op.is_null() || rt.is_null() || erst.is_null() {
+        return -1;
+    }
+    unsafe {
+        wr64(op, 0x30, dcbaa_phys);
+        wr64(op, 0x18, crcr);
+        erst.write(evt_phys);
+        erst.add(1).write(64); // EVT_RING_SIZE
+        wr32(rt, 0x28, 1);
+        wr64(rt, 0x30, erst_phys);
+        wr64(rt, 0x38, evt_phys | (1u64 << 3));
+        let cmd0 = rd32(op, 0x00);
+        let sts0 = rd32(op, 0x04);
+        let mut cmd = cmd0;
+        cmd |= 1;
+        cmd &= !(1u32 << 2);
+        wr32(op, 0x00, cmd);
+        let cmd1 = rd32(op, 0x00);
+        let sts1 = rd32(op, 0x04);
+        if !out.is_null() {
+            out.write(cmd0);
+            out.add(1).write(sts0);
+            out.add(2).write(cmd1);
+            out.add(3).write(sts1);
+        }
+        if rs_usb_spin_wait_usbsts(op, 1, 0, 2000000) != 0 {
+            return -1;
+        }
+        0
+    }
+}
+
+/// Estado do endpoint no contexto do device (bits 2:0 do DW0);
+/// devctx nulo = 0xFF (endpoint invalido, como no C).
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_ep_state(devctx: *const u8, cs: u32, dci: u32) -> u32 {
+    if devctx.is_null() {
+        return 0xFF;
+    }
+    unsafe { rd32(devctx, cs as usize * dci as usize) & 0x7 }
+}
+
+/// Dequeue pointer do endpoint (DW2/DW3 do contexto, sem o ciclo).
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_ep_dequeue(devctx: *const u8, cs: u32, dci: u32) -> u64 {
+    if devctx.is_null() {
+        return 0;
+    }
+    unsafe {
+        let base = cs as usize * dci as usize;
+        let lo = rd32(devctx, base + 8) & !0xFu32;
+        let hi = rd32(devctx, base + 12);
+        ((hi as u64) << 32) | lo as u64
+    }
+}
+
+/// Contexto de entrada do AddressDevice: input zerado pelo C;
+/// icc[1]=A0|A1, slotctx (ctx1) e ep0ctx (ctx2), link TRB no ring do EP0.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_xhci_build_addr_input(
+    input: *mut u8,
+    cs: u32,
+    speed: u32,
+    port1: u8,
+    mps: u32,
+    ep0_addr: u64,
+    ep0_ring: *mut u8,
+) {
+    if input.is_null() {
+        return;
+    }
+    unsafe {
+        let c = cs as usize;
+        wr32(input, 4, 0x3);
+        wr32(input, c, (1u32 << 27) | ((speed & 0xF) << 20));
+        wr32(input, c + 4, (port1 as u32) << 16);
+        let e = input.add(2 * c);
+        wr32(e, 4, rs_usb_epctx_dw1(3, 4, mps));
+        wr32(e, 8, (ep0_addr as u32) | 1);
+        wr32(e, 12, (ep0_addr >> 32) as u32);
+        wr32(e, 16, 8);
+        if !ep0_ring.is_null() {
+            let l = ep0_ring.add(31 * 16);
+            put_u32(l, 0, ep0_addr as u32);
+            put_u32(l, 4, (ep0_addr >> 32) as u32);
+            put_u32(l, 8, 0);
+            put_u32(l, 12, (6u32 << 10) | (1u32 << 1) | 1);
+        }
+    }
+}
+
+/// Contexto de endpoint do ConfigureEP (HID/MSC): DW0 = interval<<16
+/// (0 p/ bulk; o C zera o input, entao atribuir = OR do original),
+/// DW1 state/etype/mps, DW2/DW3 = ring|ciclo, DW4 = mps, link TRB.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_xhci_build_ep_ctx(
+    epctx: *mut u8,
+    state: u32,
+    etype: u32,
+    mps: u32,
+    interval: u32,
+    ring_addr: u64,
+    ring: *mut u8,
+) {
+    if epctx.is_null() {
+        return;
+    }
+    unsafe {
+        wr32(epctx, 0, (interval & 0xFF) << 16);
+        wr32(epctx, 4, rs_usb_epctx_dw1(state, etype, mps));
+        wr32(epctx, 8, (ring_addr as u32) | 1);
+        wr32(epctx, 12, (ring_addr >> 32) as u32);
+        wr32(epctx, 16, mps);
+        if !ring.is_null() {
+            let l = ring.add(31 * 16);
+            put_u32(l, 0, ring_addr as u32);
+            put_u32(l, 4, (ring_addr >> 32) as u32);
+            put_u32(l, 8, 0);
+            put_u32(l, 12, (6u32 << 10) | (1u32 << 1) | 1);
+        }
+    }
+}
+
+// ---------------- EHCI (estagio 3) ----------------
+
+/// Espera em ms pelo FRINDEX (8 microframes/ms, 14 bits); op nulo
+/// cai no spin limitado como no C.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_ehci_wait_ms(op: *mut u8, ms: u32) {
+    unsafe {
+        if op.is_null() {
+            for _ in 0..ms.wrapping_mul(10000) {
+                pause();
+            }
+            return;
+        }
+        let target = ms.wrapping_mul(8);
+        let mut elapsed = 0u32;
+        let mut before = rd32(op, 0x0C) & 0x3FFF;
+        let mut guard = 0u32;
+        let limit = ms.wrapping_mul(20000).wrapping_add(1000);
+        while elapsed < target && guard < limit {
+            guard += 1;
+            let now = rd32(op, 0x0C) & 0x3FFF;
+            elapsed = elapsed.wrapping_add(now.wrapping_sub(before) & 0x3FFF);
+            before = now;
+        }
+    }
+}
+
+pub const EHCI_PORT_ACTIVATE: u32 = 1;
+pub const EHCI_PORT_DEACTIVATE: u32 = 2;
+
+/// Comando de porta EHCI. ACTIVATE = sequencia de reset (PR 50ms,
+/// solta, espera PR cair, recupera 10ms) com retorno 1 ok /
+/// 0 sem CCS / 2 nao habilitou (PED=0). DEACTIVATE = PE=0 + PR=0
+/// + limpa CSC/PEC/OCC; retorno 1.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_ehci_port_command(op: *mut u8, port0: u8, cmd: u32) -> i32 {
+    if op.is_null() {
+        return 0;
+    }
+    unsafe {
+        let off = 0x44usize + port0 as usize * 4;
+        if cmd == EHCI_PORT_ACTIVATE {
+            let mut ps = rd32(op, off);
+            if ps & 1 == 0 {
+                return 0;
+            }
+            const RWC: u32 = (1u32 << 1) | (1u32 << 3) | (1u32 << 5) | (1u32 << 16) | (1u32 << 17) | (1u32 << 18);
+            wr32(op, off, (ps & !RWC & !(1u32 << 2)) | (1u32 << 8));
+            rs_usb_ehci_wait_ms(op, 50);
+            ps = rd32(op, off);
+            wr32(op, off, (ps & !RWC) & !(1u32 << 8));
+            for _ in 0..2000000 {
+                if rd32(op, off) & (1u32 << 8) == 0 {
+                    break;
+                }
+                pause();
+            }
+            rs_usb_ehci_wait_ms(op, 10);
+            ps = rd32(op, off);
+            if ps & 1 == 0 {
+                return 0;
+            }
+            if ps & (1u32 << 2) == 0 {
+                return 2;
+            }
+            1
+        } else {
+            let ps = rd32(op, off);
+            const RWC: u32 = (1u32 << 1) | (1u32 << 3) | (1u32 << 5) | (1u32 << 17) | (1u32 << 18);
+            let w = (ps & !RWC & !((1u32 << 2) | (1u32 << 8))) | (1u32 << 16) | (1u32 << 17) | (1u32 << 18);
+            wr32(op, off, w);
+            1
+        }
+    }
+}
+
+/// Sequencia de registradores do probe EHCI (halt, reset, zera
+/// intr/seg/periodic, publica o async head ja montado pelo C,
+/// CONFIGFLAG, delay, ASE+RS e espera ASS).
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_ehci_probe_seq(op: *mut u8, head_phys: u32) {
+    if op.is_null() {
+        return;
+    }
+    unsafe {
+        let cmd = rd32(op, 0x00);
+        if rd32(op, 0x04) & (1u32 << 12) == 0 {
+            wr32(op, 0x00, cmd & !1u32);
+            for _ in 0..2000000 {
+                if rd32(op, 0x04) & (1u32 << 12) != 0 {
+                    break;
+                }
+                pause();
+            }
+        }
+        wr32(op, 0x00, rd32(op, 0x00) | (1u32 << 1));
+        for _ in 0..2000000 {
+            if rd32(op, 0x00) & (1u32 << 1) == 0 {
+                break;
+            }
+            pause();
+        }
+        wr32(op, 0x08, 0);
+        wr32(op, 0x10, 0);
+        wr32(op, 0x14, 0);
+        wr32(op, 0x18, head_phys);
+        wr32(op, 0x40, 1);
+        for _ in 0..100000 {
+            pause();
+        }
+        wr32(op, 0x00, (1u32 << 5) | 1);
+        for _ in 0..2000000 {
+            if rd32(op, 0x04) & (1u32 << 15) != 0 {
+                break;
+            }
+            pause();
+        }
+    }
+}
+
+/// Garante o async schedule ligado (USBCMD ASE|RS + espera ASS).
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_ehci_async_on(op: *mut u8) {
+    if op.is_null() {
+        return;
+    }
+    unsafe {
+        let cmd = rd32(op, 0x00);
+        if cmd & (1u32 << 5) == 0 {
+            wr32(op, 0x00, cmd | (1u32 << 5) | 1);
+            for _ in 0..1000000 {
+                if rd32(op, 0x04) & (1u32 << 15) != 0 {
+                    break;
+                }
+                pause();
+            }
+        }
+    }
+}
+
+/// Doorbell IAAD: limpa STS_IAA, pede IAAD, espera e limpa de novo.
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_ehci_iaad(op: *mut u8) {
+    if op.is_null() {
+        return;
+    }
+    unsafe {
+        wr32(op, 0x04, 1u32 << 5);
+        wr32(op, 0x00, rd32(op, 0x00) | (1u32 << 6));
+        for _ in 0..20000 {
+            if rd32(op, 0x04) & (1u32 << 5) != 0 {
+                break;
+            }
+            pause();
+        }
+        wr32(op, 0x04, 1u32 << 5);
+    }
+}
