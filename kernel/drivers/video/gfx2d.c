@@ -198,7 +198,14 @@ static uint32_t blt_back2_ggtt = ~0u;
 static uint8_t *flip_cpu[3];
 static uint32_t flip_ggtt[3];
 static int flip_disp, flip_draw = 1, flip_free = 2, flip_ready, flip_enabled;
-static int flip_hold; /* servidor mapeou o backbuffer: flip desligado ate o fim */
+static int flip_hold; /* servidor mapeou o desktop (FX_ARENA_VA): flip
+                       * remapeia a arena p/ o novo draw a cada troca */
+/* FX_ARENA_VA espelhado do case 88 (syscall.c): VA do desktop no clone. */
+#define FX_ARENA_VA_FLIP 0x10000000ULL
+#define FLIP_MAX_PAGES 2048u
+static uint64_t flip_phys[3][FLIP_MAX_PAGES];
+static uint32_t flip_npages;
+static int flip_remap_ok;
 static uint64_t flip_last_tick;
 static uint64_t flip_count;
 /* Telemetria BCS (Degrau A): batches GPU ok, fallbacks apos tentativa
@@ -315,6 +322,23 @@ void gfx2d_init(const gfx_fb_t *fb) {
     flip_cpu[2] = back2;                           flip_ggtt[2] = blt_back2_ggtt;
     flip_disp = 0; flip_draw = 1; flip_free = 2; flip_enabled = 0; flip_last_tick = 0;
     flip_ready = (back && back2 && blt_back_ggtt != ~0u && blt_back2_ggtt != ~0u);
+    /* Remapeamento da arena do servidor no flip: fisicos dos 3 buffers */
+    flip_npages = (back_size_bytes + 4095u) / 4096u;
+    flip_remap_ok = 0;
+    if (flip_ready && flip_npages <= FLIP_MAX_PAGES) {
+        int ok = 1;
+        for (int k = 0; k < 3 && ok; k++) {
+            if (!flip_cpu[k]) { ok = 0; break; }
+            for (uint32_t i = 0; i < flip_npages; i++) {
+                uint64_t pa = vmm_virt_to_phys((uint64_t)(uintptr_t)flip_cpu[k] + (uint64_t)i * 4096ULL);
+                if (!pa) pa = (uint64_t)(uintptr_t)flip_cpu[k] + (uint64_t)i * 4096ULL; /* GOP fb: VA==fisico */
+                if (!pa) { ok = 0; break; }
+                flip_phys[k][i] = pa;
+            }
+        }
+        flip_remap_ok = ok;
+    }
+    flip_ready = flip_ready && flip_remap_ok;
     clip_x = 0; clip_y = 0; clip_w = front.width; clip_h = front.height;
     dmg_clear();
     spinlock_init(&gfx_lock);
@@ -826,7 +850,7 @@ static void gfx2d_present_locked(void) {
             gpu_batches++;
             if (present_pending_verified) {
                 blt_present_verified = 1;
-                if (flip_ready && !flip_enabled && !flip_hold) {
+                if (flip_ready && !flip_enabled) {
                     flip_enabled = 1;
                     serial_write("[KLOG] gfx2d: present BCS verificado ok\n");
                     serial_write("[KLOG] gfx2d: flip double-buffer ativo\n");
@@ -851,9 +875,10 @@ static void gfx2d_present_locked(void) {
      * entre flips garante latch do vblank anterior antes de reusar
      * o buffer. Apos flipar, precopia o exibido p/ o proximo buffer
      * de desenho (damage tracking continua valido). */
-    if (flip_enabled && !flip_hold && flip_ready && irongfx_ready()) {
+    if (flip_enabled && flip_ready && irongfx_ready()) {
         uint64_t now = timer_get_ticks();
         if (flip_last_tick == 0 || now - flip_last_tick >= 2) {
+            uint32_t fc0 = igpu_frame_counter();
             if (igpu_plane_set_surf(flip_ggtt[flip_draw]) == 0) {
                 int old_disp = flip_disp;
                 flip_disp = flip_draw;
@@ -862,8 +887,22 @@ static void gfx2d_present_locked(void) {
                 back = flip_cpu[flip_draw];
                 blt_back_ggtt = flip_ggtt[flip_draw];
                 if (!rt_is_winbuf) rt_buf = back;
+                /* Desktop mapeado: a VA do servidor (FX_ARENA_VA)
+                 * passa a apontar p/ o novo buffer de desenho —
+                 * sem isto ele desenharia no buffer exibido. O
+                 * clone e' o do chamador (present roda no servidor). */
+                if (flip_hold) {
+                    uint64_t scr3 = sched_current_cr3();
+                    if (scr3) {
+                        vmm_map_range_in((uint64_t*)(uintptr_t)scr3, FX_ARENA_VA_FLIP,
+                                         flip_phys[flip_draw], flip_npages,
+                                         VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER);
+                        vmm_switch_pml4((uint64_t*)(uintptr_t)scr3); /* TLB local */
+                    }
+                }
                 flip_last_tick = now;
                 flip_count++;
+                if (fc0) igpu_wait_vblank(fc0); /* >=1 vblank desde o latch antes da precopia */
                 if (irongfx_begin() == 0) {
                     bcs_tried = 1;
                     irongfx_emit_copy(flip_ggtt[flip_draw], front.pitch, 0, 0,
@@ -1936,7 +1975,7 @@ uint32_t gfx2d_back_ggtt(void){ return blt_back_ggtt; }
 /* Superficie desktop p/ o servidor grafico mapear (syscall 88):
  * trava o flip (o VA mapeado nao pode rotacionar por baixo do
  * processo) e expoe o backbuffer de desenho corrente. */
-void gfx2d_set_flip_hold(int h){ flip_hold = h; if (h) flip_enabled = 0; }
+void gfx2d_set_flip_hold(int h){ flip_hold = h; /* 1 = desktop mapeado: flip remapeia a arena (nao desliga mais) */ }
 int gfx2d_back_surface(uint8_t **out_va){ if(!back) return -1; *out_va = back; return 0; }
 /* Present com damage explicito (servidor em espaco de usuario):
  * marca o retangulo e apresenta sob o mesmo lock do present. */

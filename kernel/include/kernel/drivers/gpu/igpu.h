@@ -13,6 +13,10 @@ const char *igpu_model_name(void); /* nome comercial (HD 4400 etc) ou 0 sem Inte
 int igpu_backlight_set(int percent); /* Degrau 3: PWM PCH 0..100 -> 0 ok, -1 sem suporte */
 int igpu_backlight_get(void);        /* % atual ou -1 sem suporte */
 void igpu_ggtt_stats(uint32_t *free_slots, uint32_t *total_slots, uint32_t *stolen_mb_out);
+int igpu_power_well_get_display(void); /* refcount well GLOBAL (HSW idx15 via CTL2) */
+void igpu_power_well_put_display(void);
+uint32_t igpu_frame_counter(void);     /* pipe A: (high<<8)|low, 0 sem GPU */
+int igpu_wait_vblank(uint32_t frame_now); /* 0 = counter virou; -1 timeout/sem GPU */
 uint64_t igpu_bar0(void);
 volatile uint32_t *igpu_mmio(void);
 uint32_t igpu_mmio_read32(uint32_t reg);

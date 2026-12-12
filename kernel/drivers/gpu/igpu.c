@@ -1135,6 +1135,7 @@ void igpu_init(int blt_test) {
               serial_write("[KLOG] IGPU: backlight PCH CTL1="); puthex32(bc1);
               serial_write(" CTL2="); puthex32(bc2);
               serial_write(" brilho="); putdec32((uint32_t)igpu_backlight_get()); serial_write("%\n"); }
+            igpu_power_well_get_display(); /* ref INIT+display (nunca put por ora) */
             serial_write("[KLOG] IGPU: probe (degrau 0) + adocao do plane concluidos\n");
             return;
         }
@@ -1172,6 +1173,60 @@ int igpu_backlight_get(void){
     uint32_t duty = ctl2 & 0xFFFFu;
     if (!period) return -1;
     return (int)((duty * 100u) / period);
+}
+
+/* Power well de display HSW: existe UM well so (GLOBAL, idx15,
+ * cobre pipes/transcoders/portas — intel_display_power_map).
+ * CTL1=BIOS(0x45400) CTL2=DRIVER(0x45404); REQ=(2<<30)=bit31,
+ * STATE=(1<<30)=bit30 (leitura em CTL1). BIOS ja pede no boot
+ * (CTL1=0xC0000000); driver soma seu request via CTL2. Falha
+ * de qualquer fonte mantem o well ligado (OR das 4 fontes). */
+static int pw_disp_refs;
+int igpu_power_well_get_display(void){
+    if (!found || !mmio_base || !igpu_id_supported(dev_id)) return -1;
+    if (pw_disp_refs++ == 0) {
+        gt_wr32(0x45404u, mmio_rd(0x45404u) | (2u<<30));
+        for (int i=0;i<200000;i++){
+            if (mmio_rd(0x45400u) & (1u<<30)) break;
+            __asm__ volatile("pause");
+        }
+        serial_write("[KLOG] IGPU: power well display ON (driver req)\n");
+    }
+    return 0;
+}
+void igpu_power_well_put_display(void){
+    if (!found || !mmio_base) return;
+    if (--pw_disp_refs <= 0) {
+        pw_disp_refs = 0;
+        gt_wr32(0x45404u, mmio_rd(0x45404u) & ~(2u<<30));
+        for (int i=0;i<200000;i++){
+            if (!(mmio_rd(0x45400u) & (1u<<30))) break;
+            __asm__ volatile("pause");
+        }
+        serial_write("[KLOG] IGPU: power well display OFF (driver req removido)\n");
+    }
+}
+
+/* Frame counter do pipe A (PIPEAFRAMEHIGH 0x70040 low16,
+ * PIPEAFRAMEPIXEL 0x70044 bits31:24; releitura consistente
+ * high1==high2 do i915). 0 = sem GPU/pipe desligado. */
+uint32_t igpu_frame_counter(void){
+    if (!found || !mmio_base) return 0;
+    uint32_t hi1, lo, hi2;
+    do {
+        hi1 = mmio_rd(0x70040u) & 0xFFFFu;
+        lo = (mmio_rd(0x70044u) >> 24) & 0xFFu;
+        hi2 = mmio_rd(0x70040u) & 0xFFFFu;
+    } while (hi1 != hi2);
+    return (hi1 << 8) | lo;
+}
+int igpu_wait_vblank(uint32_t frame_now){
+    if (!found || !mmio_base || !frame_now) return -1;
+    for (int i=0;i<20000;i++){
+        if (igpu_frame_counter() != frame_now) return 0;
+        __asm__ volatile("pause");
+    }
+    return -1;
 }
 
 /* Telemetria de memoria da GPU p/ o Monitor: slots GGTT livres/
