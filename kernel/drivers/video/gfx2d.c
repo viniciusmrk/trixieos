@@ -2023,7 +2023,11 @@ int gfx2d_winbuf_blit_gpu(gfx2d_winbuf_t *wb, int x, int y) {
     if (irongfx_begin() != 0) { gpu_win_cpu++; return 0; }
     irongfx_emit_copy(blt_back_ggtt, front.pitch, ix0, iy0,
                       wb->ggtt_off, wb->pitch, sx, sy, iw, ih);
-    if (!irongfx_end_fence()) { gpu_win_cpu++; return 0; }
+    /* SINCRONO como o BMP (bmp_blit_cached): o submit assincrono
+     * encadeado win_blit->present travava o ring no HW ja no
+     * primeiro frame; espera curta na fence, falhou -> CPU. */
+    { uint32_t wf = irongfx_end_fence();
+      if (!wf || !irongfx_wait_fence(wf)) { gpu_win_cpu++; return 0; } }
     gpu_win_blits++;
     if (!wb_gpu_logged_ok) {
         wb_gpu_logged_ok = 1;

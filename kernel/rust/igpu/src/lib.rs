@@ -148,14 +148,18 @@ pub unsafe extern "C" fn rs_blt_ring_emit(ring: *mut u32, idx: u32, dws: *const 
     off
 }
 
-/// Dwords livres no ring ate o HEAD, com wrap (logica de blt_begin).
+/// Dwords LIVRES no ring (size - pendentes entre HEAD e TAIL).
+/// A formula anterior retornava os pendentes: o begin drenava
+/// com o ring vazio e NAO drenava perto do wrap, podendo
+/// sobrescrever comandos em voo (wedge no HW sob carga).
 #[no_mangle]
 pub extern "C" fn rs_blt_free_dw(head_off: u32, tail_off: u32, size: u32) -> u32 {
-    if head_off >= tail_off {
-        size.wrapping_sub(head_off.wrapping_sub(tail_off))
-    } else {
+    let pending = if tail_off >= head_off {
         tail_off.wrapping_sub(head_off)
-    }
+    } else {
+        size.wrapping_sub(head_off.wrapping_sub(tail_off))
+    };
+    size.wrapping_sub(pending)
 }
 
 /// Proxima sequencia de fence BCS: incrementa com wrap e pula 0

@@ -435,9 +435,10 @@ static int blt_begin(void){
 #ifdef TRIXIE_RS_IGPU
         uint32_t free_dw = rs_blt_free_dw(blt_head_off, blt_tail_off, 4096u);
 #else
-        uint32_t free_dw = (blt_head_off >= blt_tail_off)
-            ? (4096u - (blt_head_off - blt_tail_off))
-            : (blt_tail_off - blt_head_off);
+        uint32_t pend_dw = (blt_tail_off >= blt_head_off)
+            ? (blt_tail_off - blt_head_off)
+            : (4096u - (blt_head_off - blt_tail_off));
+        uint32_t free_dw = 4096u - pend_dw; /* formula anterior retornava o pendente! */
 #endif
         if (free_dw < 512u && blt_prev_fence) {
             if (!blt_wait_fence_fwd(blt_prev_fence)) return -1;
@@ -530,6 +531,12 @@ static int blt_wait_fence(uint32_t seq){
         if ((int32_t)(got - seq) > 0) { blt_account_busy(); blt_ok_since_recover++; return 1; }
         __asm__ volatile("pause");
     }
+    serial_write("[KLOG] BCS fence timeout seq="); putdec32(seq);
+    clflush_range(&blt_fence[1], 4);
+    serial_write(" got="); putdec32(blt_fence[1]);
+    serial_write(" HEAD="); puthex32(*(volatile uint32_t*)(mmio_base + BCS_HEAD));
+    serial_write(" TAIL="); puthex32(*(volatile uint32_t*)(mmio_base + BCS_TAIL));
+    serial_write("\n");
     blt_dead = 1;
     blt_try_recover();
     return 0;
