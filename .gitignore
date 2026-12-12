@@ -42,3 +42,5 @@ user/rust/configuracoes/target/
 user/rust/configuracoes/Cargo.lock
 user/rust/arquivos/target/
 user/rust/arquivos/Cargo.lock
+kernel/rust/pci/target/
+kernel/rust/pci/Cargo.lock

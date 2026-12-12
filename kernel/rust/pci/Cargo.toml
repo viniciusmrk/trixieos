@@ -1,0 +1,15 @@
+[package]
+name = "trixie-pci"
+version = "0.1.0"
+edition = "2021"
+description = "Driver PCI do TrixieOS em Rust (config space via port I/O, scan de barramentos)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false
