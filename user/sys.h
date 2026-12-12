@@ -24,7 +24,7 @@ static inline long sys_fb_reset_clip(void){ return _sc(72,0,0,0,0,0,0); }
 static inline long sys_cursor_set(int x,int y){ return _sc(76,x,y,0,0,0,0); }
 typedef struct { char name[16]; uint64_t sectors; uint32_t sector_size; uint32_t removable; uint32_t online; uint32_t pad; } blk_info_t;
 static inline long sys_blk_list(blk_info_t*o,int max){ return _sc(77,(long)o,max,0,0,0,0); }
-typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; uint64_t gpu_batches; uint64_t gpu_fallbacks; uint64_t present_rechecks; uint64_t gpu_win_blits; uint64_t gpu_win_cpu; uint64_t gpu_busy_tsc; uint64_t gpu_bmp_blits; } render_stats_t;
+typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; uint64_t gpu_batches; uint64_t gpu_fallbacks; uint64_t present_rechecks; uint64_t gpu_win_blits; uint64_t gpu_win_cpu; uint64_t gpu_busy_tsc; uint64_t gpu_bmp_blits; uint64_t ggtt_free_slots; uint64_t ggtt_total_slots; uint64_t stolen_mb; } render_stats_t;
 /* IronGFX (libirongfx): superficie mapeada + copia GPU */
 typedef struct { uint64_t va; uint32_t w,h,pitch; uint32_t gpu; uint32_t gen; uint32_t bpp; } fx_info_t;
 static inline long sys_fx_map(fx_info_t*o){ return _sc(81,(long)o,0,0,0,0,0); }
@@ -53,6 +53,9 @@ static inline long sys_render_stats(render_stats_t*st){ return _sc(73,(long)st,0
 static inline long sys_gpu_name(char*buf,long cap){ return _sc(100,(long)buf,cap,0,0,0,0); }
 static inline long sys_backlight_set(int pct){ return _sc(101,pct,0,0,0,0,0); }
 static inline long sys_backlight_get(void){ return _sc(102,0,0,0,0,0,0); }
+typedef struct { unsigned short vendor, device; unsigned char bus, slot, func, class_id, subclass, irq, pad[2]; } net_dev_info_t;
+static inline long sys_net_info(net_dev_info_t*buf,int max){ return _sc(103,(long)buf,max,0,0,0,0); }
+static inline long sys_dock_set_hidden(const char*dir,int hidden){ return _sc(104,(long)dir,hidden,0,0,0,0); }
 static inline long sys_app_install(const char*path){ return _sc(74,(long)path,0,0,0,0,0); }
 static inline long sys_get_event(app_event_t*e){ return _sc(16,(long)e,0,0,0,0,0); }
 /* Bloqueante: dorme ate evento ou timeout_ms (0 = nao-bloqueante). */

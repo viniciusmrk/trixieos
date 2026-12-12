@@ -114,6 +114,7 @@ unsafe fn sys_win_list(buf: *mut WinInfo, max: i32) -> i64 {
     unsafe { sc(60, buf as i64, max as i64, 0, 0, 0, 0) }
 }
 unsafe fn sys_win_focus(tid: i32) -> i64 { unsafe { sc(62, tid as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_win_front(tid: i32) -> i64 { unsafe { sc(105, tid as i64, 0, 0, 0, 0, 0) } }
 unsafe fn sys_win_push_event(tid: i32, ty: i32, key: i32, mx: i32, my: i32, mb: i32) -> i64 {
     unsafe { sc(63, tid as i64, ty as i64, key as i64, mx as i64, my as i64, mb as i64) }
 }
@@ -253,6 +254,7 @@ static mut DRV_LAST: i64 = -1000;
 static mut SCAN_NODES: [VfsNode; 16] = [ZERO_NODE; 16];
 static mut SCAN_SIG: [u8; 512] = [0; 512];
 static mut SCAN_MBUF: [u8; 2048] = [0; 2048];
+static mut SCAN_CFG: [u8; 2048] = [0; 2048];
 
 // ---------- helpers de string (semantica 1:1 do C) ----------
 
@@ -555,6 +557,28 @@ fn scan_dock(w_scr: i32) {
             scat2(&mut sig, &SCAN_NODES[i].name);
             scat2(&mut sig, b"/");
         }
+        /* dock.cfg do Configuracoes: diretorios ocultos (1/linha).
+         * Entra na assinatura (checksum) p/ toggle redesenhar o dock. */
+        let cfg_len = {
+            let r = sys_vfs_read(
+                b"/usuario/trixie/.config/gui/dock.cfg\0".as_ptr(),
+                SCAN_CFG.as_mut_ptr(),
+                2047,
+            );
+            if r > 0 { SCAN_CFG[r as usize] = 0; r as usize } else { 0 }
+        };
+        {
+            let mut csum: u32 = cfg_len as u32;
+            for k in 0..cfg_len {
+                csum = csum.wrapping_mul(31).wrapping_add(SCAN_CFG[k] as u32 + 1);
+            }
+            let hx = b"0123456789ABCDEF";
+            let mut hb = [0u8; 8];
+            for s in 0..8 {
+                hb[s] = hx[((csum >> (28 - s * 4)) & 15) as usize];
+            }
+            scat2(&mut sig, &hb);
+        }
         if DYN_N > 0 && seqs2(&sig, &SCAN_SIG) {
             return;
         }
@@ -581,6 +605,31 @@ fn scan_dock(w_scr: i32) {
                 }
                 if seqs2(dir, b"Instalador") {
                     continue;
+                }
+                /* oculto pelo Configuracoes (dock.cfg)? */
+                {
+                    let mut hidden = false;
+                    let mut lp = 0usize;
+                    while lp < cfg_len {
+                        let ls = lp;
+                        while lp < cfg_len && SCAN_CFG[lp] != b'\n' {
+                            lp += 1;
+                        }
+                        let mut le = lp;
+                        if lp < cfg_len {
+                            lp += 1;
+                        }
+                        while le > ls && (SCAN_CFG[le - 1] == b'\r' || SCAN_CFG[le - 1] == b' ') {
+                            le -= 1;
+                        }
+                        if le > ls && seqs2(dir, &SCAN_CFG[ls..le]) {
+                            hidden = true;
+                            break;
+                        }
+                    }
+                    if hidden {
+                        continue;
+                    }
                 }
                 let mut mpath = [0u8; 160];
                 scat2(&mut mpath, b"/aplicativos/");
@@ -775,6 +824,7 @@ pub extern "C" fn _start() -> ! {
         let mut last_hov_log: i32 = -2;
 
         loop {
+            let mut dock_cmd = false;
             let mut ev = AppEvent { ty: 0, key: 0, mx: 0, my: 0, mb: 0 };
             let mut keys = [0i32; 32];
             let mut nkeys: usize = 0;
@@ -789,6 +839,9 @@ pub extern "C" fn _start() -> ! {
                 keys[nkeys] = ev.key;
                 nkeys += 1;
             }
+            if ev.ty == 9 {
+                dock_cmd = true; /* comando dock do Configuracoes */
+            }
             loop {
                 eret = sys_get_event(&mut ev);
                 if have_pos || ev.mx != 0 || ev.my != 0 {
@@ -801,11 +854,29 @@ pub extern "C" fn _start() -> ! {
                     keys[nkeys] = ev.key;
                     nkeys += 1;
                 }
+                if ev.ty == 9 {
+                    dock_cmd = true;
+                }
                 if eret != 1 {
                     break;
                 }
             }
             srvlogic::rs_srv_clamp_cursor(mx, my, w_scr, h_scr, &mut mx, &mut my);
+
+            if dock_cmd {
+                /* pin/unpin imediato do Configuracoes (syscall 104) */
+                dock_cmd = false;
+                last_scan_tick = sys_ticks();
+                let prev_dyn = DYN_N;
+                scan_dock(w_scr);
+                let g = srv_dock_geom(w_scr, h_scr, DYN_N);
+                dock_x = g.0;
+                dock_y = g.1;
+                dock_w = g.2;
+                if DYN_N != prev_dyn {
+                    dock_force_full = true;
+                }
+            }
 
             if sys_ticks() - last_scan_tick >= 300 {
                 last_scan_tick = sys_ticks();
@@ -820,14 +891,14 @@ pub extern "C" fn _start() -> ! {
                 }
             }
 
-            let poll_due = last_nwin > 0 || (win_poll_cnt & 15) == 0;
+            let poll_due = last_nwin > 0 || (win_poll_cnt & 15) == 0 || FOCUS_NEWEST;
             if last_nwin == 0 {
                 win_poll_cnt += 1; /* como o win_poll_cnt++ do C (short-circuit) */
             }
             let nwin: i32;
             if poll_due {
                 let nowl = sys_ticks();
-                if last_nwin > 0 && nowl - last_wl_tick < 2 {
+                if last_nwin > 0 && nowl - last_wl_tick < 2 && !FOCUS_NEWEST {
                     nwin = last_nwin;
                 } else {
                     let mut n = sys_win_list(wins.as_mut_ptr(), 16) as i32;
@@ -854,6 +925,7 @@ pub extern "C" fn _start() -> ! {
                 }
                 if focused_tid != 0 {
                     sys_win_focus(focused_tid);
+                    sys_win_front(focused_tid);
                 }
             } else {
                 let mut foc_ok = false;
@@ -872,6 +944,7 @@ pub extern "C" fn _start() -> ! {
                     }
                     if focused_tid != 0 {
                         sys_win_focus(focused_tid);
+                        sys_win_front(focused_tid);
                     }
                 }
             }
@@ -925,6 +998,7 @@ pub extern "C" fn _start() -> ! {
                             }
                             focused_tid = found_tid;
                             sys_win_focus(found_tid);
+                            sys_win_front(found_tid);
                         } else {
                             launch_app(i);
                         }
@@ -973,12 +1047,14 @@ pub extern "C" fn _start() -> ! {
                             }
                             focused_tid = wn.tid;
                             sys_win_focus(wn.tid);
+                            sys_win_front(wn.tid);
                             handled = true;
                             break;
                         }
                         if hit == 4 || hit == 5 {
                             focused_tid = wn.tid;
                             sys_win_focus(wn.tid);
+                            sys_win_front(wn.tid);
                             if hit == 5 {
                                 let now = sys_ticks();
                                 if wn.tid == last_title_tid && now - last_title_tick < 120 {

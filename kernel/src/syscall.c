@@ -16,6 +16,7 @@
 #include <kernel/blk.h>
 #include <kernel/heap.h>
 #include <kernel/pmm.h>
+#include <kernel/pci.h>
 
 extern void syscall_entry(void);
 static int proc_exec_tid(const char *path, char *const argv[], int *tid_out);
@@ -971,11 +972,93 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(!buf||!len) return (uint64_t)(int64_t)-1;
             touch_user_range((uint64_t)(uintptr_t)buf, len);
             const char *nm = igpu_model_name();
-            if(!nm) nm = "Bochs VGA (QEMU) / software";
+            static char gen_name[48];
+            if(!nm) {
+                /* Generico p/ qualquer GPU nao-Intel: identifica
+                 * pelo vendor PCI em vez de chutar modelo. */
+                nm = "Sem GPU detectada (software)";
+                int tot=pci_get_device_count();
+                for(int i=0;i<tot;i++){
+                    const pci_device_t *d=pci_get_device(i);
+                    if(!d || d->class_id!=0x03) continue;
+                    if(d->vendor==0x1234 && d->device==0x1111) nm="Bochs VGA (QEMU)";
+                    else if(d->vendor==0x1002) nm="AMD/ATI VGA";
+                    else if(d->vendor==0x10DE) nm="NVIDIA VGA";
+                    else {
+                        const char *hx="0123456789ABCDEF";
+                        const char *pfx="GPU generica (PCI ";
+                        int o=0;
+                        for(int k=0;pfx[k];k++) gen_name[o++]=pfx[k];
+                        for(int s=3;s>=0;s--) gen_name[o++]=hx[(d->vendor>>(s*4))&15];
+                        gen_name[o++]=':';
+                        for(int s=3;s>=0;s--) gen_name[o++]=hx[(d->device>>(s*4))&15];
+                        gen_name[o++]=')'; gen_name[o]=0;
+                        nm=gen_name;
+                    }
+                    break;
+                }
+            }
             uint32_t i=0; for(; nm[i] && i+1<len; i++) buf[i]=nm[i];
             buf[i]=0;
             return (uint64_t)i;
         }
+        case 103: { /* net_info(buf,max): NICs do PCI (classe 02) p/ Configuracoes */
+            typedef struct { uint16_t vendor, device; uint8_t bus, slot, func, class_id, subclass, irq; uint8_t pad[2]; } net_dev_info_t;
+            net_dev_info_t *out=(net_dev_info_t*)(uintptr_t)f->rdi; int max=(int)f->rsi;
+            if(!out || max<=0) return (uint64_t)(int64_t)-1;
+            touch_user_range((uint64_t)(uintptr_t)out, (uint64_t)max*sizeof(net_dev_info_t));
+            int n=0, tot=pci_get_device_count();
+            for(int i=0;i<tot && n<max;i++){
+                const pci_device_t *d=pci_get_device(i);
+                if(!d || d->class_id!=0x02) continue;
+                out[n].vendor=d->vendor; out[n].device=d->device;
+                out[n].bus=d->bus; out[n].slot=d->slot; out[n].func=d->func;
+                out[n].class_id=d->class_id; out[n].subclass=d->subclass; out[n].irq=d->irq_line;
+                out[n].pad[0]=out[n].pad[1]=0;
+                n++;
+            }
+            return (uint64_t)n;
+        }
+        case 104: { /* dock_set_hidden(dir,hidden): comando direto do
+                     * Configuracoes — grava dock.cfg e notifica o
+                     * servidor (evento tipo 9) p/ rescanear ja. */
+            const char *dir=(const char*)(uintptr_t)f->rdi; int hidden=((int)f->rsi)!=0;
+            if(!dir) return (uint64_t)(int64_t)-1;
+            char dbuf[64]; int di=0;
+            for(; di<63 && dir[di]; di++){ if(dir[di]=='/') return (uint64_t)(int64_t)-1; dbuf[di]=dir[di]; }
+            dbuf[di]=0;
+            if(di==0 || (di==1&&dbuf[0]=='.') || (di==2&&dbuf[0]=='.'&&dbuf[1]=='.')) return (uint64_t)(int64_t)-1;
+            static char cfgbuf[2048], cfgout[2048];
+            const char *path="/usuario/trixie/.config/gui/dock.cfg";
+            long n=vfs_read(path,cfgbuf,sizeof(cfgbuf)-1);
+            if(n<0) n=0;
+            cfgbuf[n]=0;
+            int o=0; long i=0;
+            while(i<n){
+                long ls=i; while(i<n && cfgbuf[i]!='\n') i++; long le=i; if(i<n) i++;
+                while(le>ls && (cfgbuf[le-1]=='\r' || cfgbuf[le-1]==' ')) le--;
+                if(le<=ls) continue;
+                int eq = (le-ls==di);
+                if(eq){ for(int k=0;k<di;k++) if(cfgbuf[ls+k]!=dbuf[k]){eq=0;break;} }
+                if(eq) continue;
+                for(long k=ls;k<le && o<2040;k++) cfgout[o++]=cfgbuf[k];
+                if(o<2047) cfgout[o++]='\n';
+            }
+            if(hidden){ for(int k=0;k<di && o<2040;k++) cfgout[o++]=dbuf[k]; if(o<2047) cfgout[o++]='\n'; }
+            /* garante o diretorio (nao existe no skeleton da imagem) */
+            vfs_mkdir("/usuario"); vfs_mkdir("/usuario/trixie");
+            vfs_mkdir("/usuario/trixie/.config"); vfs_mkdir("/usuario/trixie/.config/gui");
+            vfs_create(path);
+            { int wr=vfs_write(path,cfgout,(size_t)o);
+              serial_write("[KLOG] dock_set_hidden "); serial_write(dbuf);
+              serial_write(hidden?" hide":" show"); serial_write(" n="); { char nb[12]; int nn=o,tj=0; if(!nn) nb[tj++]='0'; while(nn>0){nb[tj++]='0'+(nn%10);nn/=10;} while(tj>0) serial_write((char[]){nb[--tj],0}); }
+              serial_write(wr<0?" FAIL\n":" ok\n");
+              if(wr<0) return (uint64_t)(int64_t)-1; }
+            if(gfx_server_tid>0) syscall_win_push_event(gfx_server_tid, 9, hidden?1:0, 0,0,0);
+            return 0;
+        }
+        case 105: /* win_bring_to_front(tid): sobe a janela no z-order */
+            syscall_win_bring_to_front((int)f->rdi); return 0;
         case 101: /* backlight_set(percent) */ return igpu_backlight_set((int)f->rdi)==0 ? 0 : (uint64_t)(int64_t)-1;
         case 102: { /* backlight_get() -> % */ int r=igpu_backlight_get(); return r<0 ? (uint64_t)(int64_t)-1 : (uint64_t)r; }
         case 93: { /* fx_surface_destroy(handle): libera superficie arbitrária */
@@ -998,6 +1081,16 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             touch_user_range((uint64_t)(uintptr_t)buf, len);
             if(tot) touch_user_range((uint64_t)(uintptr_t)tot, sizeof(uint32_t));
             uint32_t total=0;
+            /* Copia sob o CR3 do chamador: sob o CR3 do kernel o
+             * destino (VA de usuario) cai no identity map e o
+             * app lia zeros de buf BSS sob demanda (aconteceu com
+             * Configuracoes; logsvc escapava por buf ja mapeado).
+             * Sai com o clone CARREGADO (convencao do case 47):
+             * voltar p/ o CR3 do kernel aqui fazia o sysret do
+             * chamador buscar instrucao sob o mapa errado (PF
+             * de fetch no meio da instrucao, app morto). */
+            uint64_t ucr3 = sched_current_cr3();
+            if(ucr3) vmm_switch_pml4((uint64_t*)(uintptr_t)ucr3);
             uint32_t n=serial_bootlog_read(off, buf, len, &total);
             if(tot) *tot=total;
             return (uint64_t)n;

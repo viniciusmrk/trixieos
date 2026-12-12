@@ -1295,6 +1295,8 @@ void gfx2d_render_stats(gfx_render_stats_t *o){
     o->gpu_win_cpu = gpu_win_cpu;
     o->gpu_busy_tsc = irongfx_ready() ? irongfx_gpu_busy_cycles() : 0;
     o->gpu_bmp_blits = gpu_bmp_blits;
+    { uint32_t fr=0, tot=0, st=0; igpu_ggtt_stats(&fr,&tot,&st);
+      o->ggtt_free_slots = fr; o->ggtt_total_slots = tot; o->stolen_mb = st; }
     { uint32_t hh = __atomic_load_n(&rq_head, __ATOMIC_ACQUIRE);
       uint32_t tt = __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE);
       o->backlog = (uint64_t)(hh - tt); }

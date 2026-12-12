@@ -48,6 +48,7 @@ build_app user/editor.c      "$STAGE/aplicativos/Bloco de Notas/bin/editor"
 build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app user/monitor.c     "$STAGE/aplicativos/Monitor/bin/monitor"
 build_app user/instalador.c  "$STAGE/aplicativos/Instalador/bin/instalador"
+build_app user/configuracoes.c "$STAGE/aplicativos/Configuracoes/bin/configuracoes"
 # Servidor grafico: binario completo em Rust (user/rust/server)
 # quando cargo esta presente; senao, servidor C + logica Rust
 # (serverlogic) + libirongfx Rust/C via build_app.

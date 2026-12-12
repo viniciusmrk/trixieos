@@ -342,7 +342,7 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
         push(ln);
     } else if(seqs(cmd,"brilho")){
         long cur=sys_backlight_get();
-        if(cur<0) pusherr("brilho: sem backlight PWM (GPU nao Intel?)");
+        if(cur<0) pusherr("brilho: nao suportado neste hardware");
         else { char ln[80], nb[16]; ln[0]=0; scat(ln,"Brilho: "); u2s((unsigned int)cur,nb); scat(ln,nb); scat(ln,"% — uso: brilho <0-100>"); push(ln); }
     } else if(sstarts(cmd,"brilho ")){
         char *arg=cmd+7; while(*arg==' ') arg++;
@@ -352,7 +352,7 @@ static void exec_cmd(char*raw, char*cwd, int W, int H){
             char ln[80], nb[16]; long cur=sys_backlight_get(); ln[0]=0; scat(ln,"Brilho ajustado: ");
             u2s((unsigned int)(cur<0?(pct<0?0:pct>100?100:pct):cur),nb); scat(ln,nb); scat(ln,"%"); pushok(ln);
         }
-        else pusherr("brilho: falha (sem GPU Intel/PWM)");
+        else pusherr("brilho: falha (nao suportado neste hardware)");
     } else if(seqs(cmd,"poweroff") || seqs(cmd,"shutdown")){
         pushc("Desligando...",0xF7768E); sys_shutdown();
     } else {

@@ -1,0 +1,5 @@
+name=Configuracoes
+version=1.0
+exec=bin/configuracoes
+icon=/system/icons/configuracoes.bmp
+author=TrixieOS

@@ -136,6 +136,7 @@ void _start(void){
     int gpu_pct=0; uint64_t prev_gpu_busy=0; long prev_gpu_tick=0; int have_gpu_prev=0, drawn_gpu_pct=-99;
     uint32_t r_flipon=0;
     uint64_t drawn_rbacklog=(uint64_t)-1, drawn_rtimeouts=0, drawn_rflips=(uint64_t)-1, drawn_rgpub=(uint64_t)-1, drawn_rgpuf=0, drawn_rwb=0, drawn_rwbcpu=0, drawn_rbmp=0;
+    uint64_t r_ggtt_free=0, r_ggtt_total=0, r_stolen_mb=0, drawn_rggttfree=(uint64_t)-1;
     uint32_t in_usb=0, in_ps2=0, drawn_inusb=0xFFFFFFFFu, drawn_inps2=0xFFFFFFFFu;
     uint64_t prev_task_ticks[128];
     proc_t procs[32]; int nproc=0;
@@ -200,7 +201,7 @@ void _start(void){
                 ncpus=n;
             }
             { unsigned long mi=sys_meminfo(); mem_total_p=mi&0xffffffffUL; mem_free_p=(mi>>32)&0xffffffffUL; }
-            { render_stats_t rs; if(sys_render_stats(&rs)==0){ r_backlog=rs.backlog; r_timeouts=rs.timeouts; r_maxbacklog=rs.max_backlog; r_flips=rs.flips; r_flipon=rs.flip_on; r_gpub=rs.gpu_batches; r_gpuf=rs.gpu_fallbacks; r_wb_gpu=rs.gpu_win_blits; r_wb_cpu=rs.gpu_win_cpu; r_gpu_busy=rs.gpu_busy_tsc; r_tsc_hz=rs.tsc_hz; r_bmp_gpu=rs.gpu_bmp_blits; } }
+            { render_stats_t rs; if(sys_render_stats(&rs)==0){ r_backlog=rs.backlog; r_timeouts=rs.timeouts; r_maxbacklog=rs.max_backlog; r_flips=rs.flips; r_flipon=rs.flip_on; r_gpub=rs.gpu_batches; r_gpuf=rs.gpu_fallbacks; r_wb_gpu=rs.gpu_win_blits; r_wb_cpu=rs.gpu_win_cpu; r_gpu_busy=rs.gpu_busy_tsc; r_tsc_hz=rs.tsc_hz; r_bmp_gpu=rs.gpu_bmp_blits; r_ggtt_free=rs.ggtt_free_slots; r_ggtt_total=rs.ggtt_total_slots; r_stolen_mb=rs.stolen_mb; } }
             /* GPU% (como CPU%): delta dos ciclos busy do BCS sobre o
              * tempo decorrido (ticks PIT de 10ms x tsc_hz). Sem BCS
              * (QEMU/Bochs) fica 0 — honesto: nada medido. */
@@ -260,7 +261,7 @@ void _start(void){
                           gpu_pct!=drawn_gpu_pct || tab!=drawn_tab ||
                           r_backlog!=drawn_rbacklog || r_timeouts!=drawn_rtimeouts || r_flips!=drawn_rflips ||
                           r_gpub!=drawn_rgpub || r_gpuf!=drawn_rgpuf ||
-                          r_wb_gpu!=drawn_rwb || r_wb_cpu!=drawn_rwbcpu || r_bmp_gpu!=drawn_rbmp ||
+                          r_wb_gpu!=drawn_rwb || r_wb_cpu!=drawn_rwbcpu || r_bmp_gpu!=drawn_rbmp || r_ggtt_free!=drawn_rggttfree ||
                           in_usb!=drawn_inusb || in_ps2!=drawn_inps2;
             if(!changed) for(int i=0;i<ncpus;i++) if(pcts[i]!=drawn_pcts[i]) changed=1;
             if(!changed) for(int i=0;i<nproc;i++)
@@ -304,24 +305,32 @@ void _start(void){
         graph(12,68,W-24,170,hist_gpu,hist_n,0x7DCFFF);
         fx_text(&fxs,12,242,gpu_model,0xE8EDF3,bg);
         { char ln[160], nb[24]; ln[0]=0;
+          if(r_ggtt_total){
+            unsigned int tot_mb=(unsigned int)(r_ggtt_total*4096ULL/(1024*1024));
+            unsigned int used_mb=(unsigned int)((r_ggtt_total-r_ggtt_free)*4096ULL/(1024*1024));
+            scat(ln,"Memoria GPU (GGTT): "); u2s(used_mb,nb); scat(ln,nb); scat(ln," MiB usados de "); u2s(tot_mb,nb); scat(ln,nb); scat(ln," MiB");
+            if(r_stolen_mb){ scat(ln," - stolen "); u2s((unsigned int)r_stolen_mb,nb); scat(ln,nb); scat(ln," MiB"); }
+          } else scat(ln,"Memoria GPU: - (sem iGPU/GGTT)");
+          fx_text(&fxs,12,258,ln,0x8892A0,bg); }
+        { char ln[160], nb[24]; ln[0]=0;
           scat(ln,"present ok "); u2s((unsigned int)r_gpub,nb); scat(ln,nb);
           scat(ln,"  fallbacks "); u2s((unsigned int)r_gpuf,nb); scat(ln,nb);
           scat(ln,"  flips "); u2s((unsigned int)r_flips,nb); scat(ln,nb);
           scat(ln, r_flipon?" (on)":" (off)");
-          fx_text(&fxs,12,260,ln,0x8892A0,bg); }
+          fx_text(&fxs,12,276,ln,0x8892A0,bg); }
         { char ln[160], nb[24]; ln[0]=0;
           scat(ln,"win blit GPU "); u2s((unsigned int)r_wb_gpu,nb); scat(ln,nb);
           scat(ln,"  CPU "); u2s((unsigned int)r_wb_cpu,nb); scat(ln,nb);
           scat(ln,"  bmp GPU "); u2s((unsigned int)r_bmp_gpu,nb); scat(ln,nb);
-          fx_text(&fxs,12,276,ln,0x8892A0,bg); }
+          fx_text(&fxs,12,292,ln,0x8892A0,bg); }
         { char ln[160], nb[24]; ln[0]=0;
           scat(ln,"fila "); u2s((unsigned int)r_backlog,nb); scat(ln,nb);
           scat(ln,"/"); u2s((unsigned int)r_maxbacklog,nb); scat(ln,nb);
           scat(ln,"  timeouts "); u2s((unsigned int)r_timeouts,nb); scat(ln,nb);
-          fx_text(&fxs,12,292,ln,0x8892A0,bg); }
+          fx_text(&fxs,12,308,ln,0x8892A0,bg); }
         if(r_gpub==0 && r_wb_gpu==0 && r_bmp_gpu==0)
-          fx_text(&fxs,12,308,"sem blitter BCS aqui (QEMU/Bochs): render por CPU, GPU% = 0 honesto",0x8892A0,bg);
-        y=314;
+          fx_text(&fxs,12,324,"sem acelerador 2D aqui: render por CPU, GPU% = 0 honesto",0x8892A0,bg);
+        y=330;
         }
 
         /* memoria (numeros) — aba Memoria, abaixo do grafico */
@@ -447,7 +456,7 @@ void _start(void){
         drawn_valid=1; drawn_ncpus=ncpus; drawn_total=total_pct; drawn_nproc=nproc; drawn_gpu_pct=gpu_pct; drawn_tab=tab;
         drawn_totp=mem_total_p; drawn_frep=mem_free_p;
         drawn_rbacklog=r_backlog; drawn_rtimeouts=r_timeouts; drawn_rflips=r_flips;
-        drawn_rgpub=r_gpub; drawn_rgpuf=r_gpuf; drawn_rwb=r_wb_gpu; drawn_rwbcpu=r_wb_cpu; drawn_rbmp=r_bmp_gpu;
+        drawn_rgpub=r_gpub; drawn_rgpuf=r_gpuf; drawn_rwb=r_wb_gpu; drawn_rwbcpu=r_wb_cpu; drawn_rbmp=r_bmp_gpu; drawn_rggttfree=r_ggtt_free;
         drawn_inusb=in_usb; drawn_inps2=in_ps2;
         for(int i=0;i<16;i++) drawn_pcts[i]=i<ncpus?pcts[i]:0;
         for(int i=0;i<nproc;i++) drawn_procs[i]=procs[i];

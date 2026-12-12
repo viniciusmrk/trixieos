@@ -31,6 +31,7 @@ extern uint32_t rs_igpu_cursor_pos_pack(int x, int y);
 
 static int found;
 static uint16_t dev_id;
+static uint32_t igpu_stolen_mb; /* GMS do GGC, capturado no dump do probe */
 static uint64_t bar0_addr;
 static volatile uint8_t *mmio_base;
 static uint64_t mmio_size;
@@ -100,6 +101,7 @@ static void dump_pci_config(void){
     uint32_t msac = pci_read_config32(gpu_bus,gpu_dev,gpu_func,0x62);
     uint32_t bgsm = pci_read_config32(gpu_bus,gpu_dev,gpu_func,0x70);
     int gms = (int)((ggc >> 3) & 0x1F);
+    igpu_stolen_mb = gms<=16 ? gms_mb[gms] : 512;
     int ggms = (int)((ggc >> 8) & 0x3);
     serial_write("[KLOG] IGPU: GGC="); puthex32(ggc);
     serial_write(" GMS(stolen)="); putdec32(gms<=16?gms_mb[gms]:512); serial_write("MB GGMS(GTT)="); putdec32((uint32_t)ggms); serial_write("MB\n");
@@ -1170,6 +1172,28 @@ int igpu_backlight_get(void){
     uint32_t duty = ctl2 & 0xFFFFu;
     if (!period) return -1;
     return (int)((duty * 100u) / period);
+}
+
+/* Telemetria de memoria da GPU p/ o Monitor: slots GGTT livres/
+ * total (aperture) + stolen do firmware. Sem Intel: zeros. */
+void igpu_ggtt_stats(uint32_t *free_slots, uint32_t *total_slots, uint32_t *stolen_mb_out){
+    uint32_t fr = 0;
+    if (found && ggtt_alloc_ready) {
+#ifdef TRIXIE_RS_IGPU
+        fr = rs_ggtt_free_count();
+#else
+        for (uint32_t wi=0; wi<GGTT_BITMAP_WORDS; ++wi) {
+            uint64_t w = ggtt_bitmap[wi];
+            uint32_t base = wi*64u;
+            if (base >= ggtt_max_entries) break;
+            if (base + 64u > ggtt_max_entries) w |= (~0ull << (ggtt_max_entries - base));
+            while (w) { fr += (uint32_t)(w & 1u); w >>= 1; }
+        }
+#endif
+    }
+    if (free_slots) *free_slots = fr;
+    if (total_slots) *total_slots = found ? ggtt_max_entries : 0;
+    if (stolen_mb_out) *stolen_mb_out = found ? igpu_stolen_mb : 0;
 }
 uint64_t igpu_bar0(void){ return bar0_addr; }
 volatile uint32_t *igpu_mmio(void){ return (volatile uint32_t*)mmio_base; }
