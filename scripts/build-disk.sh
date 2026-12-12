@@ -42,8 +42,13 @@ build_app() { # src dst
   fi
   gcc $USER_CFLAGS -o "$2" "$1" user/libirongfx.c
 }
+build_app_rs() { # crate binname dst (0 ok; 1 = caller cai p/ build_app C)
+  command -v cargo >/dev/null 2>&1 || return 1
+  (cd "user/rust/$1" && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) || return 1
+  cp "user/rust/$1/target/x86_64-unknown-none/release/$2" "$3"
+}
 build_app user/arquivos.c    "$STAGE/aplicativos/Arquivos/bin/arquivos"
-build_app user/calculadora.c "$STAGE/aplicativos/Calculadora/bin/calculadora"
+build_app_rs calculadora calculadora "$STAGE/aplicativos/Calculadora/bin/calculadora" || build_app user/calculadora.c "$STAGE/aplicativos/Calculadora/bin/calculadora"
 build_app user/editor.c      "$STAGE/aplicativos/Bloco de Notas/bin/editor"
 build_app user/terminal.c    "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app user/monitor.c     "$STAGE/aplicativos/Monitor/bin/monitor"
