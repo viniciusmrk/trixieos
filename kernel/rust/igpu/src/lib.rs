@@ -722,7 +722,9 @@ static GGTT_LOCK: AtomicU32 = AtomicU32::new(0);
 
 #[repr(align(4096))]
 struct Page4096([u32; 1024]);
-static mut BLT_RING: Page4096 = Page4096([0; 1024]);
+#[repr(align(4096))]
+struct Ring16k([u32; 4096]);
+static mut BLT_RING: Ring16k = Ring16k([0; 4096]);
 static mut BLT_SCRATCH: Page4096 = Page4096([0; 1024]);
 static mut BLT_FENCE: Page4096 = Page4096([0; 1024]);
 static mut BLT_FENCE_SRC_GGTT: u32 = 0;
