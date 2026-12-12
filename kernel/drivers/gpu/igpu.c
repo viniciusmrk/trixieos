@@ -338,6 +338,14 @@ static uint32_t blt_tail_off;
 static uint32_t blt_scratch_ggtt;
 static uint32_t blt_ring_ggtt;
 static int blt_recovering;
+/* Disjuntor de recovery: wedge repetido em rajada (HW: win_blit
+ * trava todo frame) nao pode resetar o ring para sempre — o
+ * loop queimava 100% da CPU (janelas piscando) e starvava o USB
+ * ate o watchdog do mouse matar o endpoint. Apos 3 recoveries
+ * sem 1000 waits bons entre eles, BCS morre p/ a sessao e o
+ * present cai p/ CPU de forma estavel. */
+static int blt_recover_count;
+static uint32_t blt_ok_since_recover;
 
 static void gt_forcewake(void){
     volatile uint32_t *fw = (volatile uint32_t*)(mmio_base + 0xA188u);
@@ -516,10 +524,10 @@ static int blt_wait_fence(uint32_t seq){
     for (int i=0;i<100000;++i){
         if ((i & 31) == 0) clflush_range(&blt_fence[1], 4);
         uint32_t got = blt_fence[1];
-        if (got == seq) { blt_account_busy(); return 1; }
+        if (got == seq) { blt_account_busy(); blt_ok_since_recover++; return 1; }
         /* seqs sao monoticas (wrap 2^32 desprezivel aqui): fence
          * mais nova que a pedida tambem satisfaz. */
-        if ((int32_t)(got - seq) > 0) { blt_account_busy(); return 1; }
+        if ((int32_t)(got - seq) > 0) { blt_account_busy(); blt_ok_since_recover++; return 1; }
         __asm__ volatile("pause");
     }
     blt_dead = 1;
@@ -963,6 +971,14 @@ static int blt_ring_start(void){
  * (o self-test interno tambem passa pelos waits). */
 static void blt_try_recover(void){
     if (blt_recovering || !blt_ring_ggtt) return;
+    if (blt_ok_since_recover > 1000u) blt_recover_count = 0; /* rajada antiga nao conta */
+    blt_ok_since_recover = 0;
+    if (++blt_recover_count > 3) {
+        if (blt_recover_count == 4)
+            serial_write("[KLOG] IronGFX: BCS desabilitado apos wedges repetidos — fallback CPU estavel\n");
+        blt_ok = 0; blt_dead = 1;
+        return;
+    }
     blt_recovering = 1;
     blt_ok = 0; blt_dead = 0;
     serial_write("[KLOG] IronGFX: ring BCS travado — reset+reinit\n");

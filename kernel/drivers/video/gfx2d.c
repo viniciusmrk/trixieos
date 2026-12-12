@@ -2029,6 +2029,13 @@ int gfx2d_winbuf_blit_gpu(gfx2d_winbuf_t *wb, int x, int y) {
         wb_gpu_logged_ok = 1;
         serial_write("[KLOG] gfx2d: win_blit via BCS ativo pitch=");
         blt_putdec(wb->pitch);
+        serial_write(" wggtt="); gfx_puthex32(wb->ggtt_off);
+        serial_write(" bggtt="); gfx_puthex32(blt_back_ggtt);
+        serial_write(" rect="); blt_putdec((uint32_t)ix0); serial_write(",");
+        blt_putdec((uint32_t)iy0); serial_write(" ");
+        blt_putdec((uint32_t)iw); serial_write("x"); blt_putdec((uint32_t)ih);
+        serial_write(" src="); blt_putdec((uint32_t)sx); serial_write(",");
+        blt_putdec((uint32_t)sy);
         serial_write("\n");
     }
     mark_dirty((uint32_t)ix0, (uint32_t)iy0, (uint32_t)iw, (uint32_t)ih);
