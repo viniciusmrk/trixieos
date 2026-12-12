@@ -30,3 +30,5 @@ rootfs/sistema/servidor-grafico/bin/*
 rootfs/system/kernel/*
 user/rust/calculadora/target/
 user/rust/calculadora/Cargo.lock
+user/rust/monitor/target/
+user/rust/monitor/Cargo.lock
