@@ -1308,17 +1308,46 @@ fn emit_color_blt(dst: u32, pitch: u32, x: i32, y: i32, w: i32, h: i32, cor: u32
     unsafe { rs_blt_color_cmd(d.as_mut_ptr(), dst, pitch, x, y, w, h, cor) };
     blt_emit(&d);
 }
-/// Fence do batch via copy-blt sentinela 1x1 — o UNICO mecanismo de
-/// escrita que o parser MI do BCS legado executa de fato (MI_STORE e
-/// MI_FLUSH_DW sao consumidos como NOP: got fica 0 — #850/#856/#860).
-/// Escreve o seq em DOIS destinos: hwsp+0x100 (fonte primaria do poll)
-/// e a mailbox got (+64B). A CPU grava o src antes da emissao.
+/// Fence do batch: pacote literal do gen7_emit_breadcrumb_xcs do
+/// i915 (gen6_engine_cs.c) — o modelo que funciona no BCS legado:
+///   MI_FLUSH_DW|INVALIDATE_TLB|OP_STOREDW|STORE_INDEX, addr|USE_GTT, seq
+///   32x MI_STORE_DWORD_INDEX, addr, seq        (GEN7_XCS_WA)
+///   MI_FLUSH_DW, 0, 0
+///   MI_USER_INTERRUPT, MI_NOOP
+/// Testes isolados (MI_STORE/MI_FLUSH_DW avulsos) sao consumidos como
+/// NOP pelo parser (#850/#856/#860); o pacote completo e' o caminho.
+/// O copy-blt sentinela sai de cena: quem escreve e' o proprio pacote.
 fn emit_fence_store() {
     unsafe {
-        if BLT_HWSP_GGTT != 0 {
-            emit_src_copy_blt(BLT_HWSP_GGTT + 0x100, 64, 0, 0, BLT_FENCE_SRC_GGTT, 64, 0, 0, 1, 1);
+        let addr = BLT_HWSP_GGTT + 0x100;
+        let seq = BLT_FENCE_SEQ;
+        let mut d = [0u32; 3 + 32 * 3 + 3 + 2];
+        let mut n = 0usize;
+        d[n] = (0x26u32 << 23) | 1u32 | (1u32 << 18) | (1u32 << 14) | (1u32 << 21);
+        n += 1;
+        d[n] = addr | (1u32 << 2); // MI_FLUSH_DW_USE_GTT
+        n += 1;
+        d[n] = seq;
+        n += 1;
+        for _ in 0..32 {
+            d[n] = (0x21u32 << 23) | 1u32; // MI_STORE_DWORD_INDEX
+            n += 1;
+            d[n] = addr;
+            n += 1;
+            d[n] = seq;
+            n += 1;
         }
-        emit_src_copy_blt(BLT_FENCE_DST_GGTT, 64, 0, 0, BLT_FENCE_SRC_GGTT, 64, 0, 0, 1, 1);
+        d[n] = (0x26u32 << 23) | 1u32; // MI_FLUSH_DW puro
+        n += 1;
+        d[n] = 0;
+        n += 1;
+        d[n] = 0;
+        n += 1;
+        d[n] = (0x02u32 << 23); // MI_USER_INTERRUPT
+        n += 1;
+        d[n] = 0; // MI_NOOP
+        n += 1;
+        blt_emit(&d[..n]);
     }
 }
 fn blt_end() -> i32 {
@@ -1632,21 +1661,18 @@ fn ring_start() -> i32 {
         // em RING_MODE=0x200 [idle] (bit9 Ring Idle). Escrever so o
         // bit 24 com mascara preserva o resto (Sync Flush etc.).
         gt_wr(BCS_MI_MODE, (0xFFu32 << 16) | (1u32 << 24) | (rd(BCS_MI_MODE) & 0xFFFF));
-        // Registra a HWSP do BCS: endereco fisico + bits 35:32 em 7:4
-        // (formato GEN7 do set_hws_pga do i915). A partir dai o HW
-        // publica o seqno executado em +0x100 a cada comando.
+        // set_hwsp do i915 (intel_ring_submission.c): grava o OFFSET
+        // do seqno (0x100) em BLT_HWS_PGA, NAO o endereco fisico
+        // (esse e o caminho set_hws_pga, outro mecanismo). A pagina
+        // em si e' alcancada via GGTT (BLT_HWSP_GGTT, slot+6).
         {
-            // Pagina zerada ANTES do registro: o HW publica o seqno
-            // executado em +0x100; comecar de 0 e a linha de base do
-            // poll (o dump vivo do i915 mostra seqno=3 inicial).
+            // Pagina zerada ANTES do registro: linha de base do poll
+            // (o dump vivo do i915 mostra seqno inicial em +0x100).
             core::ptr::write_bytes(core::ptr::addr_of!(BLT_HWSP) as *mut u8, 0, 4096);
             sfence();
-            let phys = core::ptr::addr_of!(BLT_HWSP) as u32;
-            let mut v = phys & 0xFFFF_F000;
-            v |= ((phys >> 28) & 0xF0) as u32;
-            gt_wr(BLT_HWS_PGA, v);
+            gt_wr(BLT_HWS_PGA, 0x100);
             let _ = rd(BLT_HWS_PGA);
-            BLT_HWSP_OK = if rd(BLT_HWS_PGA) & 0xFFFF_F000 == phys & 0xFFFF_F000 && BLT_HWSP_GGTT != 0 { 1 } else { 0 };
+            BLT_HWSP_OK = if rd(BLT_HWS_PGA) == 0x100 && BLT_HWSP_GGTT != 0 { 1 } else { 0 };
         }
         sl2(b"[KLOG] IGPU: blitter: ring ok BASE=\0");
         shex(rd(BCS_BASE));
