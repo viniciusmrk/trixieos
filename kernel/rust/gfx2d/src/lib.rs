@@ -1932,7 +1932,16 @@ fn present_locked() {
         if FLIP_ENABLED != 0 && FLIP_READY != 0 && irongfx_ready() != 0 {
             let now = (gops().ticks)();
             if FLIP_LAST_TICK == 0 || now.wrapping_sub(FLIP_LAST_TICK) >= 2 {
+                // Ordem vs. latch do plane (pesquisa: base e' double-
+                // buffered e latcheia no blank; escrever fora do blank
+                // faz o painel varrer o buffer em construcao por 1 frame
+                // = fragmentacao vista no #868). Espera o vblank ANTES
+                // de armar o flip: a escrita cai no blank e o proximo
+                // latch pega o buffer ja desenhado.
                 let fc0 = igpu_frame_counter();
+                if fc0 != 0 {
+                    let _ = igpu_wait_vblank(fc0);
+                }
                 if igpu_plane_set_surf(FLIP_GGTT[FLIP_DRAW as usize]) == 0 {
                     let old_disp = FLIP_DISP;
                     FLIP_DISP = FLIP_DRAW;
@@ -1958,9 +1967,6 @@ fn present_locked() {
                     }
                     FLIP_LAST_TICK = now;
                     FLIP_COUNT += 1;
-                    if fc0 != 0 {
-                        let _ = igpu_wait_vblank(fc0);
-                    }
                     if irongfx_begin() == 0 {
                         bcs_tried = 1;
                         irongfx_emit_copy(
