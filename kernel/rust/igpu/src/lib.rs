@@ -1263,6 +1263,12 @@ fn blt_begin() -> i32 {
         if BLT_DEAD != 0 {
             return -1;
         }
+        // Forcewake por batch (como o wake_count do i915): garante a
+        // GT acordada antes das leituras/escritas do ring. Se o
+        // forcewake ja estiver ativo (bit0 de 0x130044), nao reescreve.
+        if rd(0x130044) & 1 == 0 {
+            rs_igpu_gt_forcewake(MMIO_BASE);
+        }
         account_busy();
         // mascara ao ring de 16KB (HEAD volta com bits altos no HW)
         let mut head = rd(BCS_HEAD) & 0x3FFF & !7u32;
@@ -1622,11 +1628,19 @@ fn ring_start() -> i32 {
         if ok == 0 {
             return -1;
         }
-        gt_wr(BCS_MI_MODE, 1u32 << 24);
+        // Nao zerar o BCS_MI_MODE: o estado vivo do i915 deixa o parser
+        // em RING_MODE=0x200 [idle] (bit9 Ring Idle). Escrever so o
+        // bit 24 com mascara preserva o resto (Sync Flush etc.).
+        gt_wr(BCS_MI_MODE, (0xFFu32 << 16) | (1u32 << 24) | (rd(BCS_MI_MODE) & 0xFFFF));
         // Registra a HWSP do BCS: endereco fisico + bits 35:32 em 7:4
         // (formato GEN7 do set_hws_pga do i915). A partir dai o HW
         // publica o seqno executado em +0x100 a cada comando.
         {
+            // Pagina zerada ANTES do registro: o HW publica o seqno
+            // executado em +0x100; comecar de 0 e a linha de base do
+            // poll (o dump vivo do i915 mostra seqno=3 inicial).
+            core::ptr::write_bytes(core::ptr::addr_of!(BLT_HWSP) as *mut u8, 0, 4096);
+            sfence();
             let phys = core::ptr::addr_of!(BLT_HWSP) as u32;
             let mut v = phys & 0xFFFF_F000;
             v |= ((phys >> 28) & 0xF0) as u32;
