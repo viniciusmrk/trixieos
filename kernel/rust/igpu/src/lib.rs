@@ -1262,12 +1262,16 @@ fn emit_color_blt(dst: u32, pitch: u32, x: i32, y: i32, w: i32, h: i32, cor: u32
 /// grava o seq IMEDIATO direto no mailbox do got. O store e coerente
 /// com o cache da CPU (snoop) e elimina a leitura do src pela GT —
 /// origem do got=seq-1 (copa do seq anterior sob carga).
+/// NO BCS SO EXISTE A FORMA QWORD (len=3, 4 dwords, endereco 8B-
+/// alinhado): a forma DWORD (len=2) e' ignorada pelo parser do
+/// blitter — consome so header+addr e o got nunca e' escrito (#850).
 fn emit_fence_store() {
     unsafe {
         let d = [
-            (0x20u32 << 23) | (1u32 << 22) | 2u32, // MI_STORE_DATA_IMM|GGTT, len=2 (3 dwords)
+            (0x20u32 << 23) | (1u32 << 22) | 3u32, // MI_STORE_DATA_IMM|GGTT, len=3 (QWORD, 4 dwords)
             BLT_FENCE_DST_GGTT,
             BLT_FENCE_SEQ,
+            0,
         ];
         blt_emit(&d);
     }
