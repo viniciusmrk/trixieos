@@ -1253,6 +1253,9 @@ fn blt_end() -> i32 {
             clflush_range(rp, (BLT_TAIL_OFF * 4) as usize);
         }
         clflush_range(fence_ptr() as *const u8, 8);
+        // mfence: garante os writebacks visiveis antes do doorbell MMIO,
+        // sem janela para a GT ler ring/src velhos da DRAM sob carga
+        unsafe { core::arch::asm!("mfence", options(nostack)) };
         gt_wr(BCS_TAIL, BLT_TAIL_OFF * 4);
         if BLT_BUSY_ACTIVE == 0 {
             BLT_BUSY_ACTIVE = 1;
@@ -1651,11 +1654,15 @@ fn blt_init() {
             return;
         }
         let ring_phys = ring_ptr() as u64;
+        // PTE WB-LLC (HSW_WB_LLC_AGE3 = |0x5): a GT le/escreve via LLC
+        // coerente com a CPU. Com |1 (uncached), o writeback do src da
+        // fence podia atrasar sob carga e a GT lia o seq anterior da
+        // DRAM -> got=seq-1 permanente (timeout fantasma #839)
         for k in 0..4u32 {
-            gtt.add((slot + k) as usize).write_volatile(((ring_phys + (k as u64) * 4096) as u32) | 1);
+            gtt.add((slot + k) as usize).write_volatile(((ring_phys + (k as u64) * 4096) as u32) | 0x5);
         }
-        gtt.add((slot + 4) as usize).write_volatile((scratch_ptr() as u32) | 1);
-        gtt.add((slot + 5) as usize).write_volatile((fence_ptr() as u32) | 1);
+        gtt.add((slot + 4) as usize).write_volatile((scratch_ptr() as u32) | 0x5);
+        gtt.add((slot + 5) as usize).write_volatile((fence_ptr() as u32) | 0x5);
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
         BLT_RING_GGTT = slot << 12;

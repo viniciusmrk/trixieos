@@ -661,6 +661,7 @@ static int blt_end(void){
         clflush_range(&blt_ring[0], blt_tail_off*4u);
     }
     clflush_range(&blt_fence[0], 8);
+    __asm__ volatile("mfence");
     gt_wr32(BCS_TAIL, blt_tail_off*4u);
     if (!blt_busy_active) { /* ring estava ocioso: abre intervalo busy */
         blt_busy_active = 1;
@@ -1231,9 +1232,9 @@ static void igpu_blt_init(void){
     }
     if (!slot){ serial_write("[KLOG] IGPU: blitter: sem 6 slots GGTT livres\n"); return; }
     uint64_t ring_phys = (uint64_t)(uintptr_t)blt_ring;
-    for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(ring_phys + (uint64_t)k*4096u) | 1u;
-    gtt[slot+4] = (uint32_t)(uintptr_t)blt_scratch | 1u;
-    gtt[slot+5] = (uint32_t)(uintptr_t)blt_fence | 1u;
+    for (int k=0;k<4;++k) gtt[slot+(uint32_t)k] = (uint32_t)(ring_phys + (uint64_t)k*4096u) | 5u; /* WB-LLC AGE3 */
+    gtt[slot+4] = (uint32_t)(uintptr_t)blt_scratch | 5u;
+    gtt[slot+5] = (uint32_t)(uintptr_t)blt_fence | 5u;
     __asm__ volatile("sfence");
     ggtt_invalidate();
     blt_ring_ggtt = slot<<12;
