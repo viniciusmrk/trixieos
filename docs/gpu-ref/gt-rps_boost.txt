@@ -1,0 +1,13 @@
+RPS enabled? yes
+RPS active? yes
+GPU busy? yes, 230298ms
+Boosts outstanding? 0
+Interactive? 2
+Frequency requested 950, actual 950
+  min hard:200, soft:200; max soft:950, hard:950
+  idle:200, efficient:450, boost:950
+Wait boosts: 9408
+
+RPS Autotuning (current "high power" window):
+  Avg. up: 100% [above threshold? 95%]
+  Avg. down: 47% [below threshold? 85%]

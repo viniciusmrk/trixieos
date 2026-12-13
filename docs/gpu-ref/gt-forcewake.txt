@@ -1,0 +1,2 @@
+user.bypass_count = 0
+render.wake_count = 0
