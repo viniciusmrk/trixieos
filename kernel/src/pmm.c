@@ -4,7 +4,6 @@
 #include <kernel/serial.h>
 #include <kernel/spinlock.h>
 
-#ifdef TRIXIE_RS_PMM
 /* Busca/liberacao do bitmap em Rust (kernel/rust/pmm): mesmo
  * layout de bits e politica de hint do C, varredura por palavras.
  * Lock, memset pos-alocacao e setup das regioes seguem aqui. */
@@ -12,7 +11,6 @@ extern void rs_pmm_attach(uint8_t *bitmap, uint64_t total_pages, uint64_t free_c
 extern int64_t rs_pmm_alloc(uint32_t count);
 extern void rs_pmm_free_index(uint64_t idx);
 extern uint64_t rs_pmm_free_count(void);
-#endif
 
 #define PAGE_SIZE 4096u
 
@@ -107,16 +105,13 @@ void pmm_init(uint32_t mb_info_addr) {
     serial_write(" MiB livres=");
     { char nb[24]; int ni=0; char tmp[24]; int tj=0; uint64_t v=free_pages_count/(1024*1024/4096); if(!v)tmp[tj++]='0'; while(v>0){tmp[tj++]='0'+(v%10);v/=10;} while(tj>0)nb[ni++]=tmp[--tj]; nb[ni]=0; serial_write(nb); }
     serial_write(" MiB\n");
-#ifdef TRIXIE_RS_PMM
     rs_pmm_attach(bitmap, total_pages, free_pages_count);
-#endif
 }
 
 void *pmm_alloc_page(void) { return pmm_alloc_pages(1); }
 
 void *pmm_alloc_pages(uint32_t count) {
     if (count == 0) return 0;
-#ifdef TRIXIE_RS_PMM
     { uint64_t fl = spinlock_acquire_irqsave(&pmm_lock);
       int64_t idx = rs_pmm_alloc(count);
       spinlock_release_irqrestore(&pmm_lock, fl);
@@ -124,49 +119,15 @@ void *pmm_alloc_pages(uint32_t count) {
       void *addr = (void *)((uint64_t)idx * PAGE_SIZE);
       memset(addr, 0, (size_t)count * PAGE_SIZE);
       return addr; }
-#else
-    uint64_t __plf0 = spinlock_acquire_irqsave(&pmm_lock);
-    /* Hint: comeca a busca do ultimo ponto alocado (fronteira), nao do
-     * zero — com 2-4 GiB a busca linear toda vez virava O(n^2). */
-    static uint64_t alloc_hint;
-    if (alloc_hint >= total_pages) alloc_hint = 0;
-    for (uint64_t iter = 0; iter < total_pages; ++iter) {
-        uint64_t i = alloc_hint + iter;
-        if (i >= total_pages) i -= total_pages;
-        if (i + count > total_pages) continue;
-        int ok = 1;
-        for (uint32_t j = 0; j < count; ++j) { if (bitmap_test(i+j)) { ok = 0; break; } }
-        if (!ok) continue;
-        for (uint32_t j = 0; j < count; ++j) { bitmap_set(i+j); if (free_pages_count) free_pages_count--; }
-        alloc_hint = i + count; if (alloc_hint >= total_pages) alloc_hint = 0;
-        spinlock_release_irqrestore(&pmm_lock, __plf0);
-        void *addr = (void *)(i * PAGE_SIZE);
-        memset(addr, 0, (size_t)count * PAGE_SIZE);
-        return addr;
-    }
-    spinlock_release_irqrestore(&pmm_lock, __plf0);
-    return 0;
-#endif
 }
 
 void pmm_free_page(void *page) {
     uint64_t idx = (uint64_t)page / PAGE_SIZE;
     if (idx >= total_pages) return;
-#ifdef TRIXIE_RS_PMM
     { uint64_t fl = spinlock_acquire_irqsave(&pmm_lock);
       rs_pmm_free_index(idx);
       spinlock_release_irqrestore(&pmm_lock, fl); }
     return;
-#else
-    uint64_t __plf1 = spinlock_acquire_irqsave(&pmm_lock);
-    if (bitmap_test(idx)) {
-        bitmap_clear(idx);
-        free_pages_count++;
-    }
-    spinlock_release_irqrestore(&pmm_lock, __plf1);
-    /* A hint vive em pmm_alloc_pages (static local); paginas liberadas
-     * abaixo dela sao reencontradas na volta completa da busca. */
-#endif
 }
 
 uint64_t pmm_total_memory(void) { return total_mem; }

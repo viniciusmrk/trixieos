@@ -32,10 +32,12 @@ OBJS_NORAM := $(ASM_OBJS) $(C_OBJS) $(DRV_OBJS) $(BUILD)/trampoline.o
 OBJS     := $(OBJS_NORAM) $(INITRAMFS_OBJ)
 DEPS     := $(C_OBJS:.o=.d) $(DRV_OBJS:.o=.d)
 
-# Rust hibrido (opcional): com cargo disponivel, kernel/rust/igpu
-# entra linkado e o drv_igpu usa o alocador GGTT em Rust
-# (-DTRIXIE_RS_IGPU). Sem cargo, segue o C puro (fallback).
+# Rust obrigatorio: os drivers de kernel vivem em kernel/rust/* e
+# os .c sao apenas shims (fallbacks C removidos). Sem cargo = erro.
 CARGO_BIN := $(shell if [ -x $$HOME/.cargo/bin/cargo ]; then echo $$HOME/.cargo/bin/cargo; elif command -v cargo >/dev/null 2>&1; then command -v cargo; fi)
+ifeq ($(strip $(CARGO_BIN)),)
+$(error cargo nao encontrado: instale o Rustup (~/.cargo/bin/cargo) e rode com PATH incluindo-o)
+endif
 RS_IGPU_DIR := kernel/rust/igpu
 RS_IGPU_LIB := $(RS_IGPU_DIR)/target/x86_64-unknown-none/release/libtrixie_igpu.a
 RS_GFX_DIR := kernel/rust/gfx2d
@@ -54,14 +56,8 @@ RS_USB_DIR := kernel/rust/usb
 RS_USB_LIB := $(RS_USB_DIR)/target/x86_64-unknown-none/release/libtrixie_usb.a
 RS_PCI_DIR := kernel/rust/pci
 RS_PCI_LIB := $(RS_PCI_DIR)/target/x86_64-unknown-none/release/libtrixie_pci.a
-ifeq ($(strip $(CARGO_BIN)),)
-RS_DEFS :=
-else
-RS_DEFS := -DTRIXIE_RS_IGPU=1 -DTRIXIE_RS_GFX2D=1 -DTRIXIE_RS_AHCI=1 -DTRIXIE_RS_PS2=1 -DTRIXIE_RS_PMM=1 -DTRIXIE_RS_KEYBOARD=1 -DTRIXIE_RS_BOCHS=1 -DTRIXIE_RS_USB=1 -DTRIXIE_RS_PCI=1
 OBJS_NORAM += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB)
 OBJS += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB)
-endif
-CFLAGS += $(RS_DEFS)
 
 vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
 

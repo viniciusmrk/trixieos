@@ -8,7 +8,6 @@
 #include <kernel/heap.h>
 #include <kernel/pmm.h>
 
-#ifdef TRIXIE_RS_AHCI
 /* Construcao de descritores em Rust (kernel/rust/ahci): header,
  * FIS e PRDT puros; MMIO/poll/COMRESET seguem aqui no C. */
 extern void rs_ahci_build_header(uint8_t *out, int write);
@@ -33,7 +32,6 @@ extern int32_t rs_ahci_drain_ci(uint8_t *abar, uint8_t port);
 extern int32_t rs_ahci_wait_ready(uint8_t *abar, uint8_t port, uint32_t budget);
 extern void rs_ahci_issue(uint8_t *abar, uint8_t port, uint8_t slot);
 extern int32_t rs_ahci_poll_complete(uint8_t *abar, uint8_t port, uint8_t slot);
-#endif
 
 #define HBA_GHC_AE   (1u<<31)
 #define HBA_GHC_IE   (1u<<1)
@@ -88,75 +86,31 @@ static char g_names[8][8];
 static inline uint64_t v2p(void *p){ return vmm_virt_to_phys((uint64_t)(uintptr_t)p); }
 
 static void port_stop(hba_port_t *p){
-#ifdef TRIXIE_RS_AHCI
     if(hba) rs_ahci_port_stop((uint8_t*)hba, (uint8_t)(p - hba->ports));
-#else
-    p->cmd &= ~((1u<<0)|(1u<<4));
-    for(int i=0;i<50000;i++){
-        if(!(p->cmd & ((1u<<15)|(1u<<14)))) break;
-        __asm__ volatile("pause");
-    }
-#endif
 }
 
 static void port_start(hba_port_t *p){
-#ifdef TRIXIE_RS_AHCI
     if(hba) rs_ahci_port_start((uint8_t*)hba, (uint8_t)(p - hba->ports));
-#else
-    for(int i=0;i<50000 && (p->cmd & (1u<<15)); i++) __asm__ volatile("pause");
-    p->cmd |= (1u<<4)|(1u<<0);
-    for(int i=0;i<50000 && (p->cmd & (1u<<15)); i++) __asm__ volatile("pause");
-#endif
 }
 
 static void port_reset(hba_port_t *p){
     /* COMRESET */
-#ifdef TRIXIE_RS_AHCI
     if(hba) rs_ahci_port_reset((uint8_t*)hba, (uint8_t)(p - hba->ports));
-#else
-    uint32_t sctl = p->sctl & ~0x0Fu;
-    p->sctl = sctl | 1u;
-    for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
-    p->sctl = sctl;
-    for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
-    p->serr = 0xFFFFFFFFu;
-    p->is   = 0xFFFFFFFFu;
-#endif
 }
 
 static int find_slot(hba_port_t *p){
-#ifdef TRIXIE_RS_AHCI
     return rs_ahci_find_slot(p->sact, p->ci);
-#else
-    uint32_t s=p->sact|p->ci;
-    for(int i=0;i<8;i++) if(!(s&(1u<<i))) return i;
-    return -1;
-#endif
 }
 
 static uint16_t ahci_chunk(uint32_t remaining){
-#ifdef TRIXIE_RS_AHCI
     return rs_ahci_chunk(remaining);
-#else
-    return remaining>128?128:(uint16_t)remaining;
-#endif
 }
 
 /* COMRESET de recuperacao: usado apos timeout (slot pendurado
  * seguraria o dreno do proximo comando por minutos com o
  * vfs_lock tomado — o "freeze" de boot). Padrao do bloco ERR. */
 static void ahci_port_reset(hba_port_t *p){
-#ifdef TRIXIE_RS_AHCI
     if(hba) rs_ahci_port_reset((uint8_t*)hba, (uint8_t)(p - hba->ports));
-#else
-    uint32_t sctl = p->sctl & ~0x0Fu;
-    p->sctl = sctl | 1u;  /* DET=1 (COMRESET) */
-    for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
-    p->sctl = sctl;  /* DET=0 (normal) */
-    for(volatile int d=0; d<200000; d++) __asm__ volatile("pause");
-    p->serr = 0xFFFFFFFFu;
-    p->is   = 0xFFFFFFFFu;
-#endif
 }
 
 static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count, void *buf, int write){
@@ -166,12 +120,7 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     if(!(p->cmd & (1u<<0)) || !(p->cmd & (1u<<4))){ serial_write("[KLOG] AHCI: port not started cmd="); { char nb[12]; uint32_t v=p->cmd; for(int i=7;i>=0;i--){ nb[7-i]="0123456789ABCDEF"[(v>>(i*4))&0xF]; } nb[8]=0; serial_write(nb); } serial_write("\n"); return -2; }
 
     /* Limpar SERR e IS */
-#ifdef TRIXIE_RS_AHCI
     rs_ahci_clear_errors((uint8_t*)hba, port);
-#else
-    p->serr = 0xFFFFFFFFu;
-    p->is   = 0xFFFFFFFFu;
-#endif
 
     /* Se ERR bit está setado, tentar COMRESET */
     if(p->tfd & 0x01){
@@ -184,24 +133,9 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
      * anterior deixa o HW executando sobre eles, e o memset abaixo
      * corromperia o descritor em voo (porta pendurada, reads seguintes
      * estourando busy timeout em cadeia). Uso e' single-thread (vfs_lock). */
-#ifdef TRIXIE_RS_AHCI
     { int dr = rs_ahci_drain_ci((uint8_t*)hba, port);
       if(dr==1) serial_write("[KLOG] AHCI: dreno travado, COMRESET de recuperacao\n");
       else if(dr<0){ serial_write("[KLOG] AHCI: cmd anterior nao drenou pos-reset\n"); return -6; } }
-#else
-    { uint32_t dw=50000000u;
-      while(p->ci && dw--) __asm__ volatile("pause");
-      if(p->ci){
-          /* Slot fantasma de um timeout anterior: resetar a porta
-           * em vez de devolver erro e deixar todo mundo esperar o
-           * proximo dreno segurando o vfs_lock. */
-          serial_write("[KLOG] AHCI: dreno travado, COMRESET de recuperacao\n");
-          ahci_port_reset(p);
-          dw=5000000u;
-          while(p->ci && dw--) __asm__ volatile("pause");
-          if(p->ci){ serial_write("[KLOG] AHCI: cmd anterior nao drenou pos-reset\n"); return -6; }
-      } }
-#endif
 
     int slot=find_slot(p);
     if(slot<0) return -3;
@@ -209,56 +143,21 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
     struct hba_cmd_header *hdr=(struct hba_cmd_header*)g_cmd_list;
     hdr += slot;
     memset(hdr,0,sizeof(*hdr));
-#ifdef TRIXIE_RS_AHCI
     rs_ahci_build_header((uint8_t*)hdr, write);
-#else
-    hdr->cfl_awp_c_r_p = sizeof(struct fis_reg_h2d)/4;
-    hdr->prdtl=1;
-    /* W (bit 6) fica no PRIMEIRO byte (cfl_awp_c_r_p); o byte flags e
-     * reservado. Com W=0 o controlador real aborta a escrita (TFES/
-     * timeout); o QEMU tolerava e escrevia pelo opcode do FIS. */
-    if(write) hdr->cfl_awp_c_r_p |= (1<<6);
-#endif
     uint64_t ctpa=v2p(g_cmd_tbl_buf); hdr->ctba=(uint32_t)ctpa; hdr->ctbau=(uint32_t)(ctpa>>32);
 
     struct hba_cmd_tbl *tbl=(struct hba_cmd_tbl*)g_cmd_tbl_buf;
     memset(tbl,0,sizeof(*tbl));
-#ifdef TRIXIE_RS_AHCI
     rs_ahci_build_fis(tbl->cfis, cmd, lba, count);
-#else
-    struct fis_reg_h2d *fis=(struct fis_reg_h2d*)tbl->cfis;
-    fis->fis_type=FIS_TYPE_REG_H2D;
-    fis->pmport_c=0x80;
-    fis->command=cmd;
-    fis->lba0=(uint8_t)lba; fis->lba1=(uint8_t)(lba>>8); fis->lba2=(uint8_t)(lba>>16);
-    fis->device=1<<6;
-    fis->lba3=(uint8_t)(lba>>24); fis->lba4=(uint8_t)(lba>>32); fis->lba5=(uint8_t)(lba>>40);
-    fis->countl=(uint8_t)count; fis->counth=(uint8_t)(count>>8);
-#endif
 
     uint64_t bpa=v2p(buf);
-#ifdef TRIXIE_RS_AHCI
     rs_ahci_build_prdt((uint8_t*)&tbl->prdt_entry[0], bpa, count);
-#else
-    tbl->prdt_entry[0].dba=(uint32_t)bpa;
-    tbl->prdt_entry[0].dbau=(uint32_t)(bpa>>32);
-    tbl->prdt_entry[0].dbc_i=((uint32_t)count*512u - 1u) | (1u<<31);
-#endif
 
     /* Se ERR bit setado, limpar SERR */
-#ifdef TRIXIE_RS_AHCI
     (void)rs_ahci_clear_errors_if_err((uint8_t*)hba, port);
-#else
-    if(p->tfd & 0x01){
-        p->serr = 0xFFFFFFFFu;
-        p->is   = 0xFFFFFFFFu;
-        for(volatile int d=0; d<100000; d++) __asm__ volatile("pause");
-    }
-#endif
 
     /* Esperar disco não estar ocupado (orcamento p/ wake de link/disco:
      * 2M pauses era curto demais e gerava 'cmd timeout' falso). */
-#ifdef TRIXIE_RS_AHCI
     if(rs_ahci_wait_ready((uint8_t*)hba, port, 50000000u)!=0){ serial_write("[KLOG] AHCI: busy timeout\n"); return -4; }
 
     /* Emitir comando + poll de conclusao (Rust; codigos -4..-7 iguais) */
@@ -267,39 +166,8 @@ static int ahci_cmd_exec(uint8_t port, uint8_t cmd, uint64_t lba, uint16_t count
       if(pr==2){ serial_write("[KLOG] AHCI: TFES\n"); return -5; }
       if(pr==3){ serial_write("[KLOG] AHCI: cmd timeout, COMRESET de recuperacao\n"); ahci_port_reset(p); return -6; }
       if(pr==1){ return -7; } }
-#else
-    uint32_t t=50000000u;
-    while((p->tfd & (0x80|0x08)) && t--) __asm__ volatile("pause");
-    if(!t){ serial_write("[KLOG] AHCI: busy timeout\n"); return -4; }
 
-    /* Emitir comando */
-    p->ci = 1u<<slot;
-
-    t=50000000u;
-    while(t--){
-        if(!(p->ci & (1u<<slot))) break;
-        if(p->is & (1u<<30)){
-            serial_write("[KLOG] AHCI: TFES\n");
-            p->serr = 0xFFFFFFFFu;
-            p->is   = 0xFFFFFFFFu;
-            return -5;
-        }
-        __asm__ volatile("pause");
-    }
-    if(p->ci & (1u<<slot)){
-        serial_write("[KLOG] AHCI: cmd timeout, COMRESET de recuperacao\n");
-        ahci_port_reset(p);
-        return -6;
-    }
-    if(p->is & (1u<<30)){ p->serr = 0xFFFFFFFFu; p->is = 0xFFFFFFFFu; return -7; }
-#endif
-
-#ifdef TRIXIE_RS_AHCI
     rs_ahci_clear_header_exec((uint8_t*)hdr);
-#else
-    hdr->prdtl = 0;
-    hdr->ctba = 0; hdr->ctbau = 0;
-#endif
 
     for(volatile int d=0; d<1000; d++) __asm__ volatile("pause");
     return 0;
@@ -355,13 +223,7 @@ static int ahci_probe(const pci_device_t *dev){
     serial_write("[KLOG] AHCI: probe iniciado\n");
 
     uint32_t bar5_raw=pci_read_config32(dev->bus,dev->slot,dev->func,0x24);
-#ifdef TRIXIE_RS_AHCI
     uint64_t abar=rs_ahci_decode_abar(bar5_raw, pci_read_config32(dev->bus,dev->slot,dev->func,0x28));
-#else
-    uint64_t abar=(uint64_t)(bar5_raw & 0xFFFFFFF0u);
-    if((bar5_raw&0x6u)==0x4u)
-        abar |= ((uint64_t)pci_read_config32(dev->bus,dev->slot,dev->func,0x28) << 32);
-#endif
     if(!abar){
         serial_write("[KLOG] AHCI: ABAR invalido\n");
         return -1;
@@ -374,12 +236,7 @@ static int ahci_probe(const pci_device_t *dev){
     hba=(hba_mem_t*)(uintptr_t)abar;
 
     /* HBA init (sem hard reset - pode perder signature no QEMU) */
-#ifdef TRIXIE_RS_AHCI
     rs_ahci_hba_init((uint8_t*)hba);
-#else
-    if(!(hba->ghc & HBA_GHC_AE)) hba->ghc |= HBA_GHC_AE;
-    hba->ghc |= HBA_GHC_IE;
-#endif
     serial_write("[KLOG] AHCI: HBA ok\n");
 
     uint32_t pi=hba->pi;
@@ -420,45 +277,17 @@ static int ahci_probe(const pci_device_t *dev){
         if(det != 3) continue;
 
         uint32_t sig=p->sig;
-#ifdef TRIXIE_RS_AHCI
         if(!rs_ahci_sig_ok(sig)) continue;
-#else
-        if(sig!=0x00000101u && sig!=0xEB140101u) continue;
-#endif
 
         /* HBA init */
-#ifdef TRIXIE_RS_AHCI
         rs_ahci_hba_init((uint8_t*)hba);
-#else
-        if(!(hba->ghc & HBA_GHC_AE)) hba->ghc |= HBA_GHC_AE;
-        hba->ghc |= HBA_GHC_IE;
-#endif
 
         /* Configurar ponteiros (buffers no C; sequencia MMIO no Rust) */
         memset(g_cmd_list,0,1024);
         memset(g_cmd_tbl_buf,0,256);
         uint64_t cl=v2p(g_cmd_list);
         uint64_t fb=v2p(g_fis_buf);
-#ifdef TRIXIE_RS_AHCI
         rs_ahci_port_init((uint8_t*)hba, (uint8_t)i, cl, fb);
-#else
-        /* Limpar erros */
-        p->serr = 0xFFFFFFFFu;
-        p->is   = 0xFFFFFFFFu;
-        p->clb=(uint32_t)cl; p->clbu=(uint32_t)(cl>>32);
-        p->fb =(uint32_t)fb; p->fbu =(uint32_t)(fb>>32);
-        p->serr = 0xFFFFFFFFu;
-        p->is   = 0xFFFFFFFFu;
-        p->ie   = 0;
-
-        /* Start port (sem SUD) */
-        p->cmd |= 0x00000010; /* FRE (bit 4) */
-        p->cmd |= 0x00000001; /* ST (bit 0) */
-        for(int w=0;w<100000 && (p->cmd & (1u<<15)); w++) __asm__ volatile("pause");
-
-        /* Delay maior para port estar pronta */
-        for(volatile int d=0; d<500000; d++) __asm__ volatile("pause");
-#endif
 
         /* Usar setores padrão sem tentar IDENTIFY (QEMU não responde bem) */
         uint64_t sectors = 1228800; /* valor padrão do full-now.img */
