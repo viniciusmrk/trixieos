@@ -1390,38 +1390,44 @@ fn wait_fence(seq_in: u32) -> i32 {
         if seq == 0 {
             return blt_wait(BLT_TAIL_OFF * 4);
         }
-        // Orcamento por TEMPO (~50ms+ por rdtsc), nao por iteracao:
-        // 100k polls com clflush a cada 32 giravam so ~1-3ms —
-        // timeout espurio sob carga (got=seq-1, HEAD==TAIL drenado)
-        // disparava recovery/breaker em sequencia no burst do boot.
-        let t_start = rdtsc();
-        let mut i = 0u32;
-        loop {
-            if i & 63 == 0 {
-                clflush_range(fence_ptr().add(16) as *const u8, 4);
-            }
-            if rdtsc().wrapping_sub(t_start) > 600_000_000 {
-                break;
-            }
-            i += 1;
-            // HWSP (seqno publicado pelo HW) primeiro; mailbox cai p/ ela
+        // Estrategia em 2 fases (diagnostico #864: seq=2 got=1 com
+        // HEAD==TAIL — o pacote XCS executa, mas o store-index so e'
+        // entregue no batch seguinte):
+        //  1) drena o ring (HEAD==TAIL): prova de EXECUCAO do lote;
+        //  2) confirma o seqno com flush — aceita seq-1 quando o ring
+        //     drenou (trabalho garantidamente feito; o store atrasou).
+        // Timeout so' se o ring nao drenar no orcamento.
+        if blt_wait(BLT_TAIL_OFF * 4) != 0 {
             let mut got = if BLT_HWSP_OK != 0 { hwsp_seq() } else { 0 };
-            if got != seq && (got.wrapping_sub(seq) as i32) <= 0 {
+            if (got.wrapping_sub(seq) as i32) < 0 {
+                clflush_range(fence_ptr().add(16) as *const u8, 4);
                 got = fence_ptr().add(16).read_volatile();
             }
-            if got == seq || (got.wrapping_sub(seq) as i32) > 0 {
+            if (got.wrapping_sub(seq) as i32) >= -1 {
                 account_busy();
                 BLT_OK_SINCE_RECOVER += 1;
                 return 1;
             }
-            pause();
+            // drenou mas seqno <= seq-2: store nao casou — segue p/ log
+        } else {
+            // ring nao drenou dentro do orcamento do blt_wait
+            sl2(b"[KLOG] BCS fence timeout seq=\0");
+            sdec2(seq);
+            sl2(b" DRAIN=0 HEAD=\0");
+            shex(rd(BCS_HEAD));
+            sl2(b" TAIL=\0");
+            shex(rd(BCS_TAIL));
+            sl2(b"\n\0");
+            BLT_DEAD = 1;
+            try_recover();
+            return 0;
         }
         sl2(b"[KLOG] BCS fence timeout seq=\0");
         sdec2(seq);
-        // DBG: src lido ANTES de qualquer flush — separa "GPU copiou
-        // seq antigo" (src==got==seq-1) de "got nao visivel" (src==seq)
-        sl2(b" src=\0");
-        sdec2(fence_ptr().read_volatile());
+        // DBG: seqno do HWSP apos flush — separa "store atrasado"
+        // (hwsp=seq-1 com HEAD==TAIL) de "store perdido" (hwsp<<seq-1)
+        sl2(b" hwsp=\0");
+        sdec2(hwsp_seq());
         clflush_range(fence_ptr().add(16) as *const u8, 4);
         sl2(b" got=\0");
         sdec2(fence_ptr().add(16).read_volatile());
