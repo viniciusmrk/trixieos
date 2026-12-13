@@ -1258,14 +1258,27 @@ fn emit_color_blt(dst: u32, pitch: u32, x: i32, y: i32, w: i32, h: i32, cor: u32
     unsafe { rs_blt_color_cmd(d.as_mut_ptr(), dst, pitch, x, y, w, h, cor) };
     blt_emit(&d);
 }
+/// Fence do batch via MI_STORE_DATA_IMM (PRM vol.02b, opcode 0x20):
+/// grava o seq IMEDIATO direto no mailbox do got. O store e coerente
+/// com o cache da CPU (snoop) e elimina a leitura do src pela GT —
+/// origem do got=seq-1 (copa do seq anterior sob carga).
+fn emit_fence_store() {
+    unsafe {
+        let d = [
+            (0x20u32 << 23) | (1u32 << 22) | 2u32, // MI_STORE_DATA_IMM|GGTT, len=2 (3 dwords)
+            BLT_FENCE_DST_GGTT,
+            BLT_FENCE_SEQ,
+        ];
+        blt_emit(&d);
+    }
+}
 fn blt_end() -> i32 {
     unsafe {
         account_busy();
         BLT_FENCE_SEQ = rs_blt_fence_next(BLT_FENCE_SEQ);
         BLT_LAST_FENCE = BLT_FENCE_SEQ;
         BLT_PREV_FENCE = BLT_LAST_FENCE;
-        fence_ptr().write_volatile(BLT_FENCE_SEQ);
-        emit_src_copy_blt(BLT_FENCE_DST_GGTT, 64, 0, 0, BLT_FENCE_SRC_GGTT, 64, 0, 0, 1, 1);
+        emit_fence_store();
         BLT_TAIL_OFF = BLT_CS_OFF;
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
         let rp = ring_ptr() as *const u8;
@@ -1599,6 +1612,16 @@ fn try_recover() {
         BLT_DEAD = 0;
         sl2(b"[KLOG] IronGFX: ring BCS travado - reset+reinit\n\0");
         rs_igpu_gt_forcewake(MMIO_BASE);
+        // PRM vol.02c BCS_MI_MODE (0x2209C): Stop Ring (bit8) + esperar
+        // Ring Idle (bit9 RO) antes de mexer no ring — parada limpa do
+        // parser, sem estado intermediario estranho pos-wedge.
+        gt_wr(BCS_MI_MODE, rd(BCS_MI_MODE) | (1u32 << 8));
+        for _ in 0..200000 {
+            if rd(BCS_MI_MODE) & (1u32 << 9) != 0 {
+                break;
+            }
+            pause();
+        }
         gt_wr(BCS_TAIL, rd(BCS_HEAD) & !7u32);
         for _ in 0..200000 {
             if rd(BCS_HEAD) & !7u32 == rd(BCS_TAIL) & !7u32 {
@@ -1650,6 +1673,9 @@ fn try_recover() {
         } else {
             sl2(b"[KLOG] IronGFX: ring BCS recuperado (GPU ativa de novo)\n\0");
         }
+        // limpa Stop Ring (parser volta a aceitar comandos se o ring
+        // reiniciou; inofensivo se o BCS morreu — ring desligado)
+        gt_wr(BCS_MI_MODE, rd(BCS_MI_MODE) & !(1u32 << 8));
         BLT_RECOVERING = 0;
     }
 }
@@ -1681,12 +1707,11 @@ fn blt_init() {
             return;
         }
         let ring_phys = ring_ptr() as u64;
-        // PTE WB-LLC (HSW_WB_LLC_AGE3 = |0x5): a GT le/escreve via LLC
-        // coerente com a CPU. Com |1 (uncached), o writeback do src da
-        // fence podia atrasar sob carga e a GT lia o seq anterior da
-        // DRAM -> got=seq-1 permanente (timeout fantasma #839)
+        // PRM vol.02c BCS_RING_BUFFER_START: "All ring buffer pages
+        // must map to Main Memory (uncached) pages" -> PTE |1 no ring.
+        // Scratch/fence ficam WB-LLC (|0x5): o poll le o got via LLC.
         for k in 0..4u32 {
-            gtt.add((slot + k) as usize).write_volatile(((ring_phys + (k as u64) * 4096) as u32) | 0x5);
+            gtt.add((slot + k) as usize).write_volatile(((ring_phys + (k as u64) * 4096) as u32) | 1);
         }
         gtt.add((slot + 4) as usize).write_volatile((scratch_ptr() as u32) | 0x5);
         gtt.add((slot + 5) as usize).write_volatile((fence_ptr() as u32) | 0x5);
