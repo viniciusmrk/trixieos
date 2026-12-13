@@ -706,6 +706,8 @@ extern "C" {
     fn igpu_ggtt_stats(free: *mut u32, total: *mut u32, stolen: *mut u32);
     fn igpu_fb_ggtt_offset() -> u32;
     fn igpu_plane_set_surf(ggtt_off: u32) -> i32;
+    fn igpu_plane_surf_live() -> u32;
+    fn igpu_plane_wait_live(ggtt_off: u32) -> i32;
     fn igpu_frame_counter() -> u32;
     fn igpu_wait_vblank(frame_now: u32) -> i32;
     fn bochs_gpu_ready() -> i32;
@@ -1967,6 +1969,17 @@ fn present_locked() {
                     }
                     FLIP_LAST_TICK = now;
                     FLIP_COUNT += 1;
+                    // Confirma o LATCH real (DSPSURFLIVE == novo buffer)
+                    // antes de reutilizar o antigo na precopia: tocar o
+                    // buffer ainda escaneado e' a fragmentacao em janela.
+                    // Timeout: sincroniza draw:=exibido e cai p/ copia.
+                    if igpu_plane_wait_live(FLIP_GGTT[FLIP_DISP as usize]) != 0 {
+                        FLIP_ENABLED = 0;
+                        sync_draw_from_displayed();
+                        sl(b"[KLOG] gfx2d: latch do flip nao confirmado, copia assume\n\0");
+                        done = 1;
+                        return;
+                    }
                     if irongfx_begin() == 0 {
                         bcs_tried = 1;
                         irongfx_emit_copy(

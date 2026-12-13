@@ -65,6 +65,8 @@ extern int rs_igpu_drv_ready(void);
 extern int rs_igpu_drv_recover(void);
 extern uint32_t rs_igpu_drv_fb_ggtt_offset(void);
 extern int rs_igpu_drv_plane_set_surf(uint32_t ggtt_off);
+extern uint32_t rs_igpu_drv_plane_surf_live(void);
+extern int rs_igpu_drv_plane_wait_live(uint32_t ggtt_off);
 extern int rs_igpu_drv_plane_adopted(void);
 extern uint32_t rs_igpu_drv_ggtt_map_pages(const uint64_t *phys, uint32_t npages);
 extern void rs_igpu_drv_ggtt_unmap(uint32_t ggtt_off, uint32_t npages);
@@ -103,6 +105,8 @@ int irongfx_ready(void){ return rs_igpu_drv_ready(); }
 int irongfx_recover(void){ return rs_igpu_drv_recover(); }
 uint32_t igpu_fb_ggtt_offset(void){ return rs_igpu_drv_fb_ggtt_offset(); }
 int igpu_plane_set_surf(uint32_t g){ return rs_igpu_drv_plane_set_surf(g); }
+uint32_t igpu_plane_surf_live(void){ return rs_igpu_drv_plane_surf_live(); }
+int igpu_plane_wait_live(uint32_t g){ return rs_igpu_drv_plane_wait_live(g); }
 int igpu_primary_plane_adopted(void){ return rs_igpu_drv_plane_adopted(); }
 uint32_t igpu_ggtt_map_pages(const uint64_t *p, uint32_t n){ return rs_igpu_drv_ggtt_map_pages(p,n); }
 void igpu_ggtt_unmap(uint32_t g, uint32_t n){ rs_igpu_drv_ggtt_unmap(g,n); }

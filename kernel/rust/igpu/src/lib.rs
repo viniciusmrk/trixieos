@@ -306,6 +306,41 @@ fn pause() {
     unsafe { core::arch::asm!("pause", options(nostack)) }
 }
 
+/// Estado LIVE do plane A (DSPSURFLIVE 0x701AC): o endereco que o
+/// painel esta escaneando DE FATO (o PRI_SURF e' o pending, latcheado
+/// no vblank). Fonte da verdade do flip — equivalente ao
+/// drm_atomic_helper_wait_for_flip_done do i915.
+#[no_mangle]
+pub unsafe extern "C" fn rs_igpu_plane_surf_live(mmio: *mut u8) -> u32 {
+    if mmio.is_null() {
+        return 0;
+    }
+    unsafe { mrd(mmio, 0x701AC) & 0xFFFF_F000 }
+}
+
+/// Espera o latch do flip: SURFLIVE == ggtt_off (deadline ~50ms).
+/// 0 = latcheado, -1 = timeout. E' este o ponto em que o buffer
+/// antigo deixa de ser escaneado e pode ser reutilizado/precopiado.
+#[no_mangle]
+pub unsafe extern "C" fn rs_igpu_plane_wait_live(mmio: *mut u8, ggtt_off: u32) -> i32 {
+    if mmio.is_null() {
+        return -1;
+    }
+    unsafe {
+        let v = ggtt_off & 0xFFFF_F000;
+        let t0 = rdtsc();
+        loop {
+            if mrd(mmio, 0x701AC) & 0xFFFF_F000 == v {
+                return 0;
+            }
+            if rdtsc().wrapping_sub(t0) > 150_000_000 {
+                return -1;
+            }
+            pause();
+        }
+    }
+}
+
 /// Flip do plane primario A: PRI_SURF_A = ggtt_off (bits31:12) +
 /// posting read; 0 se o readback confere, -1 caso contrario.
 #[no_mangle]
@@ -2355,6 +2390,26 @@ pub extern "C" fn rs_igpu_drv_plane_set_surf(ggtt_off: u32) -> i32 {
             -1
         } else {
             rs_igpu_plane_set_surf(MMIO_BASE, ggtt_off)
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_plane_surf_live() -> u32 {
+    unsafe {
+        if MMIO_BASE.is_null() {
+            0
+        } else {
+            rs_igpu_plane_surf_live(MMIO_BASE)
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_plane_wait_live(ggtt_off: u32) -> i32 {
+    unsafe {
+        if MMIO_BASE.is_null() {
+            -1
+        } else {
+            rs_igpu_plane_wait_live(MMIO_BASE, ggtt_off)
         }
     }
 }
