@@ -1320,6 +1320,10 @@ fn wait_fence(seq_in: u32) -> i32 {
         }
         sl2(b"[KLOG] BCS fence timeout seq=\0");
         sdec2(seq);
+        // DBG: src lido ANTES de qualquer flush — separa "GPU copiou
+        // seq antigo" (src==got==seq-1) de "got nao visivel" (src==seq)
+        sl2(b" src=\0");
+        sdec2(fence_ptr().read_volatile());
         clflush_range(fence_ptr().add(16) as *const u8, 4);
         sl2(b" got=\0");
         sdec2(fence_ptr().add(16).read_volatile());

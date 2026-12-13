@@ -688,6 +688,7 @@ static int blt_wait_fence(uint32_t seq){
         __asm__ volatile("pause");
     }
     serial_write("[KLOG] BCS fence timeout seq="); putdec32(seq);
+    serial_write(" src="); putdec32(blt_fence[0]); /* DBG antes do flush */
     clflush_range(&blt_fence[16], 4);
     serial_write(" got="); putdec32(blt_fence[16]);
     serial_write(" HEAD="); puthex32(*(volatile uint32_t*)(mmio_base + BCS_HEAD));
