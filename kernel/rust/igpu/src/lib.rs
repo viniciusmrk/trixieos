@@ -1301,20 +1301,19 @@ fn emit_color_blt(dst: u32, pitch: u32, x: i32, y: i32, w: i32, h: i32, cor: u32
     unsafe { rs_blt_color_cmd(d.as_mut_ptr(), dst, pitch, x, y, w, h, cor) };
     blt_emit(&d);
 }
-/// Fence do batch via MI_STORE_DATA_IMM (PRM vol.02b, opcode 0x20):
-/// grava o seq IMEDIATO direto no mailbox do got. O store e coerente
-/// com o cache da CPU (snoop) e elimina a leitura do src pela GT —
-/// origem do got=seq-1 (copa do seq anterior sob carga).
-/// NO BCS SO EXISTE A FORMA QWORD (len=3, 4 dwords, endereco 8B-
-/// alinhado): a forma DWORD (len=2) e' ignorada pelo parser do
-/// blitter — consome so header+addr e o got nunca e' escrito (#850).
+/// Fence do batch via MI_FLUSH_DW+STOREDW (opcode 0x26) — o mecanismo
+/// que o i915 usa nos engines XCS (incl. BCS) para breadcrumbs:
+/// gen8_emit_ggtt_write. O MI_STORE_DATA_IMM e aceito pelo parser do
+/// BCS mas nao escreve (consome os dwords, got fica 0 — #850/#856).
+/// Endereco com bit5 ZERO (w/a do i915): nosso DST e' slot<<12|64.
 fn emit_fence_store() {
     unsafe {
+        debug_assert!(BLT_FENCE_DST_GGTT & (1 << 5) == 0);
         let d = [
-            (0x20u32 << 23) | (1u32 << 22) | 3u32, // MI_STORE_DATA_IMM|GGTT, len=3 (QWORD, 4 dwords)
-            BLT_FENCE_DST_GGTT,
-            BLT_FENCE_SEQ,
+            (0x26u32 << 23) | 2u32 | (1u32 << 14), // MI_FLUSH_DW+1 | OP_STOREDW
+            BLT_FENCE_DST_GGTT | (1u32 << 2),     // USE_GTT
             0,
+            BLT_FENCE_SEQ,
         ];
         blt_emit(&d);
     }
