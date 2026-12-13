@@ -9,6 +9,7 @@
 #include <kernel/port.h>
 #include <kernel/sched.h>
 #include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/gpu/igpu.h>
 #include <kernel/smp.h>
 #include <stdint.h>
 
@@ -115,6 +116,12 @@ uint64_t isr_handler(struct interrupt_frame *f) {
         lapic_eoi();
         pic_send_eoi((uint8_t)(f->int_no - 32));
         if (f->int_no == 32) return sched_tick(f);
+    }
+    /* IGPU vblank MSI (vector 50): ack no driver + EOI */
+    if (f->int_no == 50) {
+        igpu_handle_irq();
+        lapic_eoi();
+        return (uint64_t)f;
     }
     /* LAPIC timer (vector 48) */
     if (f->int_no == 48) {

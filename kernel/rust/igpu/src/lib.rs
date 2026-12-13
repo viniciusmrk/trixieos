@@ -562,17 +562,40 @@ pub unsafe extern "C" fn rs_igpu_frame_counter(mmio: *mut u8) -> u32 {
     }
 }
 
-/// Espera o frame counter sair de `frame_now` (poll curto, teto
-/// 20000); 0 = virou, -1 = timeout/entrada invalida.
+/// Espera o frame counter sair de `frame_now`; 0 = virou,
+/// -1 = timeout/entrada invalida.
 #[no_mangle]
 pub unsafe extern "C" fn rs_igpu_wait_vblank(mmio: *mut u8, frame_now: u32) -> i32 {
     if mmio.is_null() || frame_now == 0 {
         return -1;
     }
-    // Deadline por tempo (~40ms+): um frame a 60Hz leva 16.7ms e o
-    // poll antigo (20k leituras MMIO) cobria so poucos ms — a
-    // precopia do flip comecava ANTES do latch, escrevendo no
-    // buffer ainda escaneado (fragmentacao/info sumindo no HW).
+    // Caminho IRQ: hlt dormindo ate o proximo evento de vblank.
+    // O latch do flip acontece no vblank; acordar pelo evento evita o
+    // spin sob GFX_LOCK e a janela de precopia antes do latch.
+    if VBL_IRQ_OK.load(Ordering::Relaxed) != 0 {
+        // NOTE: presentLocked roda sob GFX_LOCK (irqsave) — nao pode
+        // fazer sti/hlt aqui (janela de preempcao/deadlock). Poll no
+        // contador atomico atualizado pelo handler: economiza as
+        // leituras MMIO do frame counter, sem abrir janela.
+        let ev0 = VBL_COUNT.load(Ordering::Acquire);
+        let t0 = rdtsc();
+        loop {
+            if VBL_COUNT.load(Ordering::Acquire) != ev0 {
+                return 0;
+            }
+            if rs_igpu_frame_counter(mmio) != frame_now {
+                return 0;
+            }
+            if rdtsc().wrapping_sub(t0) > 150_000_000 {
+                return -1;
+            }
+            pause();
+        }
+    }
+    // Fallback poll: deadline por tempo (~40ms+): um frame a 60Hz leva
+    // 16.7ms e o poll antigo (20k leituras MMIO) cobria so poucos ms —
+    // a precopia do flip comecava ANTES do latch, escrevendo no buffer
+    // ainda escaneado (fragmentacao/info sumindo no HW).
     let t0 = rdtsc();
     let mut i = 0u32;
     loop {
@@ -1706,6 +1729,99 @@ fn blt_init() {
     }
 }
 
+// ---- vblank por interrupcao (DE IVB, caminho ilk do i915) ----
+// Vetor 50 (idt.c -> igpu_handle_irq). MSI off = fallback poll.
+static VBL_COUNT: AtomicU32 = AtomicU32::new(0);
+static VBL_IRQ_OK: AtomicU32 = AtomicU32::new(0);
+const DEISR: u32 = 0x44000;
+const DEIMR: u32 = 0x44004;
+const DEIIR: u32 = 0x44008;
+const DEIER: u32 = 0x4400C;
+const DE_MASTER: u32 = 1u32 << 31;
+const DE_PIPEA_VBL_IVB: u32 = 1u32 << 0;
+
+/// Habilita a IRQ de vblank do PIPEA (HSW, DE baseline). MSI via cap
+/// 0x05 com mensagem LAPIC do BSP (destino CPU0, vetor 50, edge).
+/// Sem MSI/HSW: retorna 0 e o wait cai no poll (sem risco).
+fn vblank_irq_init() -> i32 {
+    unsafe {
+        let o = iops();
+        // localiza cap MSI na config da GPU
+        // Status no dword 0x04: bits 31:16? Nao — PCI config: 0x04 =
+        // Command(15:0)+Status(31:16). CapList = Status bit4.
+        let status = ((o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, 0x04) >> 16) & 0xFFFF;
+        if status & (1u32 << 4) == 0 {
+            sl2(b"[KLOG] IGPU: vblank IRQ: sem cap list, poll mantido\n\0");
+            return 0;
+        }
+        let mut cap = ((o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, 0x34) & 0xFF) & 0xFC;
+        let mut msi = 0u32;
+        for _ in 0..48 {
+            if cap < 0x40 {
+                break;
+            }
+            // dword em cap: byte0 = Cap ID, byte1 = Next Cap
+            let dw = (o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, cap as u8);
+            let id = dw & 0xFF;
+            if id == 0x05 {
+                msi = cap;
+                break;
+            }
+            cap = ((dw >> 8) & 0xFF) & 0xFC;
+        }
+        if msi == 0 {
+            sl2(b"[KLOG] IGPU: vblank IRQ: sem MSI cap, poll mantido\n\0");
+            return 0;
+        }
+        let mc = (o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, msi as u8);
+        // MSI Message Control: bit0 Enable, bits3:1 MMC, bit7 MME,
+        // bit23 64-bit Capable (byte2 de Message Control).
+        let is64 = (mc >> 23) & 1;
+        let multi = ((mc >> 17) & 7) as u32;
+        let _ = multi;
+        // cap: ADDR(4) [+ADDR_HI(4) se 64b] DATA(2) — mensagem LAPIC CPU0/vec50
+        let data: u32 = 50; // vetor, edge, físico, dest 0
+        let addr_lo: u32 = 0xFEE0_0000; // LAPIC 0
+        (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 4) as u8, addr_lo);
+        if is64 != 0 {
+            (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 8) as u8, 0);
+            (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 12) as u8, data);
+        } else {
+            (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 8) as u8, data);
+        }
+        let mc2 = (o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, msi as u8);
+        (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, msi as u8, mc2 | 1u32);
+        // DE: limpa IIR pendente, IMR invertido (mast+vb), IER
+        let _ = rd(DEIIR);
+        wr(DEIMR, !(DE_MASTER | DE_PIPEA_VBL_IVB));
+        let _ = rd(DEIMR);
+        wr(DEIER, rd(DEIER) | DE_MASTER | DE_PIPEA_VBL_IVB);
+        let _ = rd(DEIER);
+        let chk = (o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, msi as u8);
+        if chk & 1 == 0 {
+            sl2(b"[KLOG] IGPU: vblank IRQ: MSI nao habilitou, poll mantido\n\0");
+            return 0;
+        }
+        VBL_IRQ_OK.store(1, Ordering::Release);
+        sl2(b"[KLOG] IGPU: vblank IRQ MSI vec50 ativo (DE PIPEA)\n\0");
+        1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_vblank_irq_handler() {
+    unsafe {
+        if MMIO_BASE.is_null() {
+            return;
+        }
+        let iir = rd(DEIIR);
+        if iir & DE_PIPEA_VBL_IVB != 0 {
+            VBL_COUNT.fetch_add(1, Ordering::Release);
+            wr(DEIIR, DE_PIPEA_VBL_IVB);
+        }
+    }
+}
+
 // ---- GGTT map/unmap (bitmap em Rust, PTEs aqui) ----
 fn ggtt_alloc_init_locked(gtt: *mut u32) {
     unsafe {
@@ -1913,6 +2029,9 @@ fn drv_init(blt_test: i32) {
                     sl2(b"%\n\0");
                 }
                 let _ = pw_get_wrap();
+                if blt_test != 0 {
+                    let _ = vblank_irq_init();
+                }
                 sl2(b"[KLOG] IGPU: probe (degrau 0) + adocao do plane concluidos\n\0");
                 return;
             }

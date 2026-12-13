@@ -47,4 +47,5 @@ int irongfx_wait_fence(uint32_t seq); /* 0 = espera o ultimo batch */
 int irongfx_fence_done(uint32_t seq); /* 1.1: poll nao-bloqueante (1=concluida) */
 uint64_t irongfx_gpu_busy_cycles(void); /* ciclos TSC acumulados com ring BCS nao-vazio (GPU%) */
 void igpu_cursor_set_pos(int x, int y);
+void igpu_handle_irq(void); /* vetor 50 (MSI vblank); noop sem GPU/MSI */
 #endif

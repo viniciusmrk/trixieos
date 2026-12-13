@@ -79,6 +79,7 @@ extern int rs_igpu_drv_wait_idle(void);
 extern int rs_igpu_drv_wait_fence(uint32_t seq);
 extern int rs_igpu_drv_fence_done(uint32_t seq);
 extern uint64_t rs_igpu_drv_busy_cycles(void);
+extern void rs_igpu_drv_vblank_irq_handler(void);
 
 void igpu_init(int blt_test){ rs_igpu_drv_init(&igpu_ops, blt_test); }
 int igpu_present(void){ return rs_igpu_drv_present(); }
@@ -114,6 +115,7 @@ int irongfx_wait_idle(void){ return rs_igpu_drv_wait_idle(); }
 int irongfx_wait_fence(uint32_t s){ return rs_igpu_drv_wait_fence(s); }
 int irongfx_fence_done(uint32_t s){ return rs_igpu_drv_fence_done(s); }
 uint64_t irongfx_gpu_busy_cycles(void){ return rs_igpu_drv_busy_cycles(); }
+void igpu_handle_irq(void){ rs_igpu_drv_vblank_irq_handler(); }
 
 #else
 /* ---- driver C original (fallback sem cargo) ---- */
@@ -1448,6 +1450,9 @@ int igpu_wait_vblank(uint32_t frame_now){
     return -1;
 #endif
 }
+
+/* Fallback C: vblank por poll (sem MSI); vetor 50 nao e usado. */
+void igpu_handle_irq(void){}
 
 /* Telemetria de memoria da GPU p/ o Monitor: slots GGTT livres/
  * total (aperture) + stolen do firmware. Sem Intel: zeros. */
