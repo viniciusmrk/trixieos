@@ -784,6 +784,45 @@ const BCS_HEAD: u32 = 0x22034;
 const BCS_BASE: u32 = 0x22038;
 const BCS_CTL: u32 = 0x2203C;
 const BCS_MI_MODE: u32 = 0x2209C;
+const BLT_HWS_PGA: u32 = 0x4280; // GEN7: pagina de status do BCS
+
+// Fence via HWSP: o HW escreve o seqno do ultimo comando executado
+// no offset 0x100 da pagina registrada em BLT_HWS_PGA (mesmo layout
+// do dump vivo do i915 em docs/gpu-ref/engine_info.txt). Fonte
+// primaria de conclusao; mailbox (MI_STORE) fica como fallback.
+static mut BLT_HWSP_OK: i32 = 0;
+#[repr(align(4096))]
+struct HwspPage([u32; 1024]);
+static mut BLT_HWSP: HwspPage = HwspPage([0; 1024]);
+fn hwsp_seq() -> u32 {
+    unsafe { (core::ptr::addr_of!(BLT_HWSP) as *const u32).add(0x100 / 4).read_volatile() }
+}
+
+// ---- RPS: pedido de frequencia da GT (GEN6_RPNSWREQ) ----
+// Limites reais da HD 4400 (dump vivo docs/gpu-ref/freq_info.txt):
+// RPn/RP1 = 200 MHz, RPe = 450, RP0/boost = 950. Conversao do i915:
+// freq_MHz = ratio * 50; pedido HSW_FREQUENCY(ratio) = ratio << 24.
+const RPNSWREQ: u32 = 0xA008;
+const RPSTAT1: u32 = 0xA01C;
+static mut RPS_OK: i32 = 0;
+static mut RPS_CUR_MHZ: u32 = 0;
+/// Pede `mhz` (clamp 200..950); o HW de RPS sobe/desce sozinho.
+/// Le de volta o CAGF (frequencia atual) p/ confirmacao.
+fn rps_request(mhz: u32) -> u32 {
+    unsafe {
+        if FOUND == 0 || MMIO_BASE.is_null() || id_supported(DEV_ID) == 0 {
+            return 0;
+        }
+        let mhz = mhz.clamp(200, 950);
+        let ratio = (mhz / 50) as u32;
+        gt_wr(RPNSWREQ, ratio << 24);
+        let _ = rd(RPNSWREQ);
+        let cagf = (rd(RPSTAT1) >> 7) & 0x3F;
+        RPS_OK = 1;
+        RPS_CUR_MHZ = cagf * 50;
+        RPS_CUR_MHZ
+    }
+}
 
 unsafe fn rd(reg: u32) -> u32 {
     unsafe { mrd(MMIO_BASE, reg) }
@@ -1193,8 +1232,12 @@ fn account_busy() {
             BLT_BUSY_ACTIVE = 0;
             return;
         }
-        clflush_range(fence_ptr().add(16) as *const u8, 4);
-        let got = fence_ptr().add(16).read_volatile();
+        // HWSP primeiro (sem clflush); mailbox como fallback
+        let mut got = if BLT_HWSP_OK != 0 { hwsp_seq() } else { 0 };
+        if (got.wrapping_sub(BLT_LAST_FENCE) as i32) < 0 {
+            clflush_range(fence_ptr().add(16) as *const u8, 4);
+            got = fence_ptr().add(16).read_volatile();
+        }
         if (got.wrapping_sub(BLT_LAST_FENCE) as i32) >= 0 {
             let mut d = rdtsc().wrapping_sub(BLT_BUSY_START);
             if d > 3000000000 {
@@ -1327,7 +1370,11 @@ fn wait_fence(seq_in: u32) -> i32 {
                 break;
             }
             i += 1;
-            let got = fence_ptr().add(16).read_volatile();
+            // HWSP (seqno publicado pelo HW) primeiro; mailbox cai p/ ela
+            let mut got = if BLT_HWSP_OK != 0 { hwsp_seq() } else { 0 };
+            if got != seq && (got.wrapping_sub(seq) as i32) <= 0 {
+                got = fence_ptr().add(16).read_volatile();
+            }
             if got == seq || (got.wrapping_sub(seq) as i32) > 0 {
                 account_busy();
                 BLT_OK_SINCE_RECOVER += 1;
@@ -1577,6 +1624,17 @@ fn ring_start() -> i32 {
             return -1;
         }
         gt_wr(BCS_MI_MODE, 1u32 << 24);
+        // Registra a HWSP do BCS: endereco fisico + bits 35:32 em 7:4
+        // (formato GEN7 do set_hws_pga do i915). A partir dai o HW
+        // publica o seqno executado em +0x100 a cada comando.
+        {
+            let phys = core::ptr::addr_of!(BLT_HWSP) as u32;
+            let mut v = phys & 0xFFFF_F000;
+            v |= ((phys >> 28) & 0xF0) as u32;
+            gt_wr(BLT_HWS_PGA, v);
+            let _ = rd(BLT_HWS_PGA);
+            BLT_HWSP_OK = if rd(BLT_HWS_PGA) & 0xFFFF_F000 == phys & 0xFFFF_F000 { 1 } else { 0 };
+        }
         sl2(b"[KLOG] IGPU: blitter: ring ok BASE=\0");
         shex(rd(BCS_BASE));
         sl2(b" HEAD=\0");
@@ -1890,8 +1948,12 @@ fn drv_ggtt_map_pages(phys: *const u64, npages: u32) -> u32 {
             return !0u32;
         }
         let found = found_i as u32;
+        // Superficies WB-LLC (|0x5 = HSW_WB_LLC_AGE3; GGTT coerente com
+        // a LLC — confirmado no dump vivo do i915): a GT acessa via LLC
+        // e os clflush por linha do win_blit/submit deixam de ser
+        // necessarios para visibilidade. (Ring BCS segue UC, PRM.)
         for k in 0..npages {
-            gtt.add((found + k) as usize).write_volatile((phys.add(k as usize).read() as u32) | 1);
+            gtt.add((found + k) as usize).write_volatile((phys.add(k as usize).read() as u32) | 0x5);
         }
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
@@ -2065,6 +2127,9 @@ fn drv_init(blt_test: i32) {
                 if blt_test != 0 {
                     let _ = vblank_irq_init();
                 }
+                // RPS: pede RP1 (200 MHz); sob carga o HW sobe sozinho
+                //ate RP0. Sem RPS util (nao-HSW), rps_request ignora.
+                let _ = rps_request(200);
                 sl2(b"[KLOG] IGPU: probe (degrau 0) + adocao do plane concluidos\n\0");
                 return;
             }
@@ -2302,10 +2367,22 @@ pub extern "C" fn rs_igpu_drv_fence_done(seq: u32) -> i32 {
         if ready() == 0 {
             return 0;
         }
-        clflush_range(fence_ptr().add(16) as *const u8, 4);
-        let got = fence_ptr().add(16).read_volatile();
+        let mut got = if BLT_HWSP_OK != 0 { hwsp_seq() } else { 0 };
+        if (got.wrapping_sub(seq) as i32) < 0 {
+            clflush_range(fence_ptr().add(16) as *const u8, 4);
+            got = fence_ptr().add(16).read_volatile();
+        }
         if (got.wrapping_sub(seq) as i32) >= 0 { 1 } else { 0 }
     }
+}
+#[no_mangle]
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_rps_request(mhz: u32) -> u32 {
+    rps_request(mhz)
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_rps_freq() -> u32 {
+    unsafe { RPS_CUR_MHZ }
 }
 #[no_mangle]
 pub extern "C" fn rs_igpu_drv_busy_cycles() -> u64 {

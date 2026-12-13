@@ -79,6 +79,8 @@ extern int rs_igpu_drv_wait_fence(uint32_t seq);
 extern int rs_igpu_drv_fence_done(uint32_t seq);
 extern uint64_t rs_igpu_drv_busy_cycles(void);
 extern void rs_igpu_drv_vblank_irq_handler(void);
+extern uint32_t rs_igpu_drv_rps_request(uint32_t mhz);
+extern uint32_t rs_igpu_drv_rps_freq(void);
 
 void igpu_init(int blt_test){ rs_igpu_drv_init(&igpu_ops, blt_test); }
 int igpu_present(void){ return rs_igpu_drv_present(); }
@@ -115,4 +117,6 @@ int irongfx_wait_fence(uint32_t s){ return rs_igpu_drv_wait_fence(s); }
 int irongfx_fence_done(uint32_t s){ return rs_igpu_drv_fence_done(s); }
 uint64_t irongfx_gpu_busy_cycles(void){ return rs_igpu_drv_busy_cycles(); }
 void igpu_handle_irq(void){ rs_igpu_drv_vblank_irq_handler(); }
+uint32_t igpu_rps_request(uint32_t mhz){ return rs_igpu_drv_rps_request(mhz); }
+uint32_t igpu_rps_freq(void){ return rs_igpu_drv_rps_freq(); }
 

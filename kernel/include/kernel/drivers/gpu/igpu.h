@@ -48,4 +48,6 @@ int irongfx_fence_done(uint32_t seq); /* 1.1: poll nao-bloqueante (1=concluida) 
 uint64_t irongfx_gpu_busy_cycles(void); /* ciclos TSC acumulados com ring BCS nao-vazio (GPU%) */
 void igpu_cursor_set_pos(int x, int y);
 void igpu_handle_irq(void); /* vetor 50 (MSI vblank); noop sem GPU/MSI */
+uint32_t igpu_rps_request(uint32_t mhz); /* pede freq da GT (clamp 200..950); devolve CAGF */
+uint32_t igpu_rps_freq(void); /* ultima leitura do CAGF (MHz), 0 = sem RPS */
 #endif
