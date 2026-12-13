@@ -1,0 +1,39 @@
+Video Turbo Mode: yes
+HW control enabled: yes
+SW control enabled: no
+PM IER=0x00000470 IMR=0xffffff8f, MASK=0x0000002a
+PM ISR=0x00000000 IIR=0x00000000
+pm_intrmsk_mbz: 0x00000004
+GT_PERF_STATUS: 0x00001374
+Render p-state ratio: 19
+Render p-state VID: 116
+Render p-state limit: 255
+RPSTAT1: 0x00048980
+RPMODECTL: 0x00000d92
+RPINCLIMIT: 0x00001cfe
+RPDECLIMIT: 0x00005302
+RPNSWREQ: 950MHz
+CAGF: 950MHz
+RP CUR UP EI: 828 (1059840ns)
+RP CUR UP: 5 (6400ns)
+RP PREV UP: 0 (0ns)
+Up threshold: 95%
+RP UP EI: 7813 (10000640ns)
+RP UP THRESHOLD: 7422 (9500160ns)
+RP CUR DOWN EI: 1543 (1975040ns)
+RP CUR DOWN: 561 (718080ns)
+RP PREV DOWN: 0 (0ns)
+Down threshold: 85%
+RP DOWN EI: 25000 (32000000ns)
+RP DOWN THRESHOLD: 21250 (27200000ns)
+Lowest (RPN) frequency: 200MHz
+Nominal (RP1) frequency: 200MHz
+Max non-overclocked (RP0) frequency: 950MHz
+Max overclocked frequency: 950MHz
+Current freq: 950 MHz
+Actual freq: 950 MHz
+Idle freq: 200 MHz
+Min freq: 200 MHz
+Boost freq: 950 MHz
+Max freq: 950 MHz
+efficient (RPe) frequency: 450 MHz

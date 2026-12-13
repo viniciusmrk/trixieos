@@ -1,0 +1,12 @@
+[    1.565255] ACPI: bus type drm_connector registered
+[    3.799475] i915 0000:00:02.0: [drm] Found HASWELL/ULT (device ID 0a16) display version 7.00 stepping N/A
+[    3.800083] i915 0000:00:02.0: vgaarb: deactivate vga console
+[    3.801683] i915 0000:00:02.0: vgaarb: VGA decodes changed: olddecodes=io+mem,decodes=io+mem:owns=io+mem
+[    3.880864] [drm] Initialized i915 1.6.0 for 0000:00:02.0 on minor 0
+[    3.892553] fbcon: i915drmfb (fb0) is primary device
+[    3.927967] i915 0000:00:02.0: [drm] fb0: i915drmfb frame buffer device
+[    6.188916] systemd[1]: Starting modprobe@drm.service - Load Kernel Module drm...
+[    6.271595] systemd[1]: modprobe@drm.service: Deactivated successfully.
+[    6.272185] systemd[1]: Finished modprobe@drm.service - Load Kernel Module drm.
+[    7.796405] RAPL PMU: hw unit of domain pp1-gpu 2^-14 Joules
+[    8.301603] snd_hda_intel 0000:00:03.0: bound 0000:00:02.0 (ops i915_audio_component_bind_ops [i915])

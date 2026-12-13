@@ -1,0 +1,64 @@
+framebuffer[82]:
+	allocated by = Xorg
+	refcount=3
+	format=XR24 little-endian (0x34325258)
+	modifier=0x100000000000001
+	size=1366x768
+	layers:
+		size[0]=1366x768
+		pitch[0]=5632
+		offset[0]=0
+		obj[0]:
+			name=0
+			refcount=5
+			start=00000000
+			size=5242880
+			imported=no
+framebuffer[104]:
+	allocated by = Xorg
+	refcount=3
+	format=XR24 little-endian (0x34325258)
+	modifier=0x100000000000001
+	size=1366x768
+	layers:
+		size[0]=1366x768
+		pitch[0]=5632
+		offset[0]=0
+		obj[0]:
+			name=0
+			refcount=5
+			start=00000000
+			size=5242880
+			imported=no
+framebuffer[107]:
+	allocated by = Xorg
+	refcount=2
+	format=AR24 little-endian (0x34325241)
+	modifier=0x0
+	size=256x256
+	layers:
+		size[0]=256x256
+		pitch[0]=1024
+		offset[0]=0
+		obj[0]:
+			name=0
+			refcount=4
+			start=00000000
+			size=262144
+			imported=no
+framebuffer[103]:
+	allocated by = [fbcon]
+	refcount=1
+	format=XR24 little-endian (0x34325258)
+	modifier=0x0
+	size=1366x768
+	layers:
+		size[0]=1366x768
+		pitch[0]=5504
+		offset[0]=0
+		obj[0]:
+			name=0
+			refcount=2
+			start=00000000
+			size=4227072
+			imported=no
