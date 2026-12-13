@@ -1398,17 +1398,28 @@ fn wait_fence(seq_in: u32) -> i32 {
         //     drenou (trabalho garantidamente feito; o store atrasou).
         // Timeout so' se o ring nao drenar no orcamento.
         if blt_wait(BLT_TAIL_OFF * 4) != 0 {
-            let mut got = if BLT_HWSP_OK != 0 { hwsp_seq() } else { 0 };
-            if (got.wrapping_sub(seq) as i32) < 0 {
-                clflush_range(fence_ptr().add(16) as *const u8, 4);
-                got = fence_ptr().add(16).read_volatile();
+            // Fase 2: poll curto do seqno (o store-index chega com
+            // atraso de ~1 batch — leitura unica apos drenar perde a
+            // janela, diagnostico #866). Aceita seq-1: o ring drenou,
+            // o trabalho do lote esta executado.
+            let t0 = rdtsc();
+            loop {
+                let mut got = if BLT_HWSP_OK != 0 { hwsp_seq() } else { 0 };
+                if (got.wrapping_sub(seq) as i32) < 0 {
+                    clflush_range(fence_ptr().add(16) as *const u8, 4);
+                    got = fence_ptr().add(16).read_volatile();
+                }
+                if (got.wrapping_sub(seq) as i32) >= -1 {
+                    account_busy();
+                    BLT_OK_SINCE_RECOVER += 1;
+                    return 1;
+                }
+                if rdtsc().wrapping_sub(t0) > 30_000_000 {
+                    break;
+                }
+                pause();
             }
-            if (got.wrapping_sub(seq) as i32) >= -1 {
-                account_busy();
-                BLT_OK_SINCE_RECOVER += 1;
-                return 1;
-            }
-            // drenou mas seqno <= seq-2: store nao casou — segue p/ log
+            // drenou mas seqno <= seq-2 apos o poll: segue p/ log
         } else {
             // ring nao drenou dentro do orcamento do blt_wait
             sl2(b"[KLOG] BCS fence timeout seq=\0");
@@ -1676,9 +1687,13 @@ fn ring_start() -> i32 {
             // (o dump vivo do i915 mostra seqno inicial em +0x100).
             core::ptr::write_bytes(core::ptr::addr_of!(BLT_HWSP) as *mut u8, 0, 4096);
             sfence();
-            gt_wr(BLT_HWS_PGA, 0x100);
+            // set_hwsp do i915 grava o OFFSET GGTT DA PAGINA inteira
+            // (i915_ggtt_offset(status_page.vma)) — nao o offset do
+            // seqno (0x100 e' intra-pagina). Gravar 0x100 dizia ao HW
+            // "pagina no slot 0x100/4096" -> hwsp=0 perpetuo (#866).
+            gt_wr(BLT_HWS_PGA, BLT_HWSP_GGTT);
             let _ = rd(BLT_HWS_PGA);
-            BLT_HWSP_OK = if rd(BLT_HWS_PGA) == 0x100 && BLT_HWSP_GGTT != 0 { 1 } else { 0 };
+            BLT_HWSP_OK = if rd(BLT_HWS_PGA) == BLT_HWSP_GGTT && BLT_HWSP_GGTT != 0 { 1 } else { 0 };
         }
         sl2(b"[KLOG] IGPU: blitter: ring ok BASE=\0");
         shex(rd(BCS_BASE));
