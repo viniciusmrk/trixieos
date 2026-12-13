@@ -791,6 +791,7 @@ const BLT_HWS_PGA: u32 = 0x4280; // GEN7: pagina de status do BCS
 // do dump vivo do i915 em docs/gpu-ref/engine_info.txt). Fonte
 // primaria de conclusao; mailbox (MI_STORE) fica como fallback.
 static mut BLT_HWSP_OK: i32 = 0;
+static mut BLT_HWSP_GGTT: u32 = 0;
 #[repr(align(4096))]
 struct HwspPage([u32; 1024]);
 static mut BLT_HWSP: HwspPage = HwspPage([0; 1024]);
@@ -1307,21 +1308,17 @@ fn emit_color_blt(dst: u32, pitch: u32, x: i32, y: i32, w: i32, h: i32, cor: u32
     unsafe { rs_blt_color_cmd(d.as_mut_ptr(), dst, pitch, x, y, w, h, cor) };
     blt_emit(&d);
 }
-/// Fence do batch via MI_FLUSH_DW+STOREDW (opcode 0x26) — o mecanismo
-/// que o i915 usa nos engines XCS (incl. BCS) para breadcrumbs:
-/// gen8_emit_ggtt_write. O MI_STORE_DATA_IMM e aceito pelo parser do
-/// BCS mas nao escreve (consome os dwords, got fica 0 — #850/#856).
-/// Endereco com bit5 ZERO (w/a do i915): nosso DST e' slot<<12|64.
+/// Fence do batch via copy-blt sentinela 1x1 — o UNICO mecanismo de
+/// escrita que o parser MI do BCS legado executa de fato (MI_STORE e
+/// MI_FLUSH_DW sao consumidos como NOP: got fica 0 — #850/#856/#860).
+/// Escreve o seq em DOIS destinos: hwsp+0x100 (fonte primaria do poll)
+/// e a mailbox got (+64B). A CPU grava o src antes da emissao.
 fn emit_fence_store() {
     unsafe {
-        debug_assert!(BLT_FENCE_DST_GGTT & (1 << 5) == 0);
-        let d = [
-            (0x26u32 << 23) | 2u32 | (1u32 << 14), // MI_FLUSH_DW+1 | OP_STOREDW
-            BLT_FENCE_DST_GGTT | (1u32 << 2),     // USE_GTT
-            0,
-            BLT_FENCE_SEQ,
-        ];
-        blt_emit(&d);
+        if BLT_HWSP_GGTT != 0 {
+            emit_src_copy_blt(BLT_HWSP_GGTT + 0x100, 64, 0, 0, BLT_FENCE_SRC_GGTT, 64, 0, 0, 1, 1);
+        }
+        emit_src_copy_blt(BLT_FENCE_DST_GGTT, 64, 0, 0, BLT_FENCE_SRC_GGTT, 64, 0, 0, 1, 1);
     }
 }
 fn blt_end() -> i32 {
@@ -1330,6 +1327,9 @@ fn blt_end() -> i32 {
         BLT_FENCE_SEQ = rs_blt_fence_next(BLT_FENCE_SEQ);
         BLT_LAST_FENCE = BLT_FENCE_SEQ;
         BLT_PREV_FENCE = BLT_LAST_FENCE;
+        // src do copy-blt sentinela: a CPU grava o seq; o flush do
+        // batch (abaixo) o torna visivel a GT antes do doorbell.
+        fence_ptr().write_volatile(BLT_FENCE_SEQ);
         emit_fence_store();
         BLT_TAIL_OFF = BLT_CS_OFF;
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
@@ -1646,7 +1646,7 @@ fn ring_start() -> i32 {
             v |= ((phys >> 28) & 0xF0) as u32;
             gt_wr(BLT_HWS_PGA, v);
             let _ = rd(BLT_HWS_PGA);
-            BLT_HWSP_OK = if rd(BLT_HWS_PGA) & 0xFFFF_F000 == phys & 0xFFFF_F000 { 1 } else { 0 };
+            BLT_HWSP_OK = if rd(BLT_HWS_PGA) & 0xFFFF_F000 == phys & 0xFFFF_F000 && BLT_HWSP_GGTT != 0 { 1 } else { 0 };
         }
         sl2(b"[KLOG] IGPU: blitter: ring ok BASE=\0");
         shex(rd(BCS_BASE));
@@ -1763,9 +1763,9 @@ fn blt_init() {
         let gtt = MMIO_BASE.add(0x200000) as *mut u32;
         let mut slot = 0u32;
         let mut i = 8192u32;
-        while i + 5 < 65536 {
+        while i + 6 < 65536 {
             let mut livres = 1;
-            for k in 0..6 {
+            for k in 0..7 {
                 if gtt.add((i + k) as usize).read_volatile() & 1 != 0 {
                     livres = 0;
                     break;
@@ -1778,7 +1778,7 @@ fn blt_init() {
             i += 1;
         }
         if slot == 0 {
-            sl2(b"[KLOG] IGPU: blitter: sem 6 slots GGTT livres\n\0");
+            sl2(b"[KLOG] IGPU: blitter: sem 7 slots GGTT livres\n\0");
             return;
         }
         let ring_phys = ring_ptr() as u64;
@@ -1790,6 +1790,10 @@ fn blt_init() {
         }
         gtt.add((slot + 4) as usize).write_volatile((scratch_ptr() as u32) | 0x5);
         gtt.add((slot + 5) as usize).write_volatile((fence_ptr() as u32) | 0x5);
+        // HWSP mapeada no GGTT (slot+6): a fence por copy-blt escreve
+        // o seqno em hwsp+0x100 — o caminho que o poll le primeiro.
+        gtt.add((slot + 6) as usize).write_volatile((core::ptr::addr_of!(BLT_HWSP) as u32) | 0x5);
+        BLT_HWSP_GGTT = (slot + 6) << 12;
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
         BLT_RING_GGTT = slot << 12;
