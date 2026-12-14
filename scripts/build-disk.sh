@@ -49,6 +49,10 @@ cp user/rust/server/target/x86_64-unknown-none/release/servidor-grafico "$STAGE/
 (cd user/rust/logsvc && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/logsvc falhou" >&2; exit 1; }
 cp user/rust/logsvc/target/x86_64-unknown-none/release/logsvc "$STAGE/sistema/servidor-grafico/bin/logsvc"
+# gputest: bateria da API IronGFX (roda 1x/boot, veredito no boot.log).
+(cd user/rust/gputest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
+  || { echo "ERRO: cargo build de user/rust/gputest falhou" >&2; exit 1; }
+cp user/rust/gputest/target/x86_64-unknown-none/release/gputest "$STAGE/sistema/servidor-grafico/bin/gputest"
 
 mkdir -p "$STAGE/system/kernel"
 cp build/kernel.stripped.elf "$STAGE/system/kernel/kernel.elf"

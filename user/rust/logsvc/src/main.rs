@@ -62,6 +62,18 @@ unsafe fn vfs_write_at(path: &[u8], buf: &[u8], off: u64) -> i64 {
 unsafe fn vfs_create(path: &[u8]) -> i64 {
     unsafe { sc(35, path.as_ptr() as i64, 0, 0, 0, 0, 0) }
 }
+/// Tamanho atual do arquivo (syscall 33: size em rsi). 0 se nao existir.
+unsafe fn vfs_size(path: &[u8]) -> u64 {
+    unsafe {
+        let mut sz: u32 = 0;
+        let mut ty: u32 = 0;
+        if sc(33, path.as_ptr() as i64, &mut sz as *mut u32 as i64, &mut ty as *mut u32 as i64, 0, 0, 0) == 0 {
+            sz as u64
+        } else {
+            0
+        }
+    }
+}
 
 const MAGIC: &[u8] = b"TRIXLOG1\n";
 const PATH: &[u8] = b"/var/log/boot.log\0";
@@ -102,7 +114,8 @@ static mut BUF: [u8; CHUNK] = [0; CHUNK];
 pub extern "C" fn _start() -> ! {
     let mut flushed: u64 = 0;
     let mut header_ok = false;
-    let mut header_len: u64 = MAGIC.len() as u64;
+    // base = tamanho do arquivo na abertura (append entre boots)
+    let mut header_len: u64 = 0;
     // Espera inicial: nao disputar VFS/AHCI com os loads do boot
     // (servidor grafico/prewarm). Deltas seguem de 2s em 2s.
     unsafe { sleep_ms(5000) };
@@ -114,19 +127,29 @@ pub extern "C" fn _start() -> ! {
         if n > 0 {
             let n = n as usize;
             if !header_ok {
-                // Sobrescreve do zero (vfs_write trunca) e grava o
-                // cabecalho com a BUILD logo apos o magic: cada boot
-                // comeca de arquivo limpo, identificado pela build.
+                // Continuacao entre boots: anexa um segmento novo ao
+                // fim do arquivo (nunca trunca), separado por uma linha
+                // "== BOOT <build> ==" para comparar inicializacoes.
+                // Arquivo novo (size 0) ganha o magic TRIXLOG1 antes.
+                let base = unsafe { vfs_size(PATH) };
                 let bl = build_line(unsafe { core::slice::from_raw_parts(buf_ptr, n) });
-                let mut hdr = [0u8; 32];
-                hdr[..MAGIC.len()].copy_from_slice(MAGIC);
                 let blen = bl.iter().position(|&b| b == 0).unwrap_or(bl.len());
-                hdr[MAGIC.len()..MAGIC.len() + blen].copy_from_slice(&bl[..blen]);
-                let hlen = MAGIC.len() + blen;
-                let w = unsafe { vfs_write(PATH, &hdr[..hlen]) };
+                let mut hdr = [0u8; 64];
+                let mut hlen = 0usize;
+                if base == 0 {
+                    hdr[..MAGIC.len()].copy_from_slice(MAGIC);
+                    hlen = MAGIC.len();
+                }
+                let sep: &[u8] = b"==== BOOT ";
+                hdr[hlen..hlen + sep.len()].copy_from_slice(sep);
+                hlen += sep.len();
+                // "BUILD #N\n" sem o prefixo redundante ja' esta em bl
+                hdr[hlen..hlen + blen].copy_from_slice(&bl[..blen]);
+                hlen += blen;
+                let w = unsafe { vfs_write_at(PATH, &hdr[..hlen], base) };
                 if w == hlen as i64 {
                     header_ok = true;
-                    header_len = hlen as u64;
+                    header_len = base + hlen as u64;
                 } else {
                     let _ = unsafe { vfs_create(PATH) };
                 }

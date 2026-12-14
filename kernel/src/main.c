@@ -312,6 +312,15 @@ static void logsvc_launcher(void){
     log_service_start();
 }
 
+/* gputest: bateria da API IronGFX 1x/boot, resultado no boot.log
+ * (linha GPUTEST). Adiado como o logsvc: nunca disputa VFS/AHCI
+ * com o warm do servidor recem-nascido. Falha = so o serial. */
+static void gputest_launcher(void){
+    sched_sleep_ms(9000);
+    if (proc_exec("/sistema/servidor-grafico/bin/gputest", 0) == 0)
+        serial_write("[KLOG] gputest iniciado (disco)\n");
+}
+
 void kmain(uint32_t magic, uint32_t info_addr) {
     g_mb_info = info_addr;
     serial_init();
@@ -613,6 +622,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
          * concorrencia com o warm do servidor travava os dois
          * loads no vfs_lock/AHCI. */
         sched_spawn(logsvc_launcher, "logsvc-launch");
+        sched_spawn(gputest_launcher, "gputest-launch");
     }
     /* Com desktop de pe, o shell de debug NAO roda: ele lia o
      * mesmo buffer de teclado do servidor (teclas iam ora para

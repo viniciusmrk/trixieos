@@ -1,0 +1,17 @@
+[package]
+name = "gputest"
+version = "0.1.0"
+edition = "2021"
+description = "gputest TrixieOS: bateria objetiva da API IronGFX/driver de GPU, resultado no boot.log"
+license = "MIT"
+
+[dependencies]
+trixie-irongfx = { path = "../irongfx" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+debug = false
