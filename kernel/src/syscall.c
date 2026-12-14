@@ -124,7 +124,7 @@ static int fx_surf_create_impl(uint32_t w, uint32_t h, uint32_t bpp, uint32_t fo
     if(!sf) return -1;
     uint32_t pitch = w*bpp;
     uint32_t npages = (uint32_t)(((uint64_t)pitch*h + 4095ull)/4096ull);
-    if(!npages || npages>FX_ARENA_PAGES) return -1;
+    if(!npages || npages>FX_ARENA_PAGES/FX_SURF_MAX) return -1; /* faixa propria do slot na arena */
     void *pg = pmm_alloc_pages(npages);
     if(!pg) return -1;
     uint64_t va=(uint64_t)(uintptr_t)pg;
@@ -135,15 +135,21 @@ static int fx_surf_create_impl(uint32_t w, uint32_t h, uint32_t bpp, uint32_t fo
     uint32_t ggtt=~0u;
     if (bpp==4 && irongfx_ready()) ggtt = igpu_ggtt_map_pages(phys, npages);
     uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
-    vmm_unmap_range_in(pml4, FX_ARENA_VA, npages);
-    int ok = vmm_map_range_in(pml4, FX_ARENA_VA, phys, npages,
+    /* VA por slot dentro da arena: cada superficie mapeia em faixa
+     * propria. O primeiro stride fica reservado ao mapeamento de
+     * janela (fx_map, syscall 81, na base FX_ARENA_VA). Antes todas
+     * as arbitrarias iam para o mesmo FX_ARENA_VA — criar a 2a
+     * remapeava a 1a e as duas aliasavam a mesma memoria. */
+    uint64_t sva = FX_ARENA_VA + ((uint64_t)(sf - fx_surfs) + 1) * ((uint64_t)FX_ARENA_PAGES * 4096ull / FX_SURF_MAX);
+    vmm_unmap_range_in(pml4, sva, npages);
+    int ok = vmm_map_range_in(pml4, sva, phys, npages,
             VMM_FLAG_PRESENT|VMM_FLAG_WRITE|VMM_FLAG_USER)==0;
     kfree(phys);
     if(!ok){ if(ggtt!=~0u) igpu_ggtt_unmap(ggtt,npages); for(uint32_t i=0;i<npages;i++) pmm_free_page((void*)(uintptr_t)(va+(uint64_t)i*4096ull)); return -1; }
     sf->used=1; sf->owner_tid=sched_current_id();
     sf->gen=0x5F100000u | ((uint32_t)(sf-fx_surfs));
     sf->w=w; sf->h=h; sf->pitch=pitch; sf->npages=npages; sf->va=va; sf->ggtt=ggtt; sf->format=format;
-    o->va=FX_ARENA_VA; o->w=w; o->h=h; o->pitch=pitch;
+    o->va=sva; o->w=w; o->h=h; o->pitch=pitch;
     o->gpu=(ggtt!=~0u)?1u:0u; o->gen=sf->gen; o->pad=bpp;
     return 0;
 }
