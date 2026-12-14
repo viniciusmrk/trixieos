@@ -992,9 +992,20 @@ pub extern "C" fn _start() -> ! {
                 if cols < 1 {
                     cols = 1;
                 }
-                let mut bw = (w - 36 - (cols - 1) * 8) / cols;
+                // Largura UTIL = janela menos sidebar (cx) e margens;
+                // usar `w` puro estourava a direita apos a sidebar.
+                let avail = w - cx - 10;
+                let mut bw = (avail - (cols - 1) * 8) / cols;
                 if bw < 90 {
                     bw = 90;
+                }
+                // Se nao cabe o minimo, reduz colunas (2 ou 1) p/ caber.
+                while cols > 1 && bw < 90 {
+                    cols -= 1;
+                    bw = (avail - (cols - 1) * 8) / cols;
+                    if bw < 90 {
+                        bw = 90;
+                    }
                 }
                 for i in 0..cells {
                     let bx = cx + (i % cols) * (bw + 8);
