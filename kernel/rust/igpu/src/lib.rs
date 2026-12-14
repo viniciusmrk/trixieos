@@ -2424,12 +2424,12 @@ pub extern "C" fn rs_igpu_drv_ggtt_map_pages(phys: *const u64, npages: u32) -> u
 }
 #[no_mangle]
 pub extern "C" fn rs_igpu_drv_ggtt_map_scanout(phys: *const u64, npages: u32) -> u32 {
-    // buffers de flip (scanout): WT — o i915 usa I915_CACHE_WT p/
-    // scanout quando HAS_WT (HSW_WT_ELLC_LLC_AGE0 = attr 0xC + valid).
-    // Escrita vai a DRAM ja' (display enxerga, sem fragmentar), mas a
-    // CPU escreve via cache — ao contrario do UC puro, que travava o
-    // redesenho (mouse/carregamento visual lentos no #874).
-    drv_ggtt_map_pages_attr(phys, npages, 0xD)
+    // buffers de flip (scanout): UC. No HSW o i915 programa WB-LLC
+    // mesmo p/ WT (hsw_pte_encode) — mas NESTE HW WB/WT fragmenta:
+    // o display nao le LLC de forma coerente (#876). UC puro e' o
+    // unico atributo sem fragmentacao; a lentidao se ataca no
+    // caminho de redraw, nao no PTE.
+    drv_ggtt_map_pages_attr(phys, npages, 0x1)
 }
 #[no_mangle]
 pub extern "C" fn rs_igpu_drv_ggtt_unmap(ggtt_off: u32, npages: u32) {
