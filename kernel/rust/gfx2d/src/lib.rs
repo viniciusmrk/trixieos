@@ -1941,6 +1941,15 @@ fn present_locked() {
                 // frame por flip = lentidao percebida no #874/#878).
                 let _ = igpu_plane_evade_vblank();
                 if igpu_plane_set_surf(FLIP_GGTT[FLIP_DRAW as usize]) == 0 {
+                    // So gira os ponteiros (e precopia) quando o latch
+                    // REAL ja' aconteceu (SURFLIVE == buffer armado).
+                    // Girar sem latch deixava o buffer de desenho sem
+                    // precopia (conteudo velho da rotacao) — artefato +
+                    // redesenho completo. Sem latch: nao gira nada, o
+                    // proximo present completa (damage ja' limpo abaixo).
+                    if igpu_plane_surf_live() != FLIP_GGTT[FLIP_DRAW as usize] {
+                        done = 1;
+                    } else {
                     let old_disp = FLIP_DISP;
                     FLIP_DISP = FLIP_DRAW;
                     FLIP_DRAW = FLIP_FREE;
@@ -1965,13 +1974,6 @@ fn present_locked() {
                     }
                     FLIP_LAST_TICK = now;
                     FLIP_COUNT += 1;
-                    // Latch NAO bloqueante: so reutiliza o buffer antigo
-                    // (precopia) se SURFLIVE ja' trocou; senao adia p/ o
-                    // proximo present (sem girar ~1 frame por flip).
-                    if igpu_plane_surf_live() != FLIP_GGTT[FLIP_DISP as usize] {
-                        done = 1;
-                        return;
-                    }
                     if irongfx_begin() == 0 {
                         bcs_tried = 1;
                         irongfx_emit_copy(
@@ -1999,6 +2001,7 @@ fn present_locked() {
                         FLIP_ENABLED = 0;
                     }
                     done = 1;
+                    } // fecha o else (latch confirmado -> gira+precopia)
                 } else {
                     FLIP_ENABLED = 0;
                     sl(b"[KLOG] gfx2d: flip falhou no SURF, copia assume\n\0");
