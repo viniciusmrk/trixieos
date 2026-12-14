@@ -2028,7 +2028,7 @@ fn ggtt_alloc_init_locked(gtt: *mut u32) {
         sl2(b"\n\0");
     }
 }
-fn drv_ggtt_map_pages(phys: *const u64, npages: u32) -> u32 {
+fn drv_ggtt_map_pages_attr(phys: *const u64, npages: u32, attr: u32) -> u32 {
     unsafe {
         if MMIO_BASE.is_null() || phys.is_null() || npages == 0 || MMIO_SIZE <= 0x200000 {
             return !0u32;
@@ -2047,12 +2047,12 @@ fn drv_ggtt_map_pages(phys: *const u64, npages: u32) -> u32 {
             return !0u32;
         }
         let found = found_i as u32;
-        // Superficies WB-LLC (|0x5 = HSW_WB_LLC_AGE3; GGTT coerente com
-        // a LLC — confirmado no dump vivo do i915): a GT acessa via LLC
-        // e os clflush por linha do win_blit/submit deixam de ser
-        // necessarios para visibilidade. (Ring BCS segue UC, PRM.)
+        // Atributo de cache do PTE: WB-LLC (|0x5) coerente p/ winbufs;
+        // UC (|1) OBRIGATORIO p/ scanout — o display engine NAO e'
+        // coerente com o LLC (enum i915_cache_level) e le da DRAM.
+        // Superficie WB-LLC escaneada = fragmentacao (#856/#872).
         for k in 0..npages {
-            gtt.add((found + k) as usize).write_volatile((phys.add(k as usize).read() as u32) | 0x5);
+            gtt.add((found + k) as usize).write_volatile((phys.add(k as usize).read() as u32) | attr);
         }
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
@@ -2419,7 +2419,13 @@ pub extern "C" fn rs_igpu_drv_plane_adopted() -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn rs_igpu_drv_ggtt_map_pages(phys: *const u64, npages: u32) -> u32 {
-    drv_ggtt_map_pages(phys, npages)
+    // winbufs/BMP caches: WB-LLC coerente
+    drv_ggtt_map_pages_attr(phys, npages, 0x5)
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_ggtt_map_scanout(phys: *const u64, npages: u32) -> u32 {
+    // buffers de flip (scanout): UC — display nao le LLC
+    drv_ggtt_map_pages_attr(phys, npages, 0x1)
 }
 #[no_mangle]
 pub extern "C" fn rs_igpu_drv_ggtt_unmap(ggtt_off: u32, npages: u32) {

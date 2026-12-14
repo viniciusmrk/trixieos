@@ -30,7 +30,8 @@ int igpu_plane_set_surf(uint32_t ggtt_off); /* flip: PRI_SURF_A = offset GGTT (p
 uint32_t igpu_plane_surf_live(void); /* endereco REAL escaneado (DSPSURFLIVE) */
 int igpu_plane_wait_live(uint32_t ggtt_off); /* espera SURFLIVE==alvo (~50ms); 0 ok, -1 timeout */
 int igpu_primary_plane_adopted(void); /* 1 apos o Degrau 4a reaplicar PRI_CTL/STRIDE/OFFSET/SURF do GOP */
-uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages); /* ~0u se faltar espaco */
+uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages); /* ~0u se faltar espaco; WB-LLC */
+uint32_t igpu_ggtt_map_scanout(const uint64_t *phys, uint32_t npages); /* UC: p/ buffers escaneados (display nao le LLC) */
 void igpu_ggtt_unmap(uint32_t ggtt_off, uint32_t npages);
 int irongfx_copy_rect(uint32_t dst_ggtt, uint32_t dst_pitch, int dx, int dy,
                        uint32_t src_ggtt, uint32_t src_pitch, int sx, int sy, int w, int h);

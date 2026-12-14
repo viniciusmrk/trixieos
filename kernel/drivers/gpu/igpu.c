@@ -69,6 +69,7 @@ extern uint32_t rs_igpu_drv_plane_surf_live(void);
 extern int rs_igpu_drv_plane_wait_live(uint32_t ggtt_off);
 extern int rs_igpu_drv_plane_adopted(void);
 extern uint32_t rs_igpu_drv_ggtt_map_pages(const uint64_t *phys, uint32_t npages);
+extern uint32_t rs_igpu_drv_ggtt_map_scanout(const uint64_t *phys, uint32_t npages);
 extern void rs_igpu_drv_ggtt_unmap(uint32_t ggtt_off, uint32_t npages);
 extern int rs_igpu_drv_copy_rect(uint32_t dst, uint32_t dp, int dx, int dy, uint32_t src, uint32_t sp, int sx, int sy, int w, int h);
 extern int rs_igpu_drv_begin(void);
@@ -109,6 +110,7 @@ uint32_t igpu_plane_surf_live(void){ return rs_igpu_drv_plane_surf_live(); }
 int igpu_plane_wait_live(uint32_t g){ return rs_igpu_drv_plane_wait_live(g); }
 int igpu_primary_plane_adopted(void){ return rs_igpu_drv_plane_adopted(); }
 uint32_t igpu_ggtt_map_pages(const uint64_t *p, uint32_t n){ return rs_igpu_drv_ggtt_map_pages(p,n); }
+uint32_t igpu_ggtt_map_scanout(const uint64_t *p, uint32_t n){ return rs_igpu_drv_ggtt_map_scanout(p,n); }
 void igpu_ggtt_unmap(uint32_t g, uint32_t n){ rs_igpu_drv_ggtt_unmap(g,n); }
 int irongfx_copy_rect(uint32_t d,uint32_t dp,int dx,int dy,uint32_t s,uint32_t sp,int sx,int sy,int w,int h){ return rs_igpu_drv_copy_rect(d,dp,dx,dy,s,sp,sx,sy,w,h); }
 int irongfx_begin(void){ return rs_igpu_drv_begin(); }

@@ -702,6 +702,7 @@ extern "C" {
     fn irongfx_wait_fence(seq: u32) -> i32;
     fn irongfx_gpu_busy_cycles() -> u64;
     fn igpu_ggtt_map_pages(phys: *const u64, npages: u32) -> u32;
+    fn igpu_ggtt_map_scanout(phys: *const u64, npages: u32) -> u32;
     fn igpu_ggtt_unmap(ggtt_off: u32, npages: u32);
     fn igpu_ggtt_stats(free: *mut u32, total: *mut u32, stolen: *mut u32);
     fn igpu_fb_ggtt_offset() -> u32;
@@ -1026,7 +1027,7 @@ fn init_inner(fb: *const FbInfo) {
                 }
             }
             if ok != 0 {
-                let off = igpu_ggtt_map_pages(BLT_PGPHYS.as_ptr(), npages);
+                let off = igpu_ggtt_map_scanout(BLT_PGPHYS.as_ptr(), npages); /* scanout: UC */
                 if off != !0u32 {
                     BLT_BACK_GGTT = off;
                     sl(b"[KLOG] gfx2d: present via BCS blitter ativo phys0=\0");
@@ -1060,7 +1061,7 @@ fn init_inner(fb: *const FbInfo) {
             if ok != 0 {
                 BACK2 = va2 as *mut u8;
                 memset0(BACK2, BACK_SIZE as usize);
-                let off2 = igpu_ggtt_map_pages(BLT_PGPHYS.as_ptr(), npages);
+                let off2 = igpu_ggtt_map_scanout(BLT_PGPHYS.as_ptr(), npages); /* scanout: UC */
                 if off2 != !0u32 {
                     BLT_BACK2_GGTT = off2;
                     sl(b"[KLOG] gfx2d: backbuffer2 p/ flip ativo phys0=\0");
