@@ -161,7 +161,7 @@ typedef struct { uint32_t abi_major, abi_minor, engines, max_queues, max_surf_w,
 typedef struct { uint32_t op; int32_t dst_tid, dx, dy; int32_t src_tid, sx, sy, w, h; uint32_t color; } fx_op_t;
 typedef struct { uint32_t version; uint32_t nops; uint64_t ops; uint64_t cmdbuf; uint32_t cmdlen; uint32_t fence_out; uint32_t pad; } fx_submit_t;
 #define FX_SUBMIT_MAX_OPS 64u
-typedef struct { uint32_t ggtt, pitch; int w, h; gfx2d_winbuf_t *wb; } fx_resolve_t;
+typedef struct { uint32_t ggtt, pitch; int w, h; gfx2d_winbuf_t *wb; uint64_t va; } fx_resolve_t; /* va: flush CPU p/ superficies arbitrarias */
 
 #define MAX_APP_WINS 16
 static app_win_t app_wins[MAX_APP_WINS];
@@ -194,8 +194,17 @@ static app_win_t *win_current(void){
 /* Resolve superficie p/ submit 1.1 (mesma semantica do caso 84):
  * tid 0 = janela do chamador, -2 = backbuffer desktop, senao tid. */
 static int fx_resolve_surf(int32_t tid, fx_resolve_t *r){
-    r->ggtt=~0u; r->pitch=0; r->w=0; r->h=0; r->wb=0;
+    r->ggtt=~0u; r->pitch=0; r->w=0; r->h=0; r->wb=0; r->va=0;
     if(tid==-2){ r->ggtt=gfx2d_back_ggtt(); r->pitch=gfx2d_back_pitch(); r->w=(int)gfx2d_width(); r->h=(int)gfx2d_height(); }
+    else if(tid>0 && ((uint32_t)tid & 0xFFFF0000u)==0x5F100000u){
+        /* handle de superficie arbitraria (0x5F10xxxx): resolve na
+         * tabela fx_surfs — blit entre superficies sem janela
+         * (render targets, testes). Dono validado como nas filas. */
+        fx_surf_t *sf = fx_surf_find((uint32_t)tid);
+        if(sf && sf->used && sf->ggtt!=~0u && sf->owner_tid==sched_current_id()){
+            r->ggtt=sf->ggtt; r->pitch=sf->pitch; r->w=(int)sf->w; r->h=(int)sf->h; r->va=sf->va;
+        }
+    }
     else {
         app_win_t *wn = (tid==0) ? win_current() : win_by_tid((int)tid);
         if(wn && wn->wb){ r->wb=wn->wb; r->ggtt=wn->wb->ggtt_off; r->pitch=wn->wb->pitch; r->w=(int)wn->wb->w; r->h=(int)wn->wb->h; }
@@ -1208,9 +1217,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             }
             if(bad){ kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-1; }
             gfx2d_lock();
-            for(uint32_t i=0;i<s.nops;i++) if((ops[i].op==FX_OP_COPY||ops[i].op==FX_OP_PRESENT) && !skip[i] && rs[i].wb && rs[i].wb->buf){
-                for(int r=0;r<ops[i].h;r++)
-                    clflush_range(rs[i].wb->buf + (size_t)(ops[i].sy+r)*rs[i].pitch + (size_t)ops[i].sx*4u, (size_t)ops[i].w*4u);
+            for(uint32_t i=0;i<s.nops;i++) if((ops[i].op==FX_OP_COPY||ops[i].op==FX_OP_PRESENT) && !skip[i]){
+                const char *sbuf = rs[i].wb ? (const char*)rs[i].wb->buf : (const char*)(uintptr_t)rs[i].va;
+                if(sbuf){
+                    for(int r=0;r<ops[i].h;r++)
+                        clflush_range(sbuf + (size_t)(ops[i].sy+r)*rs[i].pitch + (size_t)ops[i].sx*4u, (size_t)ops[i].w*4u);
+                }
             }
             if(irongfx_begin()!=0){ gfx2d_unlock(); kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-3; }
             for(uint32_t i=0;i<s.nops;i++){
