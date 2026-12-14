@@ -68,12 +68,41 @@ const PATH: &[u8] = b"/var/log/boot.log\0";
 const FALLBACK: &[u8] = b"/boot.log\0";
 const CHUNK: usize = 8192;
 
+/// Extrai "BUILD #N" da primeira leitura do buffer serial (o kernel
+/// serializa "[BOOT] BUILD #N" no boot). Retorna a linha pronta p/
+/// cabecalho, ou vazio se nao encontrar (builds antigas).
+fn build_line(buf: &[u8]) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    let pat: &[u8] = b"BUILD #";
+    let mut i = 0usize;
+    while i + pat.len() <= buf.len() {
+        if &buf[i..i + pat.len()] == pat {
+            let mut j = 0usize;
+            for &b in pat {
+                out[j] = b;
+                j += 1;
+            }
+            let mut k = i + pat.len();
+            while k < buf.len() && buf[k].is_ascii_digit() && j < out.len() - 1 {
+                out[j] = buf[k];
+                j += 1;
+                k += 1;
+            }
+            out[j] = b'\n';
+            return out;
+        }
+        i += 1;
+    }
+    out
+}
+
 static mut BUF: [u8; CHUNK] = [0; CHUNK];
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut flushed: u64 = 0;
     let mut header_ok = false;
+    let mut header_len: u64 = MAGIC.len() as u64;
     // Espera inicial: nao disputar VFS/AHCI com os loads do boot
     // (servidor grafico/prewarm). Deltas seguem de 2s em 2s.
     unsafe { sleep_ms(5000) };
@@ -85,18 +114,28 @@ pub extern "C" fn _start() -> ! {
         if n > 0 {
             let n = n as usize;
             if !header_ok {
-                let w = unsafe { vfs_write(PATH, MAGIC) };
-                if w == MAGIC.len() as i64 {
+                // Sobrescreve do zero (vfs_write trunca) e grava o
+                // cabecalho com a BUILD logo apos o magic: cada boot
+                // comeca de arquivo limpo, identificado pela build.
+                let bl = build_line(unsafe { core::slice::from_raw_parts(buf_ptr, n) });
+                let mut hdr = [0u8; 32];
+                hdr[..MAGIC.len()].copy_from_slice(MAGIC);
+                let blen = bl.iter().position(|&b| b == 0).unwrap_or(bl.len());
+                hdr[MAGIC.len()..MAGIC.len() + blen].copy_from_slice(&bl[..blen]);
+                let hlen = MAGIC.len() + blen;
+                let w = unsafe { vfs_write(PATH, &hdr[..hlen]) };
+                if w == hlen as i64 {
                     header_ok = true;
+                    header_len = hlen as u64;
                 } else {
                     let _ = unsafe { vfs_create(PATH) };
                 }
             }
             if header_ok {
                 let data = unsafe { core::slice::from_raw_parts(buf_ptr, n) };
-                let mut w = unsafe { vfs_write_at(PATH, data, MAGIC.len() as u64 + flushed) };
+                let mut w = unsafe { vfs_write_at(PATH, data, header_len + flushed) };
                 if w <= 0 {
-                    w = unsafe { vfs_write_at(FALLBACK, data, MAGIC.len() as u64 + flushed) };
+                    w = unsafe { vfs_write_at(FALLBACK, data, header_len + flushed) };
                 }
                 if w > 0 {
                     flushed += w as u64;
