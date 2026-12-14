@@ -870,7 +870,7 @@ pub extern "C" fn _start() -> ! {
                     if r_ggtt_total != 0 {
                         let totm = (r_ggtt_total * 4096 / (1024 * 1024)) as u32;
                         let usedm = ((r_ggtt_total - r_ggtt_free) * 4096 / (1024 * 1024)) as u32;
-                        scat(&mut ln, b"Memoria GPU (GGTT): \0");
+                        scat(&mut ln, b"Memoria da GPU: \0");
                         u2s(usedm, &mut nb);
                         scat(&mut ln, &nb);
                         scat(&mut ln, b" MiB usados de \0");
@@ -903,6 +903,16 @@ pub extern "C" fn _start() -> ! {
                     scat(&mut ln, b".\0");
                     u2s(caps.abi_minor as u32, &mut nb); scat(&mut ln, &nb);
                     ln2(&mut fxs, 276, &ln, 0xE8EDF3);
+                    // Driver em uso (derivado dos caps + modelo generico
+                    // do syscall 100): igpu Intel / bochs QEMU / software.
+                    let drv: &[u8] = if caps.engines & 1 != 0 {
+                        b"Driver: igpu (Intel, BCS)\0"
+                    } else if gpu_model.windows(5).any(|w| w == b"Bochs") {
+                        b"Driver: bochs (QEMU)\0"
+                    } else {
+                        b"Driver: software (CPU)\0"
+                    };
+                    ln2(&mut fxs, 294, drv, 0x8892A0);
                     // 2D: engine BCS presente (caps) + atividade real
                     let a2d = if caps.engines & 1 != 0 {
                         if rt_gpu { (b"Aceleracao 2D: ativa (BCS+fence)\0".as_slice(), 0x34C759) }
@@ -910,14 +920,14 @@ pub extern "C" fn _start() -> ! {
                     } else {
                         (b"Aceleracao 2D: nao disponivel (CPU)\0".as_slice(), 0x8892A0)
                     };
-                    ln2(&mut fxs, 294, a2d.0, a2d.1);
+                    ln2(&mut fxs, 312, a2d.0, a2d.1);
                     // 3D: engine RCS reservado (bit1 dos caps)
                     let a3d = if caps.engines & 2 != 0 {
                         (b"Aceleracao 3D: ativa (RCS)\0".as_slice(), 0x34C759)
                     } else {
                         (b"Aceleracao 3D: reservado (RCS futuro)\0".as_slice(), 0x8892A0)
                     };
-                    ln2(&mut fxs, 312, a3d.0, a3d.1);
+                    ln2(&mut fxs, 330, a3d.0, a3d.1);
                     // filas + formatos suportados
                     ln = [0u8; 160];
                     scat(&mut ln, b"Filas: \0");
@@ -932,9 +942,9 @@ pub extern "C" fn _start() -> ! {
                         b"-\0"
                     };
                     scat(&mut ln, fmts);
-                    ln2(&mut fxs, 330, &ln, 0x8892A0);
+                    ln2(&mut fxs, 348, &ln, 0x8892A0);
                 }
-                y = 348;
+                y = 366;
             }
 
             if tab == 1 {
