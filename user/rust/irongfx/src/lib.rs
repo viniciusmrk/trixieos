@@ -34,8 +34,16 @@ pub const FX_ERR_STATE: i32 = -4;
 pub const FX_ENGINE_BCS: i32 = 0;
 pub const FX_FMT_ARGB8888: u32 = 1;
 pub const FX_FMT_RGB888: u32 = 2;
+/// Profundidade 24 (storage 4B/pixel como as demais): superficie de
+/// render target preparatoria p/ o backend 3D futuro. O BCS nao a
+/// usa como fonte/destino util hoje — criada via fx_surface_create2.
+pub const FX_FMT_DEPTH24: u32 = 3;
 pub const FX_OP_COPY: u32 = 1;
 pub const FX_OP_FILL: u32 = 2;
+/// Swap de buffer do cliente: copia a regiao da propria superficie
+/// p/ o backbuffer do desktop na posicao da janela (o kernel traduz
+/// wx/wy). Modelo compositor: o app apresenta, o servidor so flipa.
+pub const FX_OP_PRESENT: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -732,17 +740,15 @@ pub unsafe extern "C" fn fx_caps(s: *const FxSurface) -> FxCaps {
         };
         c.mapped = if mapped != 0 { 1 } else { 0 };
         c.gpu_surface = if mapped != 0 && gpu != 0 { 1 } else { 0 };
-        c.gpu_copy = if c.mapped != 0 { 1 } else { 0 };
-        c.async_submit = 1;
         c.max_surf_w = 8192;
         c.max_surf_h = 8192;
         c.surfaces = 16;
-        c.formats = 3;
         c.abi_major = 1;
         c.abi_minor = 0;
-        c.engines = if c.gpu_surface != 0 { 1 } else { 0 };
-        c.max_queues = 0;
+        c.formats = 3; /* estimativa 1.0 ate a consulta */
         c.reserved[0] = 0;
+        // Caps honesto: pergunta ao kernel (syscall 94). Sem resposta
+        // ou engines=0 (sem GPU): gpu_copy/async_submit/engines = 0.
         let mut q2 = FxCaps2::default();
         if sys_fx_caps_query(&mut q2) == 0 {
             c.abi_major = q2.abi_major;
@@ -752,6 +758,8 @@ pub unsafe extern "C" fn fx_caps(s: *const FxSurface) -> FxCaps {
             c.max_surf_w = q2.max_surf_w as i32;
             c.max_surf_h = q2.max_surf_h as i32;
             c.formats = q2.formats;
+            c.gpu_copy = if q2.engines != 0 { 1 } else { 0 };
+            c.async_submit = if q2.engines != 0 { 1 } else { 0 };
         }
     }
     c
@@ -1775,6 +1783,35 @@ pub unsafe extern "C" fn fx_damage(s: *mut FxSurface, x: i32, y: i32, w: i32, h:
 unsafe fn present_current(s: *mut FxSurface) {
     unsafe {
         let s = &mut *s;
+        // Passo 1 do modelo compositor: superficie de CLIENTE mapeada
+        // apresenta pela FILA (swap com fence), nao por damage-notify.
+        // O servidor apenas flipa o que a fence confirmou. Falha em
+        // qualquer ponto -> cai para o caminho damage legado abaixo.
+        if s.kind == 2 && s.gpu != 0 && s.bpp == 4 && gpu_available() {
+            let mut ops = [FxOp { op: 0, dst_tid: 0, dx: 0, dy: 0, src_tid: 0, sx: 0, sy: 0, w: 0, h: 0, color: 0 }; FX_DMG_MAX];
+            let mut n = 0usize;
+            for i in 0..(s.ncur.max(0) as usize) {
+                let r = s.cur[i];
+                if r.w <= 0 || r.h <= 0 || n >= FX_DMG_MAX {
+                    continue;
+                }
+                ops[n] = FxOp {
+                    op: FX_OP_PRESENT, dst_tid: -2, dx: 0, dy: 0,
+                    src_tid: 0, sx: r.x, sy: r.y, w: r.w, h: r.h, color: 0,
+                };
+                n += 1;
+            }
+            if n > 0 {
+                let mut fence: u32 = 0;
+                if fx_queue_submit(core::ptr::addr_of_mut!(FILL_Q), ops.as_ptr(), n as i32, &mut fence) == 0 && fence != 0 {
+                    if fx_fence_wait(core::ptr::addr_of_mut!(FILL_Q), fence, 1000) == 0 {
+                        s.cur_on = 0;
+                        s.ncur = 0;
+                        return;
+                    }
+                }
+            }
+        }
         for i in 0..(s.ncur.max(0) as usize) {
             let r = s.cur[i];
             if r.w <= 0 || r.h <= 0 {
@@ -1828,6 +1865,47 @@ pub unsafe extern "C" fn fx_copy_gpu(dst_tid: i32, dx: i32, dy: i32, src_tid: i3
         gpu_flush();
         let d = FxCopyDesc { dst_tid, dx, dy, src_tid, sx, sy, w, h };
         if sys_fx_copy_gpu(&d) == 0 { 0 } else { -1 }
+    }
+}
+
+/// Blit assincrono pela fila (modelo submit+fence): copia o retangulo
+/// src->dst e devolve a fence em `fence_out` SEM esperar na hora —
+/// quem chama decide quando sincronizar (`fx_fence_wait`). Em
+/// qualquer falha de fila/GPU cai para o caminho sincrono 84.
+/// `dst_tid==-2` = backbuffer desktop; `0` = propria janela.
+#[no_mangle]
+pub unsafe extern "C" fn fx_blit_async(
+    dst: *mut FxSurface, dx: i32, dy: i32,
+    src: *mut FxSurface, sx: i32, sy: i32,
+    w: i32, h: i32, fence_out: *mut u32,
+) -> i32 {
+    if dst.is_null() || src.is_null() || w <= 0 || h <= 0 {
+        return -1;
+    }
+    unsafe {
+        if gpu_available() {
+            let dst_tid = (*dst).handle as i32;
+            let src_tid = (*src).handle as i32;
+            // handles 0 = janela propria do chamador nos dois lados
+            let op = FxOp {
+                op: FX_OP_COPY,
+                dst_tid: if (*dst).kind == 1 { -2 } else { dst_tid },
+                dx, dy,
+                src_tid, sx, sy, w, h, color: 0,
+            };
+            let mut fence: u32 = 0;
+            if fx_queue_submit(core::ptr::addr_of_mut!(FILL_Q), &op, 1, &mut fence) == 0 && fence != 0 {
+                if !fence_out.is_null() {
+                    fence_out.write(fence);
+                }
+                return 0;
+            }
+        }
+        fx_copy_gpu(
+            if (*dst).kind == 1 { -2 } else { (*dst).handle as i32 },
+            dx, dy,
+            (*src).handle as i32, sx, sy, w, h,
+        )
     }
 }
 

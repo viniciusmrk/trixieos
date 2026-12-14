@@ -152,6 +152,12 @@ static int fx_surf_create_impl(uint32_t w, uint32_t h, uint32_t bpp, uint32_t fo
 typedef struct { uint32_t abi_major, abi_minor, engines, max_queues, max_surf_w, max_surf_h, formats; uint32_t reserved[2]; } fx_caps2_t;
 #define FX_OP_COPY 1u
 #define FX_OP_FILL 2u
+/* PRESENT (modelo swap de buffer): copia a regiao (sx,sy,w,h) da
+ * janela do CHAMADOR p/ o backbuffer do desktop na posicao dela
+ * (wx+sx, wy+sy). O cliente nao precisa conhecer a propria posicao —
+ * o kernel traduz, como o compositor Wayland traduz o buffer do
+ * cliente p/ a superficie. dst_tid/src_tid ignorados. */
+#define FX_OP_PRESENT 3u
 typedef struct { uint32_t op; int32_t dst_tid, dx, dy; int32_t src_tid, sx, sy, w, h; uint32_t color; } fx_op_t;
 typedef struct { uint32_t version; uint32_t nops; uint64_t ops; uint64_t cmdbuf; uint32_t cmdlen; uint32_t fence_out; uint32_t pad; } fx_submit_t;
 #define FX_SUBMIT_MAX_OPS 64u
@@ -1109,7 +1115,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             fx_caps2_t c; c.abi_major=1; c.abi_minor=1;
             c.engines = irongfx_ready() ? 1u : 0u; /* bit0 BCS; bit1 RCS quando existir */
             c.max_queues = FX_QUEUE_MAX; c.max_surf_w=8192; c.max_surf_h=8192;
-            c.formats = 3u; /* bit0 RGB888, bit1 ARGB8888 */
+            c.formats = 7u; /* bit0 RGB888, bit1 ARGB8888, bit2 DEPTH24 */
             c.reserved[0]=0; c.reserved[1]=0;
             *o=c;
             return 0;
@@ -1178,11 +1184,31 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     if(op->w>rd[i].w-op->dx) op->w=rd[i].w-op->dx;
                     if(op->h>rd[i].h-op->dy) op->h=rd[i].h-op->dy;
                     if(op->w<=0||op->h<=0) skip[i]=1;
+                } else if(op->op==FX_OP_PRESENT){
+                    /* swap de buffer do cliente: src = janela do
+                     * chamador, dst = backbuffer desktop (-2), com a
+                     * traducao wx/wy feita aqui (o cliente nao a conhece).
+                     * dx/dy do op somam ao deslocamento da janela. */
+                    app_win_t *wn=win_current();
+                    if(!wn || !wn->wb){ bad=1; break; }
+                    if(fx_resolve_surf(-2,&rd[i])!=0){ bad=1; break; }
+                    rs[i].wb=wn->wb; rs[i].ggtt=wn->wb->ggtt_off; rs[i].pitch=wn->wb->pitch;
+                    rs[i].w=(int)wn->wb->w; rs[i].h=(int)wn->wb->h;
+                    if((rd[i].pitch&15u)||(rs[i].pitch&15u)){ bad=1; break; }
+                    if(op->sx<0||op->sy<0){ bad=1; break; }
+                    op->dx = wn->wx + op->sx + op->dx;
+                    op->dy = wn->wy + op->sy + op->dy;
+                    if(op->dx<0||op->dy<0){ bad=1; break; }
+                    if(op->w>rd[i].w-op->dx) op->w=rd[i].w-op->dx;
+                    if(op->h>rd[i].h-op->dy) op->h=rd[i].h-op->dy;
+                    if(op->w>rs[i].w-op->sx) op->w=rs[i].w-op->sx;
+                    if(op->h>rs[i].h-op->sy) op->h=rs[i].h-op->sy;
+                    if(op->w<=0||op->h<=0) skip[i]=1;
                 } else bad=1; /* op reservada/desconhecida: rejeita atomico */
             }
             if(bad){ kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-1; }
             gfx2d_lock();
-            for(uint32_t i=0;i<s.nops;i++) if(ops[i].op==FX_OP_COPY && !skip[i] && rs[i].wb && rs[i].wb->buf){
+            for(uint32_t i=0;i<s.nops;i++) if((ops[i].op==FX_OP_COPY||ops[i].op==FX_OP_PRESENT) && !skip[i] && rs[i].wb && rs[i].wb->buf){
                 for(int r=0;r<ops[i].h;r++)
                     clflush_range(rs[i].wb->buf + (size_t)(ops[i].sy+r)*rs[i].pitch + (size_t)ops[i].sx*4u, (size_t)ops[i].w*4u);
             }
@@ -1190,7 +1216,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             for(uint32_t i=0;i<s.nops;i++){
                 if(skip[i]) continue;
                 fx_op_t *op=&ops[i];
-                if(op->op==FX_OP_COPY){
+                if(op->op==FX_OP_COPY||op->op==FX_OP_PRESENT){
                     irongfx_emit_copy(rd[i].ggtt, rd[i].pitch, op->dx, op->dy,
                                       rs[i].ggtt, rs[i].pitch, op->sx, op->sy, op->w, op->h);
                     if(rd[i].wb) rd[i].wb->dirty=1;
