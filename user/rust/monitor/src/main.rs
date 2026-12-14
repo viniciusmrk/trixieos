@@ -536,14 +536,11 @@ pub extern "C" fn _start() -> ! {
                 drawn_valid = false;
             }
             if (mmb & 1) != 0 && (prev_mmb & 1) == 0 {
-                if mmy >= 20 && mmy < 42 {
-                    let tx = [10, 66, 154, 210];
-                    let tw = [48, 80, 48, 96];
-                    for ti in 0..4 {
-                        if mmx >= tx[ti] && mmx < tx[ti] + tw[ti] && tab != ti as i32 {
-                            tab = ti as i32;
-                            drawn_valid = false;
-                        }
+                for ti in 0..4i32 {
+                    let ny = 56 + ti * 44;
+                    if mmx >= 10 && mmx < 166 && mmy >= ny && mmy < ny + 38 && tab != ti {
+                        tab = ti;
+                        drawn_valid = false;
                     }
                 }
             }
@@ -792,28 +789,50 @@ pub extern "C" fn _start() -> ! {
             }
 
             let bg = 0x141821u32;
+            const COL_PANEL: u32 = 0x1B212C;
+            const COL_LINE: u32 = 0x3A4352;
             trixie_irongfx::fx_fill(&mut fxs, 0, 0, w, h, bg);
-            trixie_irongfx::fx_text(&mut fxs, 12, 8, b"Monitor do Sistema\0".as_ptr(), 0x7DCFFF, bg);
+            // Sidebar estilo Win11 (mesmo padrao do app Configuracoes):
+            // painel fixo de 176px, itens com icone, conteudo a direita.
+            trixie_irongfx::fx_fill(&mut fxs, 0, 0, 176, h, COL_PANEL);
+            trixie_irongfx::fx_text(&mut fxs, 14, 16, b"Monitor\0".as_ptr(), 0xE8EDF3, COL_PANEL);
             {
-                let tabs_x = [10, 66, 154, 210];
-                let tabs_w = [48, 80, 48, 96];
                 let tabs_n: [&[u8]; 4] = [b"CPU\0", b"Memoria\0", b"GPU\0", b"Processos\0"];
                 for ti in 0..4 {
-                    if tab == ti as i32 {
-                        trixie_irongfx::fx_fill(&mut fxs, tabs_x[ti], 20, tabs_w[ti], 20, 0x232936);
+                    let ny = 56 + ti * 44;
+                    let sel = tab == ti as i32;
+                    let hov = sel == false && mmx >= 10 && mmx < 166 && mmy >= ny && mmy < ny + 38;
+                    let bgc = if sel { 0x2B5EA8 } else if hov { 0x252B35 } else { COL_PANEL };
+                    let ic = if sel { 0xFFFFFF } else { 0x8892A0 };
+                    trixie_irongfx::fx_fill(&mut fxs, 10, ny, 156, 38, bgc);
+                    match ti {
+                        0 => { // CPU: chip
+                            trixie_irongfx::fx_rect(&mut fxs, 18, ny + 10, 18, 13, ic);
+                            trixie_irongfx::fx_fill(&mut fxs, 25, ny + 23 - 1, 4, 4, ic);
+                        }
+                        1 => { // Memoria: barras
+                            trixie_irongfx::fx_fill(&mut fxs, 19, ny + 11, 4, 12, ic);
+                            trixie_irongfx::fx_fill(&mut fxs, 25, ny + 17, 4, 6, ic);
+                            trixie_irongfx::fx_fill(&mut fxs, 31, ny + 7, 4, 16, ic);
+                        }
+                        2 => { // GPU: chip + barrinha
+                            trixie_irongfx::fx_rect(&mut fxs, 18, ny + 9, 18, 11, ic);
+                            trixie_irongfx::fx_fill(&mut fxs, 24, ny + 20, 6, 3, ic);
+                        }
+                        _ => { // Processos: linhas
+                            trixie_irongfx::fx_fill(&mut fxs, 18, ny + 11, 18, 2, ic);
+                            trixie_irongfx::fx_fill(&mut fxs, 18, ny + 16, 14, 2, ic);
+                            trixie_irongfx::fx_fill(&mut fxs, 18, ny + 21, 16, 2, ic);
+                        }
                     }
-                    let tbg = if tab == ti as i32 { 0x232936 } else { bg };
                     trixie_irongfx::fx_text(
-                        &mut fxs,
-                        tabs_x[ti] + 4,
-                        26,
-                        tabs_n[ti].as_ptr(),
-                        if tab == ti as i32 { 0xE8EDF3 } else { 0x8892A0 },
-                        tbg,
+                        &mut fxs, 44, ny + 14, tabs_n[ti as usize].as_ptr(),
+                        if sel { 0xFFFFFF } else { 0xC9D1D9 }, bgc,
                     );
                 }
-                trixie_irongfx::fx_fill(&mut fxs, 12, 42, w - 24, 1, 0x3A4352);
             }
+            trixie_irongfx::fx_fill(&mut fxs, 176, 0, 1, h, COL_LINE);
+            let cx = 186i32; // origem do conteudo (apos a sidebar)
 
             let tot_mb = (mem_total_p * 4096) / (1024 * 1024);
             let fre_mb = (mem_free_p * 4096) / (1024 * 1024);
@@ -832,8 +851,8 @@ pub extern "C" fn _start() -> ! {
                 nb[1] = 0;
                 scat(&mut lb, &nb);
                 scat(&mut lb, b"%\0");
-                trixie_irongfx::fx_text(&mut fxs, 12, 50, lb.as_ptr(), 0xE8EDF3, bg);
-                graph(&mut fxs, 12, 68, w - 24, 170, &hist_mem, hist_n, 0x6CB6FF);
+                trixie_irongfx::fx_text(&mut fxs, cx, 50, lb.as_ptr(), 0xE8EDF3, bg);
+                graph(&mut fxs, cx, 68, w - cx - 10, 170, &hist_mem, hist_n, 0x6CB6FF);
                 y = 262;
             } else if tab == 2 {
                 let mut lb = [0u8; 48];
@@ -842,9 +861,9 @@ pub extern "C" fn _start() -> ! {
                 u2s(gpu_pct as u32, &mut nb);
                 scat(&mut lb, &nb);
                 scat(&mut lb, b"%\0");
-                trixie_irongfx::fx_text(&mut fxs, 12, 50, lb.as_ptr(), 0x7DCFFF, bg);
-                graph(&mut fxs, 12, 68, w - 24, 170, &hist_gpu, hist_n, 0x7DCFFF);
-                trixie_irongfx::fx_text(&mut fxs, 12, 242, gpu_model.as_ptr(), 0xE8EDF3, bg);
+                trixie_irongfx::fx_text(&mut fxs, cx, 50, lb.as_ptr(), 0x7DCFFF, bg);
+                graph(&mut fxs, cx, 68, w - cx - 10, 170, &hist_gpu, hist_n, 0x7DCFFF);
+                trixie_irongfx::fx_text(&mut fxs, cx, 242, gpu_model.as_ptr(), 0xE8EDF3, bg);
                 {
                     let mut ln = [0u8; 160];
                     let mut nb = [0u8; 24];
@@ -867,18 +886,55 @@ pub extern "C" fn _start() -> ! {
                     } else {
                         scat(&mut ln, b"Memoria GPU: - (sem iGPU/GGTT)\0");
                     }
-                    trixie_irongfx::fx_text(&mut fxs, 12, 258, ln.as_ptr(), 0x8892A0, bg);
+                    trixie_irongfx::fx_text(&mut fxs, cx, 258, ln.as_ptr(), 0x8892A0, bg);
                 }
                 {
-                    let (txt, col): (&[u8], u32) =
-                        if r_gpub + r_wb_gpu + r_bmp_gpu > 0 {
-                            (b"Aceleracao 2D: ativa (GPU)\0", 0x34C759)
-                        } else {
-                            (b"Aceleracao 2D: nao disponivel (CPU)\0", 0x8892A0)
-                        };
-                    trixie_irongfx::fx_text(&mut fxs, 12, 276, txt.as_ptr(), col, bg);
+                    // --- API de aceleracao (IronGFX 1.1) ---
+                    // rt = atividade real (batches/blits via GPU)
+                    let caps = trixie_irongfx::fx_caps(&fxs);
+                    let rt_gpu = r_gpub + r_wb_gpu + r_bmp_gpu > 0;
+                    let ln2 = |fxs: &mut trixie_irongfx::FxSurface, yy: i32, txt: &[u8], col: u32| {
+                        trixie_irongfx::fx_text(fxs, cx, yy, txt.as_ptr(), col, bg);
+                    };
+                    let mut ln = [0u8; 160];
+                    let mut nb = [0u8; 24];
+                    scat(&mut ln, b"IronGFX \0");
+                    u2s(caps.abi_major as u32, &mut nb); scat(&mut ln, &nb);
+                    scat(&mut ln, b".\0");
+                    u2s(caps.abi_minor as u32, &mut nb); scat(&mut ln, &nb);
+                    ln2(&mut fxs, 276, &ln, 0xE8EDF3);
+                    // 2D: engine BCS presente (caps) + atividade real
+                    let a2d = if caps.engines & 1 != 0 {
+                        if rt_gpu { (b"Aceleracao 2D: ativa (BCS+fence)\0".as_slice(), 0x34C759) }
+                        else { (b"Aceleracao 2D: disponivel (BCS+fence)\0".as_slice(), 0x34C759) }
+                    } else {
+                        (b"Aceleracao 2D: nao disponivel (CPU)\0".as_slice(), 0x8892A0)
+                    };
+                    ln2(&mut fxs, 294, a2d.0, a2d.1);
+                    // 3D: engine RCS reservado (bit1 dos caps)
+                    let a3d = if caps.engines & 2 != 0 {
+                        (b"Aceleracao 3D: ativa (RCS)\0".as_slice(), 0x34C759)
+                    } else {
+                        (b"Aceleracao 3D: reservado (RCS futuro)\0".as_slice(), 0x8892A0)
+                    };
+                    ln2(&mut fxs, 312, a3d.0, a3d.1);
+                    // filas + formatos suportados
+                    ln = [0u8; 160];
+                    scat(&mut ln, b"Filas: \0");
+                    u2s(caps.max_queues as u32, &mut nb); scat(&mut ln, &nb);
+                    scat(&mut ln, b"  Formatos: \0");
+                    // mascara de formatos -> texto curto
+                    let fmts: &[u8] = if caps.formats & 4 != 0 {
+                        b"ARGB/RGB/DEPTH24\0"
+                    } else if caps.formats & 2 != 0 {
+                        b"ARGB/RGB\0"
+                    } else {
+                        b"-\0"
+                    };
+                    scat(&mut ln, fmts);
+                    ln2(&mut fxs, 330, &ln, 0x8892A0);
                 }
-                y = 330;
+                y = 348;
             }
 
             if tab == 1 {
@@ -906,7 +962,7 @@ pub extern "C" fn _start() -> ! {
                 u2s(tot_mb as u32, &mut nb);
                 scat(&mut ln, &nb);
                 scat(&mut ln, b" MiB\0");
-                trixie_irongfx::fx_text(&mut fxs, 12, 246, ln.as_ptr(), 0x8892A0, bg);
+                trixie_irongfx::fx_text(&mut fxs, cx, 246, ln.as_ptr(), 0x8892A0, bg);
                 ln = [0u8; 160];
                 scat(&mut ln, b"de apps \0");
                 if proc_kib < 1024 {
@@ -922,13 +978,13 @@ pub extern "C" fn _start() -> ! {
                 u2s(kern_mb as u32, &mut nb);
                 scat(&mut ln, &nb);
                 scat(&mut ln, b" MiB\0");
-                trixie_irongfx::fx_text(&mut fxs, 12, 262, ln.as_ptr(), 0x8892A0, bg);
+                trixie_irongfx::fx_text(&mut fxs, cx, 262, ln.as_ptr(), 0x8892A0, bg);
             }
 
             if tab == 0 {
-                trixie_irongfx::fx_text(&mut fxs, 12, y, cpu_model.as_ptr(), 0x7EE787, bg);
+                trixie_irongfx::fx_text(&mut fxs, cx, y, cpu_model.as_ptr(), 0x7EE787, bg);
                 y += 18;
-                trixie_irongfx::fx_text(&mut fxs, 12, y, b"CPU por nucleo\0".as_ptr(), 0xE8EDF3, bg);
+                trixie_irongfx::fx_text(&mut fxs, cx, y, b"CPU por nucleo\0".as_ptr(), 0xE8EDF3, bg);
                 y += 20;
                 let show_cores = if ncpus < 16 { ncpus } else { 16 };
                 let cells = show_cores;
@@ -941,7 +997,7 @@ pub extern "C" fn _start() -> ! {
                     bw = 90;
                 }
                 for i in 0..cells {
-                    let bx = 12 + (i % cols) * (bw + 8);
+                    let bx = cx + (i % cols) * (bw + 8);
                     let by = y + (i / cols) * 116;
                     if i < show_cores {
                         let mut lb = [0u8; 32];
@@ -1000,17 +1056,17 @@ pub extern "C" fn _start() -> ! {
                     );
                     scat(&mut lb, b"  [m]ordem [k]kernel: \0");
                     scat(&mut lb, if show_kernel { b"mostrando\0" } else { b"oculto\0" });
-                    trixie_irongfx::fx_text(&mut fxs, 12, y, lb.as_ptr(), 0xE8EDF3, bg);
+                    trixie_irongfx::fx_text(&mut fxs, cx, y, lb.as_ptr(), 0xE8EDF3, bg);
                 }
                 y += 18;
-                trixie_irongfx::fx_text(&mut fxs, 12, y, b"PID\0".as_ptr(), 0x7DCFFF, bg);
+                trixie_irongfx::fx_text(&mut fxs, cx, y, b"PID\0".as_ptr(), 0x7DCFFF, bg);
                 trixie_irongfx::fx_text(&mut fxs, 64, y, b"Processo\0".as_ptr(), 0x7DCFFF, bg);
                 trixie_irongfx::fx_text(&mut fxs, 330, y, b"CPU%\0".as_ptr(), 0x7DCFFF, bg);
                 trixie_irongfx::fx_text(&mut fxs, 410, y, b"Memoria\0".as_ptr(), 0x7DCFFF, bg);
                 trixie_irongfx::fx_text(&mut fxs, 520, y, b"Estado\0".as_ptr(), 0x7DCFFF, bg);
                 trixie_irongfx::fx_text(&mut fxs, 580, y, b"Tempo\0".as_ptr(), 0x7DCFFF, bg);
                 y += 16;
-                trixie_irongfx::fx_fill(&mut fxs, 12, y, w - 24, 1, 0x3A4352);
+                trixie_irongfx::fx_fill(&mut fxs, cx, y, w - cx - 10, 1, 0x3A4352);
                 y += 4;
                 let mut maxrows = (h - 28 - y) / 16;
                 if maxrows < 0 {
@@ -1026,7 +1082,7 @@ pub extern "C" fn _start() -> ! {
                         if budget <= 0 {
                             break;
                         }
-                        trixie_irongfx::fx_text(&mut fxs, 12, y, b"Kernel\0".as_ptr(), 0x8892A0, bg);
+                        trixie_irongfx::fx_text(&mut fxs, cx, y, b"Kernel\0".as_ptr(), 0x8892A0, bg);
                         y += 16;
                         budget -= 1;
                         in_kernel = true;
@@ -1039,7 +1095,7 @@ pub extern "C" fn _start() -> ! {
                     let mut tb = [0u8; 16];
                     let idcol = if kern { 0x8892A0 } else { 0xC8D3E0 };
                     u2s(pr.id as u32, &mut nb);
-                    trixie_irongfx::fx_text(&mut fxs, 12, y, nb.as_ptr(), idcol, bg);
+                    trixie_irongfx::fx_text(&mut fxs, cx, y, nb.as_ptr(), idcol, bg);
                     if kern {
                         let mut nm = [0u8; 40];
                         nm[0] = b'[';
@@ -1098,7 +1154,7 @@ pub extern "C" fn _start() -> ! {
                     u2s((ndisp - shown) as u32, &mut nb);
                     scat(&mut ln, &nb);
                     scat(&mut ln, b" tarefas\0");
-                    trixie_irongfx::fx_text(&mut fxs, 12, y, ln.as_ptr(), 0x8892A0, bg);
+                    trixie_irongfx::fx_text(&mut fxs, cx, y, ln.as_ptr(), 0x8892A0, bg);
                     y += 16;
                 }
                 if !show_kernel && nkern > 0 {
@@ -1108,7 +1164,7 @@ pub extern "C" fn _start() -> ! {
                     u2s(nkern as u32, &mut nb);
                     scat(&mut ln, &nb);
                     scat(&mut ln, b" kernel ocultas [k] mostrar\0");
-                    trixie_irongfx::fx_text(&mut fxs, 12, y, ln.as_ptr(), 0x8892A0, bg);
+                    trixie_irongfx::fx_text(&mut fxs, cx, y, ln.as_ptr(), 0x8892A0, bg);
                     y += 16;
                 }
             }
