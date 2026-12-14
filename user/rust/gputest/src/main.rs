@@ -42,7 +42,8 @@ unsafe fn sys_write(s: &[u8]) -> i64 {
     unsafe { sc(1, s.as_ptr() as i64, 0, 0, 0, 0, 0) }
 }
 unsafe fn sys_exit() -> ! {
-    unsafe { sc(41, 0, 0, 0, 0, 0, 0) };
+    // syscall 0 = exit (sys.h). NUNCA a 41 (shutdown da maquina!).
+    unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
     loop {
         unsafe { asm!("hlt") }
     }
@@ -181,6 +182,15 @@ pub extern "C" fn _start() -> ! {
             // 4) blit pela fila entre superficies arbitrarias ----------
             let mut fence: u32 = 0;
             let rc = trixie_irongfx::fx_blit_async(&mut b, 0, 0, &mut a, 0, 0, 64, 64, &mut fence);
+            // Espera a fence antes de ler o destino: o submit e'
+            // assincrono por desenho; ler antes mede a corrida, nao a copia.
+            if rc == 0 && fence != 0 {
+                let mut q: FxQueue = core::mem::zeroed();
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let _ = trixie_irongfx::fx_fence_wait(&mut q, fence, 1000);
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+            }
             let sum_b = checksum(&b);
             let mode: &[u8] = if fence != 0 { b"seq" } else { b"sync" };
             {
