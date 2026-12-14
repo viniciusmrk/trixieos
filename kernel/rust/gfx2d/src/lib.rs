@@ -3489,9 +3489,8 @@ fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
         }
         let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
         let (sx, sy) = (ix0 - x, iy0 - y);
-        for r in 0..ih {
-            clflush_range(sbuf.add(((sy + r) as usize) * ((*wb).pitch as usize) + (sx as usize) * 4), (iw as usize) * 4);
-        }
+        // Sem clflush por linha: winbuf WB-LLC e' coerente com a GT e
+        // o destino (scanout WT) nao precisa de flush p/ visibilidade.
         if irongfx_begin() != 0 {
             GPU_WIN_CPU += 1;
             return 0;
