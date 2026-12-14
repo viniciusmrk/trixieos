@@ -318,6 +318,33 @@ pub unsafe extern "C" fn rs_igpu_plane_surf_live(mmio: *mut u8) -> u32 {
     unsafe { mrd(mmio, 0x701AC) & 0xFFFF_F000 }
 }
 
+/// Evasao de vblank (modelo intel_pipe_update_start/intel_vblank_evade
+/// do i915): se o proximo blank vem em <100us, espera passar (no
+/// maximo ~1 frame); senao retorna na hora. Diferente de wait_vblank:
+/// NAO espera o blank inteiro — so foge da janela do latch. Modo
+/// herdado 1366x768@60: VTOT=800, vblank_start=768, 76,42 MHz ->
+/// 100us ~= 8 linhas.
+#[no_mangle]
+pub unsafe extern "C" fn rs_igpu_plane_evade_vblank(mmio: *mut u8) -> i32 {
+    if mmio.is_null() {
+        return -1;
+    }
+    unsafe {
+        let t0 = rdtsc();
+        loop {
+            let dsl = mrd(mmio, 0x70000) & 0x1FFF; // PIPEADSL: scanline
+            // janela de evasao: ultimas 8 linhas antes do blank (768)
+            if !(760..768).contains(&dsl) {
+                return 0;
+            }
+            if rdtsc().wrapping_sub(t0) > 20_000_000 {
+                return -1;
+            }
+            pause();
+        }
+    }
+}
+
 /// Espera o latch do flip: SURFLIVE == ggtt_off (deadline ~50ms).
 /// 0 = latcheado, -1 = timeout. E' este o ponto em que o buffer
 /// antigo deixa de ser escaneado e pode ser reutilizado/precopiado.
@@ -2400,6 +2427,17 @@ pub extern "C" fn rs_igpu_drv_plane_surf_live() -> u32 {
             0
         } else {
             rs_igpu_plane_surf_live(MMIO_BASE)
+        }
+    }
+}
+#[no_mangle]
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_plane_evade_vblank() -> i32 {
+    unsafe {
+        if MMIO_BASE.is_null() {
+            -1
+        } else {
+            rs_igpu_plane_evade_vblank(MMIO_BASE)
         }
     }
 }

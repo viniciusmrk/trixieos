@@ -29,6 +29,7 @@ uint32_t igpu_fb_ggtt_offset(void); /* offset GGTT do framebuffer (DSPSURF) */
 int igpu_plane_set_surf(uint32_t ggtt_off); /* flip: PRI_SURF_A = offset GGTT (pending, latcheia no vblank) */
 uint32_t igpu_plane_surf_live(void); /* endereco REAL escaneado (DSPSURFLIVE) */
 int igpu_plane_wait_live(uint32_t ggtt_off); /* espera SURFLIVE==alvo (~50ms); 0 ok, -1 timeout */
+int igpu_plane_evade_vblank(void); /* sai da janela pre-blank (modelo intel_vblank_evade) */
 int igpu_primary_plane_adopted(void); /* 1 apos o Degrau 4a reaplicar PRI_CTL/STRIDE/OFFSET/SURF do GOP */
 uint32_t igpu_ggtt_map_pages(const uint64_t *phys, uint32_t npages); /* ~0u se faltar espaco; WB-LLC */
 uint32_t igpu_ggtt_map_scanout(const uint64_t *phys, uint32_t npages); /* UC: p/ buffers escaneados (display nao le LLC) */

@@ -709,6 +709,7 @@ extern "C" {
     fn igpu_plane_set_surf(ggtt_off: u32) -> i32;
     fn igpu_plane_surf_live() -> u32;
     fn igpu_plane_wait_live(ggtt_off: u32) -> i32;
+    fn igpu_plane_evade_vblank() -> i32;
     fn igpu_frame_counter() -> u32;
     fn igpu_wait_vblank(frame_now: u32) -> i32;
     fn bochs_gpu_ready() -> i32;
@@ -1935,16 +1936,10 @@ fn present_locked() {
         if FLIP_ENABLED != 0 && FLIP_READY != 0 && irongfx_ready() != 0 {
             let now = (gops().ticks)();
             if FLIP_LAST_TICK == 0 || now.wrapping_sub(FLIP_LAST_TICK) >= 2 {
-                // Ordem vs. latch do plane (pesquisa: base e' double-
-                // buffered e latcheia no blank; escrever fora do blank
-                // faz o painel varrer o buffer em construcao por 1 frame
-                // = fragmentacao vista no #868). Espera o vblank ANTES
-                // de armar o flip: a escrita cai no blank e o proximo
-                // latch pega o buffer ja desenhado.
-                let fc0 = igpu_frame_counter();
-                if fc0 != 0 {
-                    let _ = igpu_wait_vblank(fc0);
-                }
+                // Evasao (modelo intel_vblank_evade): so foge da janela
+                // pre-latch; NAO espera o blank inteiro (era ate ~1
+                // frame por flip = lentidao percebida no #874/#878).
+                let _ = igpu_plane_evade_vblank();
                 if igpu_plane_set_surf(FLIP_GGTT[FLIP_DRAW as usize]) == 0 {
                     let old_disp = FLIP_DISP;
                     FLIP_DISP = FLIP_DRAW;
@@ -1970,14 +1965,10 @@ fn present_locked() {
                     }
                     FLIP_LAST_TICK = now;
                     FLIP_COUNT += 1;
-                    // Confirma o LATCH real (DSPSURFLIVE == novo buffer)
-                    // antes de reutilizar o antigo na precopia: tocar o
-                    // buffer ainda escaneado e' a fragmentacao em janela.
-                    // Timeout: sincroniza draw:=exibido e cai p/ copia.
-                    if igpu_plane_wait_live(FLIP_GGTT[FLIP_DISP as usize]) != 0 {
-                        FLIP_ENABLED = 0;
-                        sync_draw_from_displayed();
-                        sl(b"[KLOG] gfx2d: latch do flip nao confirmado, copia assume\n\0");
+                    // Latch NAO bloqueante: so reutiliza o buffer antigo
+                    // (precopia) se SURFLIVE ja' trocou; senao adia p/ o
+                    // proximo present (sem girar ~1 frame por flip).
+                    if igpu_plane_surf_live() != FLIP_GGTT[FLIP_DISP as usize] {
                         done = 1;
                         return;
                     }
