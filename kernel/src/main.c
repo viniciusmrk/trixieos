@@ -18,7 +18,7 @@
 #include <kernel/driver.h>
 #include <kernel/module.h>
 #include <kernel/console.h>
-#include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/video/basicgfx.h>
 #include <kernel/drivers/video/bochs.h>
 #include <kernel/acpi.h>
 #include <kernel/lapic.h>
@@ -427,8 +427,8 @@ void kmain(uint32_t magic, uint32_t info_addr) {
                             boot_step("iGPU probe: OK", 0x007CFC00);
     /* Fila de render: render_offload=off/on forca (padrao: off se BCS ok) */
     { const char *cl = find_cmdline((void *)(uint64_t)g_mb_info);
-      if (cmdline_has_token(cl, "render_offload=off")) gfx2d_set_render_offload_override(0);
-      else if (cmdline_has_token(cl, "render_offload=on")) gfx2d_set_render_offload_override(1); }
+      if (cmdline_has_token(cl, "render_offload=off")) basicgfx_set_render_offload_override(0);
+      else if (cmdline_has_token(cl, "render_offload=on")) basicgfx_set_render_offload_override(1); }
     bochs_gpu_init(); /* GPU virtual QEMU (Bochs): mesmo papel do igpu na fila */
     lapic_init(acpi_lapic_addr()); boot_step("LAPIC: OK", 0x007CFC00);
     ioapic_init(acpi_ioapic_addr()); boot_step("IOAPIC: OK", 0x007CFC00);
@@ -583,13 +583,13 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     console_init(g_fb.addr, g_fb.width, g_fb.height, g_fb.pitch, g_fb.bpp,
                  g_fb.red_pos, g_fb.red_size, g_fb.green_pos, g_fb.green_size, g_fb.blue_pos, g_fb.blue_size);
     {
-        gfx_fb_t fbi = { .addr=g_fb.addr, .width=g_fb.width, .height=g_fb.height, .pitch=g_fb.pitch, .bpp=g_fb.bpp,
+        basicgfx_fb_t fbi = { .addr=g_fb.addr, .width=g_fb.width, .height=g_fb.height, .pitch=g_fb.pitch, .bpp=g_fb.bpp,
                          .rpos=g_fb.red_pos, .rsz=g_fb.red_size, .gpos=g_fb.green_pos, .gsz=g_fb.green_size, .bpos=g_fb.blue_pos, .bsz=g_fb.blue_size };
-        gfx2d_init(&fbi);
-        if(gfx2d_load_psf2("/system/fonts/font.psf")!=0)
-            gfx2d_load_psf2("/boot/font.psf");
+        basicgfx_init(&fbi);
+        if(basicgfx_load_psf2("/system/fonts/font.psf")!=0)
+            basicgfx_load_psf2("/boot/font.psf");
     }
-    boot_step("gfx2d/console: OK", 0x007CFC00);
+    boot_step("BasicGfx/console: OK", 0x007CFC00);
 
     for(volatile int d=0; d<1000000; ++d) __asm__ volatile("pause");
     klog("TrixieOS: sleep_ms OK");
@@ -664,7 +664,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
                     serial_write("help ... usb ...\n");
                     cy += 16;
                 } else if (strcmp(line, "uname") == 0) {
-                    fb_draw_string(cx, cy, "TrixieOS x86_64 SMP GOP/tag8 ext3 gfx2d", 0x00FFFFFF, 0x00101828);
+                    fb_draw_string(cx, cy, "TrixieOS x86_64 SMP GOP/tag8 ext3 basicgfx", 0x00FFFFFF, 0x00101828);
                     serial_write("TrixieOS x86_64\n"); cy += 16;
                 } else if (strcmp(line, "clear") == 0) {
                     fb_fill_rect(0, shell_y, g_fb.width, g_fb.height - shell_y, 0x00101828);
@@ -836,23 +836,23 @@ void kmain(uint32_t magic, uint32_t info_addr) {
                     serial_write("mount "); serial_write(vfs_mount_info()); serial_write("\n"); cy+=16;
                 } else if (strcmp(line, "gfx") == 0) {
                     char b[16];
-                    fb_draw_string(cx, cy, "gfx2d: ", 0x00D0D0D0, 0x00101828);
-                    u32_to_dec(b, gfx2d_width()); fb_draw_string(cx+56, cy, b, 0x00FFD700, 0x00101828);
+                    fb_draw_string(cx, cy, "basicgfx: ", 0x00D0D0D0, 0x00101828);
+                    u32_to_dec(b, basicgfx_width()); fb_draw_string(cx+56, cy, b, 0x00FFD700, 0x00101828);
                     fb_draw_string(cx+56+32, cy, "x", 0x00D0D0D0, 0x00101828);
-                    u32_to_dec(b, gfx2d_height()); fb_draw_string(cx+56+48, cy, b, 0x00FFD700, 0x00101828);
+                    u32_to_dec(b, basicgfx_height()); fb_draw_string(cx+56+48, cy, b, 0x00FFD700, 0x00101828);
                     fb_draw_string(cx+56+96, cy, " backbuffer OK", 0x007CFC00, 0x00101828);
-                    serial_write("gfx2d ok\n"); cy += 16;
+                    serial_write("basicgfx ok\n"); cy += 16;
                 } else if (strcmp(line, "gtest") == 0) {
-                    gfx2d_sync_from_front();
-                    gfx2d_fill_rect(420, 80, 220, 100, 0x00336699);
-                    gfx2d_fill_rect(430, 90, 200, 80, 0x00112233);
-                    gfx2d_draw_string(440, 98, "gfx2d present", 0x00FFFFFF, 0x00112233);
-                    gfx2d_draw_string(440, 116, "dirty-rect OK", 0x007CFC00, 0x00112233);
-                    gfx2d_fill_rect_alpha(450, 136, 120, 20, 0x00FF0000, 120);
-                    gfx2d_draw_line(440, 160, 620, 160, 0x00FFD700);
-                    gfx2d_draw_rect(418, 78, 224, 104, 0x00FFFFFF);
-                    gfx2d_fill_circle(610, 110, 18, 0x0000CC66);
-                    gfx2d_present();
+                    basicgfx_sync_from_front();
+                    basicgfx_fill_rect(420, 80, 220, 100, 0x00336699);
+                    basicgfx_fill_rect(430, 90, 200, 80, 0x00112233);
+                    basicgfx_draw_string(440, 98, "basicgfx present", 0x00FFFFFF, 0x00112233);
+                    basicgfx_draw_string(440, 116, "dirty-rect OK", 0x007CFC00, 0x00112233);
+                    basicgfx_fill_rect_alpha(450, 136, 120, 20, 0x00FF0000, 120);
+                    basicgfx_draw_line(440, 160, 620, 160, 0x00FFD700);
+                    basicgfx_draw_rect(418, 78, 224, 104, 0x00FFFFFF);
+                    basicgfx_fill_circle(610, 110, 18, 0x0000CC66);
+                    basicgfx_present();
                     fb_draw_string(cx, cy, "gtest desenhado (canto superior direito)", 0x00A0A0A0, 0x00101828);
                     serial_write("gtest ok\n"); cy += 16;
                 } else if (strcmp(line, "selftest") == 0) {

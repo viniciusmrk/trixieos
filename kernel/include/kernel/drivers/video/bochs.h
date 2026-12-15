@@ -2,7 +2,7 @@
 #define TRIXIEOS_BOCHS_H
 #include <stdint.h>
 /* Driver da GPU virtual do QEMU (Bochs VGA, PCI 1234:1111).
- * Mesmo papel do igpu na camada gfx2d: "GPU reconhecida" desliga a
+ * Mesmo papel do igpu na camada basicgfx: "GPU reconhecida" desliga a
  * fila de render (todas as CPUs p/ o sistema). O BCS/Intel nao roda
  * nela (sem engine de blit) — o present continua CPU-copy p/ o LFB,
  * igual ao fallback atual; o que se exercita igual e a decisao de

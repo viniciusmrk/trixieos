@@ -137,8 +137,8 @@ pub unsafe extern "C" fn rs_ps2_last_pkt(out: *mut u8) {
 extern "C" {
     fn serial_write(s: *const u8);
     fn serial_write_nolock(s: *const u8);
-    fn gfx2d_width() -> u32;
-    fn gfx2d_height() -> u32;
+    fn basicgfx_width() -> u32;
+    fn basicgfx_height() -> u32;
     fn input_wake_all();
 }
 
@@ -256,7 +256,7 @@ pub extern "C" fn ps2mouse_handle_irq() {
     }
     let b = inb(0x60);
     let obtn = rs_ps2_btn();
-    let r = rs_ps2_feed(b, unsafe { gfx2d_width() }, unsafe { gfx2d_height() });
+    let r = rs_ps2_feed(b, unsafe { basicgfx_width() }, unsafe { basicgfx_height() });
     if r < 1 {
         return;
     }

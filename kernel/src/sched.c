@@ -9,7 +9,7 @@
 #include <kernel/timer.h>
 #include <kernel/vmm.h>
 #include <kernel/vfs.h>
-#include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/video/basicgfx.h>
 
 static uint64_t kernel_cr3;
 
@@ -52,7 +52,7 @@ static inline void sched_lock_release(uint64_t f){
  * sched seta CR0.TS; a primeira SSE/AVX da tarefa nova dispara
  * #NM e so ai salvamos o dono anterior (XSAVE/FXSAVE) e
  * carregamos o dela. Kernel compila -mno-sse; os usos SSE/AVX do
- * kernel (gfx2d) se protegem com guarda explicita (simd_guard),
+ * kernel (basicgfx) se protegem com guarda explicita (simd_guard),
  * que deixa TS setado ao sair. ---- */
 static int fpu_xsave_ok;
 static uint32_t fpu_xsave_size;
@@ -130,7 +130,7 @@ static void fpu_detect(void){
 }
 
 /* Deteccao SIMD por CPU + guarda de contexto p/ SSE/AVX do kernel
- * (compartilhado por memcpy do string.c; o gfx2d mantem a sua
+ * (compartilhado por memcpy do string.c; o basicgfx mantem a sua
  * para os caminhos criticos de apresentacao). */
 static uint8_t simd_save_area[32][4][2048] __attribute__((aligned(64)));
 static int simd_save_depth[32];
@@ -246,11 +246,11 @@ static int worker_cpu_count(void){
     /* Ultimo nucleo reservado INCONDICIONALMENTE por ora.
      * Liberar todos os nucleos com GPU pronta (fila off)
      * congelou o hardware real (desktop travado, sem log):
-     * o gfx2d ainda nao e concorrente-seguro entre CPUs
+     * o basicgfx ainda nao e concorrente-seguro entre CPUs
      * (BMP cache sem lock, BCS/ring) e/ou a troca p/ o ultimo
      * AP expoe corrupcao latente. Volta a reserva do build
      * estavel (HW: 3 workers; QEMU 2vCPU: 1). Reabilitar so
-     * apos auditoria de locks do gfx2d + soak em hardware. */
+     * apos auditoria de locks do basicgfx + soak em hardware. */
     if(n > 1) n = n - 1;
     return n;
 }

@@ -237,7 +237,7 @@ fn parse_manifest(pkg: &mut Pkg, buf: &[u8], len: i32) {
 
 fn dep_known_lib(d: &[u8]) -> bool {
     seq_str(d, b"libc\0")
-        || seq_str(d, b"libgfx2d\0")
+        || seq_str(d, b"libbasicgfx\0")
         || seq_str(d, b"libtrixie\0")
         || seq_str(d, b"libm\0")
 }

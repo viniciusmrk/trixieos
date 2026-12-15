@@ -1,7 +1,7 @@
 build/
 user/rust/logsvc/target/
 kernel/rust/igpu/target/
-kernel/rust/gfx2d/target/
+kernel/rust/basicgfx/target/
 kernel/rust/ahci/target/
 kernel/rust/ps2mouse/target/
 kernel/rust/pmm/target/

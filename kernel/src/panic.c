@@ -5,7 +5,7 @@
 
 /* Early panic/log: writes to VGA text buffer if present.
  * In GOP-only mode, VGA text may not be visible; this is a minimal fallback
- * for early boot diagnostics before gfx2d is initialized. */
+ * for early boot diagnostics before basicgfx is initialized. */
 static volatile uint16_t *const VGA = (volatile uint16_t *)0xB8000;
 static uint32_t vga_row;
 static uint32_t vga_col;

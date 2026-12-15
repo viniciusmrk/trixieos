@@ -3,7 +3,7 @@
 #include <kernel/elf.h>
 #include <kernel/vmm.h>
 #include <kernel/string.h>
-#include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/video/basicgfx.h>
 #include <kernel/drivers/gpu/igpu.h>
 #include <kernel/drivers/input/keyboard.h>
 #include <kernel/drivers/input/ps2mouse.h>
@@ -167,7 +167,7 @@ typedef struct { uint32_t abi_major, abi_minor, engines, max_queues, max_surf_w,
 typedef struct { uint32_t op; int32_t dst_tid, dx, dy; int32_t src_tid, sx, sy, w, h; uint32_t color; } fx_op_t;
 typedef struct { uint32_t version; uint32_t nops; uint64_t ops; uint64_t cmdbuf; uint32_t cmdlen; uint32_t fence_out; uint32_t pad; } fx_submit_t;
 #define FX_SUBMIT_MAX_OPS 64u
-typedef struct { uint32_t ggtt, pitch; int w, h; gfx2d_winbuf_t *wb; uint64_t va; } fx_resolve_t; /* va: flush CPU p/ superficies arbitrarias */
+typedef struct { uint32_t ggtt, pitch; int w, h; basicgfx_winbuf_t *wb; uint64_t va; } fx_resolve_t; /* va: flush CPU p/ superficies arbitrarias */
 
 #define MAX_APP_WINS 16
 static app_win_t app_wins[MAX_APP_WINS];
@@ -201,7 +201,7 @@ static app_win_t *win_current(void){
  * tid 0 = janela do chamador, -2 = backbuffer desktop, senao tid. */
 static int fx_resolve_surf(int32_t tid, fx_resolve_t *r){
     r->ggtt=~0u; r->pitch=0; r->w=0; r->h=0; r->wb=0; r->va=0;
-    if(tid==-2){ r->ggtt=gfx2d_back_ggtt(); r->pitch=gfx2d_back_pitch(); r->w=(int)gfx2d_width(); r->h=(int)gfx2d_height(); }
+    if(tid==-2){ r->ggtt=basicgfx_back_ggtt(); r->pitch=basicgfx_back_pitch(); r->w=(int)basicgfx_width(); r->h=(int)basicgfx_height(); }
     else if(tid>0 && ((uint32_t)tid & 0xFFFF0000u)==0x5F100000u){
         /* handle de superficie arbitraria (0x5F10xxxx): resolve na
          * tabela fx_surfs — blit entre superficies sem janela
@@ -221,7 +221,7 @@ static int fx_resolve_surf(int32_t tid, fx_resolve_t *r){
 const char *syscall_pending_app(void){ return pending_app[0] ? pending_app : 0; }
 void syscall_clear_pending_app(void){ pending_app[0]=0; }
 
-int syscall_win_register(int tid, int x,int y,int w,int h, int wx,int wy,int ww2,int wh2, const char *title, gfx2d_winbuf_t *wb){
+int syscall_win_register(int tid, int x,int y,int w,int h, int wx,int wy,int ww2,int wh2, const char *title, basicgfx_winbuf_t *wb){
     app_win_t *slot=0; int slot_idx=-1;
     for(int i=0;i<MAX_APP_WINS;i++) if(!app_wins[i].used){ slot=&app_wins[i]; slot_idx=i; break; }
     if(!slot) return -1;
@@ -282,12 +282,12 @@ void syscall_set_app_window(int x,int y,int w,int h){
     int tid=sched_current_id(); app_win_t *wn=win_by_tid(tid);
     if(wn){ wn->x=x; wn->y=y; wn->w=w; wn->h=h; }
 }
-void syscall_set_app_winbuf(gfx2d_winbuf_t *wb){
+void syscall_set_app_winbuf(basicgfx_winbuf_t *wb){
     int tid=sched_current_id(); app_win_t *wn=win_by_tid(tid);
     if(wn) wn->wb=wb;
 }
 void syscall_clear_app_window(void){ syscall_win_unregister(sched_current_id()); }
-gfx2d_winbuf_t *syscall_get_app_winbuf(void){ app_win_t *wn=win_current(); return wn?wn->wb:0; }
+basicgfx_winbuf_t *syscall_get_app_winbuf(void){ app_win_t *wn=win_current(); return wn?wn->wb:0; }
 
 static inline void wrmsr(uint32_t msr, uint64_t val){ uint32_t lo=(uint32_t)val, hi=(uint32_t)(val>>32); __asm__ volatile("wrmsr"::"c"(msr),"a"(lo),"d"(hi)); }
 static inline uint64_t rdmsr(uint32_t msr){ uint32_t lo,hi; __asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(msr)); return ((uint64_t)hi<<32)|lo; }
@@ -326,50 +326,50 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             return 0;
         case 10: { /* fb_info(out*) */
             fb_info_t *o = (fb_info_t*)(uintptr_t)f->rdi; app_win_t *wn=win_current();
-            if (o) { if(wn){ o->w=(uint32_t)wn->w; o->h=(uint32_t)wn->h; } else { o->w=gfx2d_width(); o->h=gfx2d_height(); } o->pitch=0; o->bpp=32; }
+            if (o) { if(wn){ o->w=(uint32_t)wn->w; o->h=(uint32_t)wn->h; } else { o->w=basicgfx_width(); o->h=basicgfx_height(); } o->pitch=0; o->bpp=32; }
             return 0;
         }
         case 11: /* fb_clear(rgb) */ {
             app_win_t *wn=win_current();
-            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_clear((uint32_t)f->rdi)) return 0;
-            gfx2d_lock();
-            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_clear((uint32_t)f->rdi); gfx2d_winbuf_unbind(); }
-            else if(wn){ gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); gfx2d_fill_rect(wn->x,wn->y,wn->w,wn->h,(uint32_t)f->rdi); gfx2d_reset_clip(); }
-            else { int cx0,cy0,cx1,cy1; gfx2d_winbuf_unbind(); if(gfx2d_render_clip_state(&cx0,&cy0,&cx1,&cy1)) gfx2d_fill_rect((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0),(uint32_t)f->rdi); else gfx2d_clear((uint32_t)f->rdi); }
-            gfx2d_unlock();
+            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_clear((uint32_t)f->rdi)) return 0;
+            basicgfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_clear((uint32_t)f->rdi); basicgfx_winbuf_unbind(); }
+            else if(wn){ basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h); basicgfx_fill_rect(wn->x,wn->y,wn->w,wn->h,(uint32_t)f->rdi); basicgfx_reset_clip(); }
+            else { int cx0,cy0,cx1,cy1; basicgfx_winbuf_unbind(); if(basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1)) basicgfx_fill_rect((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0),(uint32_t)f->rdi); else basicgfx_clear((uint32_t)f->rdi); }
+            basicgfx_unlock();
             return 0;
         }
         case 12: /* fb_fill_rect(x,y,w,h,rgb) */ {
             int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
-            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_fill(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
-            gfx2d_lock();
-            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); gfx2d_winbuf_unbind(); }
-            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } else { gfx2d_winbuf_unbind(); c_on=gfx2d_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) gfx2d_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } gfx2d_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) gfx2d_reset_clip(); }
-            gfx2d_unlock();
+            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_fill(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
+            basicgfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); basicgfx_winbuf_unbind(); }
+            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h); } else { basicgfx_winbuf_unbind(); c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } basicgfx_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) basicgfx_reset_clip(); }
+            basicgfx_unlock();
             return 0;
         }
         case 13: /* fb_draw_rect(x,y,w,h,rgb) */ {
             int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
-            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_rect(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
-            gfx2d_lock();
-            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); gfx2d_winbuf_unbind(); }
-            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } else { gfx2d_winbuf_unbind(); c_on=gfx2d_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) gfx2d_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } gfx2d_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) gfx2d_reset_clip(); }
-            gfx2d_unlock();
+            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_rect(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
+            basicgfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); basicgfx_winbuf_unbind(); }
+            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h); } else { basicgfx_winbuf_unbind(); c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } basicgfx_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) basicgfx_reset_clip(); }
+            basicgfx_unlock();
             return 0;
         }
         case 14: /* fb_text(x,y,str,fg,bg) */ if (f->rdx) {
             int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
-            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_text(x,y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8)) return 0;
-            gfx2d_lock();
-            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); gfx2d_winbuf_unbind(); }
-            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h); } else { gfx2d_winbuf_unbind(); c_on=gfx2d_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) gfx2d_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } gfx2d_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) gfx2d_reset_clip(); }
-            gfx2d_unlock();
+            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_text(x,y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8)) return 0;
+            basicgfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); basicgfx_winbuf_unbind(); }
+            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h); } else { basicgfx_winbuf_unbind(); c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } basicgfx_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) basicgfx_reset_clip(); }
+            basicgfx_unlock();
         } return 0;
         case 15: /* fb_present */ { 
             app_win_t *wn=win_current(); 
             if(wn && wn->wb){ 
-                gfx2d_lock();
-                gfx2d_winbuf_t *wb=wn->wb;
+                basicgfx_lock();
+                basicgfx_winbuf_t *wb=wn->wb;
                 uint32_t sz = wb->pitch * wb->h;
                 if(wb->buf && sz>0 && sz < 8*1024*1024){
                     /* Superficie unica: buf==display_buf, sem copia.
@@ -381,10 +381,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     if (wb->ggtt_off != ~0u && irongfx_ready()) clflush_range(wb->buf, sz);
                 }
                 wb->dirty=1;
-                gfx2d_unlock();
-            } else if (gfx2d_render_offload_active()) {
-                gfx2d_render_flush_wait(); /* composicao + flush no ultimo nucleo */
-            } else gfx2d_present();
+                basicgfx_unlock();
+            } else if (basicgfx_render_offload_active()) {
+                basicgfx_render_flush_wait(); /* composicao + flush no ultimo nucleo */
+            } else basicgfx_present();
             return 0;
         }
         case 16: { /* get_event(out*, timeout_ms) -> 1 se evento, 0 se timeout */
@@ -465,11 +465,11 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
              * (USB xHCI/EHCI + PS/2/touchpad) num so cursor. Antes o
              * PS/2 era ignorado enquanto houvesse mouse USB "ready". */
             static int cur_mx = -1, cur_my = -1;
-            if (cur_mx < 0) { uint32_t fw=gfx2d_width(), fh=gfx2d_height(); cur_mx = fw?(int)fw/2:400; cur_my = fh?(int)fh/2:300; }
+            if (cur_mx < 0) { uint32_t fw=basicgfx_width(), fh=basicgfx_height(); cur_mx = fw?(int)fw/2:400; cur_my = fh?(int)fh/2:300; }
             { int udx=0, udy=0, pdx=0, pdy=0;
               usb_mouse_get_delta(&udx,&udy); ps2mouse_get_delta(&pdx,&pdy);
               cur_mx += udx + pdx; cur_my += udy + pdy;
-              uint32_t fw=gfx2d_width(), fh=gfx2d_height();
+              uint32_t fw=basicgfx_width(), fh=basicgfx_height();
               if (fw && cur_mx >= (int)fw) cur_mx=(int)fw-1; if (cur_mx<0) cur_mx=0;
               if (fh && cur_my >= (int)fh) cur_my=(int)fh-1; if (cur_my<0) cur_my=0; }
             int mx = cur_mx;
@@ -498,21 +498,21 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 80: /* input_counts: reports USB (low32) | pacotes PS/2 (high32) */ return ((uint64_t)ps2mouse_packet_count() << 32) | usb_mouse_report_count();
         case 19: /* fb_put_pixel(x,y,rgb) */ {
             int x=(int)f->rdi,y=(int)f->rsi; app_win_t *wn=win_current();
-            if(!wn && gfx2d_render_offload_active() && gfx2d_render_enqueue_putpx(x,y,(uint32_t)f->rdx)) return 0;
-            gfx2d_lock();
-            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); gfx2d_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); gfx2d_winbuf_unbind(); }
-            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){x+=wn->x;y+=wn->y;} else { gfx2d_winbuf_unbind(); c_on=gfx2d_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) gfx2d_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } gfx2d_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); if(c_on) gfx2d_reset_clip(); }
-            gfx2d_unlock();
+            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_putpx(x,y,(uint32_t)f->rdx)) return 0;
+            basicgfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); basicgfx_winbuf_unbind(); }
+            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){x+=wn->x;y+=wn->y;} else { basicgfx_winbuf_unbind(); c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } basicgfx_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); if(c_on) basicgfx_reset_clip(); }
+            basicgfx_unlock();
             return 0;
         }
         case 20: /* fb_draw_bmp(path,x,y) */ {
             if(!f->rdi) return (uint64_t)-1;
             int x=(int)f->rsi,y=(int)f->rdx; app_win_t *wn=win_current();
-            gfx2d_lock();
+            basicgfx_lock();
             int r;
-            if(wn && wn->wb){ gfx2d_winbuf_bind(wn->wb); r=gfx2d_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); gfx2d_winbuf_unbind(); }
-            else { if(wn){x+=wn->x;y+=wn->y; gfx2d_set_clip(wn->x,wn->y,wn->w,wn->h);} r=gfx2d_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); if(wn) gfx2d_reset_clip(); }
-            gfx2d_unlock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); r=basicgfx_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); basicgfx_winbuf_unbind(); }
+            else { if(wn){x+=wn->x;y+=wn->y; basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h);} r=basicgfx_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); if(wn) basicgfx_reset_clip(); }
+            basicgfx_unlock();
             return (uint64_t)(int64_t)r;
         }
         case 30: /* vfs_read(path,buf,max) */ {
@@ -571,7 +571,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             /* Sem preempcao aqui: senao o scheduler volta com o CR3 de
              * usuario no meio do winbuf_create e o memset faulta. */
             __asm__ volatile("cli");
-            uint32_t sw=gfx2d_width(), sh=gfx2d_height();
+            uint32_t sw=basicgfx_width(), sh=basicgfx_height();
             int ww=(int)sw-160, wh=(int)sh-180;
             if(ww<480) ww=480; if(ww>900) ww=900;
             if(wh<340) wh=340; if(wh>620) wh=620;
@@ -580,10 +580,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(is_calc){ ww=340; wh=480; }
             int wx=((int)sw-ww)/2, wy=52;
             int cx=wx+1, cy=wy+34, cw=ww-2, ch=wh-35;
-            gfx2d_winbuf_t *wb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch);
+            basicgfx_winbuf_t *wb=basicgfx_winbuf_create((uint32_t)cw,(uint32_t)ch);
             if(!wb){ if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3); __asm__ volatile("sti"); return (uint64_t)-1; }
             int win_slot = syscall_win_register(-1,cx,cy,cw,ch,wx,wy,ww,wh,tbuf,wb);
-            if(win_slot<0){ gfx2d_winbuf_destroy(wb); if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3); __asm__ volatile("sti"); return (uint64_t)-1; }
+            if(win_slot<0){ basicgfx_winbuf_destroy(wb); if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3); __asm__ volatile("sti"); return (uint64_t)-1; }
             /* Load do ELF (IO de disco) FORA do cli: com interrupts
              * desligados segurava a CPU por dezenas de ms e travava o
              * sistema ao abrir app. Apos o sti a preempcao pode trocar
@@ -594,7 +594,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(proc_exec_tid(pbuf,0,&spawned_tid)!=0){
                 __asm__ volatile("cli");
                 if(saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
-                win_attach_slot(win_slot,-1); syscall_win_unregister(-1); gfx2d_winbuf_destroy(wb);
+                win_attach_slot(win_slot,-1); syscall_win_unregister(-1); basicgfx_winbuf_destroy(wb);
                 if(saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
                 __asm__ volatile("sti"); return (uint64_t)-1;
             }
@@ -619,11 +619,11 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                  * focada para sempre e engole o teclado) */
                 int tst = sched_task_state(wn->tid);
                 if(wn->tid>0 && (tst<0 || tst==TASK_DEAD || tst==TASK_ZOMBIE)){
-                    gfx2d_winbuf_t *wb=wn->wb;
+                    basicgfx_winbuf_t *wb=wn->wb;
                     int dead_tid=wn->tid;
                     syscall_win_unregister(dead_tid);
-                    if(wb){ gfx2d_lock(); gfx2d_winbuf_destroy(wb); gfx2d_unlock(); }
-                    gfx2d_winbuf_free_zombies_for(dead_tid);
+                    if(wb){ basicgfx_lock(); basicgfx_winbuf_destroy(wb); basicgfx_unlock(); }
+                    basicgfx_winbuf_free_zombies_for(dead_tid);
                     fx_surf_free_owner(dead_tid); fx_ctx_free_owner(dead_tid); fx_queue_free_owner(dead_tid);
                     sched_reap_task(dead_tid); /* libera stack + paginas do processo */
                     if(focused_app_tid==dead_tid) focused_app_tid=0;
@@ -644,21 +644,21 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 61: { /* win_blit(tid): copia winbuf da janela p/ framebuffer (sem present) */
             int tid=(int)f->rdi; app_win_t *wn=win_by_tid(tid);
             if(!wn||!wn->wb) return (uint64_t)-1;
-            if (gfx2d_render_offload_active() && gfx2d_render_enqueue_blit(wn->wb, wn->x, wn->y)) return 0; /* blit no nucleo de render */
+            if (basicgfx_render_offload_active() && basicgfx_render_enqueue_blit(wn->wb, wn->x, wn->y)) return 0; /* blit no nucleo de render */
             /* winbuf/backbuffer podem nao estar mapeados no CR3 do chamador */
             uint64_t saved_cr3 = sched_current_cr3();
             if (saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
             __asm__ volatile("cli");
-            gfx2d_lock();
+            basicgfx_lock();
             /* Composicao na GPU (IronGFX/BCS): conteudo da janela vai
              * winbuf->backbuffer por XY_SRC_COPY_BLT; sem GPU/sem GGTT
              * cai no memcpy CPU clipado. Assincrono — a fence do
              * present (mesmo ring) garante a ordem. */
-            if (!gfx2d_winbuf_blit_gpu(wn->wb, wn->x, wn->y)) {
-                int cx0,cy0,cx1,cy1; if(gfx2d_render_clip_state(&cx0,&cy0,&cx1,&cy1)) gfx2d_winbuf_blit_clip(wn->wb,wn->x,wn->y,cx0,cy0,cx1,cy1); else gfx2d_winbuf_blit(wn->wb, wn->x, wn->y);
+            if (!basicgfx_winbuf_blit_gpu(wn->wb, wn->x, wn->y)) {
+                int cx0,cy0,cx1,cy1; if(basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1)) basicgfx_winbuf_blit_clip(wn->wb,wn->x,wn->y,cx0,cy0,cx1,cy1); else basicgfx_winbuf_blit(wn->wb, wn->x, wn->y);
             }
-            gfx2d_winbuf_clear_dirty(wn->wb);
-            gfx2d_unlock();
+            basicgfx_winbuf_clear_dirty(wn->wb);
+            basicgfx_unlock();
             __asm__ volatile("sti");
             if (saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
             return 0;
@@ -693,9 +693,9 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 uint64_t saved_cr3 = sched_current_cr3();
                 if (saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
                 __asm__ volatile("cli");
-                gfx2d_winbuf_t *nwb=gfx2d_winbuf_create((uint32_t)cw,(uint32_t)ch);
+                basicgfx_winbuf_t *nwb=basicgfx_winbuf_create((uint32_t)cw,(uint32_t)ch);
                 if(nwb){
-                    gfx2d_lock();
+                    basicgfx_lock();
                     int copy_w = wn->w<cw?wn->w:cw;
                     int copy_h = wn->h<ch?wn->h:ch;
                     for(int row=0; row<copy_h; row++)
@@ -704,10 +704,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                         memcpy(nwb->display_buf, nwb->buf, (size_t)nwb->pitch*(uint32_t)ch);
                         if (nwb->ggtt_off != ~0u && irongfx_ready()) clflush_range(nwb->display_buf, (unsigned long)nwb->pitch * (unsigned long)ch);
                     }
-                    gfx2d_winbuf_t *old=wn->wb;
+                    basicgfx_winbuf_t *old=wn->wb;
                     wn->wb=nwb; wn->w=cw; wn->h=ch; wn->wb->dirty=1;
-                    gfx2d_winbuf_destroy(old); /* devolve paginas/VA (ainda sob o gfx_lock) */
-                    gfx2d_unlock();
+                    basicgfx_winbuf_destroy(old); /* devolve paginas/VA (ainda sob o gfx_lock) */
+                    basicgfx_unlock();
                 }
                 __asm__ volatile("sti");
                 if (saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
@@ -743,10 +743,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             return 0;
         }
         case 71: /* fb_set_clip(x,y,w,h): clip do produtor (damage) p/ fila */
-            gfx2d_render_set_clip((int)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10);
+            basicgfx_render_set_clip((int)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10);
             return 0;
         case 72: /* fb_reset_clip */
-            gfx2d_render_reset_clip();
+            basicgfx_render_reset_clip();
             return 0;
         case 76: /* cursor_set_pos(x,y): 1 se cursor HW ativo (servidor dispensa cursor software) */
             if (igpu_cursor_active()) { igpu_cursor_set_pos((int)f->rdi,(int)f->rsi); return 1; }
@@ -775,19 +775,19 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             return (uint64_t)(int64_t)app_install_pkg(pbuf);
         }
         case 73: { /* render_stats(out*): telemetria da fila de render */
-            gfx_render_stats_t *o=(gfx_render_stats_t*)(uintptr_t)f->rdi;
+            basicgfx_render_stats_t *o=(basicgfx_render_stats_t*)(uintptr_t)f->rdi;
             if(!o) return (uint64_t)-1;
-            gfx2d_render_stats(o);
+            basicgfx_render_stats(o);
             return 0;
         }
         case 67: { /* draw_bmp_scaled(path,x,y,w,h,radius) */
             if(!f->rdi) return (uint64_t)-1;
-            if(!win_current() && gfx2d_render_offload_active() && gfx2d_render_enqueue_bmp((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9)) return 0;
-            gfx2d_lock();
-            { int cx0,cy0,cx1,cy1; int c_on=gfx2d_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) gfx2d_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0));
-              int r=gfx2d_draw_bmp_file_scaled_r((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9);
-              if(c_on) gfx2d_reset_clip();
-              gfx2d_unlock();
+            if(!win_current() && basicgfx_render_offload_active() && basicgfx_render_enqueue_bmp((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9)) return 0;
+            basicgfx_lock();
+            { int cx0,cy0,cx1,cy1; int c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0));
+              int r=basicgfx_draw_bmp_file_scaled_r((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9);
+              if(c_on) basicgfx_reset_clip();
+              basicgfx_unlock();
               return (uint64_t)(int64_t)r; }
         }
         case 50: { /* open(path,flags) */ if(!f->rdi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_open((const char*)(uintptr_t)f->rdi,(uint32_t)f->rsi); }
@@ -804,16 +804,16 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
             uint64_t cr3=sched_current_cr3();
             if(!cr3) return (uint64_t)-1;
-            gfx2d_lock();
+            basicgfx_lock();
             app_win_t *wn=win_current();
-            if(!wn||!wn->wb||!wn->wb->buf){ gfx2d_unlock(); return (uint64_t)-1; }
-            gfx2d_winbuf_t *wb=wn->wb;
+            if(!wn||!wn->wb||!wn->wb->buf){ basicgfx_unlock(); return (uint64_t)-1; }
+            basicgfx_winbuf_t *wb=wn->wb;
             /* Offset intra-pagina do buffer (defensivo: winbuf PMM e'
              * alinhado, mas o mesmo furo do desktop nao pode voltar). */
             uint64_t sbase81=(uint64_t)(uintptr_t)wb->buf;
             uint32_t soff81=(uint32_t)(sbase81 & 4095ull);
             uint32_t npages=(uint32_t)(((uint64_t)soff81 + (uint64_t)wb->pitch*wb->h + 4095ull)/4096ull);
-            if(npages==0||npages>FX_ARENA_PAGES){ gfx2d_unlock(); return (uint64_t)-1; }
+            if(npages==0||npages>FX_ARENA_PAGES){ basicgfx_unlock(); return (uint64_t)-1; }
             /* Marca ANTES de soltar o lock: destroy vira zumbi e as
              * paginas ficam vivas durante o mapeamento. O loop roda
              * FORA do gfx_lock — segura-lo atraves de shootdowns de
@@ -824,7 +824,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             uint32_t sw=wb->w, sh=wb->h, spitch=wb->pitch, sgen=wb->gen;
             uint32_t sgpu=(wb->ggtt_off!=~0u && irongfx_ready())?1u:0u;
             int owner=wb->owner_tid;
-            gfx2d_unlock();
+            basicgfx_unlock();
             uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
             uint64_t *phys=(uint64_t*)kmalloc((size_t)npages*sizeof(uint64_t));
             if(!phys) return (uint64_t)-1;
@@ -840,9 +840,9 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             }
             kfree(phys);
             if(!ok) return (uint64_t)-1;
-            gfx2d_lock();
-            gfx2d_winbuf_free_zombies_for(owner);
-            gfx2d_unlock();
+            basicgfx_lock();
+            basicgfx_winbuf_free_zombies_for(owner);
+            basicgfx_unlock();
             o->va=FX_ARENA_VA+soff81; o->w=sw; o->h=sh; o->pitch=spitch;
             o->gpu=sgpu; o->gen=sgen; o->pad=sw?(spitch/sw):4u; /* bpp (3 ou 4) */
             return 0;
@@ -852,18 +852,18 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             int x=(int)f->rdi, y=(int)f->rsi, w=(int)f->rdx, h=(int)f->r10;
             app_win_t *wn=win_current();
             if(!wn||!wn->wb||!wn->wb->buf) return (uint64_t)-1;
-            gfx2d_winbuf_t *wb=wn->wb;
+            basicgfx_winbuf_t *wb=wn->wb;
             if(x<0) x=0; if(y<0) y=0;
             if(x>=(int)wb->w||y>=(int)wb->h) return 0;
             if(x+w>(int)wb->w) w=(int)wb->w-x;
             if(y+h>(int)wb->h) h=(int)wb->h-y;
             if(w<=0||h<=0) return 0;
-            gfx2d_lock();
+            basicgfx_lock();
             if(wb->ggtt_off!=~0u && irongfx_ready()){
                 for(int r=0;r<h;r++) clflush_range(wb->buf + (size_t)(y+r)*wb->pitch + (size_t)x*4u, (size_t)w*4u);
             }
             wb->dirty=1;
-            gfx2d_unlock();
+            basicgfx_unlock();
             return 0;
         }
         case 84: { /* fx_copy_gpu(desc*): copia BCS sincrona entre
@@ -873,13 +873,13 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(!ud) return (uint64_t)-1;
             touch_user_range((uint64_t)(uintptr_t)ud, sizeof(*ud));
             fx_copy_t d=*ud;
-            gfx2d_winbuf_t *dwb=0,*swb=0;
+            basicgfx_winbuf_t *dwb=0,*swb=0;
             uint32_t dgg=~0u,sgg=~0u,dp=0,sp=0; int dw=0,dh=0,sw=0,sh=0;
             if(d.dst_tid==0){ app_win_t *wn=win_current(); if(wn&&wn->wb){ dwb=wn->wb; dgg=dwb->ggtt_off; dp=dwb->pitch; dw=(int)dwb->w; dh=(int)dwb->h; } }
-            else if(d.dst_tid==-2){ dgg=gfx2d_back_ggtt(); dp=gfx2d_back_pitch(); dw=(int)gfx2d_width(); dh=(int)gfx2d_height(); }
+            else if(d.dst_tid==-2){ dgg=basicgfx_back_ggtt(); dp=basicgfx_back_pitch(); dw=(int)basicgfx_width(); dh=(int)basicgfx_height(); }
             else { app_win_t *wn=win_by_tid(d.dst_tid); if(wn&&wn->wb){ dwb=wn->wb; dgg=dwb->ggtt_off; dp=dwb->pitch; dw=(int)dwb->w; dh=(int)dwb->h; } }
             if(d.src_tid==0){ app_win_t *wn=win_current(); if(wn&&wn->wb){ swb=wn->wb; sgg=swb->ggtt_off; sp=swb->pitch; sw=(int)swb->w; sh=(int)swb->h; } }
-            else if(d.src_tid==-2){ sgg=gfx2d_back_ggtt(); sp=gfx2d_back_pitch(); sw=(int)gfx2d_width(); sh=(int)gfx2d_height(); }
+            else if(d.src_tid==-2){ sgg=basicgfx_back_ggtt(); sp=basicgfx_back_pitch(); sw=(int)basicgfx_width(); sh=(int)basicgfx_height(); }
             else { app_win_t *wn=win_by_tid(d.src_tid); if(wn&&wn->wb){ swb=wn->wb; sgg=swb->ggtt_off; sp=swb->pitch; sw=(int)swb->w; sh=(int)swb->h; } }
             if(dgg==~0u||sgg==~0u||!dp||!sp||!irongfx_ready()) return (uint64_t)-1;
             int w=d.w,h=d.h;
@@ -889,7 +889,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(w>sw-d.sx) w=sw-d.sx;
             if(h>sh-d.sy) h=sh-d.sy;
             if(w<=0||h<=0) return 0;
-            gfx2d_lock();
+            basicgfx_lock();
             if(swb && swb->buf){
                 for(int r=0;r<h;r++) clflush_range(swb->buf + (size_t)(d.sy+r)*sp + (size_t)d.sx*4u, (size_t)w*4u);
             }
@@ -898,7 +898,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 if(dwb) dwb->dirty=1;
                 else irongfx_mark_desktop_dirty((uint32_t)d.dx,(uint32_t)d.dy,(uint32_t)w,(uint32_t)h);
             }
-            gfx2d_unlock();
+            basicgfx_unlock();
             return rc==0?0:(uint64_t)-1;
         }
         case 88: { /* fx_map_desktop(out*): servidor mapeia o backbuffer e
@@ -911,13 +911,13 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
             uint64_t cr3=sched_current_cr3();
             if(!cr3) return (uint64_t)-1;
-            gfx2d_lock();
-            gfx2d_set_flip_hold(1);
+            basicgfx_lock();
+            basicgfx_set_flip_hold(1);
             uint8_t *sbuf=0;
-            if(gfx2d_back_surface(&sbuf)!=0 || !sbuf){ gfx2d_unlock(); return (uint64_t)-1; }
-            uint32_t sw=gfx2d_width(), sh=gfx2d_height(), spitch=gfx2d_back_pitch();
-            uint32_t sgpu=(gfx2d_back_ggtt()!=~0u && irongfx_ready())?1u:0u;
-            gfx2d_unlock();
+            if(basicgfx_back_surface(&sbuf)!=0 || !sbuf){ basicgfx_unlock(); return (uint64_t)-1; }
+            uint32_t sw=basicgfx_width(), sh=basicgfx_height(), spitch=basicgfx_back_pitch();
+            uint32_t sgpu=(basicgfx_back_ggtt()!=~0u && irongfx_ready())?1u:0u;
+            basicgfx_unlock();
             /* Coleta a partir da PAGINA alinhada do backbuffer: o
              * back pode vir de kmalloc (offset intra-pagina != 0);
              * coletar sbuf+i*4096 preservava o offset na pagina 0 e
@@ -960,7 +960,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 if (!bad_logged) { bad_logged = 1; serial_write("[KLOG] fx_desktop_present recusado: handle/dono invalido\n"); }
                 return (uint64_t)-1;
             }
-            gfx2d_present_rect((int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8);
+            basicgfx_present_rect((int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8);
             return 0;
         }
         case 92: { /* fx_surface_create(w,h,out*): superficie arbitrária mapeada */
@@ -968,8 +968,8 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             uint32_t w=(uint32_t)f->rdi, h=(uint32_t)f->rsi;
             if(!o || !w || !h || w>8192u || h>8192u) return (uint64_t)-1;
             touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
-            uint32_t bpp = (gfx2d_width() && gfx2d_back_pitch()/gfx2d_width()==3) ? 3u : 4u;
-            if (gfx2d_back_pitch() && gfx2d_width()) bpp = gfx2d_back_pitch()/gfx2d_width();
+            uint32_t bpp = (basicgfx_width() && basicgfx_back_pitch()/basicgfx_width()==3) ? 3u : 4u;
+            if (basicgfx_back_pitch() && basicgfx_width()) bpp = basicgfx_back_pitch()/basicgfx_width();
             if (bpp!=3 && bpp!=4) bpp=4;
             return fx_surf_create_impl(w,h,bpp,bpp==3?2u:1u,o)==0 ? 0 : (uint64_t)-1;
         }
@@ -1120,7 +1120,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             const char *p=(const char*)(uintptr_t)f->rdi;
             if(!p) return (uint64_t)-1;
             char pbuf[160]; int pi=0; for(; pi<159 && p[pi]; pi++) pbuf[pi]=p[pi]; pbuf[pi]=0;
-            gfx2d_warm_bmp_file(pbuf,(int)f->rsi,(int)f->rdx);
+            basicgfx_warm_bmp_file(pbuf,(int)f->rsi,(int)f->rdx);
             return 0;
         }
         case 94: { /* fx_caps_query(out*): caps 1.1 versionado */
@@ -1222,7 +1222,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 } else bad=1; /* op reservada/desconhecida: rejeita atomico */
             }
             if(bad){ kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-1; }
-            gfx2d_lock();
+            basicgfx_lock();
             for(uint32_t i=0;i<s.nops;i++) if((ops[i].op==FX_OP_COPY||ops[i].op==FX_OP_PRESENT) && !skip[i]){
                 const char *sbuf = rs[i].wb ? (const char*)rs[i].wb->buf : (const char*)(uintptr_t)rs[i].va;
                 if(sbuf){
@@ -1230,7 +1230,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                         clflush_range(sbuf + (size_t)(ops[i].sy+r)*rs[i].pitch + (size_t)ops[i].sx*4u, (size_t)ops[i].w*4u);
                 }
             }
-            if(irongfx_begin()!=0){ gfx2d_unlock(); kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-3; }
+            if(irongfx_begin()!=0){ basicgfx_unlock(); kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-3; }
             for(uint32_t i=0;i<s.nops;i++){
                 if(skip[i]) continue;
                 fx_op_t *op=&ops[i];
@@ -1247,7 +1247,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 }
             }
             fence_out=irongfx_end_fence();
-            gfx2d_unlock();
+            basicgfx_unlock();
             kfree(ops); kfree(rd); kfree(rs); kfree(skip);
             if(!fence_out) return (uint64_t)(int64_t)-3;
             s.fence_out=fence_out; *us=s;

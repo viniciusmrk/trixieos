@@ -1,8 +1,8 @@
 [package]
-name = "trixie-gfx2d"
+name = "trixie-basicgfx"
 version = "0.1.0"
 edition = "2021"
-description = "gfx2d do TrixieOS em Rust (migracao hibrida, incumbente C em gfx2d.c)"
+description = "basicgfx do TrixieOS em Rust (migracao hibrida, incumbente C em basicgfx.c)"
 
 [lib]
 crate-type = ["staticlib"]

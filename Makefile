@@ -40,8 +40,8 @@ $(error cargo nao encontrado: instale o Rustup (~/.cargo/bin/cargo) e rode com P
 endif
 RS_IGPU_DIR := kernel/rust/igpu
 RS_IGPU_LIB := $(RS_IGPU_DIR)/target/x86_64-unknown-none/release/libtrixie_igpu.a
-RS_GFX_DIR := kernel/rust/gfx2d
-RS_GFX_LIB := $(RS_GFX_DIR)/target/x86_64-unknown-none/release/libtrixie_gfx2d.a
+RS_GFX_DIR := kernel/rust/basicgfx
+RS_GFX_LIB := $(RS_GFX_DIR)/target/x86_64-unknown-none/release/libtrixie_basicgfx.a
 RS_AHCI_DIR := kernel/rust/ahci
 RS_AHCI_LIB := $(RS_AHCI_DIR)/target/x86_64-unknown-none/release/libtrixie_ahci.a
 RS_PS2_DIR := kernel/rust/ps2mouse
@@ -82,7 +82,7 @@ $(KERNEL_FLAT): $(KERNEL_STAGE1)
 $(KERNEL_BIN): $(KERNEL_FLAT) scripts/gen_initramfs.py | dirs
 	@mkdir -p $(RAMDISK_ROOT)
 	cp $(KERNEL_FLAT) $(RAMDISK_ROOT)/kernel.bin
-	@printf 'sata/ahci\nusb/xhci-ehci\ngpu/igpu\nvideo/gfx2d\ninput/keyboard\ninput/ps2mouse\n' > $(RAMDISK_ROOT)/drivers.txt
+	@printf 'sata/ahci\nusb/xhci-ehci\ngpu/igpu\nvideo/basicgfx\ninput/keyboard\ninput/ps2mouse\n' > $(RAMDISK_ROOT)/drivers.txt
 	python3 scripts/gen_initramfs.py $(RAMDISK_ROOT) $@
 	@echo "Kernel BIN (ramdisk): $(KERNEL_BIN)"
 
@@ -122,12 +122,12 @@ $(BUILD)/%.o: kernel/src/%.c | dirs $(BUILD)/buildnum.h
 $(BUILD)/initramfs_%.o: kernel/initramfs/%.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# So o gfx2d compila com -O2 (hotspot de pixels sobre buffers da CPU).
+# So o basicgfx compila com -O2 (hotspot de pixels sobre buffers da CPU).
 # USB/PS2/AHCI/IGPU ficam em -O0: sao drivers de DMA/MMIO com rings
 # escritos pelo hardware sem volatile — -O2 ali e risco sem ganho.
 # SSE segue desligado no codigo geral via CFLAGS (so funcoes com
 # target especifico emitem SSE2/AVX2).
-$(BUILD)/drv_gfx2d.o: kernel/drivers/video/gfx2d.c | dirs $(BUILD)/buildnum.h
+$(BUILD)/drv_basicgfx.o: kernel/drivers/video/basicgfx.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -O2 -c $< -o $@
 
 $(BUILD)/drv_%.o: %.c | dirs $(BUILD)/buildnum.h

@@ -8,7 +8,7 @@
 #include <kernel/lapic.h>
 #include <kernel/port.h>
 #include <kernel/sched.h>
-#include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/video/basicgfx.h>
 #include <kernel/drivers/gpu/igpu.h>
 #include <kernel/smp.h>
 #include <stdint.h>
@@ -137,7 +137,7 @@ uint64_t isr_handler(struct interrupt_frame *f) {
     }
     /* Renderizacao: drena a fila de composicao (ultimo nucleo) */
     if (f->int_no == 0xFA) {
-        gfx2d_render_drain();
+        basicgfx_render_drain();
         lapic_eoi();
         return (uint64_t)f;
     }

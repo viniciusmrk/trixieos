@@ -1,7 +1,7 @@
 #ifndef TRIXIEOS_SYSCALL_H
 #define TRIXIEOS_SYSCALL_H
 #include <stdint.h>
-#include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/video/basicgfx.h>
 typedef struct {
     uint64_t rax, rdi, rsi, rdx, r10, r8, r9;
     uint64_t r15, r14, r13, r12, rbp, rbx;
@@ -13,7 +13,7 @@ typedef struct app_win {
     int x,y,w,h;          /* content area */
     int wx,wy,ww,wh;      /* window chrome */
     char title[48];
-    gfx2d_winbuf_t *wb;
+    basicgfx_winbuf_t *wb;
     app_event_t q[32];
     int qh, qt, qc;
     int minimized, maximized;
@@ -25,10 +25,10 @@ int proc_last_task_id(void);
 const char *syscall_pending_app(void);
 void syscall_clear_pending_app(void);
 void syscall_set_app_window(int x,int y,int w,int h);
-void syscall_set_app_winbuf(gfx2d_winbuf_t *wb);
-gfx2d_winbuf_t *syscall_get_app_winbuf(void);
+void syscall_set_app_winbuf(basicgfx_winbuf_t *wb);
+basicgfx_winbuf_t *syscall_get_app_winbuf(void);
 void syscall_clear_app_window(void);
-int syscall_win_register(int tid, int x,int y,int w,int h, int wx,int wy,int ww,int wh, const char *title, gfx2d_winbuf_t *wb);
+int syscall_win_register(int tid, int x,int y,int w,int h, int wx,int wy,int ww,int wh, const char *title, basicgfx_winbuf_t *wb);
 void syscall_win_unregister(int tid);
 void syscall_win_set_focus(int tid);
 int  syscall_win_focused_tid(void);

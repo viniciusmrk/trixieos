@@ -6,7 +6,7 @@
 #include <kernel/string.h>
 #include <kernel/timer.h>
 #include <kernel/drivers/input/keyboard.h>
-#include <kernel/drivers/video/gfx2d.h>
+#include <kernel/drivers/video/basicgfx.h>
 #include <kernel/blk.h>
 #include <kernel/sched.h>
 #include <kernel/spinlock.h>
@@ -55,7 +55,7 @@ static void op_enable_mmio(uint8_t bus, uint8_t slot, uint8_t func){
 static int op_blk_register(void *bd){ return blk_register((block_device_t*)bd); }
 static void op_kbd(uint8_t c){ keyboard_push((char)c); }
 static void op_wake(void){ input_wake_all(); }
-static uint64_t op_fb_wh(void){ gfx_fb_t fb; gfx2d_get_fb(&fb); return ((uint64_t)fb.height<<32) | fb.width; }
+static uint64_t op_fb_wh(void){ basicgfx_fb_t fb; basicgfx_get_fb(&fb); return ((uint64_t)fb.height<<32) | fb.width; }
 
 static const usb_ops_t usb_ops = {
     .serial = op_serial,

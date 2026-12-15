@@ -157,7 +157,7 @@ static int txpk_extract(const char *pkg_path, const char *id){
 }
 
 static int dep_is_known(const char *d){
-    return strcmp(d,"libc")==0 || strcmp(d,"libgfx2d")==0 || strcmp(d,"libtrixie")==0 || strcmp(d,"libm")==0;
+    return strcmp(d,"libc")==0 || strcmp(d,"libbasicgfx")==0 || strcmp(d,"libtrixie")==0 || strcmp(d,"libm")==0;
 }
 /* Dependencia satisfeita: lib do sistema OU app instalado (pasta ou
  * arquivo .txpk presente em /aplicativos). */
