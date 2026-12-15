@@ -56,8 +56,10 @@ RS_USB_DIR := kernel/rust/usb
 RS_USB_LIB := $(RS_USB_DIR)/target/x86_64-unknown-none/release/libtrixie_usb.a
 RS_PCI_DIR := kernel/rust/pci
 RS_PCI_LIB := $(RS_PCI_DIR)/target/x86_64-unknown-none/release/libtrixie_pci.a
-OBJS_NORAM += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB)
-OBJS += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB)
+RS_IRONGFX_DIR := kernel/rust/irongfx
+RS_IRONGFX_LIB := $(RS_IRONGFX_DIR)/target/x86_64-unknown-none/release/libtrixie_irongfx_kernel.a
+OBJS_NORAM += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB)
+OBJS += $(RS_IGPU_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB)
 
 vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
 
@@ -159,6 +161,9 @@ $(RS_USB_LIB): $(RS_USB_DIR)/src/lib.rs $(RS_USB_DIR)/Cargo.toml
 
 $(RS_PCI_LIB): $(RS_PCI_DIR)/src/lib.rs $(RS_PCI_DIR)/Cargo.toml
 	cd $(RS_PCI_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
+
+$(RS_IRONGFX_LIB): $(RS_IRONGFX_DIR)/src/lib.rs $(RS_IRONGFX_DIR)/Cargo.toml
+	cd $(RS_IRONGFX_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
 
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@

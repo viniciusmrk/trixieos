@@ -1965,13 +1965,24 @@ fn present_locked() {
                     if FLIP_HOLD != 0 {
                         let scr3 = (gops().current_cr3)();
                         if scr3 != 0 {
-                            (gops().map_range_in)(
+                            let mrc = (gops().map_range_in)(
                                 scr3 as *mut u8,
                                 FX_ARENA_VA_FLIP,
                                 FLIP_PHYS[FLIP_DRAW as usize].as_ptr(),
                                 FLIP_NPAGES,
                                 VMM_PRESENT | VMM_WRITE | VMM_USER,
                             );
+                            if mrc != 0 {
+                                static mut REMAP_FAIL_LOGGED: i32 = 0;
+                                if REMAP_FAIL_LOGGED == 0 {
+                                    REMAP_FAIL_LOGGED = 1;
+                                    sl(b"[KLOG] BasicGfx: remap flip FALHOU draw=\0");
+                                    sdec(FLIP_DRAW as u32);
+                                    sl(b" phys0=\0");
+                                    shex(FLIP_PHYS[FLIP_DRAW as usize][0] as u32);
+                                    sl(b"\n\0");
+                                }
+                            }
                             (gops().switch_pml4)(scr3 as *mut u8);
                         }
                     }

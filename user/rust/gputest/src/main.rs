@@ -421,6 +421,26 @@ pub extern "C" fn _start() -> ! {
                 if !ok {
                     quad_dbg(b"quad-dbg", &b);
                 }
+                // quadcpu: copia A->B por memcpy CPU (mapeamentos).
+                // ok aqui + quad fail = GPU le pagina velha de A.
+                {
+                    let mut r = 0i32;
+                    while r < 64 {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                a.base.add((r as usize) * a.pitch as usize),
+                                b.base.add((r as usize) * b.pitch as usize),
+                                64 * 4,
+                            );
+                        }
+                        r += 1;
+                    }
+                    let okc = px(&b, 4, 4) == 0xFF0000 && px(&b, 60, 60) == 0xFFFF00;
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST quadcpu=");
+                    ln.s(if okc { b"ok" } else { b"fail" });
+                    ln.emit();
+                }
             }
 
             // 6b2) quad2: mesmo padrao numa superficie FRESCA (nunca
@@ -821,6 +841,19 @@ pub extern "C" fn _start() -> ! {
             // do frontbuffer na posicao conteudo. E' o caminho que
             // fragmentava em HW e o scan de superficie nao via.
             if windowed {
+                // Sinal visivel imediato de que a suite de janela
+                // esta' rodando (mesmo se um item travar depois).
+                trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x101418);
+                trixie_irongfx::fx_text(
+                    &mut ws,
+                    40,
+                    60,
+                    b"GPUTEST RODANDO...\0".as_ptr(),
+                    0xFFFFFF,
+                    0x101418,
+                );
+                trixie_irongfx::fx_present(&mut ws);
+                slp(120);
                 let tid = sc(44, 0, 0, 0, 0, 0, 0) as i32;
                 let mut wn = WinInfo {
                     tid: 0, x: 0, y: 0, w: 0, h: 0, wx: 0, wy: 0, ww: 0, wh: 0,
@@ -842,6 +875,37 @@ pub extern "C" fn _start() -> ! {
                 };
                 let mut q: FxQueue = core::mem::zeroed();
                 let qok = trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0;
+
+                // winbuf: conteudo da propria janela lido pela fila
+                // (src_tid=0). Se isto falha, o desenho nao pousou no
+                // winbuf; se passa mas winback falha, e' o servidor.
+                {
+                    draw_quad(&mut ws);
+                    trixie_irongfx::fx_present(&mut ws);
+                    slp(150);
+                    let mut ok = false;
+                    let (mut g1, mut g4) = (0u32, 0u32);
+                    if qok && ws.w > 48 && ws.h > 48 {
+                        g1 = sample_copy(&mut q, &b, 0, 10, 10);
+                        g4 = sample_copy(&mut q, &b, 0, ws.w as i32 - 18, ws.h as i32 - 18);
+                        ok = g1 == 0xFF0000 && g4 == 0xFFFF00;
+                    }
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST winbuf=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok {
+                        fail = true;
+                    }
+                    ln.emit();
+                    if !ok {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST winbuf-dbg TL=");
+                        d.hex6(g1);
+                        d.s(b" BR=");
+                        d.hex6(g4);
+                        d.emit();
+                    }
+                }
 
                 // winquad: padrao completo + readback front e back.
                 {
@@ -1017,9 +1081,18 @@ pub extern "C" fn _start() -> ! {
                         let _ = sc(66, tid as i64, owx as i64, owy as i64, oww as i64, owh as i64, 0);
                         slp(250);
                         trixie_irongfx::fx_check(&mut ws);
-                        draw_quad(&mut ws);
-                        trixie_irongfx::fx_present(&mut ws);
+                        if ws.mapped != 0 {
+                            draw_quad(&mut ws);
+                            trixie_irongfx::fx_present(&mut ws);
+                        }
                         slp(300);
+                        // O fx_map do fx_check desmapeia a arena inteira
+                        // do chamador: A/B ficam pendurados (VA morto).
+                        // Recria as duas p/ os itens seguintes (stress).
+                        let _ = trixie_irongfx::fx_surface_destroy(&mut a);
+                        let _ = trixie_irongfx::fx_surface_destroy(&mut b);
+                        let _ = trixie_irongfx::fx_surface_create2(&mut a, 64, 64, FX_FMT_ARGB8888);
+                        let _ = trixie_irongfx::fx_surface_create2(&mut b, 64, 64, FX_FMT_DEPTH24);
                     }
                     let mut ln = Line::new();
                     ln.s(b"[KLOG] GPUTEST winresize=");

@@ -1,0 +1,15 @@
+[package]
+name = "trixie-irongfx-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "IronGFX kernel: fachada publica de desenho/apresentacao do TrixieOS em Rust (shim C fino em kernel/src/irongfx.c)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false
