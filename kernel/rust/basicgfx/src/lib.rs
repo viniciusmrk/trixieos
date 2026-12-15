@@ -749,6 +749,7 @@ static mut FLIP_FREE: i32 = 2;
 static mut FLIP_READY: i32 = 0;
 static mut FLIP_ENABLED: i32 = 0;
 static mut FLIP_HOLD: i32 = 0;
+static mut FLIP_REMAP_CR3: u64 = 0;
 const FX_ARENA_VA_FLIP: u64 = 0x1000_0000;
 const FLIP_MAX_PAGES: usize = 2048;
 static mut FLIP_PHYS: [[u64; FLIP_MAX_PAGES]; 3] = [[0; FLIP_MAX_PAGES]; 3];
@@ -1963,7 +1964,14 @@ fn present_locked() {
                         RT_BUF = BACK;
                     }
                     if FLIP_HOLD != 0 {
-                        let scr3 = (gops().current_cr3)();
+                        // Mira sempre o CR3 registrado do servidor
+                        // (fx_map_desktop); sem registro, o presente.
+                        let cur3 = (gops().current_cr3)();
+                        let scr3 = if FLIP_REMAP_CR3 != 0 {
+                            FLIP_REMAP_CR3
+                        } else {
+                            cur3
+                        };
                         if scr3 != 0 {
                             let mrc = (gops().map_range_in)(
                                 scr3 as *mut u8,
@@ -1983,7 +1991,9 @@ fn present_locked() {
                                     sl(b"\n\0");
                                 }
                             }
-                            (gops().switch_pml4)(scr3 as *mut u8);
+                            if scr3 == cur3 {
+                                (gops().switch_pml4)(scr3 as *mut u8);
+                            }
                         }
                     }
                     FLIP_LAST_TICK = now;
@@ -3946,6 +3956,10 @@ pub extern "C" fn rs_basic_drv_front_ggtt() -> u32 {
             igpu_fb_ggtt_offset()
         }
     }
+}
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_set_flip_remap_cr3(cr3: u64) {
+    unsafe { FLIP_REMAP_CR3 = cr3 }
 }
 #[no_mangle]
 pub extern "C" fn rs_basic_drv_set_flip_hold(h: i32) {

@@ -162,6 +162,7 @@ extern "C" {
     fn basicgfx_back_pitch() -> u32;
     fn basicgfx_back_surface(out_va: *mut *mut u8) -> i32;
     fn basicgfx_set_flip_hold(h: i32);
+    fn basicgfx_set_flip_remap_cr3(cr3: u64);
     fn basicgfx_render_stats(o: *mut RenderStats);
     fn basicgfx_winbuf_create(w: u32, h: u32) -> *mut Winbuf;
     fn basicgfx_winbuf_destroy(wb: *mut Winbuf);
@@ -830,6 +831,10 @@ pub extern "C" fn rs_irongfx_surface_destroy_handle(gen: u32, owner: i32, server
     }
 }
 
+/// Validacao do case 89 (fx_desktop_present): so' handles de
+/// CONTEXTO (criados pelo fx_map_desktop) valem. Handle de
+/// superficie arbitraria nao autoriza present direto no desktop —
+/// aceitar girava flip sob o CR3 do chamador (HW #936/#941).
 #[no_mangle]
 pub extern "C" fn rs_irongfx_handle_validate(hnd: u32, owner: i32) -> i32 {
     unsafe {
@@ -838,13 +843,15 @@ pub extern "C" fn rs_irongfx_handle_validate(hnd: u32, owner: i32) -> i32 {
                 return 1;
             }
         }
-        if let Some(i) = surf_find(hnd) {
-            if FX_SURFS[i].owner_tid == owner {
-                return 1;
-            }
-        }
         0
     }
+}
+
+/// Registra o CR3 do mapeador do desktop (servidor) p/ o remap da
+/// arena na rotacao do flip mirar sempre o dono certo.
+#[no_mangle]
+pub extern "C" fn rs_irongfx_set_flip_remap_cr3(cr3: u64) {
+    unsafe { basicgfx_set_flip_remap_cr3(cr3) }
 }
 
 #[no_mangle]

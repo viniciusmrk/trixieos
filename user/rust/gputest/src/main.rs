@@ -229,6 +229,49 @@ unsafe fn sample_copy(q: &mut FxQueue, b: &FxSurface, src_tid: i32, sx: i32, sy:
     }
 }
 
+/// Como sample_copy, mas re-tenta ate' o valor esperado aparecer
+/// (ate' ~2s): o servidor acorda em ate' 1s (get_event) antes de
+/// compor/apresentar — espera fixa media latencia, nao defeito.
+unsafe fn poll_sample(q: &mut FxQueue, b: &FxSurface, src_tid: i32, sx: i32, sy: i32, exp: u32) -> u32 {
+    unsafe {
+        let mut got = 0xFFFF_FFFE_u32;
+        let mut i = 0;
+        while i < 20 {
+            got = sample_copy(q, b, src_tid, sx, sy);
+            if got == exp {
+                break;
+            }
+            slp(100);
+            i += 1;
+        }
+        got
+    }
+}
+
+/// Copia 64x64 de (src_tid,sx,sy) ate' os 4 cantos baterem (poll).
+unsafe fn poll_quad(q: &mut FxQueue, b: &FxSurface, src_tid: i32, sx: i32, sy: i32) -> bool {
+    unsafe {
+        let op = FxOp {
+            op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
+            src_tid, sx, sy, w: 64, h: 64, color: 0,
+        };
+        let mut i = 0;
+        while i < 20 {
+            if qsubmit_wait(q, &op) == 0
+                && px(b, 4, 4) == 0xFF0000
+                && px(b, 60, 4) == 0x00FF00
+                && px(b, 4, 60) == 0x0000FF
+                && px(b, 60, 60) == 0xFFFF00
+            {
+                return true;
+            }
+            slp(100);
+            i += 1;
+        }
+        false
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     unsafe {
@@ -809,19 +852,10 @@ pub extern "C" fn _start() -> ! {
             // falhando = problema antes, na composicao/copia.
             // Espera alguns frames pro servidor apresentar a regiao.
             {
-                unsafe { sc(17, 180, 0, 0, 0, 0, 0) };
                 let mut q: FxQueue = core::mem::zeroed();
                 let mut ok = false;
                 if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
-                    let op = FxOp {
-                        op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
-                        src_tid: -3, sx: 8, sy: 120, w: 64, h: 64, color: 0,
-                    };
-                    ok = qsubmit_wait(&mut q, &op) == 0
-                        && px(&b, 4, 4) == 0xFF0000
-                        && px(&b, 60, 4) == 0x00FF00
-                        && px(&b, 4, 60) == 0x0000FF
-                        && px(&b, 60, 60) == 0xFFFF00;
+                    ok = poll_quad(&mut q, &b, -3, 8, 120);
                     let _ = trixie_irongfx::fx_queue_destroy(&mut q);
                 }
                 let mut ln = Line::new();
@@ -916,13 +950,13 @@ pub extern "C" fn _start() -> ! {
                     let mut okb = false;
                     let (mut g1, mut g2, mut g3, mut g4) = (0u32, 0u32, 0u32, 0u32);
                     if have_geo && qok && qw > 24 && qh > 24 {
-                        g1 = sample_copy(&mut q, &b, -3, wn.x + 10, wn.y + 10);
-                        g2 = sample_copy(&mut q, &b, -3, wn.x + ws.w as i32 - 18, wn.y + 10);
-                        g3 = sample_copy(&mut q, &b, -3, wn.x + 10, wn.y + ws.h as i32 - 18);
-                        g4 = sample_copy(&mut q, &b, -3, wn.x + ws.w as i32 - 18, wn.y + ws.h as i32 - 18);
+                        g1 = poll_sample(&mut q, &b, -3, wn.x + 10, wn.y + 10, 0xFF0000);
+                        g2 = poll_sample(&mut q, &b, -3, wn.x + ws.w as i32 - 18, wn.y + 10, 0x00FF00);
+                        g3 = poll_sample(&mut q, &b, -3, wn.x + 10, wn.y + ws.h as i32 - 18, 0x0000FF);
+                        g4 = poll_sample(&mut q, &b, -3, wn.x + ws.w as i32 - 18, wn.y + ws.h as i32 - 18, 0xFFFF00);
                         okf = g1 == 0xFF0000 && g2 == 0x00FF00 && g3 == 0x0000FF && g4 == 0xFFFF00;
-                        let b1 = sample_copy(&mut q, &b, -2, wn.x + 10, wn.y + 10);
-                        let b4 = sample_copy(&mut q, &b, -2, wn.x + ws.w as i32 - 18, wn.y + ws.h as i32 - 18);
+                        let b1 = poll_sample(&mut q, &b, -2, wn.x + 10, wn.y + 10, 0xFF0000);
+                        let b4 = poll_sample(&mut q, &b, -2, wn.x + ws.w as i32 - 18, wn.y + ws.h as i32 - 18, 0xFFFF00);
                         okb = b1 == 0xFF0000 && b4 == 0xFFFF00;
                     }
                     let mut ln = Line::new();
@@ -960,8 +994,8 @@ pub extern "C" fn _start() -> ! {
                     let mut ok = false;
                     let (mut g1, mut g4) = (0u32, 0u32);
                     if have_geo && qok && qw > 24 {
-                        g1 = sample_copy(&mut q, &b, -3, wn.x + 10, wn.y + 10);
-                        g4 = sample_copy(&mut q, &b, -3, wn.x + ws.w as i32 - 18, wn.y + ws.h as i32 - 18);
+                        g1 = poll_sample(&mut q, &b, -3, wn.x + 10, wn.y + 10, 0xFF0000);
+                        g4 = poll_sample(&mut q, &b, -3, wn.x + ws.w as i32 - 18, wn.y + ws.h as i32 - 18, 0xFFFF00);
                         ok = g1 == 0xEEEEEE && g4 == 0xFFFF00;
                     }
                     let mut ln = Line::new();
@@ -993,8 +1027,8 @@ pub extern "C" fn _start() -> ! {
                     let mut ok = false;
                     let (mut g1, mut g2) = (0u32, 0u32);
                     if have_geo && qok {
-                        g1 = sample_copy(&mut q, &b, -3, wn.x + 22, wn.y + 22);
-                        g2 = sample_copy(&mut q, &b, -3, wn.x + 60, wn.y + 60);
+                        g1 = poll_sample(&mut q, &b, -3, wn.x + 22, wn.y + 22, 0xFFFFFF);
+                        g2 = poll_sample(&mut q, &b, -3, wn.x + 60, wn.y + 60, 0xFF0000);
                         ok = g1 == 0xFFFFFF && g2 == 0xFF0000;
                     }
                     let mut ln = Line::new();
@@ -1031,7 +1065,7 @@ pub extern "C" fn _start() -> ! {
                         if rc == 0 && my_geo(tid, &mut wn2) {
                             trixie_irongfx::fx_present(&mut ws);
                             slp(350);
-                            g1 = sample_copy(&mut q, &b, -3, wn2.x + 10, wn2.y + 10);
+                            g1 = poll_sample(&mut q, &b, -3, wn2.x + 10, wn2.y + 10, 0xFF0000);
                             let gold = sample_copy(&mut q, &b, -3, wn.x + 10, wn.y + 10);
                             ok = g1 == 0xFF0000;
                             old_gone = gold != 0xFF0000;
@@ -1086,8 +1120,8 @@ pub extern "C" fn _start() -> ! {
                                 draw_quad(&mut ws);
                                 trixie_irongfx::fx_present(&mut ws);
                                 slp(350);
-                                g1 = sample_copy(&mut q, &b, -3, wn2.x + 10, wn2.y + 10);
-                                let g4 = sample_copy(&mut q, &b, -3, wn2.x + ws.w as i32 - 18, wn2.y + ws.h as i32 - 18);
+                                g1 = poll_sample(&mut q, &b, -3, wn2.x + 10, wn2.y + 10, 0xFF0000);
+                                let g4 = poll_sample(&mut q, &b, -3, wn2.x + ws.w as i32 - 18, wn2.y + ws.h as i32 - 18, 0xFFFF00);
                                 ok = g1 == 0xFF0000 && g4 == 0xFFFF00;
                                 wn = wn2;
                             }

@@ -1817,8 +1817,16 @@ unsafe fn present_current(s: *mut FxSurface) {
             if r.w <= 0 || r.h <= 0 {
                 continue;
             }
-            if s.kind == 1 || s.kind == 3 {
+            if s.kind == 1 {
                 sys_fx_desktop_present(s.handle, r.x, r.y, r.w, r.h);
+            } else if s.kind == 3 {
+                // Superficie arbitraria (render target): nao tem
+                // present p/ o desktop — quem apresenta e' COPY/
+                // PRESENT explicito na fila. Mandar p/ o caminho do
+                // desktop girava flip sob o CR3 errado (remap da
+                // arena no processo chamador) e dessincronizava o
+                // servidor (HW #936/#941: quad stale + wallpaper
+                // piscando sobre as janelas).
             } else {
                 sys_fx_damage(r.x, r.y, r.w, r.h);
             }

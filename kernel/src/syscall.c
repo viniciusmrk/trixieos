@@ -792,6 +792,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(!cr3) return (uint64_t)-1;
             irongfx_lock();
             irongfx_set_flip_hold(1);
+            irongfx_set_flip_remap_cr3(cr3);
             uint8_t *sbuf=0;
             if(irongfx_back_surface(&sbuf)!=0 || !sbuf){ irongfx_unlock(); return (uint64_t)-1; }
             uint32_t sw=irongfx_width(), sh=irongfx_height(), spitch=irongfx_back_pitch();
