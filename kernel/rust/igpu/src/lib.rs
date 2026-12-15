@@ -1452,6 +1452,12 @@ fn wait_fence(seq_in: u32) -> i32 {
         if seq == 0 {
             return blt_wait(BLT_TAIL_OFF * 4);
         }
+        // Seq nunca emitido: invalido (mesma guarda do fence_done) —
+        // drenar o ring vazio provaria execucao de um batch que nao
+        // existe e o wait aceitaria fence fantasma.
+        if seq > BLT_LAST_FENCE {
+            return -1;
+        }
         // Estrategia em 2 fases (diagnostico #864: seq=2 got=1 com
         // HEAD==TAIL — o pacote XCS executa, mas o store-index so e'
         // entregue no batch seguinte):
@@ -2532,6 +2538,13 @@ pub extern "C" fn rs_igpu_drv_fence_done(seq: u32) -> i32 {
             return 1;
         }
         if ready() == 0 {
+            return 0;
+        }
+        // Seq nunca emitido nesta epoca nao esta' "pronto": sem esta
+        // guarda, a comparacao com wrap (got-seq>=0) aceita seqs
+        // futuros distantes (ex.: 0xFFFFFFF0 com got~20 wrapa p/
+        // +36) e o wait volta sucesso imediato p/ fence inexistente.
+        if seq > BLT_LAST_FENCE {
             return 0;
         }
         let mut got = if BLT_HWSP_OK != 0 { hwsp_seq() } else { 0 };

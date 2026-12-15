@@ -313,6 +313,10 @@ pub extern "C" fn _start() -> ! {
                 trixie_irongfx::fx_fill(&mut a, 32, 0, 32, 32, 0x00FF00);
                 trixie_irongfx::fx_fill(&mut a, 0, 32, 32, 32, 0x0000FF);
                 trixie_irongfx::fx_fill(&mut a, 32, 32, 32, 32, 0xFFFF00);
+                // Diagnostico: a vista CPU de A logo apos os fills bate
+                // com o padrao? (se sim e o COPY diverge, o problema e'
+                // coerencia/GPU; se nao, o fill nao pousou na pagina)
+                quad_dbg(b"quad-src", &a);
                 trixie_irongfx::fx_fill(&mut b, 0, 0, 64, 64, 0x111111);
                 let mut q: FxQueue = core::mem::zeroed();
                 let mut ok = false;
@@ -341,6 +345,45 @@ pub extern "C" fn _start() -> ! {
                 ln.emit();
                 if !ok {
                     quad_dbg(b"quad-dbg", &b);
+                }
+            }
+
+            // 6b2) quad2: mesmo padrao numa superficie FRESCA (nunca
+            // apresentada). Isola estado da superficie A (item 6) de
+            // um problema geral de fill-pos-submit.
+            {
+                let mut c: FxSurface = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_surface_create2(&mut c, 64, 64, FX_FMT_ARGB8888) == 0 {
+                    trixie_irongfx::fx_fill(&mut c, 0, 0, 32, 32, 0xFF0000);
+                    trixie_irongfx::fx_fill(&mut c, 32, 0, 32, 32, 0x00FF00);
+                    trixie_irongfx::fx_fill(&mut c, 0, 32, 32, 32, 0x0000FF);
+                    trixie_irongfx::fx_fill(&mut c, 32, 32, 32, 32, 0xFFFF00);
+                    trixie_irongfx::fx_fill(&mut b, 0, 0, 64, 64, 0x111111);
+                    let mut q: FxQueue = core::mem::zeroed();
+                    if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                        let op = FxOp {
+                            op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
+                            src_tid: c.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
+                        };
+                        ok = qsubmit_wait(&mut q, &op) == 0
+                            && px(&b, 4, 4) == 0xFF0000
+                            && px(&b, 60, 4) == 0x00FF00
+                            && px(&b, 4, 60) == 0x0000FF
+                            && px(&b, 60, 60) == 0xFFFF00;
+                        let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                    }
+                    let _ = trixie_irongfx::fx_surface_destroy(&mut c);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST quad2=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.emit();
+                if !ok {
+                    quad_dbg(b"quad2-dbg", &b);
                 }
             }
 
