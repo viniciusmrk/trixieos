@@ -1395,6 +1395,12 @@ pub extern "C" fn _start() -> ! {
                 }
             }
 
+            // DIAGNOSTICO (fragmentacao em janelas): composicao
+            // COMPLETA sempre — isola o caminho damage_only/clip.
+            // Se a fragmentacao sumir no HW, o defeito esta' na
+            // composicao parcial; se persistir, e' win_blit/coerencia.
+            damage_only = false;
+
             // Funde retangulos sobrepostos: cada pass redesenha
             // wallpaper + todas as janelas que cruzam o rect, logo
             // N passes sobrepostos = N x o custo por frame.
