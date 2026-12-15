@@ -119,6 +119,7 @@ uint64_t isr_handler(struct interrupt_frame *f) {
     /* IGPU vblank MSI (vector 50): ack no driver + EOI */
     if (f->int_no == 50) {
         igpu_handle_irq();
+        irongfx_present_pending();
         lapic_eoi();
         return (uint64_t)f;
     }

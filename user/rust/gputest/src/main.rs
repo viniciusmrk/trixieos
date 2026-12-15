@@ -911,7 +911,29 @@ pub extern "C" fn _start() -> ! {
                 let mut q: FxQueue = core::mem::zeroed();
                 let mut ok = false;
                 if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
-                    ok = poll_quad(&mut q, &b, -3, 8, 120);
+                    // Re-copia A->desktop a cada tentativa: se o
+                    // servidor ainda esta' no draw inicial, o
+                    // wallpaper pode cobrir a regiao entre a copia
+                    // e a leitura (HW #945: scan perdia p/ o startup).
+                    let mut tries = 0;
+                    while tries < 30 && !ok {
+                        let op1 = FxOp {
+                            op: 1 /* COPY */, dst_tid: -2, dx: 8, dy: 120,
+                            src_tid: a.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
+                        };
+                        let op2 = FxOp {
+                            op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
+                            src_tid: -3, sx: 8, sy: 120, w: 64, h: 64, color: 0,
+                        };
+                        ok = qsubmit_wait(&mut q, &op1) == 0
+                            && qsubmit_wait(&mut q, &op2) == 0
+                            && px(&b, 4, 4) == 0xFF0000
+                            && px(&b, 60, 60) == 0xFFFF00;
+                        if !ok {
+                            slp(100);
+                        }
+                        tries += 1;
+                    }
                     let _ = trixie_irongfx::fx_queue_destroy(&mut q);
                 }
                 let mut ln = Line::new();

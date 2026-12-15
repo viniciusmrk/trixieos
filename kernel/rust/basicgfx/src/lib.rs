@@ -749,6 +749,7 @@ static mut FLIP_FREE: i32 = 2;
 static mut FLIP_READY: i32 = 0;
 static mut FLIP_ENABLED: i32 = 0;
 static mut FLIP_HOLD: i32 = 0;
+static mut FLIP_PENDING: i32 = 0; // flip adiado: completar no vblank
 static mut FLIP_REMAP_CR3: u64 = 0;
 const FX_ARENA_VA_FLIP: u64 = 0x1000_0000;
 const FLIP_MAX_PAGES: usize = 2048;
@@ -1952,6 +1953,10 @@ fn present_locked() {
                         // damage — o proximo present completa. Limpar
                         // aqui perdia o conteudo desenhado e embolava
                         // o buffer de desenho com o exibido (fragmenta).
+                        // Agenda a conclusao no proximo vblank (IRQ):
+                        // sem isto, um frame so' com damage deferido
+                        // ficava preso no backbuffer ate' outro present.
+                        FLIP_PENDING = 1;
                         return;
                     } else {
                     let old_disp = FLIP_DISP;
@@ -1998,6 +2003,7 @@ fn present_locked() {
                     }
                     FLIP_LAST_TICK = now;
                     FLIP_COUNT += 1;
+                    FLIP_PENDING = 0;
                     if irongfx_begin() == 0 {
                         bcs_tried = 1;
                         irongfx_emit_copy(
@@ -3955,6 +3961,32 @@ pub extern "C" fn rs_basic_drv_front_ggtt() -> u32 {
         } else {
             igpu_fb_ggtt_offset()
         }
+    }
+}
+#[no_mangle]
+/// Completa flip adiado no IRQ de vblank (vetor 50): se o latch ja'
+/// aconteceu, present_locked gira+precopia na hora, mesmo sem novo
+/// present do servidor. Trylock: IRQ nunca bloqueia no GFX_LOCK.
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_present_pending() {
+    unsafe {
+        if FLIP_PENDING == 0 {
+            return;
+        }
+        if FLIP_READY == 0 || FLIP_ENABLED == 0 {
+            FLIP_PENDING = 0;
+            return;
+        }
+        let tok = match lock_try_acquire(&GFX_LOCK) {
+            Some(t) => t,
+            None => return,
+        };
+        let before = FLIP_DISP;
+        present_locked();
+        if FLIP_ENABLED == 0 || FLIP_DISP != before {
+            FLIP_PENDING = 0;
+        }
+        lock_release(&GFX_LOCK, tok);
     }
 }
 #[no_mangle]

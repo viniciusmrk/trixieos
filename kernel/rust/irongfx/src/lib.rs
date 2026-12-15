@@ -163,6 +163,7 @@ extern "C" {
     fn basicgfx_back_surface(out_va: *mut *mut u8) -> i32;
     fn basicgfx_set_flip_hold(h: i32);
     fn basicgfx_set_flip_remap_cr3(cr3: u64);
+    fn basicgfx_present_pending();
     fn basicgfx_render_stats(o: *mut RenderStats);
     fn basicgfx_winbuf_create(w: u32, h: u32) -> *mut Winbuf;
     fn basicgfx_winbuf_destroy(wb: *mut Winbuf);
@@ -849,6 +850,10 @@ pub extern "C" fn rs_irongfx_handle_validate(hnd: u32, owner: i32) -> i32 {
 
 /// Registra o CR3 do mapeador do desktop (servidor) p/ o remap da
 /// arena na rotacao do flip mirar sempre o dono certo.
+#[no_mangle]
+pub extern "C" fn rs_irongfx_present_pending() {
+    unsafe { basicgfx_present_pending() }
+}
 #[no_mangle]
 pub extern "C" fn rs_irongfx_set_flip_remap_cr3(cr3: u64) {
     unsafe { basicgfx_set_flip_remap_cr3(cr3) }

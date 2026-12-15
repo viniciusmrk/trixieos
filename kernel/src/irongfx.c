@@ -53,6 +53,7 @@ extern uint32_t rs_irongfx_back_pitch(void);
 extern int rs_irongfx_back_surface(uint8_t **out_va);
 extern void rs_irongfx_set_flip_hold(int h);
 extern void rs_irongfx_set_flip_remap_cr3(uint64_t cr3);
+extern void rs_irongfx_present_pending(void);
 extern void rs_irongfx_render_stats(void *o);
 extern void * rs_irongfx_winbuf_create(uint32_t w, uint32_t h);
 extern void rs_irongfx_winbuf_destroy(void *wb);
@@ -127,6 +128,7 @@ uint32_t irongfx_back_pitch(void) { return rs_irongfx_back_pitch(); }
 int irongfx_back_surface(uint8_t **out_va) { return rs_irongfx_back_surface(out_va); }
 void irongfx_set_flip_hold(int h) { rs_irongfx_set_flip_hold(h); }
 void irongfx_set_flip_remap_cr3(uint64_t cr3) { rs_irongfx_set_flip_remap_cr3(cr3); }
+void irongfx_present_pending(void) { rs_irongfx_present_pending(); }
 void irongfx_render_stats(irongfx_render_stats_t *o) { rs_irongfx_render_stats(o); }
 irongfx_winbuf_t *irongfx_winbuf_create(uint32_t w, uint32_t h) { return (irongfx_winbuf_t *)rs_irongfx_winbuf_create(w, h); }
 void irongfx_winbuf_destroy(irongfx_winbuf_t *wb) { rs_irongfx_winbuf_destroy(wb); }

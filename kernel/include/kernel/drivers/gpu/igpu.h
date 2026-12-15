@@ -127,6 +127,7 @@ uint32_t irongfx_back_pitch(void);
 int irongfx_back_surface(uint8_t **out_va);
 void irongfx_set_flip_hold(int h);
 void irongfx_set_flip_remap_cr3(uint64_t cr3);
+void irongfx_present_pending(void); /* completa flip adiado no vblank */
 void irongfx_render_stats(irongfx_render_stats_t *o);
 irongfx_winbuf_t *irongfx_winbuf_create(uint32_t w, uint32_t h);
 void irongfx_winbuf_destroy(irongfx_winbuf_t *wb);
