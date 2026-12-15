@@ -25,6 +25,7 @@ STUB = bytes([0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3])  # mov eax,-1; ret
 
 def main() -> None:
     payload_path, out_path, name = sys.argv[1], sys.argv[2], sys.argv[3]
+    subsystem = int(sys.argv[4]) if len(sys.argv) > 4 else 0
     payload = open(payload_path, "rb").read()
     is_elf = payload[:4] == b"\x7fELF"
     if is_elf:
@@ -37,7 +38,7 @@ def main() -> None:
     body += b"\x00" * (total_aligned - total)
     total = total_aligned
 
-    header = struct.pack("<IHH", 0x4D4F4455, 1, 0)
+    header = struct.pack("<IHH", 0x4D4F4455, 1, subsystem & 0xFF)
     header += struct.pack("<I", total)                    # size
     header += struct.pack("<I", HEADER_SIZE + len(payload))  # entry_off
     header += struct.pack("<IIIII", 0, 0, 0, 0, 0)        # exit/strtab/deps x2

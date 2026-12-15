@@ -42,7 +42,9 @@ mudou a convenção de nome e a disciplina de classificação.
   pública. Quem chama de fora enxerga só `irongfx_*`/`fx_*`.
 - **Não faz**: desenho de janelas, composição, política de damage
   (isso é IronGFX + servidor gráfico).
-- **Atual**: `intel-HSW-GPU` (Intel BCS/RCS via IronGFX;
+- **Atual**: `intel-HSW-GPU` (Intel BCS/RCS via IronGFX; modulo
+  ELF PIC carregado do manifesto `/system/driver/drivers.txt`,
+  fora do link do kernel — sem o `.drv` o boot sobe no BasicGfx), `bochs` (QEMU, ainda embutido como probe).
   registrado no nucleo de drivers por match PCI 8086/classe 0x03 e
   empacotado na imagem em `/system/drivers/gpu/intel-HSW-GPU.drv`
   — payload da build atual com entry stub; a execucao pelo loader
@@ -110,6 +112,13 @@ presente; ausente, o subsistema sobe sem aquele dispositivo.
 
 Tudo do SO no rootfs fica sob **`/system`** (unificado — não
 existe `/system` em inglês na imagem).
+
+O boot carrega os `.drv` do manifesto `/system/driver/drivers.txt`
+(gerado no build a partir dos arquivos empacotados): para cada
+linha, o loader lê o subsistema do header e despacha para o loader
+registrado do subsistema (GPU = shim igpu). Driver novo de vendor
+entra com arquivo no manifesto + loader do subsistema — sem tocar
+o boot.
 
 ## Regra de decisão
 

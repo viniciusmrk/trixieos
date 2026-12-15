@@ -223,6 +223,20 @@ static int module_load_internal(const char *path, void *api){
 int module_load_path(const char *path){ return module_load_internal(path, 0); }
 int module_load_drv(const char *path, void *api){ return module_load_internal(path, api); }
 
+typedef struct { int subsystem; drv_load_fn load; } drv_loader_t;
+static drv_loader_t drv_loaders[8];
+static int drv_loader_n;
+
+int module_register_loader(int subsystem, drv_load_fn fn){
+    if (!fn || subsystem <= 0) return -1;
+    for (int i=0;i<drv_loader_n;++i) if (drv_loaders[i].subsystem == subsystem) { drv_loaders[i].load = fn; return 0; }
+    if (drv_loader_n >= 8) return -1;
+    drv_loaders[drv_loader_n].subsystem = subsystem;
+    drv_loaders[drv_loader_n].load = fn;
+    ++drv_loader_n;
+    return 0;
+}
+
 static int ends_with_drv(const char *path){
     int n=0; while(path[n]) ++n;
     return n>=4 && path[n-4]=='.' && path[n-3]=='d' && path[n-2]=='r' && path[n-1]=='v';
@@ -241,7 +255,22 @@ int module_load_all(const char *cfg_path){
             int end=*p; *p=0;
             /* trim CR */
             int L=0; while(line[L]) ++L; if(L>0 && line[L-1]=='\r') line[L-1]=0;
-            if(line[0] && line[0]!='#' && ends_with_drv(line)){ if(module_load_path(line)==0) ++loaded; }
+            if(line[0] && line[0]!='#' && ends_with_drv(line)){
+                /* Despacho por subsistema (byte 0 de flags no header):
+                 * o loader registrado do subsistema carrega o .drv
+                 * com a api dele; sem loader, pula com log. */
+                uint8_t *hb=(uint8_t*)kmalloc(sizeof(mod_header_t));
+                int sub=-1;
+                if(hb && vfs_read(line, hb, sizeof(mod_header_t)) >= 8){
+                    mod_header_t *mh=(mod_header_t*)hb;
+                    if(mh->magic==MOD_MAGIC) sub = mh->flags & 0xFF;
+                }
+                if(hb) kfree(hb);
+                drv_load_fn lf=0;
+                for(int li=0;li<drv_loader_n;++li) if(drv_loaders[li].subsystem==sub) lf=drv_loaders[li].load;
+                if(lf){ if(lf(line)==0) ++loaded; }
+                else { serial_write("[KLOG] DRV skip "); serial_write(line); serial_write(" (sem loader do subsistema)\n"); }
+            }
             if(end==0) break;
             line=p+1;
         }

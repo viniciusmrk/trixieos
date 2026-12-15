@@ -26,6 +26,7 @@ make -j4
 make build/intel-HSW-GPU.drv
 mkdir -p "$STAGE/system/driver/gpu"
 cp build/intel-HSW-GPU.drv "$STAGE/system/driver/gpu/intel-HSW-GPU.drv"
+(cd "$STAGE" && find system/driver -name '*.drv' | sort | sed 's|^|/|' > system/driver/drivers.txt)
 objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 

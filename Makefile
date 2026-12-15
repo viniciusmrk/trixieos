@@ -170,7 +170,7 @@ $(BUILD)/intel-HSW-GPU.elf: $(RS_IGPU_PIC_LIB)
 	strip $@
 
 $(BUILD)/intel-HSW-GPU.drv: $(BUILD)/intel-HSW-GPU.elf scripts/mk_drv.py | dirs
-	python3 scripts/mk_drv.py $(BUILD)/intel-HSW-GPU.elf $@ intel-HSW-GPU
+	python3 scripts/mk_drv.py $(BUILD)/intel-HSW-GPU.elf $@ intel-HSW-GPU 1
 
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@
