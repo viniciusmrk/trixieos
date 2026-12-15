@@ -326,6 +326,7 @@ static driver_t ahci_driver = {
     .class_id = 0x01,
     .subclass = 0x06,
     .progif = -1,
+    .subsystem = DRV_SUB_BLOCK,
     .vendor = 0xFFFF,
     .device = 0xFFFF,
     .probe = ahci_probe,

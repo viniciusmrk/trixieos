@@ -7,6 +7,34 @@ static driver_t *drivers[DRIVER_MAX];
 static int drv_count;
 static spinlock_t drv_lock;
 
+static int subsystem_of_class(uint8_t class_id) {
+    switch (class_id) {
+        case 0x03: return DRV_SUB_GPU;
+        case 0x04: return DRV_SUB_AUDIO;
+        case 0x02: return DRV_SUB_NET;
+        case 0x01: return DRV_SUB_BLOCK;
+        case 0x0C: return DRV_SUB_USB;
+        case 0x09: return DRV_SUB_INPUT;
+        default:   return DRV_SUB_OTHER;
+    }
+}
+
+int driver_subsystem_of(const pci_device_t *dev) {
+    return dev ? subsystem_of_class(dev->class_id) : DRV_SUB_OTHER;
+}
+
+const char *driver_subsystem_name(int sub) {
+    switch (sub) {
+        case DRV_SUB_GPU:   return "gpu";
+        case DRV_SUB_AUDIO: return "audio";
+        case DRV_SUB_NET:   return "net";
+        case DRV_SUB_BLOCK: return "block";
+        case DRV_SUB_USB:   return "usb";
+        case DRV_SUB_INPUT: return "input";
+        default:            return "other";
+    }
+}
+
 int driver_init(void) {
     spinlock_init(&drv_lock);
     drv_count = 0;
@@ -42,13 +70,16 @@ int driver_register(driver_t *d) {
             return -1;
         }
     }
+    if (!d->subsystem && d->class_id != 0xFF) d->subsystem = subsystem_of_class(d->class_id);
     d->bound = 0;
     d->dev = 0;
     drivers[drv_count++] = d;
     spinlock_release(&drv_lock);
     serial_write("[KLOG] DRIVER reg ");
     serial_write(d->name);
-    serial_write("\n");
+    serial_write(" (");
+    serial_write(driver_subsystem_name(d->subsystem));
+    serial_write(")\n");
     return 0;
 }
 

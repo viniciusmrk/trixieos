@@ -399,7 +399,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     pci_init();             boot_step("PCI: OK", 0x007CFC00);
     timer_rtc_resync();     /* CMOS pode nao responder no PIT init (HW leu 00:00:05) */
     driver_init();          /* minimal driver core */
-    module_init();          /* `.mod` loader */
+    module_init();          /* loader .drv */
     /* Log PCI devices on screen */
     {
         int ndev = pci_get_device_count();

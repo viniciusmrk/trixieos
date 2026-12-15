@@ -1,4 +1,4 @@
-/* module.c - `.mod` dynamic loading (MOD magic), additive minimal loader. */
+/* module.c - loader de drivers `.drv` (magic MODU), minimo e aditivo. */
 #include <kernel/module.h>
 #include <kernel/vfs.h>
 #include <kernel/heap.h>
@@ -12,7 +12,7 @@ int module_init(void){ mod_n=0; for(int i=0;i<MOD_MAX;++i){ mods[i].loaded=0; mo
 int module_count(void){ return mod_n; }
 const mod_info_t *module_get(int idx){ if(idx<0||idx>=mod_n) return 0; return &mods[idx]; }
 
-/* `.mod` = mod_header_t header at file start; code at `entry_off`; etc. */
+/* `.drv` = arquivo com mod_header_t no inicio; codigo em `entry_off`. */
 int module_load_path(const char *path){
     if(!path || !vfs_is_mounted()) return -1;
     vfs_stat_t st;
@@ -55,8 +55,13 @@ int module_load_path(const char *path){
         if(r!=0){ kfree(img); m->base=0; m->init=0; m->exit_fn=0; return r; }
     }
     m->loaded=1; ++mod_n;
-    serial_write("[KLOG] MODULE loaded "); serial_write(m->name); serial_write("\n");
+    serial_write("[KLOG] DRV loaded "); serial_write(m->name); serial_write("\n");
     return 0;
+}
+
+static int ends_with_drv(const char *path){
+    int n=0; while(path[n]) ++n;
+    return n>=4 && path[n-4]=='.' && path[n-3]=='d' && path[n-2]=='r' && path[n-1]=='v';
 }
 
 int module_load_all(const char *cfg_path){
@@ -72,7 +77,7 @@ int module_load_all(const char *cfg_path){
             int end=*p; *p=0;
             /* trim CR */
             int L=0; while(line[L]) ++L; if(L>0 && line[L-1]=='\r') line[L-1]=0;
-            if(line[0] && line[0]!='#'){ if(module_load_path(line)==0) ++loaded; }
+            if(line[0] && line[0]!='#' && ends_with_drv(line)){ if(module_load_path(line)==0) ++loaded; }
             if(end==0) break;
             line=p+1;
         }

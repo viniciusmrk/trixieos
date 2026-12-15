@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define MOD_MAGIC 0x4D4F4455u /* MODU */
+#define MOD_MAGIC 0x4D4F4455u /* MODU: formato dos arquivos .drv */
 #define MOD_VERSION 1
 #define MOD_MAX 32
 #define MOD_NAME_MAX 32
