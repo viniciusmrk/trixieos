@@ -99,7 +99,10 @@ void gfx2d_winbuf_blit(gfx2d_winbuf_t *wb, int x, int y);
 void gfx2d_winbuf_blit_scaled(gfx2d_winbuf_t *wb, int x, int y, int dw, int dh);
 int  gfx2d_winbuf_is_dirty(gfx2d_winbuf_t *wb);
 void gfx2d_winbuf_clear_dirty(gfx2d_winbuf_t *wb);
-void gfx2d_mark_dirty_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+/* IronGFX (nao gfx2d): registra no damage do desktop uma regiao
+ * escrita pela submissao GPU. Declarada aqui so pelo link com o
+ * apresentador; a API publica e irongfx_* em drivers/gpu/igpu.h. */
+void irongfx_mark_desktop_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void gfx2d_lock(void);
 void gfx2d_unlock(void);
 

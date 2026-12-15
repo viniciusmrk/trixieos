@@ -896,7 +896,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             int rc=irongfx_copy_rect(dgg,dp,d.dx,d.dy,sgg,sp,d.sx,d.sy,w,h);
             if(rc==0){
                 if(dwb) dwb->dirty=1;
-                else gfx2d_mark_dirty_rect((uint32_t)d.dx,(uint32_t)d.dy,(uint32_t)w,(uint32_t)h);
+                else irongfx_mark_desktop_dirty((uint32_t)d.dx,(uint32_t)d.dy,(uint32_t)w,(uint32_t)h);
             }
             gfx2d_unlock();
             return rc==0?0:(uint64_t)-1;
@@ -1238,12 +1238,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     irongfx_emit_copy(rd[i].ggtt, rd[i].pitch, op->dx, op->dy,
                                       rs[i].ggtt, rs[i].pitch, op->sx, op->sy, op->w, op->h);
                     if(rd[i].wb) rd[i].wb->dirty=1;
-                    else gfx2d_mark_dirty_rect((uint32_t)op->dx,(uint32_t)op->dy,(uint32_t)op->w,(uint32_t)op->h);
+                    else irongfx_mark_desktop_dirty((uint32_t)op->dx,(uint32_t)op->dy,(uint32_t)op->w,(uint32_t)op->h);
                 } else {
                     irongfx_emit_fill(rd[i].ggtt, rd[i].pitch, op->dx, op->dy, op->w, op->h,
                                       0xFF000000u | (op->color & 0xFFFFFFu));
                     if(rd[i].wb) rd[i].wb->dirty=1;
-                    else gfx2d_mark_dirty_rect((uint32_t)op->dx,(uint32_t)op->dy,(uint32_t)op->w,(uint32_t)op->h);
+                    else irongfx_mark_desktop_dirty((uint32_t)op->dx,(uint32_t)op->dy,(uint32_t)op->w,(uint32_t)op->h);
                 }
             }
             fence_out=irongfx_end_fence();

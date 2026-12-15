@@ -50,6 +50,7 @@ int irongfx_wait_idle(void);
 int irongfx_wait_fence(uint32_t seq); /* 0 = espera o ultimo batch */
 int irongfx_fence_done(uint32_t seq); /* 1.1: poll nao-bloqueante (1=concluida) */
 uint64_t irongfx_gpu_busy_cycles(void); /* ciclos TSC acumulados com ring BCS nao-vazio (GPU%) */
+void irongfx_mark_desktop_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h); /* IronGFX: regiao escrita pela submissao entra no damage do present */
 void igpu_cursor_set_pos(int x, int y);
 void igpu_handle_irq(void); /* vetor 50 (MSI vblank); noop sem GPU/MSI */
 uint32_t igpu_rps_request(uint32_t mhz); /* pede freq da GT (clamp 200..950); devolve CAGF */

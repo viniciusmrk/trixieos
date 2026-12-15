@@ -147,7 +147,7 @@ extern void rs_gfx_drv_winbuf_blit_scaled(gfx_wb_m_t *wb,int x,int y,int dw,int 
 extern int rs_gfx_drv_winbuf_blit_gpu(gfx_wb_m_t *wb,int x,int y);
 extern int rs_gfx_drv_winbuf_is_dirty(gfx_wb_m_t *wb);
 extern void rs_gfx_drv_winbuf_clear_dirty(gfx_wb_m_t *wb);
-extern void rs_gfx_drv_mark_dirty_rect(uint32_t x,uint32_t y,uint32_t w,uint32_t h);
+extern void rs_gfx_drv_irongfx_mark_desktop_dirty(uint32_t x,uint32_t y,uint32_t w,uint32_t h);
 extern void rs_gfx_drv_lock(void);
 extern void rs_gfx_drv_unlock(void);
 extern uint32_t rs_gfx_drv_back_ggtt(void);
@@ -212,7 +212,7 @@ void gfx2d_winbuf_blit_scaled(gfx2d_winbuf_t *wb,int x,int y,int dw,int dh){ rs_
 int gfx2d_winbuf_blit_gpu(gfx2d_winbuf_t *wb,int x,int y){ return rs_gfx_drv_winbuf_blit_gpu(wb,x,y); }
 int gfx2d_winbuf_is_dirty(gfx2d_winbuf_t *wb){ return rs_gfx_drv_winbuf_is_dirty(wb); }
 void gfx2d_winbuf_clear_dirty(gfx2d_winbuf_t *wb){ rs_gfx_drv_winbuf_clear_dirty(wb); }
-void gfx2d_mark_dirty_rect(uint32_t x,uint32_t y,uint32_t w,uint32_t h){ rs_gfx_drv_mark_dirty_rect(x,y,w,h); }
+void irongfx_mark_desktop_dirty(uint32_t x,uint32_t y,uint32_t w,uint32_t h){ rs_gfx_drv_irongfx_mark_desktop_dirty(x,y,w,h); }
 void gfx2d_lock(void){ rs_gfx_drv_lock(); }
 void gfx2d_unlock(void){ rs_gfx_drv_unlock(); }
 void gfx2d_winbuf_free_zombies_for(int owner){ rs_gfx_drv_free_zombies_for(owner); }

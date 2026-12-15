@@ -1948,7 +1948,11 @@ fn present_locked() {
                     // redesenho completo. Sem latch: nao gira nada, o
                     // proximo present completa (damage ja' limpo abaixo).
                     if igpu_plane_surf_live() != FLIP_GGTT[FLIP_DRAW as usize] {
-                        done = 1;
+                        // Flip adiado (latch nao chegou): NAO limpa o
+                        // damage — o proximo present completa. Limpar
+                        // aqui perdia o conteudo desenhado e embolava
+                        // o buffer de desenho com o exibido (fragmenta).
+                        return;
                     } else {
                     let old_disp = FLIP_DISP;
                     FLIP_DISP = FLIP_DRAW;
@@ -3904,7 +3908,7 @@ pub extern "C" fn rs_gfx_drv_winbuf_clear_dirty(wb: *mut Winbuf) {
     }
 }
 #[no_mangle]
-pub extern "C" fn rs_gfx_drv_mark_dirty_rect(x: u32, y: u32, w: u32, h: u32) {
+pub extern "C" fn rs_gfx_drv_irongfx_mark_desktop_dirty(x: u32, y: u32, w: u32, h: u32) {
     unsafe {
         let prev = RT_IS_WINBUF;
         RT_IS_WINBUF = 0;
