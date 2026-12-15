@@ -1261,7 +1261,7 @@ fn cursor_init() {
             clflush_range(CUR_PG[k] as *const u8, 4096);
         }
         for k in 0..4 {
-            gtt.add((slot + k as u32) as usize).write_volatile((CUR_PG[k] as u32) | 1);
+            (gtt as *mut u64).add((slot + k as u32) as usize).write_volatile(((iops().virt_to_phys)(CUR_PG[k] as u64)) | 1);
         }
         core::arch::asm!("sfence", options(nostack));
         rs_igpu_ggtt_invalidate(MMIO_BASE);
@@ -1898,17 +1898,28 @@ fn blt_init() {
             return;
         }
         let ring_phys = (iops().virt_to_phys)(ring_ptr() as u64);
+        let scratch_phys = (iops().virt_to_phys)(scratch_ptr() as u64);
+        let fence_phys = (iops().virt_to_phys)(fence_ptr() as u64);
+        let hwsp_phys = (iops().virt_to_phys)(core::ptr::addr_of!(BLT_HWSP) as u64);
+        sl2(b"[KLOG] IGPU: blitter phys ring=\0");
+        shex((ring_phys >> 32) as u32);
+        shex(ring_phys as u32);
+        sl2(b" scratch=\0");
+        shex((scratch_phys >> 32) as u32);
+        shex(scratch_phys as u32);
+        sl2(b"\n\0");
         // PRM vol.02c BCS_RING_BUFFER_START: "All ring buffer pages
         // must map to Main Memory (uncached) pages" -> PTE |1 no ring.
         // Scratch/fence ficam WB-LLC (|0x5): o poll le o got via LLC.
-        for k in 0..4u32 {
-            gtt.add((slot + k) as usize).write_volatile(((ring_phys + (k as u64) * 4096) as u32) | 1);
+        // PTE de 64 bits: phys do modulo pode passar de 4GB.
+        for k in 0..4u64 {
+            (gtt as *mut u64).add((slot as u64 + k) as usize).write_volatile((ring_phys + k * 4096) | 1);
         }
-        gtt.add((slot + 4) as usize).write_volatile(((iops().virt_to_phys)(scratch_ptr() as u64) as u32) | 0x5);
-        gtt.add((slot + 5) as usize).write_volatile(((iops().virt_to_phys)(fence_ptr() as u64) as u32) | 0x5);
+        (gtt as *mut u64).add((slot + 4) as usize).write_volatile(scratch_phys | 0x5);
+        (gtt as *mut u64).add((slot + 5) as usize).write_volatile(fence_phys | 0x5);
         // HWSP mapeada no GGTT (slot+6): a fence por copy-blt escreve
         // o seqno em hwsp+0x100 — o caminho que o poll le primeiro.
-        gtt.add((slot + 6) as usize).write_volatile(((iops().virt_to_phys)(core::ptr::addr_of!(BLT_HWSP) as u64) as u32) | 0x5);
+        (gtt as *mut u64).add((slot + 6) as usize).write_volatile(hwsp_phys | 0x5);
         BLT_HWSP_GGTT = (slot + 6) << 12;
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
