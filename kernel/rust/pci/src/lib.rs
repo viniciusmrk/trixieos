@@ -362,10 +362,16 @@ fn scan_function(bus: u8, slot: u8, func: u8) {
             sl(b" subordinate=\0");
             dec2(subordinate);
             sl(b"\n\0");
-            if secondary != 0 {
+            if secondary != 0 && subordinate >= secondary {
+                // Guarda contra ciclos de ponte do firmware: cada
+                // barramento e' varrido UMA vez (bitmap), com teto de
+                // profundidade. Sem isto, A->B->A recursava para sempre
+                // (tela travada no verbose PCI com 34 dispositivos).
                 let mut sb = secondary;
-                while sb <= subordinate {
+                let mut depth = 0u32;
+                while sb <= subordinate && depth < 260 {
                     scan_bus(sb);
+                    depth += 1;
                     if sb == 255 {
                         break;
                     }
@@ -376,7 +382,16 @@ fn scan_function(bus: u8, slot: u8, func: u8) {
     }
 }
 
+static mut BUS_SCANNED: [u64; 4] = [0; 4];
+
 fn scan_bus(bus: u8) {
+    unsafe {
+        let bit = 1u64 << (bus & 63);
+        if BUS_SCANNED[(bus >> 6) as usize] & bit != 0 {
+            return;
+        }
+        BUS_SCANNED[(bus >> 6) as usize] |= bit;
+    }
     let mut slot = 0u8;
     while slot < 32 {
         let vendor0 = rs_pci_read16(bus, slot, 0, 0x00);
@@ -408,6 +423,7 @@ pub extern "C" fn rs_pci_init(serial: Option<unsafe extern "C" fn(*const u8)>) {
         sl(b"[KLOG] PCI: usando I/O ports (ECAM desabilitado)\n\0");
         for _retry in 0..3 {
             DEVICE_COUNT = 0;
+            BUS_SCANNED = [0; 4];
             scan_bus(0);
             if DEVICE_COUNT > 0 {
                 break;

@@ -1548,11 +1548,14 @@ fn pump_one(from_submit: i32) -> u32 {
 /// Espera de ~10ms/tick em pauses com sched_yield entre lotes.
 fn wait_ticks(n: i32) {
     unsafe {
-        // Espera por RELOGIO (ticks do sistema, 10ms/tick), nao por
-        // contagem de pause: em HW lento, 250k pauses/tick viravam
-        // centenas de ms descontrolados segurando a thread de
-        // servico USB (mouse congelado = "sistema travando" #910).
+        // Espera HIBRIDA: relogio quando ele avanca; contagem de
+        // pause como teto de seguranca. So relogio travava o boot
+        // inteiro quando chamado antes do timer armar (ticks
+        // congelado = loop infinito no verbose PCI/USB #914);
+        // so contagem era lento demais em HW (#910). Os dois juntos:
+        // termina sempre, no ritmo do relogio quando ha relogio.
         let t0 = (ops().ticks)();
+        let mut guard: u64 = 0;
         loop {
             if (ops().ticks)().wrapping_sub(t0) >= n as u64 {
                 break;
@@ -1561,6 +1564,10 @@ fn wait_ticks(n: i32) {
                 (ops().yield_)();
             } else {
                 pause();
+            }
+            guard += 1;
+            if guard > 2_000_000 {
+                break;
             }
         }
     }
