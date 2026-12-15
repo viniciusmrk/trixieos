@@ -731,25 +731,60 @@ pub unsafe extern "C" fn rs_igpu_blt_wait_head(mmio: *mut u8, target: u32) -> i3
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+// Contrato attic: o loader injeta a kernel_api no entry; todo
+// servico do kernel e' chamado por ponteiros dessa tabela
+// (ordem identica a abi.h do attic, primeiros 15 campos).
 #[repr(C)]
-pub struct IgpuOps {
-    pub serial: unsafe extern "C" fn(*const u8),
-    pub pci_rd32: unsafe extern "C" fn(u8, u8, u8, u8) -> u32,
-    pub pci_wr32: unsafe extern "C" fn(u8, u8, u8, u8, u32),
-    pub pci_dev_count: unsafe extern "C" fn() -> i32,
-    pub pci_dev_at: unsafe extern "C" fn(i32, *mut u8),
-    pub pci_bar_size: unsafe extern "C" fn(u8, u8, u8, i32) -> u64,
-    pub map_mmio: unsafe extern "C" fn(u64, u64),
-    pub alloc_page: unsafe extern "C" fn() -> *mut u8,
-    pub free_page: unsafe extern "C" fn(*mut u8),
-    pub alloc_pages: unsafe extern "C" fn(u32) -> *mut u8,
+pub struct KernelApi {
+    pub serial_puts: usize,
+    pub kmalloc: usize,
+    pub kfree: usize,
+    pub pci_config_read: usize,
+    pub pci_config_write: usize,
+    pub memcpy: usize,
+    pub memset: usize,
+    pub memcmp: usize,
+    pub strlen: usize,
+    pub strcmp: usize,
+    pub pit_ticks: usize,
+    pub mmio_map: usize,
+    pub mmio_unmap: usize,
+    pub igpu_register: usize,
+    pub igpu_report_blt: usize,
 }
-static mut IOPS: Option<IgpuOps> = None;
-fn iops() -> &'static IgpuOps {
-    unsafe { IOPS.as_ref().unwrap() }
+static mut KAPI: *const KernelApi = core::ptr::null();
+fn api() -> &'static KernelApi {
+    unsafe { &*KAPI }
+}
+fn k_serial(s: *const u8) {
+    unsafe {
+        let f: unsafe extern "C" fn(*const u8) = core::mem::transmute(api().serial_puts);
+        f(s);
+    }
+}
+fn k_pci_read(b: u8, d: u8, f: u8, reg: u32) -> u32 {
+    unsafe {
+        let fc: unsafe extern "C" fn(u8, u8, u8, u32) -> u32 =
+            core::mem::transmute(api().pci_config_read);
+        fc(b, d, f, reg)
+    }
+}
+fn k_pci_write(b: u8, d: u8, f: u8, reg: u32, v: u32) {
+    unsafe {
+        let fc: unsafe extern "C" fn(u8, u8, u8, u32, u32) =
+            core::mem::transmute(api().pci_config_write);
+        fc(b, d, f, reg, v);
+    }
+}
+fn k_mmio_map(phys: u64, size: u32) -> *mut u8 {
+    unsafe {
+        let fc: unsafe extern "C" fn(u64, u32) -> *mut u8 =
+            core::mem::transmute(api().mmio_map);
+        fc(phys, size)
+    }
 }
 fn sl2(s: &[u8]) {
-    unsafe { (iops().serial)(s.as_ptr()) }
+    k_serial(s.as_ptr());
 }
 fn shex(v: u32) {
     let hex = b"0123456789ABCDEF";
@@ -809,18 +844,24 @@ static mut GPU_BUS: u8 = 0;
 static mut GPU_DEV: u8 = 0;
 static mut GPU_FUNC: u8 = 0;
 static mut CUR_PG: [*mut u8; 4] = [core::ptr::null_mut(); 4];
+#[repr(align(4096))]
+#[derive(Clone, Copy)]
+struct Page4096([u32; 1024]);
+static mut CUR_PAGES: [Page4096; 4] = [Page4096([0; 1024]); 4];
 static mut CUR_ACTIVE: i32 = 0;
 static mut FB_GGTT_OFF: u32 = 0;
 static mut PRI_ADOPTED: i32 = 0;
 static mut GGTT_ALLOC_READY: i32 = 0;
 static GGTT_LOCK: AtomicU32 = AtomicU32::new(0);
 
-// Buffers de DMA alocados em runtime (nunca estaticos): paginas
-// PMM identidade VA==phys por construcao — o phys do GGTT sai
-// direto do ponteiro, sem traducao VA->phys no escuro.
-static mut BLT_RING_PG: *mut u32 = core::ptr::null_mut();
-static mut BLT_SCRATCH_PG: *mut u32 = core::ptr::null_mut();
-static mut BLT_FENCE_PG: *mut u32 = core::ptr::null_mut();
+// Buffers de DMA estaticos na BSS do modulo: o loader (contrato
+// attic) carrega a imagem em regiao identidade reservada
+// (VA==phys), entao o phys do GGTT sai direto do endereco.
+#[repr(align(4096))]
+struct Ring16k([u32; 4096]);
+static mut BLT_RING: Ring16k = Ring16k([0; 4096]);
+static mut BLT_SCRATCH: Page4096 = Page4096([0; 1024]);
+static mut BLT_FENCE: Page4096 = Page4096([0; 1024]);
 static mut BLT_FENCE_SRC_GGTT: u32 = 0;
 static mut BLT_FENCE_DST_GGTT: u32 = 0;
 static mut BLT_FENCE_SEQ: u32 = 0;
@@ -854,9 +895,9 @@ const BLT_HWS_PGA: u32 = 0x4280; // GEN7: pagina de status do BCS
 // primaria de conclusao; mailbox (MI_STORE) fica como fallback.
 static mut BLT_HWSP_OK: i32 = 0;
 static mut BLT_HWSP_GGTT: u32 = 0;
-static mut BLT_HWSP_PG: *mut u8 = core::ptr::null_mut();
+static mut BLT_HWSP: Page4096 = Page4096([0; 1024]);
 fn hwsp_seq() -> u32 {
-    unsafe { (BLT_HWSP_PG as *const u32).add(0x100 / 4).read_volatile() }
+    unsafe { (core::ptr::addr_of!(BLT_HWSP) as *const u32).add(0x100 / 4).read_volatile() }
 }
 
 // ---- RPS: pedido de frequencia da GT (GEN6_RPNSWREQ) ----
@@ -892,7 +933,7 @@ unsafe fn wr(reg: u32, v: u32) {
     unsafe { mwr(MMIO_BASE, reg, v) }
 }
 unsafe fn pci32(off: u8) -> u32 {
-    unsafe { (iops().pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, off) }
+    unsafe { k_pci_read(GPU_BUS, GPU_DEV, GPU_FUNC, off as u32) }
 }
 fn clflush_range(p: *const u8, len: usize) {
     unsafe {
@@ -1190,24 +1231,6 @@ const CURSOR_COV: [[u8; 10]; 16] = [
 ];
 const CURSOR_OUTLINE: [[u8; 10]; 16] = [[0; 10]; 16];
 
-fn alloc_low_page(out: *mut *mut u8) -> i32 {
-    unsafe {
-        for _ in 0..64 {
-            let cand = (iops().alloc_page)();
-            if cand.is_null() {
-                let _ = out;
-                return 0;
-            }
-            // endereço "virtual" do PMM e' o fisico (identity heap)
-            if (cand as u64) < 0x8000_0000 {
-                *out = cand;
-                return 1;
-            }
-            (iops().free_page)(cand);
-        }
-        0
-    }
-}
 unsafe fn cur_pixel(x: i32, y: i32) -> *mut u32 {
     unsafe {
         let off = (y as u32) * (64 * 4) + (x as u32) * 4;
@@ -1226,10 +1249,7 @@ fn cursor_init() {
             return;
         }
         for k in 0..4 {
-            if alloc_low_page(&mut *(&raw mut CUR_PG[k])) == 0 {
-                sl2(b"[KLOG] IGPU: cursor HW: sem pagina baixa p/ superficie\n\0");
-                return;
-            }
+            CUR_PG[k] = core::ptr::addr_of_mut!(CUR_PAGES[k]) as *mut u8;
             core::ptr::write_bytes(CUR_PG[k], 0, 4096);
         }
         for y in 0..16i32 {
@@ -1276,13 +1296,13 @@ fn cursor_init() {
 
 // ---- BCS batch ----
 fn ring_ptr() -> *mut u32 {
-    unsafe { BLT_RING_PG }
+    unsafe { core::ptr::addr_of_mut!(BLT_RING) as *mut u32 }
 }
 fn scratch_ptr() -> *mut u32 {
-    unsafe { BLT_SCRATCH_PG }
+    unsafe { core::ptr::addr_of_mut!(BLT_SCRATCH) as *mut u32 }
 }
 fn fence_ptr() -> *mut u32 {
-    unsafe { BLT_FENCE_PG }
+    unsafe { core::ptr::addr_of_mut!(BLT_FENCE) as *mut u32 }
 }
 fn account_busy() {
     unsafe {
@@ -1751,7 +1771,7 @@ fn ring_start() -> i32 {
         {
             // Pagina zerada ANTES do registro: linha de base do poll
             // (o dump vivo do i915 mostra seqno inicial em +0x100).
-            core::ptr::write_bytes(BLT_HWSP_PG, 0, 4096);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!(BLT_HWSP) as *mut u8, 0, 4096);
             sfence();
             // set_hwsp do i915 grava o OFFSET GGTT DA PAGINA inteira
             // (i915_ggtt_offset(status_page.vma)) — nao o offset do
@@ -1872,17 +1892,6 @@ fn blt_init() {
         BLT_OK = 0;
         BLT_DEAD = 0;
         BLT_TAIL_OFF = 0;
-        // DMA do BCS alocado sob demanda: ring contiguo 16KB +
-        // paginas de scratch/fence/hwsp (phys = VA, identidade PMM).
-        BLT_RING_PG = (iops().alloc_pages)(4) as *mut u32;
-        BLT_SCRATCH_PG = (iops().alloc_page)() as *mut u32;
-        BLT_FENCE_PG = (iops().alloc_page)() as *mut u32;
-        BLT_HWSP_PG = (iops().alloc_page)();
-        if BLT_RING_PG.is_null() || BLT_SCRATCH_PG.is_null() || BLT_FENCE_PG.is_null() || BLT_HWSP_PG.is_null() {
-            sl2(b"[KLOG] IGPU: blitter: sem paginas p/ ring/scratch/fence/hwsp\n\0");
-            BLT_DEAD = 1;
-            return;
-        }
         sl2(b"[KLOG] IGPU: blitter BCS: init (self-test)\n\0");
         let gtt = MMIO_BASE.add(0x200000) as *mut u32;
         let mut slot = 0u32;
@@ -1908,7 +1917,7 @@ fn blt_init() {
         let ring_phys = ring_ptr() as u64;
         let scratch_phys = scratch_ptr() as u64;
         let fence_phys = fence_ptr() as u64;
-        let hwsp_phys = BLT_HWSP_PG as u64;
+        let hwsp_phys = core::ptr::addr_of!(BLT_HWSP) as u64;
         sl2(b"[KLOG] IGPU: blitter phys ring=\0");
         shex((ring_phys >> 32) as u32);
         shex(ring_phys as u32);
@@ -1988,23 +1997,22 @@ const DE_PIPEA_VBL_IVB: u32 = 1u32 << 0;
 /// Sem MSI/HSW: retorna 0 e o wait cai no poll (sem risco).
 fn vblank_irq_init() -> i32 {
     unsafe {
-        let o = iops();
         // localiza cap MSI na config da GPU
         // Status no dword 0x04: bits 31:16? Nao — PCI config: 0x04 =
         // Command(15:0)+Status(31:16). CapList = Status bit4.
-        let status = ((o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, 0x04) >> 16) & 0xFFFF;
+        let status = (k_pci_read(GPU_BUS, GPU_DEV, GPU_FUNC, 0x04) >> 16) & 0xFFFF;
         if status & (1u32 << 4) == 0 {
             sl2(b"[KLOG] IGPU: vblank IRQ: sem cap list, poll mantido\n\0");
             return 0;
         }
-        let mut cap = ((o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, 0x34) & 0xFF) & 0xFC;
+        let mut cap = (k_pci_read(GPU_BUS, GPU_DEV, GPU_FUNC, 0x34) & 0xFF) & 0xFC;
         let mut msi = 0u32;
         for _ in 0..48 {
             if cap < 0x40 {
                 break;
             }
             // dword em cap: byte0 = Cap ID, byte1 = Next Cap
-            let dw = (o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, cap as u8);
+            let dw = k_pci_read(GPU_BUS, GPU_DEV, GPU_FUNC, cap);
             let id = dw & 0xFF;
             if id == 0x05 {
                 msi = cap;
@@ -2016,7 +2024,7 @@ fn vblank_irq_init() -> i32 {
             sl2(b"[KLOG] IGPU: vblank IRQ: sem MSI cap, poll mantido\n\0");
             return 0;
         }
-        let mc = (o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, msi as u8);
+        let mc = k_pci_read(GPU_BUS, GPU_DEV, GPU_FUNC, msi);
         // MSI Message Control: bit0 Enable, bits3:1 MMC, bit7 MME,
         // bit23 64-bit Capable (byte2 de Message Control).
         let is64 = (mc >> 23) & 1;
@@ -2025,22 +2033,22 @@ fn vblank_irq_init() -> i32 {
         // cap: ADDR(4) [+ADDR_HI(4) se 64b] DATA(2) — mensagem LAPIC CPU0/vec50
         let data: u32 = 50; // vetor, edge, físico, dest 0
         let addr_lo: u32 = 0xFEE0_0000; // LAPIC 0
-        (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 4) as u8, addr_lo);
+        k_pci_write(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 4), addr_lo);
         if is64 != 0 {
-            (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 8) as u8, 0);
-            (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 12) as u8, data);
+            k_pci_write(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 8), 0);
+            k_pci_write(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 12), data);
         } else {
-            (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 8) as u8, data);
+            k_pci_write(GPU_BUS, GPU_DEV, GPU_FUNC, (msi + 8), data);
         }
-        let mc2 = (o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, msi as u8);
-        (o.pci_wr32)(GPU_BUS, GPU_DEV, GPU_FUNC, msi as u8, mc2 | 1u32);
+        let mc2 = k_pci_read(GPU_BUS, GPU_DEV, GPU_FUNC, msi);
+        k_pci_write(GPU_BUS, GPU_DEV, GPU_FUNC, msi, mc2 | 1u32);
         // DE: limpa IIR pendente, IMR invertido (mast+vb), IER
         let _ = rd(DEIIR);
         wr(DEIMR, !(DE_MASTER | DE_PIPEA_VBL_IVB));
         let _ = rd(DEIMR);
         wr(DEIER, rd(DEIER) | DE_MASTER | DE_PIPEA_VBL_IVB);
         let _ = rd(DEIER);
-        let chk = (o.pci_rd32)(GPU_BUS, GPU_DEV, GPU_FUNC, msi as u8);
+        let chk = k_pci_read(GPU_BUS, GPU_DEV, GPU_FUNC, msi);
         if chk & 1 == 0 {
             sl2(b"[KLOG] IGPU: vblank IRQ: MSI nao habilitou, poll mantido\n\0");
             return 0;
@@ -2191,44 +2199,76 @@ fn backlight_get_wrap() -> i32 {
     }
 }
 
+fn bar_size_probe(bus: u8, dev: u8, func: u8, reg: u32) -> u64 {
+    unsafe {
+        let orig = k_pci_read(bus, dev, func, reg);
+        k_pci_write(bus, dev, func, reg, 0xFFFF_FFF0);
+        let mask = k_pci_read(bus, dev, func, reg);
+        k_pci_write(bus, dev, func, reg, orig);
+        let m = (mask & !0xFu32) as u64;
+        let size = (!m).wrapping_add(1);
+        if size == 0 || size > 16 * 1024 * 1024 { 4 * 1024 * 1024 } else { size }
+    }
+}
 fn drv_init(blt_test: i32) {
     unsafe {
+        if KAPI.is_null() {
+            return;
+        }
         FOUND = 0;
         DEV_ID = 0;
         BAR0_ADDR = 0;
         MMIO_BASE = core::ptr::null_mut();
         MMIO_SIZE = 0;
-        let o = iops();
-        let n = (o.pci_dev_count)();
-        let mut i = 0;
-        while i < n {
-            let mut raw = [0u8; 16];
-            (o.pci_dev_at)(i, raw.as_mut_ptr());
-            let d = core::ptr::read(raw.as_ptr() as *const PciDev16);
-            if d.class_id == 0x03 && d.vendor == 0x8086 {
+        // Sonda PCI via api (padrao probe_pci do attic): varre
+        // bus/dev/func ate achar Intel (8086) classe 0x03.
+        let mut d = PciDev16 {
+            bus: 0, slot: 0, func: 0, vendor: 0, device: 0,
+            class_id: 0, subclass: 0, progif: 0, header_type: 0,
+            irq_line: 0, irq_pin: 0,
+        };
+        let mut found_dev = false;
+        'scan: for b in 0..256u32 {
+            for dd in 0..32u32 {
+                for f in 0..8u32 {
+                    let id = k_pci_read(b as u8, dd as u8, f as u8, 0);
+                    if (id & 0xFFFF) == 0xFFFF {
+                        continue;
+                    }
+                    let cl = k_pci_read(b as u8, dd as u8, f as u8, 0x08);
+                    if ((cl >> 24) & 0xFF) != 0x03 || (id & 0xFFFF) != 0x8086 {
+                        continue;
+                    }
+                    d.bus = b as u8;
+                    d.slot = dd as u8;
+                    d.func = f as u8;
+                    d.vendor = (id & 0xFFFF) as u16;
+                    d.device = (id >> 16) as u16;
+                    d.class_id = 0x03;
+                    d.subclass = ((cl >> 16) & 0xFF) as u8;
+                    d.progif = ((cl >> 8) & 0xFF) as u8;
+                    found_dev = true;
+                    break 'scan;
+                }
+            }
+        }
+        if found_dev {
                 FOUND = 1;
                 DEV_ID = d.device;
                 GPU_BUS = d.bus;
                 GPU_DEV = d.slot;
                 GPU_FUNC = d.func;
-                let mut cmd = (o.pci_rd32)(d.bus, d.slot, d.func, 0x04);
+                let mut cmd = k_pci_read(d.bus, d.slot, d.func, 0x04);
                 cmd |= 0x6;
-                (o.pci_wr32)(d.bus, d.slot, d.func, 0x04, cmd);
-                let b0 = (o.pci_rd32)(d.bus, d.slot, d.func, 0x10);
-                let b1 = (o.pci_rd32)(d.bus, d.slot, d.func, 0x14);
+                k_pci_write(d.bus, d.slot, d.func, 0x04, cmd);
+                let b0 = k_pci_read(d.bus, d.slot, d.func, 0x10);
+                let b1 = k_pci_read(d.bus, d.slot, d.func, 0x14);
                 BAR0_ADDR = (b0 & !0xFu32) as u64;
                 if b0 & 0x6 == 0x4 {
                     BAR0_ADDR |= (b1 as u64) << 32;
                 }
-                MMIO_SIZE = (o.pci_bar_size)(d.bus, d.slot, d.func, 0);
-                if MMIO_SIZE == 0 {
-                    MMIO_SIZE = 4 * 1024 * 1024;
-                }
-                if MMIO_SIZE > 16 * 1024 * 1024 {
-                    MMIO_SIZE = 16 * 1024 * 1024;
-                }
-                (o.map_mmio)(BAR0_ADDR, MMIO_SIZE);
-                MMIO_BASE = BAR0_ADDR as *mut u8;
+                MMIO_SIZE = bar_size_probe(d.bus, d.slot, d.func, 0x10);
+                MMIO_BASE = k_mmio_map(BAR0_ADDR, MMIO_SIZE as u32);
                 sl2(b"[KLOG] IGPU: Intel encontrada: \0");
                 sl2(model_name(DEV_ID).as_bytes());
                 sl2(b" devid=\0");
@@ -2284,8 +2324,6 @@ fn drv_init(blt_test: i32) {
                 let _ = rps_request(200);
                 sl2(b"[KLOG] IGPU: probe (degrau 0) + adocao do plane concluidos\n\0");
                 return;
-            }
-            i += 1;
         }
         sl2(b"[KLOG] IGPU: nenhuma Intel VGA encontrada\n\0");
     }
@@ -2297,8 +2335,7 @@ fn ready() -> i32 {
 
 // ---- exports p/ o shim ----
 #[no_mangle]
-pub extern "C" fn rs_igpu_drv_init(ops_in: *const IgpuOps, blt_test: i32) {
-    unsafe { IOPS = Some(core::ptr::read(ops_in)) };
+pub extern "C" fn rs_igpu_drv_init(blt_test: i32) {
     drv_init(blt_test);
 }
 #[no_mangle]
@@ -2640,18 +2677,16 @@ pub struct IgpuExports {
     pub rps_freq: usize,
 }
 
-#[repr(C)]
-pub struct DrvApi {
-    pub exports: *mut IgpuExports,
-}
+static mut EXPORTS: IgpuExports = IgpuExports { init: 0, present: 0, device_id: 0, model_name: 0, backlight_set: 0, backlight_get: 0, ggtt_stats: 0, pw_get: 0, pw_put: 0, frame_counter: 0, wait_vblank: 0, bar0: 0, mmio: 0, mmio_read32: 0, mmio_write32: 0, cursor_active: 0, cursor_set_pos: 0, ready: 0, recover: 0, fb_ggtt_offset: 0, plane_set_surf: 0, plane_surf_live: 0, plane_wait_live: 0, plane_evade_vblank: 0, plane_adopted: 0, ggtt_map_pages: 0, ggtt_map_scanout: 0, ggtt_unmap: 0, copy_rect: 0, begin: 0, emit_copy: 0, emit_fill: 0, end_fence: 0, end: 0, wait_idle: 0, wait_fence: 0, fence_done: 0, busy_cycles: 0, vblank_irq_handler: 0, rps_request: 0, rps_freq: 0 };
 
 #[no_mangle]
-pub extern "C" fn drv_entry(api: *mut DrvApi) -> i32 {
+pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
     unsafe {
-        if api.is_null() || (*api).exports.is_null() {
+        if api_in.is_null() {
             return -1;
         }
-        let e = &mut *(*api).exports;
+        KAPI = api_in;
+        let e = &mut *(&raw mut EXPORTS);
         e.init = rs_igpu_drv_init as usize;
         e.present = rs_igpu_drv_present as usize;
         e.device_id = rs_igpu_drv_device_id as usize;
@@ -2693,6 +2728,9 @@ pub extern "C" fn drv_entry(api: *mut DrvApi) -> i32 {
         e.vblank_irq_handler = rs_igpu_drv_vblank_irq_handler as usize;
         e.rps_request = rs_igpu_drv_rps_request as usize;
         e.rps_freq = rs_igpu_drv_rps_freq as usize;
+        let reg: unsafe extern "C" fn(*const IgpuExports) =
+            core::mem::transmute((*api_in).igpu_register);
+        reg(&raw const EXPORTS);
         0
     }
 }

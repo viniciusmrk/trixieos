@@ -1,235 +1,231 @@
-/* module.c - loader de drivers `.drv` (magic MODU), minimo e aditivo. */
+/* module.c - loader de drivers `.drv` (contrato attic).
+ *
+ * Formato: binario flat base-0 (scripts/mk_drv.py) com header de
+ * 64 bytes (mod_header_t) + corpo + RTAB (tabela de relocacao
+ * absoluta). O loader copia o corpo para a regiao de modulos
+ * (bump allocator, identidade VA==phys), aplica a RTAB
+ * (*(dst+off) = dst+add) e chama entry(kernel_api_t*). O modulo
+ * chama o kernel somente pelos ponteiros da api injetada e se
+ * registra via callbacks (ex.: igpu_register). Falha de um .drv
+ * nao derruba o boot: o proximo e' tentado (BasicGfx embutido
+ * cobre a GPU sem o modulo Intel). */
 #include <kernel/module.h>
+#include <kernel/drv_api.h>
+#include <kernel/driver.h>
 #include <kernel/vfs.h>
 #include <kernel/heap.h>
 #include <kernel/string.h>
 #include <kernel/serial.h>
+#include <kernel/pci.h>
+#include <kernel/timer.h>
+#include <kernel/vmm.h>
 
 static mod_info_t mods[MOD_MAX];
 static int mod_n;
 
-int module_init(void){ mod_n=0; for(int i=0;i<MOD_MAX;++i){ mods[i].loaded=0; mods[i].name[0]=0; mods[i].base=0; mods[i].size=0; } return 0; }
-int module_count(void){ return mod_n; }
-const mod_info_t *module_get(int idx){ if(idx<0||idx>=mod_n) return 0; return &mods[idx]; }
+/* ---------- API do kernel injetada nos modulos (kernel_api_t) ---------- */
+static kernel_api_t g_api;
 
-/* `.drv` = arquivo com mod_header_t no inicio; codigo em `entry_off`. */
+static void api_serial_puts(const char *s) { serial_write(s); }
+static void *api_kmalloc(uint32_t sz) { return kmalloc(sz); }
+static void api_kfree(void *p) { kfree(p); }
+static uint32_t api_pci_read(uint8_t b, uint8_t d, uint8_t f, uint32_t reg) {
+    return pci_read_config32(b, d, f, (uint8_t)reg);
+}
+static void api_pci_write(uint8_t b, uint8_t d, uint8_t f, uint32_t reg, uint32_t v) {
+    pci_write_config32(b, d, f, (uint8_t)reg, v);
+}
+static void api_memcpy(void *dst, const void *src, uint32_t n) { memcpy(dst, src, n); }
+static void api_memset(void *dst, uint8_t c, uint32_t n) { memset(dst, c, n); }
+static uint32_t api_memcmp(const void *a, const void *b, uint32_t n) { return (uint32_t)memcmp(a, b, n); }
+static uint32_t api_strlen(const char *s) { return (uint32_t)strlen(s); }
+static uint32_t api_strcmp(const char *a, const char *b) { return (uint32_t)strcmp(a, b); }
+static uint64_t api_pit_ticks(void) { return timer_get_ticks(); }
+static volatile uint32_t *api_mmio_map(uint64_t phys, uint32_t size) {
+    /* Identidade (mapa atual cobre 0..4GB e e' estendido a RAM):
+     * garante o mapeamento e devolve o endereco fisico como VA. */
+    vmm_map_mmio(phys, size);
+    return (volatile uint32_t *)(uintptr_t)phys;
+}
+static void api_mmio_unmap(volatile uint32_t *p, uint32_t size) { (void)p; (void)size; }
+static void api_igpu_register(const igpu_exports_t *t) { igpu_module_register(t); }
+static void api_igpu_report_blt(int ok) { igpu_module_report_blt(ok); }
 
-/* ---- Loader ELF (ET_DYN/PIC) dos .drv ---- */
-typedef struct { uint8_t e_ident[16]; uint16_t e_type, e_machine; uint32_t e_version; uint64_t e_entry, e_phoff, e_shoff; uint32_t e_flags; uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx; } __attribute__((packed)) Elf64_Ehdr;
-typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align; } __attribute__((packed)) Elf64_Phdr;
-typedef struct { int64_t d_tag; uint64_t d_val; } __attribute__((packed)) Elf64_Dyn;
-typedef struct { uint64_t r_offset, r_info; int64_t r_addend; } __attribute__((packed)) Elf64_Rela;
-typedef struct { uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx; uint64_t st_value, st_size; } __attribute__((packed)) Elf64_Sym;
-
-#define ELF_PT_LOAD 1u
-#define ELF_PT_DYNAMIC 2u
-#define DT_NULL_E 0
-#define DT_PLTRELSZ_E 2
-#define DT_STRTAB_E 5
-#define DT_SYMTAB_E 6
-#define DT_RELA_E 7
-#define DT_RELASZ_E 8
-#define DT_RELAENT_E 9
-#define DT_STRSZ_E 10
-#define DT_SYMENT_E 11
-#define DT_JMPREL_E 23
-#define DT_PLTREL_E 20
-#define SHN_UNDEF_E 0
-
-static const struct { const char *name; void *addr; } drv_ksyms[] = {
-    { "memcpy", (void*)memcpy }, { "memset", (void*)memset },
-    { "memmove", (void*)memmove }, { "memcmp", (void*)memcmp },
-    { "strlen", (void*)strlen }, { "strcmp", (void*)strcmp },
-    { "strncmp", (void*)strncmp },
-};
-static void *drv_ksym_lookup(const char *name){
-    for (unsigned i=0;i<sizeof(drv_ksyms)/sizeof(drv_ksyms[0]);++i)
-        if (strcmp(drv_ksyms[i].name, name)==0) return drv_ksyms[i].addr;
-    return 0;
+static void kernel_api_init(void) {
+    g_api.serial_puts     = api_serial_puts;
+    g_api.kmalloc         = api_kmalloc;
+    g_api.kfree           = api_kfree;
+    g_api.pci_config_read = api_pci_read;
+    g_api.pci_config_write = api_pci_write;
+    g_api.memcpy          = api_memcpy;
+    g_api.memset          = api_memset;
+    g_api.memcmp          = api_memcmp;
+    g_api.strlen          = api_strlen;
+    g_api.strcmp          = api_strcmp;
+    g_api.pit_ticks       = api_pit_ticks;
+    g_api.mmio_map        = api_mmio_map;
+    g_api.mmio_unmap      = api_mmio_unmap;
+    g_api.igpu_register   = api_igpu_register;
+    g_api.igpu_report_blt = api_igpu_report_blt;
 }
 
-static const uint8_t *elf_v2o(const Elf64_Ehdr *e, uint64_t vaddr){
-    const Elf64_Phdr *ph = (const Elf64_Phdr*)((const uint8_t*)e + e->e_phoff);
-    for (int i=0;i<e->e_phnum;++i){
-        if (ph[i].p_type == ELF_PT_LOAD && vaddr >= ph[i].p_vaddr && vaddr < ph[i].p_vaddr + ph[i].p_filesz)
-            return (const uint8_t*)e + ph[i].p_offset + (vaddr - ph[i].p_vaddr);
+/* ---------- CRC32 (polinomio 0xEDB88320, contrato attic) ---------- */
+static uint32_t crc32_table[256];
+static int crc32_ready;
+static void crc32_init(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int j = 0; j < 8; j++) c = (c & 1) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+        crc32_table[i] = c;
     }
-    return 0;
+    crc32_ready = 1;
+}
+static uint32_t crc32_calc(const void *data, uint32_t len) {
+    if (!crc32_ready) crc32_init();
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t c = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < len; i++) c = crc32_table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
 }
 
-static int elf_apply_relas(const Elf64_Ehdr *e, uint8_t *alloc, uint64_t bias, uint64_t minv,
-                           const Elf64_Rela *relas, uint64_t count,
-                           const Elf64_Sym *syms, const char *strtab){
-    for (uint64_t i=0;i<count;++i){
-        uint64_t off = relas[i].r_offset;
-        uint32_t type = (uint32_t)relas[i].r_info;
-        uint32_t symidx = (uint32_t)(relas[i].r_info >> 32);
-        int64_t addend = (int64_t)relas[i].r_addend;
-        uint64_t S = 0;
-        if (symidx) {
-            const Elf64_Sym *sym = &syms[symidx];
-            if (sym->st_shndx != SHN_UNDEF_E) {
-                S = bias + sym->st_value;
-            } else {
-                const char *nm = strtab + sym->st_name;
-                void *a = drv_ksym_lookup(nm);
-                if (!a) return -1;
-                S = (uint64_t)(uintptr_t)a;
+/* ---------- bump allocator da regiao de modulos ---------- */
+#define MOD_ALIGN 0x1000ull
+#define MOD_REGION_END ((uint64_t)MODULE_LOAD_ADDR + (uint64_t)MODULE_REGION_SIZE)
+static uint64_t g_mod_bump;
+
+static uint64_t mod_alloc(uint32_t bytes) {
+    uint64_t a = (g_mod_bump + MOD_ALIGN - 1) & ~(MOD_ALIGN - 1);
+    uint64_t end = a + bytes;
+    if (end > MOD_REGION_END) return 0;
+    g_mod_bump = end;
+    return a;
+}
+
+static void log_hex64(uint64_t v) {
+    char buf[19];
+    const char *hexd = "0123456789abcdef";
+    buf[0] = '0'; buf[1] = 'x';
+    for (int i = 0; i < 16; i++) buf[2 + i] = hexd[(v >> (60 - i * 4)) & 0xF];
+    buf[18] = 0;
+    serial_write(buf);
+}
+
+typedef int (*module_entry_fn)(const kernel_api_t *api);
+
+/* Carrega a imagem ja' lida do disco: valida header+CRC32, copia o
+ * corpo flat para o proximo slot do bump, aplica a RTAB e chama
+ * entry(&g_api). Retorna 0 se o modulo entrou (registrado). */
+static int try_load(const char *path, const uint8_t *img, uint32_t size) {
+    if (size < sizeof(mod_header_t)) return -3;
+    const mod_header_t *h = (const mod_header_t *)img;
+    if (h->magic != MOD_MAGIC)     { serial_write("[KLOG] DRV magic invalido "); serial_write(path); serial_write("\n"); return -4; }
+    if (h->version != MOD_VERSION) { serial_write("[KLOG] DRV versao invalida "); serial_write(path); serial_write("\n"); return -5; }
+    if (h->size != size)           { serial_write("[KLOG] DRV tamanho invalido "); serial_write(path); serial_write("\n"); return -6; }
+    /* CRC32 sobre img[0x20..] (attic: 0x1C+4, apos o campo checksum) */
+    uint32_t crc = crc32_calc(img + 0x20, size - 0x20);
+    if (crc != h->checksum)        { serial_write("[KLOG] DRV CRC32 invalido "); serial_write(path); serial_write("\n"); return -7; }
+    if (h->entry_offset >= size)   { serial_write("[KLOG] DRV entry invalido "); serial_write(path); serial_write("\n"); return -8; }
+    if (mod_n >= MOD_MAX)          { serial_write("[KLOG] DRV tabela cheia\n"); return -9; }
+    /* RTAB obrigatoria: sem correcao de ponteiros, um modulo base-0
+     * copiado para endereco arbitrario corromperia a memoria. */
+    if (h->deps_offset == 0 || h->deps_offset >= size ||
+        h->deps_offset <= (uint32_t)sizeof(mod_header_t)) {
+        serial_write("[KLOG] DRV sem RTAB "); serial_write(path); serial_write("\n"); return -16;
+    }
+    const uint8_t *rtab = img + h->deps_offset;
+    if (rtab[0] != 'R' || rtab[1] != 'T' || rtab[2] != 'A' || rtab[3] != 'B') {
+        serial_write("[KLOG] DRV RTAB invalida "); serial_write(path); serial_write("\n"); return -17;
+    }
+    uint32_t rel_count = *(const uint32_t *)(rtab + 4);
+    uint32_t mem_len   = *(const uint32_t *)(rtab + 8);
+    uint32_t flat_len  = h->deps_offset - (uint32_t)sizeof(mod_header_t);
+    if (mem_len < flat_len) mem_len = flat_len;
+    if ((uint64_t)(size - h->deps_offset) < 12ull + (uint64_t)rel_count * 16ull) {
+        serial_write("[KLOG] DRV RTAB truncada "); serial_write(path); serial_write("\n"); return -19;
+    }
+    if (h->entry_offset >= mem_len) {
+        serial_write("[KLOG] DRV entry fora da imagem "); serial_write(path); serial_write("\n"); return -8;
+    }
+    /* o corpo do .drv carrega codigo/dados + RTAB (teto do attic) */
+    if ((uint32_t)sizeof(mod_header_t) + mem_len > 0x00800000u + (uint32_t)sizeof(mod_header_t)) {
+        serial_write("[KLOG] DRV imagem grande demais "); serial_write(path); serial_write("\n"); return -13;
+    }
+    uint64_t addr = mod_alloc(mem_len);
+    if (!addr) {
+        serial_write("[KLOG] DRV regiao esgotada "); serial_write(path); serial_write("\n"); return -18;
+    }
+    uint8_t *dst = (uint8_t *)(uintptr_t)addr;
+    memcpy(dst, img + sizeof(mod_header_t), flat_len);
+    if (mem_len > flat_len) memset(dst + flat_len, 0, mem_len - flat_len); /* .bss */
+    /* aplica RTAB: *(uint64_t*)(dst + off) = dst + add */
+    {
+        const uint8_t *rp = rtab + 12;
+        for (uint32_t i = 0; i < rel_count; i++) {
+            uint64_t off = *(const uint64_t *)(rp + i * 16);
+            uint64_t add = *(const uint64_t *)(rp + i * 16 + 8);
+            if (off > (uint64_t)mem_len || (uint64_t)mem_len - off < 8) {
+                serial_write("[KLOG] DRV reloc fora da imagem "); serial_write(path); serial_write("\n"); return -19;
             }
-        }
-        uint64_t *loc64 = (uint64_t*)(alloc + (off - minv));
-        uint32_t *loc32 = (uint32_t*)loc64;
-        switch (type) {
-            case 8: *loc64 = bias + (uint64_t)addend; break;              /* RELATIVE */
-            case 6: case 7: *loc64 = S; break;                            /* GLOB_DAT/JUMP_SLOT */
-            case 1: *loc64 = S + (uint64_t)addend; break;                 /* 64 */
-            case 2: case 4: *loc32 = (uint32_t)(S + addend - (bias + off)); break; /* PC32/PLT32 */
-            case 10: *loc32 = (uint32_t)(S + addend); break;              /* 32 */
-            default: return -1;
+            *(uint64_t *)(dst + off) = (uint64_t)(uintptr_t)dst + add;
         }
     }
-    return 0;
-}
-
-static int elf_load_drv(const uint8_t *elf, size_t elfsz, void *api, uint8_t **out_base, size_t *out_span){
-    if (elfsz < sizeof(Elf64_Ehdr)) return -1;
-    const Elf64_Ehdr *e = (const Elf64_Ehdr*)elf;
-    if (!(e->e_ident[0]==0x7f && e->e_ident[1]=='E' && e->e_ident[2]=='L' && e->e_ident[3]=='F')) return -1;
-    if (e->e_ident[4] != 2 || e->e_machine != 0x3E || e->e_type != 3) return -1; /* 64-bit, x86-64, ET_DYN */
-    if (e->e_phentsize != 56) return -1;
-    if (e->e_phoff > elfsz || (size_t)e->e_phnum * 56 > elfsz - e->e_phoff) return -1;
-    const Elf64_Phdr *ph = (const Elf64_Phdr*)(elf + e->e_phoff);
-    uint64_t minv = ~0ull, maxv = 0;
-    const Elf64_Phdr *dyn = 0;
-    for (int i=0;i<e->e_phnum;++i){
-        if (ph[i].p_type == ELF_PT_LOAD) {
-            if (ph[i].p_vaddr < minv) minv = ph[i].p_vaddr;
-            if (ph[i].p_vaddr + ph[i].p_memsz > maxv) maxv = ph[i].p_vaddr + ph[i].p_memsz;
-        } else if (ph[i].p_type == ELF_PT_DYNAMIC) dyn = &ph[i];
+    kernel_api_init();
+    module_entry_fn entry = (module_entry_fn)(dst + h->entry_offset);
+    int ret = entry(&g_api);
+    if (ret != 0) {
+        serial_write("[KLOG] DRV entry falhou rc="); log_hex64((uint64_t)(uint32_t)ret);
+        serial_write(" "); serial_write(path); serial_write("\n");
+        return -14;
     }
-    if (!dyn || minv == ~0ull) return -1;
-    size_t span = (size_t)(maxv - minv);
-    uint8_t *alloc = (uint8_t*)kmalloc(span);
-    if (!alloc) return -1;
-    memset(alloc, 0, span);
-    for (int i=0;i<e->e_phnum;++i){
-        if (ph[i].p_type != ELF_PT_LOAD) continue;
-        if (ph[i].p_offset + ph[i].p_filesz > elfsz) { kfree(alloc); return -1; }
-        memcpy(alloc + (ph[i].p_vaddr - minv), elf + ph[i].p_offset, (size_t)ph[i].p_filesz);
-    }
-    uint64_t bias = (uint64_t)(uintptr_t)alloc - minv;
-    /* tabela dinamica (lida do buffer do arquivo) */
-    const Elf64_Dyn *dyntab = (const Elf64_Dyn*)(elf + dyn->p_offset);
-    uint64_t ndyn = dyn->p_filesz / sizeof(Elf64_Dyn);
-    const Elf64_Sym *syms = 0; const char *strtab = 0;
-    const Elf64_Rela *rela = 0, *jmprel = 0;
-    uint64_t relasz = 0, jmprelsz = 0, syment = sizeof(Elf64_Sym), relaent = sizeof(Elf64_Rela);
-    uint64_t symtab_v = 0, strtab_v = 0;
-    for (uint64_t i=0;i<ndyn;++i){
-        switch (dyntab[i].d_tag) {
-            case DT_SYMTAB_E: symtab_v = dyntab[i].d_val; break;
-            case DT_STRTAB_E: strtab_v = dyntab[i].d_val; break;
-            case DT_RELA_E: rela = (const Elf64_Rela*)elf_v2o(e, dyntab[i].d_val); break;
-            case DT_RELASZ_E: relasz = dyntab[i].d_val; break;
-            case DT_JMPREL_E: jmprel = (const Elf64_Rela*)elf_v2o(e, dyntab[i].d_val); break;
-            case DT_PLTRELSZ_E: jmprelsz = dyntab[i].d_val; break;
-            case DT_SYMENT_E: syment = dyntab[i].d_val; break;
-            case DT_RELAENT_E: relaent = dyntab[i].d_val; break;
-        }
-    }
-    syms = (const Elf64_Sym*)elf_v2o(e, symtab_v);
-    strtab = (const char*)elf_v2o(e, strtab_v);
-    if (!syms || !strtab) { kfree(alloc); return -1; }
-    if (rela && relaent != sizeof(Elf64_Rela)) { kfree(alloc); return -1; }
-    if (rela && elf_apply_relas(e, alloc, bias, minv, rela, relasz / sizeof(Elf64_Rela), syms, strtab) != 0) { kfree(alloc); return -1; }
-    if (jmprel && elf_apply_relas(e, alloc, bias, minv, jmprel, jmprelsz / sizeof(Elf64_Rela), syms, strtab) != 0) { kfree(alloc); return -1; }
-    /* entry: drv_entry na dynsym */
-    uint64_t nsyms = (strtab_v > symtab_v) ? (strtab_v - symtab_v) / syment : 0;
-    uint64_t entry = 0;
-    for (uint64_t i=0;i<nsyms;++i){
-        if (syms[i].st_shndx != SHN_UNDEF_E && strcmp(strtab + syms[i].st_name, "drv_entry") == 0) {
-            entry = bias + syms[i].st_value;
-            break;
-        }
-    }
-    if (!entry) { kfree(alloc); return -1; }
-    int rc = ((int (*)(void*))entry)(api);
-    if (rc != 0) { kfree(alloc); return -1; }
-    *out_base = alloc;
-    *out_span = span;
-    return 0;
-}
-
-static int module_load_internal(const char *path, void *api){
-    if(!path || !vfs_is_mounted()) return -1;
-    vfs_stat_t st;
-    if(vfs_stat(path,&st)!=0 || st.size < sizeof(mod_header_t)) return -1;
-
-    uint8_t *file = (uint8_t*)kmalloc(st.size);
-    if(!file) return -1;
-    if(vfs_read(path, file, st.size) < (int)sizeof(mod_header_t)) { kfree(file); return -1; }
-
-    mod_header_t *h = (mod_header_t*)file;
-    if(h->magic != MOD_MAGIC || h->version != MOD_VERSION) { kfree(file); return -1; }
-    if(h->size < sizeof(mod_header_t) || h->size > st.size) { kfree(file); return -1; }
-
-    /* size = total module image size; code/strtab inside file */
-    size_t imagesz = h->size;
-    uint8_t *img = (uint8_t*)kmalloc(imagesz);
-    if(!img){ kfree(file); return -1; }
-    memcpy(img, file, imagesz);
-    kfree(file);
-
-    /* simple checksum over image with checksum field zeroed (verify if set) */
-    if(h->checksum){
-        uint32_t sum=0; uint32_t *w=(uint32_t*)img; size_t words=imagesz/4;
-        uint32_t saved=((mod_header_t*)img)->checksum; ((mod_header_t*)img)->checksum=0;
-        for(size_t i=0;i<words;++i) sum += w[i];
-        ((mod_header_t*)img)->checksum=saved;
-        if(sum != saved){ kfree(img); return -1; }
-    }
-
-    /* Payload ELF (ET_DYN/PIC) apos o header .drv: loader de modulos. */
-    if(imagesz > sizeof(mod_header_t) && img[sizeof(mod_header_t)]==0x7f && img[sizeof(mod_header_t)+1]=='E' && img[sizeof(mod_header_t)+2]=='L' && img[sizeof(mod_header_t)+3]=='F'){
-        uint8_t *alloc=0; size_t span=0;
-        if(elf_load_drv(img + sizeof(mod_header_t), imagesz - sizeof(mod_header_t), api, &alloc, &span) != 0){ kfree(img); return -1; }
-        if(mod_n >= MOD_MAX){ kfree(img); kfree(alloc); return -1; }
-        mod_info_t *m = &mods[mod_n];
-        int i=0; for(;i<MOD_NAME_MAX-1 && h->name[i];++i) m->name[i]=h->name[i]; m->name[i]=0;
-        m->base=alloc; m->size=span; m->loaded=1; m->init=0; m->exit_fn=0;
-        ++mod_n;
-        serial_write("[KLOG] DRV loaded "); serial_write(m->name); serial_write("\n");
-        kfree(img);
-        return 0;
-    }
-
-    if(mod_n >= MOD_MAX){ kfree(img); return -1; }
     mod_info_t *m = &mods[mod_n];
-    /* name */
-    int i=0; for(;i<MOD_NAME_MAX-1 && h->name[i];++i) m->name[i]=h->name[i]; m->name[i]=0;
-    m->base=img; m->size=imagesz; m->loaded=0;
-    m->init = h->entry_off ? (mod_init_fn)(img + h->entry_off) : 0;
-    m->exit_fn = h->exit_off ? (mod_exit_fn)(img + h->exit_off) : 0;
-
-    if(m->init){
-        int r = m->init(0);
-        if(r!=0){ kfree(img); m->base=0; m->init=0; m->exit_fn=0; return r; }
-    }
-    m->loaded=1; ++mod_n;
-    serial_write("[KLOG] DRV loaded "); serial_write(m->name); serial_write("\n");
+    int i = 0;
+    while (i < MOD_NAME_MAX - 1 && h->name[i]) { m->name[i] = h->name[i]; i++; }
+    m->name[i] = 0;
+    m->base = dst; m->size = mem_len; m->loaded = 1; m->init = 0; m->exit_fn = 0;
+    ++mod_n;
+    serial_write("[KLOG] DRV loaded ");
+    serial_write(m->name[0] ? m->name : path);
+    serial_write(" @ "); log_hex64(addr);
+    serial_write("\n");
     return 0;
 }
 
-int module_load_path(const char *path){ return module_load_internal(path, 0); }
-int module_load_drv(const char *path, void *api){ return module_load_internal(path, api); }
+int module_init(void) {
+    mod_n = 0;
+    g_mod_bump = MODULE_LOAD_ADDR;
+    for (int i = 0; i < MOD_MAX; ++i) {
+        mods[i].loaded = 0; mods[i].name[0] = 0;
+        mods[i].base = 0; mods[i].size = 0; mods[i].init = 0; mods[i].exit_fn = 0;
+    }
+    return 0;
+}
+int module_count(void) { return mod_n; }
+const mod_info_t *module_get(int idx) { if (idx < 0 || idx >= mod_n) return 0; return &mods[idx]; }
 
+#define DRV_FILE_MAX (16u * 1024u * 1024u)
+
+int module_load_path(const char *path) {
+    if (!path || !vfs_is_mounted()) return -1;
+    vfs_stat_t st;
+    if (vfs_stat(path, &st) != 0 || st.size < sizeof(mod_header_t) || st.size > DRV_FILE_MAX) return -1;
+    uint8_t *file = (uint8_t *)kmalloc((size_t)st.size);
+    if (!file) return -1;
+    int rd = vfs_read(path, file, (size_t)st.size);
+    if (rd != (int)st.size) { kfree(file); return -1; }
+    int r = try_load(path, file, (uint32_t)st.size);
+    kfree(file);
+    return r;
+}
+
+/* ---------- registro de loaders por subsistema ---------- */
 typedef struct { int subsystem; drv_load_fn load; } drv_loader_t;
 static drv_loader_t drv_loaders[8];
 static int drv_loader_n;
 
-int module_register_loader(int subsystem, drv_load_fn fn){
+int module_register_loader(int subsystem, drv_load_fn fn) {
     if (!fn || subsystem <= 0) return -1;
-    for (int i=0;i<drv_loader_n;++i) if (drv_loaders[i].subsystem == subsystem) { drv_loaders[i].load = fn; return 0; }
+    for (int i = 0; i < drv_loader_n; ++i)
+        if (drv_loaders[i].subsystem == subsystem) { drv_loaders[i].load = fn; return 0; }
     if (drv_loader_n >= 8) return -1;
     drv_loaders[drv_loader_n].subsystem = subsystem;
     drv_loaders[drv_loader_n].load = fn;
@@ -237,100 +233,90 @@ int module_register_loader(int subsystem, drv_load_fn fn){
     return 0;
 }
 
-static int ends_with_drv(const char *path){
-    int n=0; while(path[n]) ++n;
-    return n>=4 && path[n-4]=='.' && path[n-3]=='d' && path[n-2]=='r' && path[n-1]=='v';
+static int ends_with_drv(const char *path) {
+    int n = 0; while (path[n]) ++n;
+    return n >= 4 && path[n - 4] == '.' && path[n - 3] == 'd' && path[n - 2] == 'r' && path[n - 1] == 'v';
 }
 
-/* Despacha um .drv pelo subsistema do header (flags byte 0) ao
- * loader registrado; lista o arquivo antes (scan do boot). */
-static int module_load_dispatch(const char *path){
-    serial_write("[KLOG] DRV scan ");
-    serial_write(path);
-    serial_write("\n");
-    uint8_t *hb=(uint8_t*)kmalloc(sizeof(mod_header_t));
-    int sub=-1;
-    if(hb && vfs_read(path, hb, sizeof(mod_header_t)) >= 8){
-        mod_header_t *mh=(mod_header_t*)hb;
-        if(mh->magic==MOD_MAGIC) sub = mh->flags & 0xFF;
-    }
-    if(hb) kfree(hb);
-    drv_load_fn lf=0;
-    for(int li=0;li<drv_loader_n;++li) if(drv_loaders[li].subsystem==sub) lf=drv_loaders[li].load;
-    if(lf) return lf(path);
-    serial_write("[KLOG] DRV skip ");
-    serial_write(path);
-    serial_write(" (sem loader do subsistema)\n");
-    return -1;
+/* Subsistema pelo nome da subpasta de /system/driver/<subsistema>/ */
+static int subsystem_from_dir(const char *name) {
+    if (strcmp(name, "gpu") == 0)   return DRV_SUB_GPU;
+    if (strcmp(name, "audio") == 0) return DRV_SUB_AUDIO;
+    if (strcmp(name, "net") == 0)   return DRV_SUB_NET;
+    if (strcmp(name, "block") == 0) return DRV_SUB_BLOCK;
+    if (strcmp(name, "usb") == 0)   return DRV_SUB_USB;
+    if (strcmp(name, "input") == 0) return DRV_SUB_INPUT;
+    return DRV_SUB_OTHER;
 }
 
-static void drv_path_join(char *out, size_t cap, const char *a, const char *b){
-    size_t n=0;
-    while(a[n] && n+1<cap){ out[n]=a[n]; ++n; }
-    if(n==0 || out[n-1]!='/'){ if(n+1<cap) out[n++]='/'; }
-    size_t i=0;
-    while(b[i] && n+1<cap){ out[n++]=b[i++]; }
-    out[n]=0;
+static drv_load_fn loader_for(int subsystem) {
+    for (int li = 0; li < drv_loader_n; ++li)
+        if (drv_loaders[li].subsystem == subsystem) return drv_loaders[li].load;
+    return 0;
 }
 
-static int drv_is_dot(const char *name){
-    return name[0]=='.' && (name[1]==0 || (name[1]=='.' && name[2]==0));
+static void drv_path_join(char *out, size_t cap, const char *a, const char *b) {
+    size_t n = 0;
+    while (a[n] && n + 1 < cap) { out[n] = a[n]; ++n; }
+    if (n == 0 || out[n - 1] != '/') { if (n + 1 < cap) out[n++] = '/'; }
+    size_t i = 0;
+    while (b[i] && n + 1 < cap) { out[n++] = b[i++]; }
+    out[n] = 0;
 }
 
-/* Varredura de drivers: lista root/*.drv e root/<subsistema>/*.drv,
- * despachando cada um pelo subsistema do header. */
-int module_load_scan(const char *root){
-    if(!root || !vfs_is_mounted()) return -1;
-    vfs_node_t *nodes=(vfs_node_t*)kmalloc(sizeof(vfs_node_t)*32);
-    if(!nodes) return -1;
-    int loaded=0;
-    int n=vfs_list(root, nodes, 32);
-    if(n<0){ kfree(nodes); return -1; }
-    for(int i=0;i<n;++i){
-        if(drv_is_dot(nodes[i].name)) continue;
+static int drv_is_dot(const char *name) {
+    return name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0));
+}
+
+/* Varredura de drivers: lista cada .drv encontrado (DRV scan) e
+ * despacha pelo subsistema da subpasta ao loader registrado;
+ * falha de um modulo nao derruba o boot. */
+int module_load_scan(const char *root) {
+    if (!root || !vfs_is_mounted()) return -1;
+    vfs_node_t *nodes = (vfs_node_t *)kmalloc(sizeof(vfs_node_t) * 32);
+    if (!nodes) return -1;
+    int loaded = 0;
+    int n = vfs_list(root, nodes, 32);
+    if (n < 0) { kfree(nodes); return -1; }
+    for (int i = 0; i < n; ++i) {
+        if (drv_is_dot(nodes[i].name)) continue;
         char path[160];
         drv_path_join(path, sizeof(path), root, nodes[i].name);
-        if(nodes[i].type==2){
-            vfs_node_t *sub=(vfs_node_t*)kmalloc(sizeof(vfs_node_t)*32);
-            if(!sub) continue;
-            int m=vfs_list(path, sub, 32);
-            if(m>0){
-                for(int j=0;j<m;++j){
-                    if(sub[j].type==1 && ends_with_drv(sub[j].name)){
+        if (nodes[i].type == 2) {
+            int sub = subsystem_from_dir(nodes[i].name);
+            drv_load_fn lf = loader_for(sub);
+            vfs_node_t *subnodes = (vfs_node_t *)kmalloc(sizeof(vfs_node_t) * 32);
+            if (!subnodes) continue;
+            int m = vfs_list(path, subnodes, 32);
+            if (m > 0) {
+                for (int j = 0; j < m; ++j) {
+                    if (subnodes[j].type == 1 && ends_with_drv(subnodes[j].name)) {
                         char full[192];
-                        drv_path_join(full, sizeof(full), path, sub[j].name);
-                        if(module_load_dispatch(full)==0) ++loaded;
+                        drv_path_join(full, sizeof(full), path, subnodes[j].name);
+                        serial_write("[KLOG] DRV scan ");
+                        serial_write(full);
+                        serial_write("\n");
+                        if (lf) {
+                            if (lf(full) == 0) ++loaded;
+                            else { serial_write("[KLOG] DRV falhou "); serial_write(full); serial_write("\n"); }
+                        } else {
+                            serial_write("[KLOG] DRV skip ");
+                            serial_write(full);
+                            serial_write(" (sem loader do subsistema)\n");
+                        }
                     }
                 }
             }
-            kfree(sub);
-        } else if(nodes[i].type==1 && ends_with_drv(nodes[i].name)){
-            if(module_load_dispatch(path)==0) ++loaded;
+            kfree(subnodes);
+        } else if (nodes[i].type == 1 && ends_with_drv(nodes[i].name)) {
+            serial_write("[KLOG] DRV scan ");
+            serial_write(path);
+            serial_write("\n");
+            serial_write("[KLOG] DRV skip ");
+            serial_write(path);
+            serial_write(" (subsistema = subpasta de driver)\n");
         }
     }
     kfree(nodes);
-    return loaded;
-}
-
-int module_load_all(const char *cfg_path){
-    if(!cfg_path || !vfs_is_mounted()) return -1;
-    vfs_stat_t st; if(vfs_stat(cfg_path,&st)!=0 || st.size==0) return -1;
-    uint8_t *buf=(uint8_t*)kmalloc(st.size+1); if(!buf) return -1;
-    int r=vfs_read(cfg_path, buf, st.size); if(r<0){ kfree(buf); return -1; }
-    buf[r]=0;
-    /* one path per line */
-    int loaded=0; char *p=(char*)buf; char *line=p;
-    for(;;){
-        if(*p=='\n' || *p==0){
-            int end=*p; *p=0;
-            /* trim CR */
-            int L=0; while(line[L]) ++L; if(L>0 && line[L-1]=='\r') line[L-1]=0;
-            if(line[0] && line[0]!='#' && ends_with_drv(line)){ if(module_load_dispatch(line)==0) ++loaded; }
-            if(end==0) break;
-            line=p+1;
-        }
-        ++p;
-    }
-    kfree(buf);
     return loaded;
 }

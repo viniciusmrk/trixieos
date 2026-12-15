@@ -2,13 +2,15 @@
 #define TRIXIEOS_DRV_API_H
 #include <stdint.h>
 
-/* ABI dos modulos .drv carregaveis (ELF ET_DYN/PIC): o loader
- * chama drv_entry(api) do modulo, que preenche esta tabela com
- * suas funcoes rs_*. O shim do subsistema despacha por ela; sem
- * modulo carregado, responde os defaults seguros (sem GPU). */
+/* ABI dos modulos .drv carregaveis (contrato attic: binario flat
+ * base-0 + RTAB, entry(kernel_api_t*)): o modulo guarda a api
+ * injetada e devolve esta tabela de exports via
+ * api->igpu_register. O shim do subsistema (igpu.c) despacha por
+ * ela; sem modulo carregado, responde os defaults seguros
+ * (sem GPU) e o sistema sobe no BasicGfx embutido. */
 
 typedef struct {
-    void (*init)(const void *ops, int blt_test);
+    void (*init)(int blt_test);
     int (*present)(void);
     uint16_t (*device_id)(void);
     const char *(*model_name)(void);
@@ -51,8 +53,29 @@ typedef struct {
     uint32_t (*rps_freq)(void);
 } igpu_exports_t;
 
-typedef struct {
-    igpu_exports_t *exports;
-} drv_api_t;
+/* API do kernel injetada no modulo (contrato attic): o loader
+ * passa esta tabela ao entry; o modulo chama servicos por ela e
+ * devolve a sua tabela via igpu_register. Ordem = abi.h do
+ * attic (primeiros 15 campos). */
+typedef struct kernel_api {
+    void (*serial_puts)(const char *s);
+    void *(*kmalloc)(uint32_t size);
+    void (*kfree)(void *ptr);
+    uint32_t (*pci_config_read)(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg);
+    void (*pci_config_write)(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg, uint32_t v);
+    void (*memcpy)(void *dst, const void *src, uint32_t n);
+    void (*memset)(void *dst, uint8_t c, uint32_t n);
+    uint32_t (*memcmp)(const void *a, const void *b, uint32_t n);
+    uint32_t (*strlen)(const char *s);
+    uint32_t (*strcmp)(const char *a, const char *b);
+    uint64_t (*pit_ticks)(void);
+    volatile uint32_t *(*mmio_map)(uint64_t phys, uint32_t size);
+    void (*mmio_unmap)(volatile uint32_t *p, uint32_t size);
+    void (*igpu_register)(const igpu_exports_t *tbl);
+    void (*igpu_report_blt)(int ok);
+} kernel_api_t;
+
+void igpu_module_register(const igpu_exports_t *t);
+void igpu_module_report_blt(int ok);
 
 #endif

@@ -1,9 +1,11 @@
 # Drivers `.drv` — formato e critérios por subsistema
 
 Arquivos de driver carregável usam a extensão **`.drv`** (nunca
-`.mod`). O formato binário continua o do loader (`mod_header_t`:
-magic `MODU`, versão, tamanho, entry/exit, deps, checksum) —
-mudou a convenção de nome e a disciplina de classificação.
+`.mod`). O formato binário é o do contrato attic (`mod_header_t`
+de 64 bytes: magic `MODU`, versão, tamanho, entry/exit, deps,
+checksum CRC32) seguido do corpo flat base-0 e da RTAB de
+relocação — mudou a convenção de nome e a disciplina de
+classificação, não o desenho do loader.
 
 ## Critérios comuns a todo `.drv`
 
@@ -17,20 +19,27 @@ mudou a convenção de nome e a disciplina de classificação.
    (framebuffer/GPU via IronGFX, bloco via VFS, rede via pilha IP,
    áudio via dispositivo de áudio). Driver não inventa syscall própria.
 4. **Remove limpo**: desfaz IRQ/DMA/mapas ao sair.
-5. **Validação no load**: magic, versão, tamanho e checksum conferidos
-   pelo loader; `module_load_all` só aceita linhas terminadas em `.drv`.
+5. **Validação no load**: magic, versão, tamanho e CRC32 conferidos
+   pelo loader; a varredura de `/system/driver` só aceita arquivos
+   terminados em `.drv` (um por subsistema, na subpasta dele).
 6. **Implementação em Rust** (padrão atual dos drivers embutidos),
    atrás de shim C fino quando precisar exportar símbolo C.
    Código DMA/MMIO compila em `-O0`.
-7. **DMA alocado, nunca estático**: buffers de DMA (ring, scratch,
-   fences) nascem de `alloc_page(s)` em runtime — o físico sai
-   direto do ponteiro (identidade PMM documentada), sem tradução
-   VA→phys no escuro e sem arrays gigantes na BSS do módulo.
-8. **Contrato com o loader**: ELF `ET_DYN` PIC; o loader aplica
-   apenas RELATIVE/GLOB_DAT/JUMP_SLOT (e 64/PC32/32 defensivos),
-   valida bounds de phdrs e `RELAENT`, resolve só a ksym mínima
-   (`memcpy`/`memset`/string) e chama `drv_entry(api)` uma vez.
-   Depois disso o módulo não toca o loader de novo.
+7. **DMA na BSS do módulo**: buffers de DMA (ring, scratch,
+   fences, cursor) são estáticos na imagem do `.drv`. Isso é
+   seguro porque o loader carrega o corpo em região identidade
+   reservada (bump allocator, VA==phys — ver item 8): o físico
+   sai direto do endereço, sem tradução VA→phys no escuro.
+   Fora dessa região, buffer de DMA nunca é estático.
+8. **Contrato com o loader** (attic): binário flat base-0 +
+   RTAB obrigatória (pares `{off, add}` aplicados como
+   `*(dst+off) = dst+add`; corpo antes da RTAB, BSS zerada até
+   `mem_len`). O loader copia para a região de módulos
+   (identidade, alinhada a 4 KB), injeta uma `kernel_api_t` e
+   chama `entry(api)`; o módulo guarda a API, chama o kernel só
+   pelos ponteiros dela e se registra via callbacks
+   (`igpu_register` etc.). Sem ELF, sem GOT resolvido em runtime,
+   sem unload: slot do bump nunca é reutilizado.
 
 ## GPU (classe PCI 0x03)
 
@@ -42,14 +51,13 @@ mudou a convenção de nome e a disciplina de classificação.
   pública. Quem chama de fora enxerga só `irongfx_*`/`fx_*`.
 - **Não faz**: desenho de janelas, composição, política de damage
   (isso é IronGFX + servidor gráfico).
-- **Atual**: `intel-HSW-GPU` (Intel BCS/RCS via IronGFX; modulo
-  ELF PIC carregado pela varredura de `/system/driver/gpu/*.drv`,
-  fora do link do kernel — sem o `.drv` o boot sobe no BasicGfx), `bochs` (QEMU, ainda embutido como probe).
-  registrado no nucleo de drivers por match PCI 8086/classe 0x03 e
-  empacotado na imagem em `/system/drivers/gpu/intel-HSW-GPU.drv`
-  — payload da build atual com entry stub; a execucao pelo loader
-  (PIC/simbolos resolvidos) e' a etapa seguinte, e o codigo segue
-  linkado embutido vinculando por match), `bochs` (QEMU).
+- **Atual**: `intel-HSW-GPU` (Intel BCS/RCS via IronGFX; módulo
+  `.drv` flat+RTAB no contrato attic, carregado pela varredura de
+  `/system/driver/gpu/*.drv`, fora do link do kernel — sem o
+  `.drv` o boot sobe no BasicGfx), registrado no núcleo de
+  drivers por match PCI 8086/classe 0x03 e empacotado na imagem
+  em `/system/driver/gpu/intel-HSW-GPU.drv`; `bochs` (QEMU,
+  ainda embutido como probe).
   O **BasicGfx não é driver de GPU de hardware**: é o executor
   genérico de framebuffer GOP embutido, fallback quando nenhum
   `.drv` de GPU vincula.
@@ -115,10 +123,10 @@ existe pasta `/sistema` duplicada na imagem).
 
 O boot escaneia `/system/driver` (um nível de subpastas por
 subsistema) atrás de arquivos `.drv`, lista cada um no log e
-despacha pelo subsistema do header para o loader registrado
-(GPU = shim igpu); sem loader, pula com log. Driver novo de
-vendor entra só com o arquivo na pasta + loader do subsistema,
-sem tocar no boot.
+despacha pelo subsistema da subpasta (`gpu`, `audio`, ...)
+para o loader registrado (GPU = shim igpu); sem loader, pula
+com log. Driver novo de vendor entra só com o arquivo na
+pasta + loader do subsistema, sem tocar no boot.
 
 ## Regra de decisão
 

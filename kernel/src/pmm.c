@@ -1,4 +1,5 @@
 #include <kernel/pmm.h>
+#include <kernel/module.h>
 #include <kernel/multiboot2.h>
 #include <kernel/string.h>
 #include <kernel/serial.h>
@@ -96,6 +97,11 @@ void pmm_init(uint32_t mb_info_addr) {
      * ex.: servidor morria desenhando com >4 apps abertos). A imagem
      * estatica do kernel termina antes de 0x1000000; a reserva cobre. */
     mark_region(0x400000, 0x2000000 - 0x400000, 0);
+    /* Regiao de carga dos .drv (contrato attic): bump allocator do
+     * loader em [MODULE_LOAD_ADDR, +MODULE_REGION_SIZE), identidade
+     * VA==phys. Reservada aqui para heap/PMM nunca entregar essas
+     * paginas — o fisico dos buffers DMA do modulo e' o VA. */
+    mark_region(MODULE_LOAD_ADDR, MODULE_REGION_SIZE, 0);
     uint64_t kernel_start = 0x100000;
     uint64_t kernel_end_addr = bitmap_addr + bitmap_size;
     mark_region(kernel_start, kernel_end_addr - kernel_start, 0);

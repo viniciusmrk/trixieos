@@ -161,16 +161,19 @@ $(RS_PCI_LIB): $(RS_PCI_DIR)/src/lib.rs $(RS_PCI_DIR)/Cargo.toml
 $(RS_IRONGFX_LIB): $(RS_IRONGFX_DIR)/src/lib.rs $(RS_IRONGFX_DIR)/Cargo.toml
 	cd $(RS_IRONGFX_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
 
-RS_IGPU_PIC_LIB := $(RS_IGPU_DIR)/target-pic/x86_64-unknown-none/release/libtrixie_igpu.a
-$(RS_IGPU_PIC_LIB): $(RS_IGPU_DIR)/src/lib.rs $(RS_IGPU_DIR)/Cargo.toml
-	cd $(RS_IGPU_DIR) && CARGO_TARGET_DIR=$(RS_IGPU_DIR)/target-pic RUSTFLAGS="-C relocation-model=pic" $(CARGO_BIN) build --release --target x86_64-unknown-none
+# Modulo Intel no contrato attic: crate Rust em code-model=small
+# (texto so' com relocs relativos; ponteiros absolutos em dados
+# viram RTAB no packer), linkado EXEC base-0 com --emit-relocs e
+# empacotado por scripts/mk_drv.py como .drv flat+RTAB.
+RS_IGPU_MOD_LIB := $(RS_IGPU_DIR)/target-mod/x86_64-unknown-none/release/libtrixie_igpu.a
+$(RS_IGPU_MOD_LIB): $(RS_IGPU_DIR)/src/lib.rs $(RS_IGPU_DIR)/Cargo.toml
+	cd $(RS_IGPU_DIR) && CARGO_TARGET_DIR="$(CURDIR)/$(RS_IGPU_DIR)/target-mod" RUSTFLAGS="-C code-model=small -C lto=off" $(CARGO_BIN) build --release --target x86_64-unknown-none
 
-$(BUILD)/intel-HSW-GPU.elf: $(RS_IGPU_PIC_LIB)
-	ld -shared -z noexecstack -o $@ --undefined=drv_entry $(RS_IGPU_PIC_LIB)
-	strip $@
+$(BUILD)/intel-HSW-GPU.elf: $(RS_IGPU_MOD_LIB)
+	ld --emit-relocs -z noexecstack -Ttext=0x0 -e module_entry --undefined=module_entry -o $@ $(RS_IGPU_MOD_LIB)
 
 $(BUILD)/intel-HSW-GPU.drv: $(BUILD)/intel-HSW-GPU.elf scripts/mk_drv.py | dirs
-	python3 scripts/mk_drv.py $(BUILD)/intel-HSW-GPU.elf $@ intel-HSW-GPU 1
+	python3 scripts/mk_drv.py $(BUILD)/intel-HSW-GPU.elf $@ intel-HSW-GPU
 
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@
