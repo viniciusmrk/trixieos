@@ -12,7 +12,8 @@
 //!   [KLOG] GPUTEST abi=1.1 engines=1 queues=8 fmt=7
 //!   [KLOG] GPUTEST surf=ok/ok fill=ok sum=xxxxxxxx
 //!   [KLOG] GPUTEST blit=ok fence=seq present=ok
-//!   [KLOG] GPUTEST quad=ok off=ok deskrt=ok fencebogus=ok inval=ok slots=ok
+//!   [KLOG] GPUTEST quad=ok arbpresent=ok off=ok deskrt=ok fencebogus=ok inval=ok slots=ok
+//!   [KLOG] GPUTEST winquad=ok wake=ok dtms=N (secao de janela)
 //!   [KLOG] GPUTEST stress=ok n=200 sum=xxxxxxxx
 //!   [KLOG] GPUTEST RESULTADO pass
 //! No QEMU (Bochs, sem BCS) os itens de fila falham com honestidade
@@ -522,6 +523,57 @@ pub extern "C" fn _start() -> ! {
                 ln.emit();
                 if !ok {
                     quad_dbg(b"quad2-dbg", &b);
+                }
+            }
+
+            // 6b3) arbpresent: fx_present em superficie arbitraria
+            // NAO pode girar flip sob o CR3 do chamador (o remap
+            // cobria o VA da propria superficie e dessincronizava
+            // o servidor — HW #936/#941). Le a CPU logo apos e via
+            // copia GPU: os dois tem que ver o padrao.
+            {
+                let mut f: FxSurface = core::mem::zeroed();
+                let mut va_ok = false;
+                let mut gpu_ok = false;
+                let (mut g1, mut g4) = (0u32, 0u32);
+                if trixie_irongfx::fx_surface_create2(&mut f, 64, 64, FX_FMT_ARGB8888) == 0 {
+                    trixie_irongfx::fx_fill(&mut f, 0, 0, 64, 64, 0x334455);
+                    trixie_irongfx::fx_present(&mut f);
+                    g1 = px(&f, 4, 4);
+                    g4 = px(&f, 60, 60);
+                    va_ok = g1 == 0x334455 && g4 == 0x334455;
+                    let mut q: FxQueue = core::mem::zeroed();
+                    if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                        let op = FxOp {
+                            op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
+                            src_tid: f.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
+                        };
+                        gpu_ok = qsubmit_wait(&mut q, &op) == 0
+                            && px(&b, 4, 4) == 0x334455
+                            && px(&b, 60, 60) == 0x334455;
+                        let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                    }
+                    let _ = trixie_irongfx::fx_surface_destroy(&mut f);
+                }
+                let ok = va_ok && gpu_ok;
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST arbpresent=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.s(b" va=");
+                ln.s(if va_ok { b"ok" } else { b"fail" });
+                ln.s(b" copy=");
+                ln.s(if gpu_ok { b"ok" } else { b"fail" });
+                ln.emit();
+                if !ok {
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] GPUTEST arbpresent-dbg TL=");
+                    d.hex6(g1);
+                    d.s(b" BR=");
+                    d.hex6(g4);
+                    d.emit();
                 }
             }
 
@@ -1085,6 +1137,46 @@ pub extern "C" fn _start() -> ! {
                         let mut d = Line::new();
                         d.s(b"[KLOG] GPUTEST winmove-dbg got=");
                         d.hex6(g1);
+                        d.emit();
+                    }
+                }
+
+                // wake: latencia do present ate' o frontbuffer
+                // mostrar a mudanca. Com o wake-on-damage do kernel
+                // o servidor acorda na hora (<<500ms); sem ele, so'
+                // no timeout de 1s do get_event (HW #941: ~6s).
+                {
+                    trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x123123);
+                    let t0 = sc(18, 0, 0, 0, 0, 0, 0) as u64;
+                    trixie_irongfx::fx_present(&mut ws);
+                    let mut got = 0xFFFF_FFFEu32;
+                    let mut found = false;
+                    let mut i = 0;
+                    while i < 100 {
+                        got = sample_copy(&mut q, &b, -3, wn.x + 12, wn.y + 12);
+                        if got == 0x123123 {
+                            found = true;
+                            break;
+                        }
+                        slp(20);
+                        i += 1;
+                    }
+                    let t1 = sc(18, 0, 0, 0, 0, 0, 0) as u64;
+                    let dtms = t1.wrapping_sub(t0).wrapping_mul(10);
+                    let ok = found && dtms < 500;
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST wake=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok {
+                        fail = true;
+                    }
+                    ln.s(b" dtms=");
+                    ln.dec(dtms);
+                    ln.emit();
+                    if !found {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST wake-dbg got=");
+                        d.hex6(got);
                         d.emit();
                     }
                 }
