@@ -1,0 +1,346 @@
+//! PMM completo em Rust (porta de pmm.c + crate kernel/rust/pmm):
+//! bitmap físico com varredura por palavras (hint + uma volta),
+//! setup via mmap do Multiboot2 e reservas fixas do mapa atual
+//! (1MB inicial, faixa de user [4MB,32MB), região dos .drv e a
+//! imagem do kernel+bitmap).
+
+use crate::kstring;
+use crate::serial;
+use crate::spinlock;
+
+const PAGE_SIZE: u64 = 4096;
+// Espelho de MODULE_LOAD_ADDR/MODULE_REGION_SIZE (module.h).
+const MODULE_LOAD_ADDR: u64 = 0x0200_0000;
+const MODULE_REGION_SIZE: u64 = 32 * 1024 * 1024;
+const MEM_AVAILABLE: u32 = 1;
+const TAG_TYPE_END: u32 = 0;
+const TAG_TYPE_MMAP: u32 = 6;
+
+extern "C" {
+    static _kernel_end: u8;
+}
+
+static mut BITMAP: *mut u8 = core::ptr::null_mut();
+static mut BITMAP_SIZE: u64 = 0;
+static mut TOTAL_PAGES: u64 = 0;
+static mut FREE_PAGES_COUNT: u64 = 0;
+static mut TOTAL_MEM: u64 = 0;
+static mut HINT: u64 = 0;
+static mut PMM_LOCK: u32 = 0;
+
+#[inline]
+unsafe fn bit_test(idx: u64) -> bool {
+    unsafe { BITMAP.add((idx / 8) as usize).read() & (1u8 << (idx % 8)) != 0 }
+}
+#[inline]
+unsafe fn bit_set(idx: u64) {
+    unsafe {
+        let p = BITMAP.add((idx / 8) as usize);
+        p.write(p.read() | (1u8 << (idx % 8)));
+    }
+}
+#[inline]
+unsafe fn bit_clear(idx: u64) {
+    unsafe {
+        let p = BITMAP.add((idx / 8) as usize);
+        p.write(p.read() & !(1u8 << (idx % 8)));
+    }
+}
+
+unsafe fn mark_region(base: u64, len: u64, available: bool) {
+    unsafe {
+        let start = base / PAGE_SIZE;
+        let mut end = (base + len + PAGE_SIZE - 1) / PAGE_SIZE;
+        if end > TOTAL_PAGES {
+            end = TOTAL_PAGES;
+        }
+        for i in start..end {
+            if available {
+                if bit_test(i) {
+                    bit_clear(i);
+                    FREE_PAGES_COUNT += 1;
+                }
+            } else if !bit_test(i) {
+                bit_set(i);
+                if FREE_PAGES_COUNT > 0 {
+                    FREE_PAGES_COUNT -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn word_at(word_idx: u64) -> u64 {
+    // Bytes além do bitmap contam como usados (0xFF).
+    let mut w: u64 = 0;
+    for k in 0..8u64 {
+        let bi = word_idx * 8 + k;
+        let byte = if bi < unsafe { BITMAP_SIZE } {
+            unsafe { BITMAP.add(bi as usize).read() }
+        } else {
+            0xFF
+        };
+        w |= (byte as u64) << (8 * k);
+    }
+    w
+}
+
+/// Aloca run contíguo (hint + uma volta; runs não cruzam o fim).
+/// Caller segura o pmm_lock.
+unsafe fn alloc_run(count: u32) -> i64 {
+    if count == 0 {
+        return -1;
+    }
+    let count = count as u64;
+    unsafe {
+        if BITMAP.is_null() || TOTAL_PAGES == 0 || count > TOTAL_PAGES {
+            return -1;
+        }
+        let total = TOTAL_PAGES;
+        if HINT >= total {
+            HINT = 0;
+        }
+        let mut examined: u64 = 0;
+        let mut idx = HINT;
+        let mut run_start: u64 = 0;
+        let mut run: u64 = 0;
+        while examined < total {
+            let widx = idx / 64;
+            let off = (idx % 64) as u32;
+            let mut freebits = !word_at(widx) >> off;
+            let in_word = 64 - off as u64;
+            let to_total_end = total - idx;
+            let take = in_word.min(to_total_end).min(total - examined);
+            if take < 64 {
+                freebits &= (1u64 << take) - 1;
+            }
+            if freebits == 0 {
+                run = 0;
+                examined += take;
+                idx += take;
+                if idx >= total {
+                    idx = 0;
+                }
+                continue;
+            }
+            let tz = freebits.trailing_zeros() as u64;
+            if tz > 0 {
+                run = 0;
+                run_start = idx + tz;
+            } else if run == 0 {
+                run_start = idx;
+            }
+            let lead = (freebits >> tz).trailing_ones() as u64;
+            run += lead;
+            if run >= count && run_start + count <= total {
+                let start = run_start;
+                for j in 0..count {
+                    bit_set(start + j);
+                }
+                FREE_PAGES_COUNT -= count;
+                HINT = start + count;
+                if HINT >= total {
+                    HINT = 0;
+                }
+                return start as i64;
+            }
+            examined += tz + lead;
+            idx += tz + lead;
+            if idx >= total {
+                idx = 0;
+                run = 0;
+            }
+        }
+        -1
+    }
+}
+
+unsafe fn free_index(idx: u64) {
+    unsafe {
+        if BITMAP.is_null() || idx >= TOTAL_PAGES {
+            return;
+        }
+        if bit_test(idx) {
+            bit_clear(idx);
+            FREE_PAGES_COUNT += 1;
+        }
+    }
+}
+
+fn serial_dec(v: u64) {
+    let mut nb = [0u8; 24];
+    let mut ni = 0usize;
+    let mut t = [0u8; 24];
+    let mut tj = 0usize;
+    let mut v = v;
+    if v == 0 {
+        t[tj] = b'0';
+        tj += 1;
+    }
+    while v > 0 {
+        t[tj] = b'0' + (v % 10) as u8;
+        tj += 1;
+        v /= 10;
+    }
+    while tj > 0 {
+        tj -= 1;
+        nb[ni] = t[tj];
+        ni += 1;
+    }
+    nb[ni] = 0;
+    serial::swrite(nb.as_ptr());
+}
+
+#[no_mangle]
+pub extern "C" fn pmm_init(mb_info_addr: u32) {
+    unsafe {
+        let mut tag = (mb_info_addr as *const u8).add(8);
+        let mut mmap: *const u8 = core::ptr::null();
+        let mut max_addr: u64 = 0;
+        loop {
+            let ty = (tag as *const u32).read();
+            if ty == TAG_TYPE_END {
+                break;
+            }
+            let tsize = (tag as *const u32).add(1).read() as usize;
+            if ty == TAG_TYPE_MMAP {
+                mmap = tag;
+            }
+            tag = tag.add((tsize + 7) & !7);
+        }
+        if mmap.is_null() {
+            serial::swrite(b"[KLOG] PMM: mmap nao encontrada\n\0".as_ptr());
+            return;
+        }
+        let entry_size = (mmap as *const u32).add(2).read() as usize;
+        let mmap_size = (mmap as *const u32).add(1).read() as usize;
+        let entries = mmap.add(16);
+        let mut e = entries;
+        let mmap_end = mmap.add(mmap_size);
+        while (e as usize) < (mmap_end as usize) {
+            let addr = (e as *const u64).read();
+            let len = (e as *const u64).add(1).read();
+            let etype = (e as *const u32).add(4).read();
+            let top = addr + len;
+            if etype == MEM_AVAILABLE && top > max_addr {
+                max_addr = top;
+            }
+            if etype == MEM_AVAILABLE {
+                TOTAL_MEM += len;
+            }
+            if entry_size == 0 {
+                break;
+            }
+            e = e.add(entry_size);
+        }
+        TOTAL_PAGES = max_addr / PAGE_SIZE;
+        if TOTAL_PAGES > (64u64 << 30) / PAGE_SIZE {
+            TOTAL_PAGES = (64u64 << 30) / PAGE_SIZE;
+        }
+        if TOTAL_MEM > (64u64 << 30) {
+            TOTAL_MEM = 64u64 << 30;
+        }
+        BITMAP_SIZE = (TOTAL_PAGES + 7) / 8;
+        let bitmap_addr = (core::ptr::addr_of!(_kernel_end) as u64 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        BITMAP = bitmap_addr as *mut u8;
+        kstring::memset(BITMAP, 0xFF, BITMAP_SIZE as usize);
+        FREE_PAGES_COUNT = 0;
+        let mut e = entries;
+        while (e as usize) < (mmap_end as usize) {
+            let addr = (e as *const u64).read();
+            let len = (e as *const u64).add(1).read();
+            let etype = (e as *const u32).add(4).read();
+            if etype == MEM_AVAILABLE {
+                mark_region(addr, len, true);
+            }
+            if entry_size == 0 {
+                break;
+            }
+            e = e.add(entry_size);
+        }
+        mark_region(0, 0x10_0000, false);
+        // [4MB,32MB) nunca vai para o kernel: colide com o código
+        // de usuário (ELF em 16MB) nos clones de PML4.
+        mark_region(0x40_0000, 0x200_0000 - 0x40_0000, false);
+        // Região de carga dos .drv (identidade VA==phys p/ o bump).
+        mark_region(MODULE_LOAD_ADDR, MODULE_REGION_SIZE, false);
+        let kernel_end = bitmap_addr + BITMAP_SIZE;
+        mark_region(0x10_0000, kernel_end - 0x10_0000, false);
+    }
+    spinlock::spinlock_init(core::ptr::addr_of_mut!(PMM_LOCK));
+    serial::swrite(b"[KLOG] PMM inicializado total=\0".as_ptr());
+    serial_dec(unsafe { TOTAL_MEM } / (1024 * 1024));
+    serial::swrite(b" MiB livres=\0".as_ptr());
+    serial_dec(unsafe { FREE_PAGES_COUNT } / (1024 * 1024 / 4096));
+    serial::swrite(b" MiB\n\0".as_ptr());
+}
+
+pub(crate) fn alloc_pages_rust(count: u32) -> *mut u8 {
+    if count == 0 {
+        return core::ptr::null_mut();
+    }
+    let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(PMM_LOCK));
+    let idx = unsafe { alloc_run(count) };
+    spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(PMM_LOCK), f);
+    if idx < 0 {
+        return core::ptr::null_mut();
+    }
+    let addr = (idx as u64 * PAGE_SIZE) as *mut u8;
+    kstring::memset(addr, 0, (count as usize) * PAGE_SIZE as usize);
+    addr
+}
+
+pub(crate) fn alloc_page_rust() -> *mut u8 {
+    alloc_pages_rust(1)
+}
+
+pub(crate) fn free_page_rust(page: *mut u8) {
+    let idx = page as u64 / PAGE_SIZE;
+    if idx >= unsafe { TOTAL_PAGES } {
+        return;
+    }
+    let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(PMM_LOCK));
+    unsafe { free_index(idx) };
+    spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(PMM_LOCK), f);
+}
+
+#[no_mangle]
+pub extern "C" fn pmm_alloc_pages(count: u32) -> *mut u8 {
+    alloc_pages_rust(count)
+}
+
+#[no_mangle]
+pub extern "C" fn pmm_alloc_page() -> *mut u8 {
+    alloc_page_rust()
+}
+
+#[no_mangle]
+pub extern "C" fn pmm_free_page(page: *mut u8) {
+    free_page_rust(page);
+}
+
+#[no_mangle]
+pub extern "C" fn pmm_total_memory() -> u64 {
+    unsafe { TOTAL_MEM }
+}
+
+/// Varredura do bitmap: fonte autoritativa de páginas livres.
+#[no_mangle]
+pub extern "C" fn pmm_free_memory() -> u64 {
+    unsafe {
+        if BITMAP.is_null() {
+            return FREE_PAGES_COUNT * PAGE_SIZE;
+        }
+        let mut free_pages: u64 = 0;
+        for i in 0..BITMAP_SIZE {
+            let mut b = BITMAP.add(i as usize).read();
+            let mut used_bits: u64 = 0;
+            while b != 0 {
+                used_bits += (b & 1) as u64;
+                b >>= 1;
+            }
+            free_pages += 8 - used_bits;
+        }
+        free_pages * PAGE_SIZE
+    }
+}

@@ -20,6 +20,8 @@ mod heap;
 mod kpanic;
 mod kstring;
 mod logapp;
+mod pmm;
 mod serial;
 mod spinlock;
 mod timer;
+mod vmm;

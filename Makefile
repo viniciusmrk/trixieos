@@ -45,8 +45,6 @@ RS_AHCI_DIR := kernel/rust/ahci
 RS_AHCI_LIB := $(RS_AHCI_DIR)/target/x86_64-unknown-none/release/libtrixie_ahci.a
 RS_PS2_DIR := kernel/rust/ps2mouse
 RS_PS2_LIB := $(RS_PS2_DIR)/target/x86_64-unknown-none/release/libtrixie_ps2mouse.a
-RS_PMM_DIR := kernel/rust/pmm
-RS_PMM_LIB := $(RS_PMM_DIR)/target/x86_64-unknown-none/release/libtrixie_pmm.a
 RS_KBD_DIR := kernel/rust/keyboard
 RS_KBD_LIB := $(RS_KBD_DIR)/target/x86_64-unknown-none/release/libtrixie_keyboard.a
 RS_BOCHS_DIR := kernel/rust/bochs
@@ -59,8 +57,8 @@ RS_IRONGFX_DIR := kernel/rust/irongfx
 RS_IRONGFX_LIB := $(RS_IRONGFX_DIR)/target/x86_64-unknown-none/release/libtrixie_irongfx_kernel.a
 RS_KBASE_DIR := kernel/rust/kbase
 RS_KBASE_LIB := $(RS_KBASE_DIR)/target/x86_64-unknown-none/release/libtrixie_kbase.a
-OBJS_NORAM += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB) $(RS_KBASE_LIB)
-OBJS += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB) $(RS_KBASE_LIB)
+OBJS_NORAM += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB) $(RS_KBASE_LIB)
+OBJS += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB) $(RS_KBASE_LIB)
 
 vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
 
@@ -144,9 +142,6 @@ $(RS_AHCI_LIB): $(RS_AHCI_DIR)/src/lib.rs $(RS_AHCI_DIR)/Cargo.toml
 
 $(RS_PS2_LIB): $(RS_PS2_DIR)/src/lib.rs $(RS_PS2_DIR)/Cargo.toml
 	cd $(RS_PS2_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
-
-$(RS_PMM_LIB): $(RS_PMM_DIR)/src/lib.rs $(RS_PMM_DIR)/Cargo.toml
-	cd $(RS_PMM_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
 
 $(RS_KBD_LIB): $(RS_KBD_DIR)/src/lib.rs $(RS_KBD_DIR)/Cargo.toml
 	cd $(RS_KBD_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none

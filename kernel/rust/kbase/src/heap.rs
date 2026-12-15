@@ -21,10 +21,7 @@ const BLOCK_SZ: usize = core::mem::size_of::<HeapBlock>();
 static mut HEAP_HEAD: *mut HeapBlock = core::ptr::null_mut();
 static mut HEAP_LOCK: u32 = 0;
 
-extern "C" {
-    fn pmm_alloc_page() -> *mut u8;
-    fn pmm_alloc_pages(count: u32) -> *mut u8;
-}
+use crate::pmm;
 
 unsafe fn heap_grow(min_size: usize) {
     let mut pages = (min_size + BLOCK_SZ + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -33,7 +30,7 @@ unsafe fn heap_grow(min_size: usize) {
     }
     // Primeiro: run contíguo único via PMM (kmalloc de MBs não
     // depende de sorte na varredura).
-    let contig = pmm_alloc_pages(pages as u32);
+    let contig = pmm::alloc_pages_rust(pages as u32);
     if !contig.is_null() {
         let blk = contig as *mut HeapBlock;
         (*blk).magic = HEAP_MAGIC;
@@ -51,7 +48,7 @@ unsafe fn heap_grow(min_size: usize) {
         }
         return;
     }
-    let mut base = pmm_alloc_page();
+    let mut base = pmm::alloc_page_rust();
     if base.is_null() {
         return;
     }
@@ -62,7 +59,7 @@ unsafe fn heap_grow(min_size: usize) {
     let mut tries = 0usize;
     while got < pages && tries < max_tries {
         tries += 1;
-        let next = pmm_alloc_page();
+        let next = pmm::alloc_page_rust();
         if next.is_null() {
             break;
         }
