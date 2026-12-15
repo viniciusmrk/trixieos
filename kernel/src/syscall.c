@@ -44,8 +44,18 @@ typedef struct { uint32_t w,h,pitch,bpp; } fb_info_t;
 static char pending_app[32];
 static int gfx_server_tid;
 void syscall_set_gfx_server_tid(int tid){ gfx_server_tid = tid; }
+/* Wake de damage p/ o servidor: a cada janela marcada dirty
+ * (fx_damage/fb_present/submit), o get_event bloqueante do
+ * servidor acorda na hora — sem isto ele so' percebia o frame
+ * novo no timeout de 1s (ou num evento de mouse/tecla). */
+static volatile uint32_t gfx_dmg_seq;
+static void gfx_damage_bump(void){
+    gfx_dmg_seq++;
+    if (gfx_server_tid > 0) input_wake_all();
+}
 /* Objetos IronGFX (ctx/superficies/filas): tabelas e ciclo de vida
- * vivem em kernel/src/irongfx.c; aqui so traducao/dispatch. */
+ * vivem no crate kernel/rust/irongfx (shim fino em
+ * kernel/src/irongfx.c); aqui so traducao/dispatch. */
 /* ---- IronGFX 1.1: caps/submit (doc docs/IRONGFX-1.1.md) ---- */
 typedef struct { uint32_t abi_major, abi_minor, engines, max_queues, max_surf_w, max_surf_h, formats; uint32_t reserved[2]; } fx_caps2_t;
 #define FX_OP_COPY 1u
@@ -266,6 +276,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 irongfx_winbuf_prepare_present(wn->wb);
                 irongfx_winbuf_mark_dirty(wn->wb);
                 irongfx_unlock();
+                gfx_damage_bump();
             } else if (irongfx_render_offload_active()) {
                 irongfx_render_flush_wait(); /* composicao + flush no ultimo nucleo */
             } else irongfx_present();
@@ -291,7 +302,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                  * mexer o mouse no HW). So quem bloqueia (timeout>0,
                  * o servidor) avanca os vistos: apps nao-bloqueantes
                  * nao roubam o sinal de wakeup do servidor. */
-                static uint32_t seen_usb, seen_ps2;
+                static uint32_t seen_usb, seen_ps2, seen_dmg;
                 for (;;) {
                     /* recheca condicao ANTES de dormir (anti-perda) */
                     app_win_t *w0 = win_current();
@@ -302,6 +313,11 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                             /* relatorio/pacote novo desde a ultima espera */
                             has = 1;
                         }
+                    }
+                    if (!has && me == gfx_server_tid && gfx_dmg_seq != seen_dmg) {
+                        /* janela dirty desde a ultima espera: acorda o
+                         * servidor p/ compor na hora (so' ele bloqueia) */
+                        has = 1;
                     }
                     if (!has && !w0) {
                         /* teclado bufferizado? try nao consome se vazio */
@@ -317,6 +333,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                         if (timeout_ms) { /* so quem bloqueia avanca os vistos */
                             seen_usb = usb_mouse_report_count();
                             seen_ps2 = ps2mouse_packet_count();
+                            seen_dmg = gfx_dmg_seq;
                         }
                         break;
                     }
@@ -327,10 +344,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     app_win_t *w1 = win_current();
                     if ((w1 && w1->qc > 0) ||
                         usb_mouse_report_count() != seen_usb ||
-                        ps2mouse_packet_count() != seen_ps2) {
+                        ps2mouse_packet_count() != seen_ps2 ||
+                        (me == gfx_server_tid && gfx_dmg_seq != seen_dmg)) {
                         if (timeout_ms) {
                             seen_usb = usb_mouse_report_count();
                             seen_ps2 = ps2mouse_packet_count();
+                            seen_dmg = gfx_dmg_seq;
                         }
                         input_waitqueue_remove(me);
                         break;
@@ -745,6 +764,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             irongfx_winbuf_flush_rect(wb,x,y,w,h);
             irongfx_winbuf_mark_dirty(wb);
             irongfx_unlock();
+            gfx_damage_bump();
             return 0;
         }
         case 84: { /* fx_copy_gpu(desc*): copia BCS sincrona entre
@@ -778,6 +798,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 else irongfx_mark_desktop_dirty((uint32_t)d.dx,(uint32_t)d.dy,(uint32_t)w,(uint32_t)h);
             }
             irongfx_unlock();
+            if (rc == 0 && dwb) gfx_damage_bump();
             return rc==0?0:(uint64_t)-1;
         }
         case 88: { /* fx_map_desktop(out*): servidor mapeia o backbuffer e
@@ -1099,23 +1120,25 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 }
             }
             if(irongfx_begin()!=0){ irongfx_unlock(); kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-3; }
+            int dmg_any=0;
             for(uint32_t i=0;i<s.nops;i++){
                 if(skip[i]) continue;
                 fx_op_t *op=&ops[i];
                 if(op->op==FX_OP_COPY||op->op==FX_OP_PRESENT){
                     irongfx_emit_copy(rd[i].ggtt, rd[i].pitch, op->dx, op->dy,
                                       rs[i].ggtt, rs[i].pitch, op->sx, op->sy, op->w, op->h);
-                    if(rd[i].wb) irongfx_winbuf_mark_dirty(rd[i].wb);
+                    if(rd[i].wb){ irongfx_winbuf_mark_dirty(rd[i].wb); dmg_any=1; }
                     else irongfx_mark_desktop_dirty((uint32_t)op->dx,(uint32_t)op->dy,(uint32_t)op->w,(uint32_t)op->h);
                 } else {
                     irongfx_emit_fill(rd[i].ggtt, rd[i].pitch, op->dx, op->dy, op->w, op->h,
                                       0xFF000000u | (op->color & 0xFFFFFFu));
-                    if(rd[i].wb) irongfx_winbuf_mark_dirty(rd[i].wb);
+                    if(rd[i].wb){ irongfx_winbuf_mark_dirty(rd[i].wb); dmg_any=1; }
                     else irongfx_mark_desktop_dirty((uint32_t)op->dx,(uint32_t)op->dy,(uint32_t)op->w,(uint32_t)op->h);
                 }
             }
             fence_out=irongfx_end_fence();
             irongfx_unlock();
+            if (dmg_any) gfx_damage_bump();
             kfree(ops); kfree(rd); kfree(rs); kfree(skip);
             if(!fence_out) return (uint64_t)(int64_t)-3;
             s.fence_out=fence_out; *us=s;
