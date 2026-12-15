@@ -15,12 +15,15 @@ fn panic_handler(_info: &PanicInfo) -> ! {
 }
 
 mod acpi;
+mod blk;
 mod console;
 mod driver;
+mod ext2;
 mod font8x16;
 mod gdt;
 mod heap;
 mod idt;
+mod initramfs;
 mod ioapic;
 mod kpanic;
 mod kstring;

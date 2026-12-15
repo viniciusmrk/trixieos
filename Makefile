@@ -19,7 +19,7 @@ CFLAGS  := -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
 LDFLAGS := -nostdlib -static -n -T kernel/linker.ld
 
 ASM_SRCS := $(filter-out kernel/arch/x86_64/trampoline.asm,$(wildcard kernel/arch/x86_64/*.asm))
-C_SRCS   := $(wildcard kernel/src/*.c) kernel/initramfs/initramfs_core.c
+C_SRCS   := $(wildcard kernel/src/*.c)
 DRV_SRCS := $(wildcard kernel/drivers/*.c) $(wildcard kernel/drivers/*/*.c)
 
 # Object paths (flattened to avoid subdir issues)

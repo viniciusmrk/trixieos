@@ -31,6 +31,10 @@ fn flags_save() -> u64 {
     f
 }
 
+pub(crate) fn irq_restore(f: u64) {
+    flags_restore(f);
+}
+
 fn flags_restore(f: u64) {
     unsafe {
         asm!("push {f}; popfq", f = in(reg) f, options(nostack));
