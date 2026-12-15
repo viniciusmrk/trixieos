@@ -5,6 +5,7 @@
 #include <kernel/pmm.h>
 #include <kernel/string.h>
 #include <kernel/spinlock.h>
+#include <kernel/driver.h>
 
 /* Shim do driver Intel completo em Rust (kernel/rust/igpu, estagio 3):
  * probe, dumps, GGTT, cursor, BCS (batch/self-test/recovery) vivem
@@ -86,7 +87,36 @@ extern void rs_igpu_drv_vblank_irq_handler(void);
 extern uint32_t rs_igpu_drv_rps_request(uint32_t mhz);
 extern uint32_t rs_igpu_drv_rps_freq(void);
 
-void igpu_init(int blt_test){ rs_igpu_drv_init(&igpu_ops, blt_test); }
+/* Driver Intel de GPU como modulo de vendor `intel-HSW-GPU`
+ * (subsistema GPU): so' e' sondado em match PCI (vendor 8086 +
+ * classe 0x03); numa maquina sem Intel, o probe nem roda e o
+ * sistema sobe no BasicGfx embutido. O codigo Rust ainda esta'
+ * linkado embutido nesta fase — o loader .drv (PIC/relocacoes)
+ * e' a etapa seguinte do empacotamento. */
+static int g_igpu_blt_test;
+static int igpu_probe(const pci_device_t *dev){
+    (void)dev;
+    rs_igpu_drv_init(&igpu_ops, g_igpu_blt_test);
+    return 0;
+}
+static driver_t intel_hsw_gpu_driver = {
+    .name = "intel-HSW-GPU",
+    .vendor = 0x8086,
+    .device = 0xFFFF,
+    .class_id = 0x03,
+    .subclass = 0xFF,
+    .progif = -1,
+    .subsystem = DRV_SUB_GPU,
+    .probe = igpu_probe,
+    .remove = 0,
+    .bound = 0,
+    .dev = 0,
+};
+
+void igpu_init(int blt_test){
+    g_igpu_blt_test = blt_test;
+    if (driver_register(&intel_hsw_gpu_driver) == 0) pci_probe_all();
+}
 int igpu_present(void){ return rs_igpu_drv_present(); }
 uint16_t igpu_device_id(void){ return rs_igpu_drv_device_id(); }
 const char *igpu_model_name(void){ return rs_igpu_drv_model_name(); }

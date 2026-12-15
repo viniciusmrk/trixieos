@@ -84,7 +84,7 @@ $(KERNEL_FLAT): $(KERNEL_STAGE1)
 $(KERNEL_BIN): $(KERNEL_FLAT) scripts/gen_initramfs.py | dirs
 	@mkdir -p $(RAMDISK_ROOT)
 	cp $(KERNEL_FLAT) $(RAMDISK_ROOT)/kernel.bin
-	@printf 'sata/ahci\nusb/xhci-ehci\ngpu/igpu\nvideo/basicgfx\ninput/keyboard\ninput/ps2mouse\n' > $(RAMDISK_ROOT)/drivers.txt
+	@printf 'sata/ahci\nusb/xhci-ehci\ngpu/intel-HSW-GPU.drv\nvideo/basicgfx\ninput/keyboard\ninput/ps2mouse\n' > $(RAMDISK_ROOT)/drivers.txt
 	python3 scripts/gen_initramfs.py $(RAMDISK_ROOT) $@
 	@echo "Kernel BIN (ramdisk): $(KERNEL_BIN)"
 

@@ -33,7 +33,11 @@ mudou a convenção de nome e a disciplina de classificação.
   pública. Quem chama de fora enxerga só `irongfx_*`/`fx_*`.
 - **Não faz**: desenho de janelas, composição, política de damage
   (isso é IronGFX + servidor gráfico).
-- **Atual**: `igpu` (Intel BCS/RCS via IronGFX), `bochs` (QEMU).
+- **Atual**: `intel-HSW-GPU` (Intel BCS/RCS via IronGFX;
+  registrado no nucleo de drivers por match PCI 8086/classe 0x03 —
+  o codigo Rust ainda linkado embutido nesta fase; o
+  empacotamento `.drv` executavel pelo loader, com PIC/simbolos
+  resolvidos, e' a etapa seguinte), `bochs` (QEMU).
   O **BasicGfx não é driver de GPU de hardware**: é o executor
   genérico de framebuffer GOP embutido, fallback quando nenhum
   `.drv` de GPU vincula.
