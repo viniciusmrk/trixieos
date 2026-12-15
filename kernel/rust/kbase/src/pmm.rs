@@ -209,7 +209,7 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
             tag = tag.add((tsize + 7) & !7);
         }
         if mmap.is_null() {
-            serial::swrite(b"[KLOG] PMM: mmap nao encontrada\n\0".as_ptr());
+            serial::swrite("[KLOG] PMM: mmap não encontrada\n\0".as_ptr());
             return;
         }
         let entry_size = (mmap as *const u32).add(2).read() as usize;

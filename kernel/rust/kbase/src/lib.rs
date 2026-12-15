@@ -14,14 +14,21 @@ fn panic_handler(_info: &PanicInfo) -> ! {
     }
 }
 
+mod acpi;
 mod console;
 mod font8x16;
+mod gdt;
 mod heap;
+mod idt;
+mod ioapic;
 mod kpanic;
 mod kstring;
+mod lapic;
 mod logapp;
+mod pic;
 mod pmm;
 mod serial;
+mod smp;
 mod spinlock;
 mod timer;
 mod vmm;
