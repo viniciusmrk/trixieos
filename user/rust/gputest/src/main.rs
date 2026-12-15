@@ -12,6 +12,7 @@
 //!   [KLOG] GPUTEST abi=1.1 engines=1 queues=8 fmt=7
 //!   [KLOG] GPUTEST surf=ok/ok fill=ok sum=xxxxxxxx
 //!   [KLOG] GPUTEST blit=ok fence=seq present=ok
+//!   [KLOG] GPUTEST quad=ok off=ok deskrt=ok fencebogus=ok inval=ok slots=ok
 //!   [KLOG] GPUTEST stress=ok n=200 sum=xxxxxxxx
 //!   [KLOG] GPUTEST RESULTADO pass
 //! No QEMU (Bochs, sem BCS) os itens de fila falham com honestidade
@@ -41,6 +42,7 @@ unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i6
 unsafe fn sys_write(s: &[u8]) -> i64 {
     unsafe { sc(1, s.as_ptr() as i64, 0, 0, 0, 0, 0) }
 }
+#[allow(dead_code)]
 unsafe fn sys_exit() -> ! {
     // syscall 0 = exit (sys.h). NUNCA a 41 (shutdown da maquina!).
     unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
@@ -116,6 +118,32 @@ unsafe fn checksum(s: &FxSurface) -> u32 {
         y += 1;
     }
     h
+}
+
+/// Le um pixel (RGB) do mapeamento CPU da superficie.
+unsafe fn px(s: &FxSurface, x: i32, y: i32) -> u32 {
+    unsafe {
+        if s.base.is_null() || x < 0 || y < 0 || x >= s.w as i32 || y >= s.h as i32 {
+            return 0;
+        }
+        let bpp = if s.bpp == 0 { 4usize } else { s.bpp as usize };
+        let p = s.base.add(y as usize * s.pitch as usize + x as usize * bpp);
+        (core::ptr::read_unaligned(p as *const u32)) & 0x00FF_FFFF
+    }
+}
+
+/// Submit de 1 op + espera da fence. 0 = ok.
+unsafe fn qsubmit_wait(q: &mut FxQueue, op: &FxOp) -> i32 {
+    unsafe {
+        let mut f: u32 = 0;
+        if trixie_irongfx::fx_queue_submit(q, op, 1, &mut f) != 0 {
+            return -1;
+        }
+        if f != 0 && trixie_irongfx::fx_fence_wait(q, f, 2000) != 0 {
+            return -1;
+        }
+        0
+    }
 }
 
 #[no_mangle]
@@ -252,6 +280,167 @@ pub extern "C" fn _start() -> ! {
                 ln.emit();
             }
 
+            // 6b) imagem em quadrantes: padrao conhecido desenhado por
+            // CPU -> COPY pela fila (GPU) -> le de volta pelo mapeamento
+            // e confere os 4 quadrantes pixel a pixel.
+            {
+                trixie_irongfx::fx_fill(&mut a, 0, 0, 32, 32, 0xFF0000);
+                trixie_irongfx::fx_fill(&mut a, 32, 0, 32, 32, 0x00FF00);
+                trixie_irongfx::fx_fill(&mut a, 0, 32, 32, 32, 0x0000FF);
+                trixie_irongfx::fx_fill(&mut a, 32, 32, 32, 32, 0xFFFF00);
+                trixie_irongfx::fx_fill(&mut b, 0, 0, 64, 64, 0x111111);
+                let mut q: FxQueue = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let op = FxOp {
+                        op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
+                        src_tid: a.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
+                    };
+                    ok = qsubmit_wait(&mut q, &op) == 0
+                        && px(&b, 4, 4) == 0xFF0000
+                        && px(&b, 60, 4) == 0x00FF00
+                        && px(&b, 4, 60) == 0x0000FF
+                        && px(&b, 60, 60) == 0xFFFF00
+                        && px(&b, 31, 31) == 0xFF0000
+                        && px(&b, 33, 33) == 0xFFFF00;
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST quad=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.s(b" sum=");
+                ln.hex8(checksum(&b));
+                ln.emit();
+            }
+
+            // 6c) sub-retangulo com offset (origem e destino): pega
+            // erro de pitch/stride — classe do bug de fragmentacao.
+            {
+                let mut q: FxQueue = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let op = FxOp {
+                        op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 40, dy: 40,
+                        src_tid: a.handle as i32, sx: 8, sy: 8, w: 16, h: 16, color: 0,
+                    };
+                    ok = qsubmit_wait(&mut q, &op) == 0
+                        && px(&b, 40, 40) == 0xFF0000 // A(8,8) TL
+                        && px(&b, 55, 55) == 0xFF0000 // A(23,23) TL
+                        && px(&b, 39, 40) == 0xFFFF00 // fora do destino: BR intacto
+                        && px(&b, 56, 56) == 0xFFFF00;
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST off=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.emit();
+            }
+
+            // 6d) ida-e-volta pelo backbuffer do desktop: A -> desktop
+            // (tid -2) -> B, le de volta e confere os quadrantes.
+            // INFORMATIVO: o servidor pode redesenhar a regiao entre a
+            // ida e a volta, entao divergir aqui nao reprova o driver.
+            {
+                let mut q: FxQueue = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let op1 = FxOp {
+                        op: 1 /* COPY */, dst_tid: -2, dx: 8, dy: 8,
+                        src_tid: a.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
+                    };
+                    let op2 = FxOp {
+                        op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
+                        src_tid: -2, sx: 8, sy: 8, w: 64, h: 64, color: 0,
+                    };
+                    ok = qsubmit_wait(&mut q, &op1) == 0
+                        && qsubmit_wait(&mut q, &op2) == 0
+                        && px(&b, 4, 4) == 0xFF0000
+                        && px(&b, 60, 60) == 0xFFFF00;
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST deskrt=");
+                ln.s(if ok { b"ok" } else { b"diverge" });
+                ln.emit();
+            }
+
+            // 6e) fence inexistente: o wait tem que vencer por timeout
+            // curto, nunca travar o servico.
+            {
+                let mut q: FxQueue = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let rc = trixie_irongfx::fx_fence_wait(&mut q, 0xFFFF_FFF0, 60);
+                    ok = rc != 0;
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST fencebogus=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.emit();
+            }
+
+            // 6f) handles invalidos rejeitados sem submeter nada:
+            // superficie falsa no submit + fila falsa no wait.
+            {
+                let mut q: FxQueue = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let op = FxOp {
+                        op: 1 /* COPY */, dst_tid: 0x5F10_0063u32 as i32, dx: 0, dy: 0,
+                        src_tid: a.handle as i32, sx: 0, sy: 0, w: 8, h: 8, color: 0,
+                    };
+                    let mut f4: u32 = 0xDEAD_BEEF;
+                    let rc = trixie_irongfx::fx_queue_submit(&mut q, &op, 1, &mut f4);
+                    let mut qbad: FxQueue = core::mem::zeroed();
+                    qbad.handle = 0x5151_0099;
+                    let rc2 = trixie_irongfx::fx_fence_wait(&mut qbad, 1, 10);
+                    ok = rc != 0 && rc2 != 0;
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST inval=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.emit();
+            }
+
+            // 6g) reuso de slot: cria/destroi 8 superficies em ciclo.
+            {
+                let mut ok = true;
+                let mut i = 0u32;
+                while i < 8 {
+                    let mut c: FxSurface = core::mem::zeroed();
+                    if trixie_irongfx::fx_surface_create2(&mut c, 32, 32, FX_FMT_ARGB8888) != 0 {
+                        ok = false;
+                        break;
+                    }
+                    trixie_irongfx::fx_fill(&mut c, 0, 0, 32, 32, 0x010203);
+                    let _ = trixie_irongfx::fx_surface_destroy(&mut c);
+                    i += 1;
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST slots=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.s(b" n=");
+                ln.dec(i as u64);
+                ln.emit();
+            }
+
             // 7) stress: 200 fills/blits alternados pela fila ----------
             {
                 let mut all_ok = true;
@@ -296,6 +485,13 @@ pub extern "C" fn _start() -> ! {
             ln.s(if fail { b"FAIL" } else { b"PASS" });
             ln.emit();
         }
-        sys_exit();
+        // Fica residente (dormindo) apos o veredito: assim o servico
+        // aparece na aba Processos do Monitor como "gputest" e da'
+        // pra conferir na hora que ele rodou (e ha'
+        // quanto tempo esta' no ar). Nao desenha nada: nao interfere
+        // no desktop nem no driver.
+        loop {
+            unsafe { sc(17, 1000, 0, 0, 0, 0, 0) };
+        }
     }
 }

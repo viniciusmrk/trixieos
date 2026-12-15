@@ -1081,7 +1081,7 @@ pub extern "C" fn _start() -> ! {
                 }
                 y += 18;
                 trixie_irongfx::fx_text(&mut fxs, cx, y, b"PID\0".as_ptr(), 0x7DCFFF, bg);
-                trixie_irongfx::fx_text(&mut fxs, 64, y, b"Processo\0".as_ptr(), 0x7DCFFF, bg);
+                trixie_irongfx::fx_text(&mut fxs, cx + 32, y, b"Processo\0".as_ptr(), 0x7DCFFF, bg);
                 trixie_irongfx::fx_text(&mut fxs, 330, y, b"CPU%\0".as_ptr(), 0x7DCFFF, bg);
                 trixie_irongfx::fx_text(&mut fxs, 410, y, b"Memoria\0".as_ptr(), 0x7DCFFF, bg);
                 trixie_irongfx::fx_text(&mut fxs, 520, y, b"Estado\0".as_ptr(), 0x7DCFFF, bg);
@@ -1129,7 +1129,7 @@ pub extern "C" fn _start() -> ! {
                         }
                         nm[j] = b']';
                         nm[j + 1] = 0;
-                        trixie_irongfx::fx_text(&mut fxs, 64, y, nm.as_ptr(), 0x8892A0, bg);
+                        trixie_irongfx::fx_text(&mut fxs, cx + 32, y, nm.as_ptr(), 0x8892A0, bg);
                     } else {
                         let mut off = 0usize;
                         for p in 0..pr.name.len() {
@@ -1142,7 +1142,7 @@ pub extern "C" fn _start() -> ! {
                         }
                         trixie_irongfx::fx_text(
                             &mut fxs,
-                            64,
+                            cx + 32,
                             y,
                             pr.name[off..].as_ptr(),
                             0xE8EDF3,
