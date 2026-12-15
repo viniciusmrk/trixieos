@@ -41,6 +41,7 @@ int module_load_drv(const char *path, void *api); /* ELF: entry(api) */
 typedef int (*drv_load_fn)(const char *path);
 int module_register_loader(int subsystem, drv_load_fn fn); /* por subsistema (DRV_SUB_*) */
 int module_load_all(const char *cfg_path);
+int module_load_scan(const char *root); /* varre a raiz e as subpastas por .drv */
 int module_count(void);
 const mod_info_t *module_get(int idx);
 

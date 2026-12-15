@@ -24,9 +24,9 @@ O kernel é 64 bits (x86_64), escrito em C11 freestanding e NASM. Ele roda em Lo
 
 Sequência de inicialização SMP: BSP (Bootstrap Processor) inicializa GDT, IDT, PMM, VMM, heap. BSP lê ACPI MADT para descobrir os APIC IDs dos APs. BSP envia INIT-SIPI-SIPI para cada AP (com polling). APs acordam no trampolim, configuram pilha, e entram no scheduler. BSP e APs rodam o scheduler SMP.
 
-## 4. MÓDULOS (.MOD) INDEPENDENTES DO KERNEL
+## 4. MÓDULOS (.DRV) INDEPENDENTES DO KERNEL
 
-O kernel suporta módulos (.drv) carregados independentemente. O driver manager lê o modules.cfg e carrega os módulos em ordem topológica (DFS + detecção de ciclo). Cada módulo tem header (magic, version, size, entry_offset, exit_offset, deps_count, deps_offset, checksum, name[32]). O módulo é carregado via VFS (lê o arquivo .drv do disco), validado (magic, version, checksum), alocado em memória (kmalloc), e tem module_init chamado. O módulo registra símbolos via ksym_export, e outros módulos buscam via ksym_lookup. Falha em módulo não derruba o boot (loga e continua).
+O kernel suporta módulos (.drv) carregados independentemente. O driver manager escaneia `/system/driver/**/*.drv` no boot, lista cada driver encontrado no log e carrega despachando pelo subsistema declarado no header (sem loader registrado, pula com log). Cada módulo tem header (magic, version, size, entry_offset, exit_offset, deps_count, deps_offset, checksum, name[32]). O módulo é carregado via VFS (lê o arquivo .drv do disco), validado (magic, version, checksum), alocado em memória (kmalloc), e tem module_init chamado. O módulo registra símbolos via ksym_export, e outros módulos buscam via ksym_lookup. Falha em módulo não derruba o boot (loga e continua).
 
 Formato do módulo: Header (64 bytes): magic (0x4D4F4455), version (1), size, entry_offset, exit_offset, deps_count, deps_offset, checksum (CRC32), name[32], reserved[4]. Tabela de dependências (opcional): nomes dos módulos requeridos. Código (.text), dados (.data, .rodata), BSS (.bss).
 

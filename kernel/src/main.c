@@ -579,7 +579,7 @@ void kmain(uint32_t magic, uint32_t info_addr) {
      * carrega do rootfs e vincula por match PCI; sem o modulo,
      * o sistema sobe no BasicGfx/GOP embutido. */
     module_register_loader(DRV_SUB_GPU, igpu_load_module);
-    module_load_all("/system/driver/drivers.txt");
+    module_load_scan("/system/driver");
     /* Self-test do BCS roda por padrao (so toca paginas proprias,
      * com timeouts+fallback); igpu_blt=0 na cmdline desliga. */
     igpu_init(!cmdline_has_token(find_cmdline((void *)(uint64_t)g_mb_info), "igpu_blt=0"));

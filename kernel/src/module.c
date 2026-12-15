@@ -242,6 +242,76 @@ static int ends_with_drv(const char *path){
     return n>=4 && path[n-4]=='.' && path[n-3]=='d' && path[n-2]=='r' && path[n-1]=='v';
 }
 
+/* Despacha um .drv pelo subsistema do header (flags byte 0) ao
+ * loader registrado; lista o arquivo antes (scan do boot). */
+static int module_load_dispatch(const char *path){
+    serial_write("[KLOG] DRV scan ");
+    serial_write(path);
+    serial_write("\n");
+    uint8_t *hb=(uint8_t*)kmalloc(sizeof(mod_header_t));
+    int sub=-1;
+    if(hb && vfs_read(path, hb, sizeof(mod_header_t)) >= 8){
+        mod_header_t *mh=(mod_header_t*)hb;
+        if(mh->magic==MOD_MAGIC) sub = mh->flags & 0xFF;
+    }
+    if(hb) kfree(hb);
+    drv_load_fn lf=0;
+    for(int li=0;li<drv_loader_n;++li) if(drv_loaders[li].subsystem==sub) lf=drv_loaders[li].load;
+    if(lf) return lf(path);
+    serial_write("[KLOG] DRV skip ");
+    serial_write(path);
+    serial_write(" (sem loader do subsistema)\n");
+    return -1;
+}
+
+static void drv_path_join(char *out, size_t cap, const char *a, const char *b){
+    size_t n=0;
+    while(a[n] && n+1<cap){ out[n]=a[n]; ++n; }
+    if(n==0 || out[n-1]!='/'){ if(n+1<cap) out[n++]='/'; }
+    size_t i=0;
+    while(b[i] && n+1<cap){ out[n++]=b[i++]; }
+    out[n]=0;
+}
+
+static int drv_is_dot(const char *name){
+    return name[0]=='.' && (name[1]==0 || (name[1]=='.' && name[2]==0));
+}
+
+/* Varredura de drivers: lista root/*.drv e root/<subsistema>/*.drv,
+ * despachando cada um pelo subsistema do header. */
+int module_load_scan(const char *root){
+    if(!root || !vfs_is_mounted()) return -1;
+    vfs_node_t *nodes=(vfs_node_t*)kmalloc(sizeof(vfs_node_t)*32);
+    if(!nodes) return -1;
+    int loaded=0;
+    int n=vfs_list(root, nodes, 32);
+    if(n<0){ kfree(nodes); return -1; }
+    for(int i=0;i<n;++i){
+        if(drv_is_dot(nodes[i].name)) continue;
+        char path[160];
+        drv_path_join(path, sizeof(path), root, nodes[i].name);
+        if(nodes[i].type==2){
+            vfs_node_t *sub=(vfs_node_t*)kmalloc(sizeof(vfs_node_t)*32);
+            if(!sub) continue;
+            int m=vfs_list(path, sub, 32);
+            if(m>0){
+                for(int j=0;j<m;++j){
+                    if(sub[j].type==1 && ends_with_drv(sub[j].name)){
+                        char full[192];
+                        drv_path_join(full, sizeof(full), path, sub[j].name);
+                        if(module_load_dispatch(full)==0) ++loaded;
+                    }
+                }
+            }
+            kfree(sub);
+        } else if(nodes[i].type==1 && ends_with_drv(nodes[i].name)){
+            if(module_load_dispatch(path)==0) ++loaded;
+        }
+    }
+    kfree(nodes);
+    return loaded;
+}
+
 int module_load_all(const char *cfg_path){
     if(!cfg_path || !vfs_is_mounted()) return -1;
     vfs_stat_t st; if(vfs_stat(cfg_path,&st)!=0 || st.size==0) return -1;
@@ -255,22 +325,7 @@ int module_load_all(const char *cfg_path){
             int end=*p; *p=0;
             /* trim CR */
             int L=0; while(line[L]) ++L; if(L>0 && line[L-1]=='\r') line[L-1]=0;
-            if(line[0] && line[0]!='#' && ends_with_drv(line)){
-                /* Despacho por subsistema (byte 0 de flags no header):
-                 * o loader registrado do subsistema carrega o .drv
-                 * com a api dele; sem loader, pula com log. */
-                uint8_t *hb=(uint8_t*)kmalloc(sizeof(mod_header_t));
-                int sub=-1;
-                if(hb && vfs_read(line, hb, sizeof(mod_header_t)) >= 8){
-                    mod_header_t *mh=(mod_header_t*)hb;
-                    if(mh->magic==MOD_MAGIC) sub = mh->flags & 0xFF;
-                }
-                if(hb) kfree(hb);
-                drv_load_fn lf=0;
-                for(int li=0;li<drv_loader_n;++li) if(drv_loaders[li].subsystem==sub) lf=drv_loaders[li].load;
-                if(lf){ if(lf(line)==0) ++loaded; }
-                else { serial_write("[KLOG] DRV skip "); serial_write(line); serial_write(" (sem loader do subsistema)\n"); }
-            }
+            if(line[0] && line[0]!='#' && ends_with_drv(line)){ if(module_load_dispatch(line)==0) ++loaded; }
             if(end==0) break;
             line=p+1;
         }
