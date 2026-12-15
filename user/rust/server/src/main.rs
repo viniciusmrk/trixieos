@@ -83,6 +83,7 @@ unsafe fn sys_fb_set_clip(x: i32, y: i32, w: i32, h: i32) -> i64 {
 unsafe fn sys_fb_reset_clip() -> i64 { unsafe { sc(72, 0, 0, 0, 0, 0, 0) } }
 unsafe fn sys_cursor_set(x: i32, y: i32) -> i64 { unsafe { sc(76, x as i64, y as i64, 0, 0, 0, 0) } }
 unsafe fn sys_get_event(e: *mut AppEvent) -> i64 { unsafe { sc(16, e as i64, 0, 0, 0, 0, 0) } }
+unsafe fn sys_sleep_ms(ms: i64) { unsafe { sc(17, ms, 0, 0, 0, 0, 0) }; }
 unsafe fn sys_get_event_to(e: *mut AppEvent, timeout_ms: i64) -> i64 {
     unsafe { sc(16, e as i64, timeout_ms, 0, 0, 0, 0) }
 }
@@ -1241,6 +1242,17 @@ pub extern "C" fn _start() -> ! {
                     && sys_ticks() - last_frame_tick < 2
                 {
                     continue;
+                }
+                /* Pacing de composicao (~50fps): o wake-on-damage
+                 * acorda o servidor a cada present de cliente; sem
+                 * teto, app falando rapido fazia o loop recompor em
+                 * rajada e o sistema arrastava. Clique, drag, menu
+                 * e tecla nunca esperam. */
+                if any_dirty && drag_tid <= 0 && !menu_open && nkeys == 0 && mb == last_mb {
+                    let el = sys_ticks() - last_frame_tick;
+                    if el < 2 {
+                        sys_sleep_ms(((2 - el) * 10) as i64);
+                    }
                 }
                 if !any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin
                     && !mouse_changed && !sec_changed && !DRV_CHANGED && !dock_force_full
