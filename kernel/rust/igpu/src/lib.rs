@@ -1437,6 +1437,22 @@ fn blt_end() -> i32 {
         // sem janela para a GT ler ring/src velhos da DRAM sob carga
         unsafe { core::arch::asm!("mfence", options(nostack)) };
         gt_wr(BCS_TAIL, BLT_TAIL_OFF * 4);
+        {
+            static mut DBG_N: i32 = 0;
+            if DBG_N < 2 {
+                DBG_N += 1;
+                let rp = ring_ptr();
+                sl2(b"[KLOG] RD0=\0");
+                shex(rp.add(0).read_volatile());
+                sl2(b" RD1=\0");
+                shex(rp.add(1).read_volatile());
+                sl2(b" RD2=\0");
+                shex(rp.add(2).read_volatile());
+                sl2(b" T=\0");
+                shex(BLT_TAIL_OFF * 4);
+                sl2(b"\n\0");
+            }
+        }
         if BLT_BUSY_ACTIVE == 0 {
             BLT_BUSY_ACTIVE = 1;
             BLT_BUSY_START = rdtsc();
@@ -1923,6 +1939,20 @@ fn blt_init() {
         BLT_HWSP_GGTT = (slot + 6) << 12;
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
+        {
+            // Diagnostico curto (anti-garble): fisicos + PTE lido de volta.
+            let pte0 = (gtt as *const u64).add(slot as usize).read_volatile();
+            sl2(b"[KLOG] PH r=\0");
+            shex((ring_phys >> 32) as u32);
+            shex(ring_phys as u32);
+            sl2(b" s=\0");
+            shex((scratch_phys >> 32) as u32);
+            shex(scratch_phys as u32);
+            sl2(b" pte=\0");
+            shex((pte0 >> 32) as u32);
+            shex(pte0 as u32);
+            sl2(b"\n\0");
+        }
         BLT_RING_GGTT = slot << 12;
         BLT_SCRATCH_GGTT = (slot + 4) << 12;
         BLT_FENCE_SRC_GGTT = (slot + 5) << 12;
