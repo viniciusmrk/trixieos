@@ -39,7 +39,6 @@ ifeq ($(strip $(CARGO_BIN)),)
 $(error cargo nao encontrado: instale o Rustup (~/.cargo/bin/cargo) e rode com PATH incluindo-o)
 endif
 RS_IGPU_DIR := kernel/rust/igpu
-RS_IGPU_LIB := $(RS_IGPU_DIR)/target/x86_64-unknown-none/release/libtrixie_igpu.a
 RS_GFX_DIR := kernel/rust/basicgfx
 RS_GFX_LIB := $(RS_GFX_DIR)/target/x86_64-unknown-none/release/libtrixie_basicgfx.a
 RS_AHCI_DIR := kernel/rust/ahci
@@ -84,7 +83,7 @@ $(KERNEL_FLAT): $(KERNEL_STAGE1)
 $(KERNEL_BIN): $(KERNEL_FLAT) scripts/gen_initramfs.py | dirs
 	@mkdir -p $(RAMDISK_ROOT)
 	cp $(KERNEL_FLAT) $(RAMDISK_ROOT)/kernel.bin
-	@printf 'sata/ahci\nusb/xhci-ehci\ngpu/intel-HSW-GPU.drv\nvideo/basicgfx\ninput/keyboard\ninput/ps2mouse\n' > $(RAMDISK_ROOT)/drivers.txt
+	@printf 'sata/ahci\nusb/xhci-ehci\ndriver/gpu/intel-HSW-GPU.drv\nvideo/basicgfx\ninput/keyboard\ninput/ps2mouse\n' > $(RAMDISK_ROOT)/drivers.txt
 	python3 scripts/gen_initramfs.py $(RAMDISK_ROOT) $@
 	@echo "Kernel BIN (ramdisk): $(KERNEL_BIN)"
 
@@ -134,9 +133,6 @@ $(BUILD)/drv_basicgfx.o: kernel/drivers/video/basicgfx.c | dirs $(BUILD)/buildnu
 
 $(BUILD)/drv_%.o: %.c | dirs $(BUILD)/buildnum.h
 	$(CC) $(CFLAGS) -c $< -o $@
-
-$(RS_IGPU_LIB): $(RS_IGPU_DIR)/src/lib.rs $(RS_IGPU_DIR)/Cargo.toml
-	cd $(RS_IGPU_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
 
 $(RS_GFX_LIB): $(RS_GFX_DIR)/src/lib.rs $(RS_GFX_DIR)/Cargo.toml
 	cd $(RS_GFX_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
