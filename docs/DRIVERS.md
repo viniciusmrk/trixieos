@@ -99,7 +99,7 @@ presente vincula:
 O mesmo vale para áudio/rede: o `.drv` só vincula com o hardware
 presente; ausente, o subsistema sobe sem aquele dispositivo.
 
-Tudo do SO no rootfs fica sob **`/sistema`** (unificado — não
+Tudo do SO no rootfs fica sob **`/system`** (unificado — não
 existe `/system` em inglês na imagem).
 
 ## Regra de decisão

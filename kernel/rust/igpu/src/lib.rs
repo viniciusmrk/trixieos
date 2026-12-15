@@ -742,6 +742,7 @@ pub struct IgpuOps {
     pub map_mmio: unsafe extern "C" fn(u64, u64),
     pub alloc_page: unsafe extern "C" fn() -> *mut u8,
     pub free_page: unsafe extern "C" fn(*mut u8),
+    pub virt_to_phys: unsafe extern "C" fn(u64) -> u64,
 }
 static mut IOPS: Option<IgpuOps> = None;
 fn iops() -> &'static IgpuOps {
@@ -1896,18 +1897,18 @@ fn blt_init() {
             sl2(b"[KLOG] IGPU: blitter: sem 7 slots GGTT livres\n\0");
             return;
         }
-        let ring_phys = ring_ptr() as u64;
+        let ring_phys = (iops().virt_to_phys)(ring_ptr() as u64);
         // PRM vol.02c BCS_RING_BUFFER_START: "All ring buffer pages
         // must map to Main Memory (uncached) pages" -> PTE |1 no ring.
         // Scratch/fence ficam WB-LLC (|0x5): o poll le o got via LLC.
         for k in 0..4u32 {
             gtt.add((slot + k) as usize).write_volatile(((ring_phys + (k as u64) * 4096) as u32) | 1);
         }
-        gtt.add((slot + 4) as usize).write_volatile((scratch_ptr() as u32) | 0x5);
-        gtt.add((slot + 5) as usize).write_volatile((fence_ptr() as u32) | 0x5);
+        gtt.add((slot + 4) as usize).write_volatile(((iops().virt_to_phys)(scratch_ptr() as u64) as u32) | 0x5);
+        gtt.add((slot + 5) as usize).write_volatile(((iops().virt_to_phys)(fence_ptr() as u64) as u32) | 0x5);
         // HWSP mapeada no GGTT (slot+6): a fence por copy-blt escreve
         // o seqno em hwsp+0x100 — o caminho que o poll le primeiro.
-        gtt.add((slot + 6) as usize).write_volatile((core::ptr::addr_of!(BLT_HWSP) as u32) | 0x5);
+        gtt.add((slot + 6) as usize).write_volatile(((iops().virt_to_phys)(core::ptr::addr_of!(BLT_HWSP) as u64) as u32) | 0x5);
         BLT_HWSP_GGTT = (slot + 6) << 12;
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
