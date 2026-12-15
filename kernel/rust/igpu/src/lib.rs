@@ -1631,9 +1631,43 @@ fn self_test() -> i32 {
             scratch_ptr().add(i).write_volatile(0);
         }
         sfence();
+        // DIAG #980: store isolado (sem blitter) p/ separar
+        // "GT nao escreve" de "XY_COLOR_BLT nao escreve".
+        {
+            scratch_ptr().add(512).write_volatile(0);
+            clflush_range(scratch_ptr() as *const u8, 4096);
+            let mut store_ok = 0i32;
+            if blt_begin() == 0 {
+                let dws = [0x1000_0002u32, 0, BLT_SCRATCH_GGTT + 0x800, 0xCAFE_BABE];
+                blt_emit(&dws);
+                let _ = blt_end();
+                let _ = wait_fence(0);
+                for t in 0..2000 {
+                    if t & 31 == 0 {
+                        clflush_range(scratch_ptr() as *const u8, 4096);
+                    }
+                    if scratch_ptr().add(512).read_volatile() == 0xCAFE_BABE {
+                        store_ok = 1;
+                        break;
+                    }
+                    pause();
+                }
+            }
+            sl2(b"[KLOG] IGPU: blitter diag store_imm=\0");
+            shex(scratch_ptr().add(512).read_volatile());
+            sl2(b" ok=\0");
+            shex(store_ok as u32);
+            sl2(b"\n\0");
+        }
         if blt_fill(BLT_SCRATCH_GGTT, 64, 0, 0, 16, 16, 0xDEAD_BEEF) != 0 {
             return -1;
         }
+        clflush_range(fence_ptr().add(16) as *const u8, 4);
+        sl2(b"[KLOG] IGPU: blitter diag fence_mb=\0");
+        shex(fence_ptr().add(16).read_volatile());
+        sl2(b" hwsp=\0");
+        shex(hwsp_seq());
+        sl2(b"\n\0");
         if verify_region(0, 0xDEAD_BEEF) != 0 {
             diag_region(0, 0xDEAD_BEEF);
             return -2;
@@ -1717,6 +1751,14 @@ fn self_test() -> i32 {
 fn ring_start() -> i32 {
     unsafe {
         rs_igpu_gt_forcewake(MMIO_BASE);
+        // DIAG #980: ack de forcewake realmente engajado?
+        sl2(b"[KLOG] IGPU: blitter diag fw130044=\0");
+        shex(rd(0x130044));
+        sl2(b" mt130040=\0");
+        shex(rd(0x130040));
+        sl2(b" a188=\0");
+        shex(rd(0xA188));
+        sl2(b"\n\0");
         gt_wr(0x229C, 0x0200_0000);
         sl2(b"[KLOG] IGPU: blitter: GFX_MODE lido=\0");
         shex(rd(0x229C));

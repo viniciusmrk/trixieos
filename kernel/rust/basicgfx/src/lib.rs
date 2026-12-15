@@ -1900,6 +1900,12 @@ fn present_rect_copy(x0: u32, y0: u32, x1: u32, y1: u32) {
             let src = sbuf.add((y as u64 * FRONT.pitch as u64) as usize + (x0 * BPPB) as usize);
             let dst = dbuf.add((y as u64 * FRONT.pitch as u64) as usize + (x0 * BPPB) as usize);
             copy_row(dst, src, bytes);
+            // DIAG #980 (tela preta no HW): o destino FRONT e' o
+            // aperture GGTT mapeado WB — linhas sujas podem nao
+            // descer a DRAM antes do scanout ler (so' apareciam
+            // boot text/botoes evacuados por eviction). Flush por
+            // linha copia o damage exato p/ a memoria escaneada.
+            clflush_range(dst, bytes as usize);
         }
     }
 }
@@ -4053,3 +4059,288 @@ pub extern "C" fn rs_basic_drv_back_pitch() -> u32 {
 }
 #[no_mangle]
 pub extern "C" fn rs_basic_drv_free_zombies_for(owner: i32) { winbuf_free_zombies_for(owner) }
+
+
+// Aliases C (substituem o shim kernel/drivers/video/basicgfx.c).
+#[no_mangle]
+pub extern "C" fn basicgfx_set_clip(x: u32, y: u32, w: u32, h: u32) -> () { unsafe { rs_basic_drv_set_clip(x, y, w, h) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_reset_clip() -> () { unsafe { rs_basic_drv_reset_clip() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_clear(rgb: u32) -> () { unsafe { rs_basic_drv_clear(rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_put_pixel(x: u32, y: u32, rgb: u32) -> () { unsafe { rs_basic_drv_put_pixel(x, y, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_put_pixel_alpha(x: u32, y: u32, rgb: u32, a: u8) -> () { unsafe { rs_basic_drv_put_pixel_alpha(x, y, rgb, a) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_rect(x: u32, y: u32, w: u32, h: u32, rgb: u32) -> () { unsafe { rs_basic_drv_fill_rect(x, y, w, h, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_rect_alpha(x: u32, y: u32, w: u32, h: u32, rgb: u32, a: u8) -> () { unsafe { rs_basic_drv_fill_rect_alpha(x, y, w, h, rgb, a) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_line(x0: i32, y0: i32, x1: i32, y1: i32, rgb: u32) -> () { unsafe { rs_basic_drv_draw_line(x0, y0, x1, y1, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_line_aa(x0: i32, y0: i32, x1: i32, y1: i32, rgb: u32) -> () { unsafe { rs_basic_drv_draw_line_aa(x0, y0, x1, y1, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_rect(x: u32, y: u32, w: u32, h: u32, rgb: u32) -> () { unsafe { rs_basic_drv_draw_rect(x, y, w, h, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_circle(cx: i32, cy: i32, r: i32, rgb: u32) -> () { unsafe { rs_basic_drv_fill_circle(cx, cy, r, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_circle_alpha(cx: i32, cy: i32, r: i32, rgb: u32, a: u8) -> () { unsafe { rs_basic_drv_fill_circle_alpha(cx, cy, r, rgb, a) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_rounded(x: i32, y: i32, w: i32, h: i32, r: i32, rgb: u32) -> () { unsafe { rs_basic_drv_fill_rounded(x, y, w, h, r, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_rounded_alpha(x: i32, y: i32, w: i32, h: i32, r: i32, rgb: u32, a: u8) -> () { unsafe { rs_basic_drv_fill_rounded_alpha(x, y, w, h, r, rgb, a) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_rounded(x: i32, y: i32, w: i32, h: i32, r: i32, rgb: u32) -> () { unsafe { rs_basic_drv_draw_rounded(x, y, w, h, r, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_gradient(x: u32, y: u32, w: u32, h: u32, c0: u32, c1: u32, vert: i32) -> () { unsafe { rs_basic_drv_fill_gradient(x, y, w, h, c0, c1, vert) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_char(x: u32, y: u32, cp: u32, fg: u32, bg: u32) -> () { unsafe { rs_basic_drv_draw_char(x, y, cp, fg, bg) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_string(x: u32, y: u32, s: *const u8, fg: u32, bg: u32) -> () { unsafe { rs_basic_drv_draw_string(x, y, s as _, fg, bg) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_load_psf2(path: *const u8) -> i32 { unsafe { rs_basic_drv_load_psf2(path as _) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_bmp(path: *const u8, x: i32, y: i32) -> i32 { unsafe { rs_basic_drv_draw_bmp(path as _, x, y) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_bmp_scaled(path: *const u8, x: i32, y: i32, dw: i32, dh: i32) -> i32 { unsafe { rs_basic_drv_draw_bmp_scaled(path as _, x, y, dw, dh) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_bmp_scaled_r(path: *const u8, x: i32, y: i32, dw: i32, dh: i32, rad: i32) -> i32 { unsafe { rs_basic_drv_draw_bmp_scaled_r(path as _, x, y, dw, dh, rad) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_warm_bmp(path: *const u8, dw: i32, dh: i32) -> () { unsafe { rs_basic_drv_warm_bmp(path as _, dw, dh) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_present() -> () { unsafe { rs_basic_drv_present() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_present_rect(x: i32, y: i32, w: i32, h: i32) -> () { unsafe { rs_basic_drv_present_rect(x, y, w, h) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_sync_from_front() -> () { unsafe { rs_basic_drv_sync_from_front() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_width() -> u32 { unsafe { rs_basic_drv_width() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_height() -> u32 { unsafe { rs_basic_drv_height() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_get_fb(out: *mut u8) -> () { unsafe { rs_basic_drv_get_fb(out as _) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_set_offload_override(v: i32) -> () { unsafe { rs_basic_drv_set_offload_override(v) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_reserved() -> i32 { unsafe { rs_basic_drv_render_reserved() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_offload_active() -> i32 { unsafe { rs_basic_drv_render_offload_active() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_enqueue_fill(x: i32, y: i32, w: i32, h: i32, rgb: u32) -> i32 { unsafe { rs_basic_drv_enqueue_fill(x, y, w, h, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_enqueue_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) -> i32 { unsafe { rs_basic_drv_enqueue_rect(x, y, w, h, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_enqueue_clear(rgb: u32) -> i32 { unsafe { rs_basic_drv_enqueue_clear(rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_enqueue_text(x: i32, y: i32, s: *const u8, fg: u32, bg: u32) -> i32 { unsafe { rs_basic_drv_enqueue_text(x, y, s as _, fg, bg) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_enqueue_blit(wb: *mut u8, x: i32, y: i32) -> i32 { unsafe { rs_basic_drv_enqueue_blit(wb as _, x, y) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_enqueue_putpx(x: i32, y: i32, rgb: u32) -> i32 { unsafe { rs_basic_drv_enqueue_putpx(x, y, rgb) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_enqueue_bmp(path: *const u8, x: i32, y: i32, w: i32, h: i32, rad: i32) -> i32 { unsafe { rs_basic_drv_enqueue_bmp(path as _, x, y, w, h, rad) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_flush_wait() -> () { unsafe { rs_basic_drv_flush_wait() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_drain() -> () { unsafe { rs_basic_drv_drain() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_set_clip(x: i32, y: i32, w: i32, h: i32) -> () { unsafe { rs_basic_drv_render_set_clip(x, y, w, h) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_reset_clip() -> () { unsafe { rs_basic_drv_render_reset_clip() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_clip_state(x0: *mut i32, y0: *mut i32, x1: *mut i32, y1: *mut i32) -> i32 { unsafe { rs_basic_drv_render_clip_state(x0 as _, y0 as _, x1 as _, y1 as _) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_stats(o: *mut u8) -> () { unsafe { rs_basic_drv_render_stats(o as _) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_destroy(wb: *mut u8) -> () { unsafe { rs_basic_drv_winbuf_destroy(wb as _) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_bind(wb: *mut u8) -> () { unsafe { rs_basic_drv_winbuf_bind(wb as _) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_unbind() -> () { unsafe { rs_basic_drv_winbuf_unbind() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_blit(wb: *mut u8, x: i32, y: i32) -> () { unsafe { rs_basic_drv_winbuf_blit(wb as _, x, y) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_blit_clip(wb: *mut u8, x: i32, y: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32) -> () { unsafe { rs_basic_drv_winbuf_blit_clip(wb as _, x, y, cx0, cy0, cx1, cy1) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_blit_scaled(wb: *mut u8, x: i32, y: i32, dw: i32, dh: i32) -> () { unsafe { rs_basic_drv_winbuf_blit_scaled(wb as _, x, y, dw, dh) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_blit_gpu(wb: *mut u8, x: i32, y: i32) -> i32 { unsafe { rs_basic_drv_winbuf_blit_gpu(wb as _, x, y) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_is_dirty(wb: *mut u8) -> i32 { unsafe { rs_basic_drv_winbuf_is_dirty(wb as _) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_clear_dirty(wb: *mut u8) -> () { unsafe { rs_basic_drv_winbuf_clear_dirty(wb as _) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_irongfx_mark_desktop_dirty(x: u32, y: u32, w: u32, h: u32) -> () { unsafe { rs_basic_drv_irongfx_mark_desktop_dirty(x, y, w, h) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_lock() -> () { unsafe { rs_basic_drv_lock() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_unlock() -> () { unsafe { rs_basic_drv_unlock() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_back_ggtt() -> u32 { unsafe { rs_basic_drv_back_ggtt() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_front_ggtt() -> u32 { unsafe { rs_basic_drv_front_ggtt() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_set_flip_remap_cr3(cr3: u64) -> () { unsafe { rs_basic_drv_set_flip_remap_cr3(cr3) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_present_pending() -> () { unsafe { rs_basic_drv_present_pending() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_flip_pending() -> i32 { unsafe { rs_basic_drv_flip_pending() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_set_flip_hold(h: i32) -> () { unsafe { rs_basic_drv_set_flip_hold(h) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_back_surface(out_va: *mut *mut u8) -> i32 { unsafe { rs_basic_drv_back_surface(out_va as _) } }
+#[no_mangle]
+pub extern "C" fn basicgfx_back_pitch() -> u32 { unsafe { rs_basic_drv_back_pitch() } }
+#[no_mangle]
+pub extern "C" fn basicgfx_free_zombies_for(owner: i32) -> () { unsafe { rs_basic_drv_free_zombies_for(owner) } }
+
+// ---- ops do kernel montadas em Rust (substituem o shim C) ----
+extern "C" {
+    fn serial_write(s: *const u8);
+    fn kmalloc(sz: usize) -> *mut u8;
+    fn kfree(p: *mut u8);
+    fn pmm_alloc_page() -> *mut u8;
+    fn pmm_alloc_pages(n: u32) -> *mut u8;
+    fn pmm_free_page(p: *mut u8);
+    fn vmm_map_wc(a: u64, s: u64) -> i32;
+    fn vmm_map_page(v: u64, p: u64, f: u64) -> i32;
+    fn vmm_map_range_in(pml4: *mut u8, virt: u64, phys: *const u64, n: u32, flags: u64) -> i32;
+    fn vmm_unmap_range(v: u64, pages: u32) -> i32;
+    fn vmm_virt_to_phys(v: u64) -> u64;
+    fn vmm_kernel_pml4() -> *mut u64;
+    fn vmm_switch_pml4(p: *mut u64);
+    fn vfs_stat(path: *const u8, st: *mut VfsStatM) -> i32;
+    fn vfs_read(path: *const u8, buf: *mut u8, len: usize) -> i32;
+    fn timer_get_ticks() -> u64;
+    fn sleep_ms(ms: u32);
+    fn sched_current_cr3() -> u64;
+    fn smp_cpu_index() -> i32;
+    fn acpi_cpu_count() -> i32;
+    fn acpi_lapic_ids() -> *const u8;
+    fn lapic_send_ipi(id: u8, vec: u8);
+    fn sched_charge_work(cpu: i32, entries: u64);
+    fn simd_guard_begin(x: i32) -> i32;
+    fn simd_guard_end(x: i32);
+    static font8x16: [[u8; 16]; 256];
+}
+
+#[repr(C)]
+struct VfsStatM {
+    inode: u32,
+    typ: u8,
+    size: u32,
+}
+
+unsafe extern "C" fn op_kmalloc(sz: u64) -> *mut u8 {
+    kmalloc(sz as usize)
+}
+unsafe extern "C" fn op_map_wc(a: u64, s: u64) {
+    vmm_map_wc(a, s);
+}
+unsafe extern "C" fn op_unmap_range(v: u64, pages: u32) {
+    vmm_unmap_range(v, pages);
+}
+unsafe extern "C" fn op_kernel_pml4() -> *mut u8 {
+    vmm_kernel_pml4() as *mut u8
+}
+unsafe extern "C" fn op_switch_pml4(p: *mut u8) {
+    vmm_switch_pml4(p as *mut u64)
+}
+unsafe extern "C" fn op_vfs_stat_size(path: *const u8) -> i64 {
+    let mut st = VfsStatM {
+        inode: 0,
+        typ: 0,
+        size: 0,
+    };
+    if vfs_stat(path, &mut st) != 0 {
+        -1
+    } else {
+        st.size as i64
+    }
+}
+unsafe extern "C" fn op_vfs_read(path: *const u8, buf: *mut u8, len: u32) -> i32 {
+    vfs_read(path, buf, len as usize)
+}
+
+static BASICGFX_OPS: BasicgfxOps = BasicgfxOps {
+    serial: serial_write,
+    kmalloc: op_kmalloc,
+    kfree: kfree,
+    pmm_alloc_page: pmm_alloc_page,
+    pmm_alloc_pages: pmm_alloc_pages,
+    pmm_free_page: pmm_free_page,
+    map_wc: op_map_wc,
+    map_page: vmm_map_page,
+    map_range_in: vmm_map_range_in,
+    unmap_range: op_unmap_range,
+    virt_to_phys: vmm_virt_to_phys,
+    kernel_pml4: op_kernel_pml4,
+    switch_pml4: op_switch_pml4,
+    vfs_stat_size: op_vfs_stat_size,
+    vfs_read: op_vfs_read,
+    ticks: timer_get_ticks,
+    sleep_ms: sleep_ms,
+    current_cr3: sched_current_cr3,
+    cpu_index: smp_cpu_index,
+    cpu_count: acpi_cpu_count,
+    lapic_ids: acpi_lapic_ids,
+    lapic_send_ipi: lapic_send_ipi,
+    charge_work: sched_charge_work,
+    simd_guard_begin: simd_guard_begin,
+    simd_guard_end: simd_guard_end,
+    font8x16: core::ptr::addr_of!(font8x16) as *const u8,
+};
+
+#[no_mangle]
+pub extern "C" fn basicgfx_init(fb: *const FbInfo) {
+    rs_basic_drv_init(&BASICGFX_OPS, fb);
+}
+
+unsafe impl Sync for BasicgfxOps {}
+
+// Aliases com nomes irregulares do shim C original.
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_free_zombies_for(owner: i32) { rs_basic_drv_free_zombies_for(owner) }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_bmp_file(path: *const u8, x: i32, y: i32) -> i32 { rs_basic_drv_draw_bmp(path, x, y) }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_bmp_file_scaled(path: *const u8, x: i32, y: i32, dw: i32, dh: i32) -> i32 { rs_basic_drv_draw_bmp_scaled(path, x, y, dw, dh) }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_bmp_file_scaled_r(path: *const u8, x: i32, y: i32, dw: i32, dh: i32, rad: i32) -> i32 { rs_basic_drv_draw_bmp_scaled_r(path, x, y, dw, dh, rad) }
+#[no_mangle]
+pub extern "C" fn basicgfx_warm_bmp_file(path: *const u8, dw: i32, dh: i32) { rs_basic_drv_warm_bmp(path, dw, dh) }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_rounded_rect(x: i32, y: i32, w: i32, h: i32, r: i32, rgb: u32) { rs_basic_drv_fill_rounded(x, y, w, h, r, rgb) }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_rounded_rect_alpha(x: i32, y: i32, w: i32, h: i32, r: i32, rgb: u32, a: u8) { rs_basic_drv_fill_rounded_alpha(x, y, w, h, r, rgb, a) }
+#[no_mangle]
+pub extern "C" fn basicgfx_draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, r: i32, rgb: u32) { rs_basic_drv_draw_rounded(x, y, w, h, r, rgb) }
+#[no_mangle]
+pub extern "C" fn basicgfx_fill_gradient_linear(x: u32, y: u32, w: u32, h: u32, c0: u32, c1: u32, vert: i32) { rs_basic_drv_fill_gradient(x, y, w, h, c0, c1, vert) }
+
+// Aliases render_* (nomes do shim C sem o_aqui_rs_basic_drv_).
+#[no_mangle]
+pub extern "C" fn basicgfx_render_enqueue_clear(rgb: u32) -> i32 { rs_basic_drv_enqueue_clear(rgb) }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_enqueue_fill(x: i32, y: i32, w: i32, h: i32, rgb: u32) -> i32 { rs_basic_drv_enqueue_fill(x, y, w, h, rgb) }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_enqueue_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) -> i32 { rs_basic_drv_enqueue_rect(x, y, w, h, rgb) }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_enqueue_text(x: i32, y: i32, s: *const u8, fg: u32, bg: u32) -> i32 { rs_basic_drv_enqueue_text(x, y, s, fg, bg) }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_enqueue_blit(wb: *mut u8, x: i32, y: i32) -> i32 { rs_basic_drv_enqueue_blit(wb as *mut Winbuf, x, y) }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_enqueue_putpx(x: i32, y: i32, rgb: u32) -> i32 { rs_basic_drv_enqueue_putpx(x, y, rgb) }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_enqueue_bmp(path: *const u8, x: i32, y: i32, w: i32, h: i32, rad: i32) -> i32 { rs_basic_drv_enqueue_bmp(path, x, y, w, h, rad) }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_flush_wait() { rs_basic_drv_flush_wait() }
+#[no_mangle]
+pub extern "C" fn basicgfx_render_drain() { rs_basic_drv_drain() }
+#[no_mangle]
+pub extern "C" fn basicgfx_set_render_offload_override(v: i32) { rs_basic_drv_set_offload_override(v) }
+#[no_mangle]
+pub extern "C" fn basicgfx_winbuf_create(w: u32, h: u32) -> *mut u8 { rs_basic_drv_winbuf_create(w, h) as *mut u8 }
+#[no_mangle]
+pub extern "C" fn irongfx_mark_desktop_dirty(x: u32, y: u32, w: u32, h: u32) { rs_basic_drv_irongfx_mark_desktop_dirty(x, y, w, h) }
