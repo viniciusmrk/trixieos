@@ -93,6 +93,13 @@ impl Line {
             self.n += 1;
         }
     }
+    fn hex6(&mut self, v: u32) {
+        let hex = b"0123456789abcdef";
+        for sh in (0..6).rev() {
+            self.buf[self.n] = hex[((v >> (sh * 4)) & 0xF) as usize];
+            self.n += 1;
+        }
+    }
     fn emit(&mut self) {
         self.buf[self.n] = b'\n';
         self.n += 1;
@@ -129,6 +136,24 @@ unsafe fn px(s: &FxSurface, x: i32, y: i32) -> u32 {
         let bpp = if s.bpp == 0 { 4usize } else { s.bpp as usize };
         let p = s.base.add(y as usize * s.pitch as usize + x as usize * bpp);
         (core::ptr::read_unaligned(p as *const u32)) & 0x00FF_FFFF
+    }
+}
+
+/// Diagnostico de imagem: loga os 4 cantos lidos da superficie.
+unsafe fn quad_dbg(tag: &[u8], s: &FxSurface) {
+    unsafe {
+        let mut ln = Line::new();
+        ln.s(b"[KLOG] GPUTEST ");
+        ln.s(tag);
+        ln.s(b" TL=");
+        ln.hex6(px(s, 4, 4));
+        ln.s(b" TR=");
+        ln.hex6(px(s, 60, 4));
+        ln.s(b" BL=");
+        ln.hex6(px(s, 4, 60));
+        ln.s(b" BR=");
+        ln.hex6(px(s, 60, 60));
+        ln.emit();
     }
 }
 
@@ -314,6 +339,9 @@ pub extern "C" fn _start() -> ! {
                 ln.s(b" sum=");
                 ln.hex8(checksum(&b));
                 ln.emit();
+                if !ok {
+                    quad_dbg(b"quad-dbg", &b);
+                }
             }
 
             // 6c) sub-retangulo com offset (origem e destino): pega
@@ -340,6 +368,17 @@ pub extern "C" fn _start() -> ! {
                     fail = true;
                 }
                 ln.emit();
+                if !ok {
+                    // esperado: c=ff0000 e1=ffff00 e2=ffff00
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] GPUTEST off-dbg c=");
+                    d.hex6(px(&b, 40, 40));
+                    d.s(b" e=");
+                    d.hex6(px(&b, 39, 40));
+                    d.s(b"/");
+                    d.hex6(px(&b, 56, 56));
+                    d.emit();
+                }
             }
 
             // 6d) ida-e-volta pelo backbuffer do desktop: A -> desktop
@@ -351,12 +390,12 @@ pub extern "C" fn _start() -> ! {
                 let mut ok = false;
                 if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
                     let op1 = FxOp {
-                        op: 1 /* COPY */, dst_tid: -2, dx: 8, dy: 8,
+                        op: 1 /* COPY */, dst_tid: -2, dx: 8, dy: 120,
                         src_tid: a.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
                     };
                     let op2 = FxOp {
                         op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
-                        src_tid: -2, sx: 8, sy: 8, w: 64, h: 64, color: 0,
+                        src_tid: -2, sx: 8, sy: 120, w: 64, h: 64, color: 0,
                     };
                     ok = qsubmit_wait(&mut q, &op1) == 0
                         && qsubmit_wait(&mut q, &op2) == 0
@@ -368,6 +407,43 @@ pub extern "C" fn _start() -> ! {
                 ln.s(b"[KLOG] GPUTEST deskrt=");
                 ln.s(if ok { b"ok" } else { b"diverge" });
                 ln.emit();
+                if !ok {
+                    quad_dbg(b"desk-dbg", &b);
+                }
+            }
+
+            // 6d2) scanout: o que esta' SENDO EXIBIDO (frontbuffer,
+            // tid -3) contem os quadrantes? E' o item que captura a
+            // classe "fragmentacao pos-flip" (latch/precopy/damage):
+            // deskrt ok + scan fail = problema no flip; os dois
+            // falhando = problema antes, na composicao/copia.
+            // Espera alguns frames pro servidor apresentar a regiao.
+            {
+                unsafe { sc(17, 180, 0, 0, 0, 0, 0) };
+                let mut q: FxQueue = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let op = FxOp {
+                        op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
+                        src_tid: -3, sx: 8, sy: 120, w: 64, h: 64, color: 0,
+                    };
+                    ok = qsubmit_wait(&mut q, &op) == 0
+                        && px(&b, 4, 4) == 0xFF0000
+                        && px(&b, 60, 4) == 0x00FF00
+                        && px(&b, 4, 60) == 0x0000FF
+                        && px(&b, 60, 60) == 0xFFFF00;
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST scan=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.emit();
+                if !ok {
+                    quad_dbg(b"scan-dbg", &b);
+                }
             }
 
             // 6e) fence inexistente: o wait tem que vencer por timeout
@@ -375,14 +451,24 @@ pub extern "C" fn _start() -> ! {
             {
                 let mut q: FxQueue = core::mem::zeroed();
                 let mut ok = false;
+                let mut dtms: i64 = -1;
                 if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let t0 = unsafe { sc(18, 0, 0, 0, 0, 0, 0) } as u64;
                     let rc = trixie_irongfx::fx_fence_wait(&mut q, 0xFFFF_FFF0, 60);
+                    let t1 = unsafe { sc(18, 0, 0, 0, 0, 0, 0) } as u64;
+                    dtms = t1.wrapping_sub(t0).wrapping_mul(10) as i64;
                     ok = rc != 0;
                     let _ = trixie_irongfx::fx_queue_destroy(&mut q);
                 }
                 let mut ln = Line::new();
                 ln.s(b"[KLOG] GPUTEST fencebogus=");
                 ln.s(if ok { b"ok" } else { b"fail" });
+                ln.s(b" dtms=");
+                if dtms < 0 {
+                    ln.s(b"semgpu");
+                } else {
+                    ln.dec(dtms as u64);
+                }
                 if !ok {
                     fail = true;
                 }
@@ -394,6 +480,9 @@ pub extern "C" fn _start() -> ! {
             {
                 let mut q: FxQueue = core::mem::zeroed();
                 let mut ok = false;
+                let mut sub_rej = false;
+                let mut wait_rej = false;
+                let mut ran = false;
                 if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
                     let op = FxOp {
                         op: 1 /* COPY */, dst_tid: 0x5F10_0063u32 as i32, dx: 0, dy: 0,
@@ -404,7 +493,10 @@ pub extern "C" fn _start() -> ! {
                     let mut qbad: FxQueue = core::mem::zeroed();
                     qbad.handle = 0x5151_0099;
                     let rc2 = trixie_irongfx::fx_fence_wait(&mut qbad, 1, 10);
-                    ok = rc != 0 && rc2 != 0;
+                    ran = true;
+                    sub_rej = rc != 0;
+                    wait_rej = rc2 != 0;
+                    ok = sub_rej && wait_rej;
                     let _ = trixie_irongfx::fx_queue_destroy(&mut q);
                 }
                 let mut ln = Line::new();
@@ -414,6 +506,26 @@ pub extern "C" fn _start() -> ! {
                     fail = true;
                 }
                 ln.emit();
+                if !ok {
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] GPUTEST inval-dbg sub=");
+                    d.s(if !ran {
+                        b"semgpu"
+                    } else if sub_rej {
+                        b"rej"
+                    } else {
+                        b"ACEITO"
+                    });
+                    d.s(b" wait=");
+                    d.s(if !ran {
+                        b"semgpu"
+                    } else if wait_rej {
+                        b"rej"
+                    } else {
+                        b"ACEITO"
+                    });
+                    d.emit();
+                }
             }
 
             // 6g) reuso de slot: cria/destroi 8 superficies em ciclo.

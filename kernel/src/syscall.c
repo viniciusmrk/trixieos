@@ -90,10 +90,12 @@ static app_win_t *win_current(void){
 }
 
 /* Resolve superficie p/ submit 1.1 (mesma semantica do caso 84):
- * tid 0 = janela do chamador, -2 = backbuffer desktop, senao tid. */
+ * tid 0 = janela do chamador, -2 = backbuffer desktop,
+ * -3 = frontbuffer em scanout (readback de teste), senao tid. */
 static int fx_resolve_surf(int32_t tid, fx_resolve_t *r){
     r->ggtt=~0u; r->pitch=0; r->w=0; r->h=0; r->wb=0; r->va=0;
     if(tid==-2){ r->ggtt=irongfx_back_ggtt(); r->pitch=irongfx_back_pitch(); r->w=(int)irongfx_width(); r->h=(int)irongfx_height(); }
+    else if(tid==-3){ r->ggtt=irongfx_front_ggtt(); r->pitch=irongfx_back_pitch(); r->w=(int)irongfx_width(); r->h=(int)irongfx_height(); }
     else if(tid>0 && ((uint32_t)tid & 0xFFFF0000u)==0x5F100000u){
         /* handle de superficie arbitraria (0x5F10xxxx): resolve na
          * tabela fx_surfs — blit entre superficies sem janela

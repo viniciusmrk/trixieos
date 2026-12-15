@@ -126,6 +126,7 @@ uint32_t irongfx_width(void) { return basicgfx_width(); }
 uint32_t irongfx_height(void) { return basicgfx_height(); }
 void irongfx_get_fb(irongfx_fb_t *out) { basicgfx_get_fb((basicgfx_fb_t *)out); }
 uint32_t irongfx_back_ggtt(void) { return basicgfx_back_ggtt(); }
+uint32_t irongfx_front_ggtt(void) { return basicgfx_front_ggtt(); }
 uint32_t irongfx_back_pitch(void) { return basicgfx_back_pitch(); }
 int irongfx_back_surface(uint8_t **out_va) { return basicgfx_back_surface(out_va); }
 void irongfx_set_flip_hold(int h) { basicgfx_set_flip_hold(h); }

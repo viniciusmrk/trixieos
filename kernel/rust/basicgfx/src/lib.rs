@@ -3924,6 +3924,19 @@ pub extern "C" fn rs_basic_drv_back_ggtt() -> u32 {
     unsafe { BLT_BACK_GGTT }
 }
 #[no_mangle]
+pub extern "C" fn rs_basic_drv_front_ggtt() -> u32 {
+    unsafe {
+        // Buffer em scanout AGORA: com flip e' FLIP_GGTT[FLIP_DISP]
+        // (o apresentador BCS por copia tambem escreve nele, linha
+        // do fboff); sem flip pronto e' o framebuffer GOP.
+        if FLIP_READY != 0 {
+            FLIP_GGTT[FLIP_DISP as usize]
+        } else {
+            igpu_fb_ggtt_offset()
+        }
+    }
+}
+#[no_mangle]
 pub extern "C" fn rs_basic_drv_set_flip_hold(h: i32) {
     unsafe { FLIP_HOLD = h }
 }

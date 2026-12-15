@@ -78,6 +78,7 @@ typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, d
  * ainda vivo) do dono; back_ggtt = GGTT do backbuffer p/ fx_copy_gpu. */
 void basicgfx_winbuf_free_zombies_for(int owner_tid);
 uint32_t basicgfx_back_ggtt(void);
+uint32_t basicgfx_front_ggtt(void); /* GGTT do buffer em scanout (FLIP_DISP) */
 void basicgfx_set_flip_hold(int h);
 int basicgfx_back_surface(uint8_t **out_va);
 void basicgfx_present_rect(int x,int y,int w,int h);

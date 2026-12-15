@@ -122,6 +122,7 @@ uint32_t irongfx_width(void);
 uint32_t irongfx_height(void);
 void irongfx_get_fb(irongfx_fb_t *out);
 uint32_t irongfx_back_ggtt(void);
+uint32_t irongfx_front_ggtt(void); /* buffer de exibicao (scanout) p/ readback de teste */
 uint32_t irongfx_back_pitch(void);
 int irongfx_back_surface(uint8_t **out_va);
 void irongfx_set_flip_hold(int h);
