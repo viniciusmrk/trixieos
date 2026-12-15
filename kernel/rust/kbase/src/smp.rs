@@ -218,6 +218,18 @@ pub extern "C" fn smp_init() {
     serial::swrite(b"\n\0".as_ptr());
 }
 
+pub(crate) fn local_syscall_rsp_set(idx: usize, val: u64) {
+    unsafe { CPU_LOCALS[idx].syscall_rsp = val };
+}
+
+pub(crate) fn local_bootstrap_rsp(idx: usize) -> u64 {
+    unsafe { CPU_LOCALS[idx].bootstrap_rsp }
+}
+
+pub(crate) fn local_syscall_rsp(idx: usize) -> u64 {
+    unsafe { CPU_LOCALS[idx].syscall_rsp }
+}
+
 #[no_mangle]
 pub extern "C" fn smp_cpu_online() -> i32 {
     unsafe { CPUS_ONLINE.load(Ordering::SeqCst) }

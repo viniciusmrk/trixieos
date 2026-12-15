@@ -35,6 +35,7 @@ mod module;
 mod pci;
 mod pic;
 mod pmm;
+mod sched;
 mod serial;
 mod smp;
 mod spinlock;

@@ -1,0 +1,2241 @@
+//! Scheduler preemptivo SMP (porta integral de sched.c): filas
+//! por CPU com steal, quantum, idle por CPU, lazy FPU/SIMD via
+//! #NM + guarda explícita, demand paging de usuário, FDs por
+//! tarefa e waitqueues. Último núcleo reservado (worker_count).
+
+use crate::acpi;
+use crate::ext2;
+use crate::gdt;
+use crate::heap;
+use crate::idt::InterruptFrame;
+use crate::kstring;
+use crate::lapic;
+use crate::pmm;
+use crate::serial;
+use crate::smp;
+use crate::spinlock;
+use crate::timer;
+use crate::vmm;
+use core::arch::asm;
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+
+pub const TASK_READY: i32 = 0;
+pub const TASK_RUNNING: i32 = 1;
+pub const TASK_DEAD: i32 = 2;
+pub const TASK_BLOCKED: i32 = 3;
+pub const TASK_ZOMBIE: i32 = 4;
+
+const TASK_FD_MAX: usize = 16;
+const MAX_TASKS: usize = 128;
+const MAX_CPUS: usize = 32;
+const DEFAULT_QUANTUM: u32 = 100;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FdEnt {
+    pub used: i32,
+    pub flags: u32,
+    pub off: u64,
+    pub path: [u8; 128],
+}
+
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct FpuArea([u8; 2048]);
+impl FpuArea {
+    const ZERO: Self = FpuArea([0; 2048]);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Task {
+    pub rsp: u64,
+    pub cr3: u64,
+    pub state: i32,
+    pub id: i32,
+    pub parent_id: i32,
+    pub exit_code: i32,
+    pub wake_tick: u64,
+    pub wake_pending: i32,
+    pub heap_brk: u64,
+    pub stack_top_dyn: u64,
+    pub stack_dyn_bottom: u64,
+    pub demand_bss: [[u64; 2]; 4],
+    pub demand_bss_n: i32,
+    pub stack_base: *mut u8,
+    pub stack_pages: u32,
+    pub entry_rip: u64,
+    pub entry_rsp: u64,
+    pub entry_arg: u64,
+    pub entry_cs: u32,
+    pub entry_ss: u32,
+    pub priority: i32,
+    pub quantum: u32,
+    pub name: [u8; 32],
+    pub fds: [FdEnt; TASK_FD_MAX],
+    pub next: *mut Task,
+    pub cpu_ticks: u64,
+    pub fpu_state: FpuArea,
+    pub fpu_used: u32,
+}
+impl Task {
+    const ZERO: Self = Task {
+        rsp: 0,
+        cr3: 0,
+        state: 0,
+        id: 0,
+        parent_id: 0,
+        exit_code: 0,
+        wake_tick: 0,
+        wake_pending: 0,
+        heap_brk: 0,
+        stack_top_dyn: 0,
+        stack_dyn_bottom: 0,
+        demand_bss: [[0; 2]; 4],
+        demand_bss_n: 0,
+        stack_base: core::ptr::null_mut(),
+        stack_pages: 0,
+        entry_rip: 0,
+        entry_rsp: 0,
+        entry_arg: 0,
+        entry_cs: 0,
+        entry_ss: 0,
+        priority: 0,
+        quantum: 0,
+        name: [0; 32],
+        fds: [FdEnt {
+            used: 0,
+            flags: 0,
+            off: 0,
+            path: [0; 128],
+        }; TASK_FD_MAX],
+        next: core::ptr::null_mut(),
+        cpu_ticks: 0,
+        fpu_state: FpuArea::ZERO,
+        fpu_used: 0,
+    };
+}
+
+#[repr(C)]
+pub struct SchedTaskInfo {
+    pub id: i32,
+    pub state: i32,
+    pub name: [u8; 32],
+    pub cpu_ticks: u64,
+    pub mem_bytes: u64,
+    pub parent_id: i32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+pub struct WaitQueue {
+    pub lock: i32,
+    pub count: i32,
+    pub ids: [i32; 16],
+}
+
+static mut KERNEL_CR3: u64 = 0;
+static mut TASKS: [Task; MAX_TASKS] = [Task::ZERO; MAX_TASKS];
+static mut RUNQ: [*mut Task; MAX_CPUS] = [core::ptr::null_mut(); MAX_CPUS];
+static mut CURRENT_CPU: [*mut Task; MAX_CPUS] = [core::ptr::null_mut(); MAX_CPUS];
+static mut SCHED_STARTED: i32 = 0;
+static mut IDLE_TASK: [*mut Task; MAX_CPUS] = [core::ptr::null_mut(); MAX_CPUS];
+static mut SCHED_LOCK: u32 = 0;
+static mut NEXT_ID: i32 = 1;
+static TASK_COUNT: AtomicI32 = AtomicI32::new(0);
+static SPAWN_RR: AtomicI32 = AtomicI32::new(0);
+static STAT_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static STAT_IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static STAT_SWITCHES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static STAT_STEALS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static LOCK_OWNER_RIP: AtomicU64 = AtomicU64::new(0);
+static LOCK_OWNER_CPU: AtomicI32 = AtomicI32::new(-1);
+static mut FPU_XSAVE_OK: bool = false;
+static mut FPU_XSAVE_SIZE: u32 = 0;
+static mut FPU_LAST: [*mut Task; MAX_CPUS] = [core::ptr::null_mut(); MAX_CPUS];
+
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct SaveArea([u8; 2048]);
+impl SaveArea {
+    const ZERO: Self = SaveArea([0; 2048]);
+}
+static mut SIM_SAVE_AREA: [[SaveArea; 4]; 32] = [[SaveArea::ZERO; 4]; 32];
+static mut SIM_SAVE_DEPTH: [i32; 32] = [0; 32];
+static CPU_AVX2_STATE: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
+static CPU_SSE2_STATE: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
+
+fn lock_owner_track() {
+    let ra: u64;
+    unsafe { asm!("lea {r}, [rip]", r = out(reg) ra, options(nostack)) };
+    LOCK_OWNER_RIP.store(ra, Ordering::Relaxed);
+    LOCK_OWNER_CPU.store(smp::smp_cpu_index_rust(), Ordering::Relaxed);
+}
+
+fn sched_lock_acquire() -> u64 {
+    let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(SCHED_LOCK));
+    lock_owner_track();
+    f
+}
+
+fn sched_lock_release(f: u64) {
+    LOCK_OWNER_RIP.store(0, Ordering::Relaxed);
+    LOCK_OWNER_CPU.store(-1, Ordering::Relaxed);
+    spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(SCHED_LOCK), f);
+}
+
+/* ---------- Lazy FPU/SIMD ---------- */
+fn fpu_ensure_osxsave() {
+    let mut cr4: u64;
+    unsafe { asm!("mov {v}, cr4", v = out(reg) cr4, options(nostack)) };
+    if cr4 & (1u64 << 18) == 0 {
+        cr4 |= 1u64 << 18;
+        unsafe { asm!("mov cr4, {v}", v = in(reg) cr4, options(nostack)) };
+    }
+}
+
+fn cpuid_leaf(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let (mut eax, mut ebx, mut ecx, mut edx) = (leaf, 0u32, subleaf, 0u32);
+    unsafe {
+        // rbx é reservado pelo LLVM: salva/restaura na pilha.
+        asm!(
+            "push rbx",
+            "cpuid",
+            "mov {o:e}, ebx",
+            "pop rbx",
+            inout("eax") eax,
+            inout("ecx") ecx,
+            out("edx") edx,
+            o = out(reg) ebx,
+        )
+    };
+    (eax, ebx, ecx, edx)
+}
+
+fn xgetbv0() -> (u32, u32) {
+    let (lo, hi): (u32, u32);
+    unsafe {
+        asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nostack));
+    }
+    (lo, hi)
+}
+
+fn fpu_save_to(t: *mut Task) {
+    unsafe {
+        let area = core::ptr::addr_of_mut!((*t).fpu_state) as *mut u8;
+        if FPU_XSAVE_OK {
+            fpu_ensure_osxsave();
+            let (lo, hi) = xgetbv0();
+            asm!(
+                "xsave [{p}]",
+                p = in(reg) area,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack)
+            );
+        } else {
+            asm!("fxsave [{p}]", p = in(reg) area, options(nostack));
+        }
+    }
+}
+
+fn fpu_load_from(t: *mut Task) {
+    unsafe {
+        if (*t).fpu_used == 0 {
+            asm!("fninit", options(nostack));
+            fpu_save_to(t);
+            (*t).fpu_used = 1;
+            return;
+        }
+        let area = core::ptr::addr_of_mut!((*t).fpu_state) as *mut u8;
+        if FPU_XSAVE_OK {
+            fpu_ensure_osxsave();
+            let (mut lo, hi) = xgetbv0();
+            if lo & 6 != 6 {
+                let nlo = lo | 6;
+                asm!(
+                    "xsetbv",
+                    in("ecx") 0u32,
+                    in("eax") nlo,
+                    in("edx") hi,
+                    options(nostack)
+                );
+                lo = nlo;
+            }
+            asm!(
+                "xrstor [{p}]",
+                p = in(reg) area,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack)
+            );
+        } else {
+            asm!("fxrstor [{p}]", p = in(reg) area, options(nostack));
+        }
+    }
+}
+
+fn fpu_forget(t: *mut Task) {
+    unsafe {
+        for c in 0..MAX_CPUS {
+            if FPU_LAST[c] == t {
+                FPU_LAST[c] = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_fpu_nm(_f: *mut InterruptFrame) {
+    unsafe { asm!("clts", options(nostack)) };
+    let mut cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu as usize >= MAX_CPUS {
+        cpu = 0;
+    }
+    unsafe {
+        let cur = CURRENT_CPU[cpu as usize];
+        if cur.is_null() {
+            return;
+        }
+        let last = FPU_LAST[cpu as usize];
+        if last == cur {
+            return;
+        }
+        if !last.is_null() {
+            fpu_save_to(last);
+        }
+        fpu_load_from(cur);
+        FPU_LAST[cpu as usize] = cur;
+    }
+}
+
+fn fpu_detect() {
+    let (maxleaf, _, _, _) = cpuid_leaf(0, 0);
+    let mut sse2 = 0i32;
+    let mut osx = 0i32;
+    if maxleaf >= 1 {
+        let (_, _, ecx, edx) = cpuid_leaf(1, 0);
+        sse2 = ((edx >> 26) & 1) as i32;
+        osx = ((ecx >> 27) & 1) as i32;
+    }
+    if osx != 0 && maxleaf >= 13 {
+        let (_, ebx, _, _) = cpuid_leaf(13, 0);
+        let sz = ebx;
+        if (512..=2048).contains(&sz) {
+            unsafe {
+                FPU_XSAVE_OK = true;
+                FPU_XSAVE_SIZE = sz;
+            }
+        }
+    }
+    serial::swrite(b"[KLOG] FPU: lazy switching \0".as_ptr());
+    serial::swrite(if unsafe { FPU_XSAVE_OK } { b"XSAVE\0".as_ptr() } else { b"FXSAVE\0".as_ptr() });
+    serial::swrite(b" sse2=\0".as_ptr());
+    serial::swrite(if sse2 != 0 { b"1\0".as_ptr() } else { b"0\0".as_ptr() });
+    serial::swrite(b" xsave_sz=\0".as_ptr());
+    let mut b = [0u8; 12];
+    let mut i = 0usize;
+    let mut v = unsafe { FPU_XSAVE_SIZE };
+    if v == 0 {
+        b[i] = b'0';
+        i += 1;
+    } else {
+        let mut t = [0u8; 12];
+        let mut k = 0usize;
+        while v != 0 {
+            t[k] = b'0' + (v % 10) as u8;
+            k += 1;
+            v /= 10;
+        }
+        while k > 0 {
+            k -= 1;
+            b[i] = t[k];
+            i += 1;
+        }
+    }
+    b[i] = 0;
+    serial::swrite(b.as_ptr());
+    serial::swrite(b"\n\0".as_ptr());
+}
+
+#[no_mangle]
+pub extern "C" fn cpu_sse2_ready() -> i32 {
+    let mut cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu >= 32 {
+        cpu = 0;
+    }
+    let st = CPU_SSE2_STATE[cpu as usize].load(Ordering::Relaxed);
+    if st != 0 {
+        return if st == 2 { 1 } else { 0 };
+    }
+    let (maxleaf, _, _, _) = cpuid_leaf(0, 0);
+    let mut ok = 0i32;
+    if maxleaf >= 1 {
+        let (_, _, _, edx) = cpuid_leaf(1, 0);
+        ok = ((edx >> 26) & 1) as i32;
+    }
+    CPU_SSE2_STATE[cpu as usize].store(if ok != 0 { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
+
+#[no_mangle]
+pub extern "C" fn cpu_avx2_ready() -> i32 {
+    let mut cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu >= 32 {
+        cpu = 0;
+    }
+    let st = CPU_AVX2_STATE[cpu as usize].load(Ordering::Relaxed);
+    if st != 0 {
+        return if st == 2 { 1 } else { 0 };
+    }
+    let mut ok = 0i32;
+    let (maxleaf, _, _, _) = cpuid_leaf(0, 0);
+    if maxleaf >= 7 {
+        let (_, _, ecx1, _) = cpuid_leaf(1, 0);
+        let has_avx = (ecx1 >> 28) & 1;
+        let has_osx = (ecx1 >> 27) & 1;
+        let (_, ebx7, _, _) = cpuid_leaf(7, 0);
+        let has_avx2 = (ebx7 >> 5) & 1;
+        if has_avx != 0 && has_osx != 0 && has_avx2 != 0 {
+            fpu_ensure_osxsave();
+            let (lo, hi) = xgetbv0();
+            let xcr0 = ((hi as u64) << 32) | lo as u64;
+            if xcr0 & 0x6 != 0x6 {
+                let nv = xcr0 | 0x6;
+                unsafe {
+                    asm!(
+                        "xsetbv",
+                        in("ecx") 0u32,
+                        in("eax") nv as u32,
+                        in("edx") (nv >> 32) as u32,
+                        options(nostack)
+                    )
+                };
+            }
+            ok = 1;
+        }
+    }
+    CPU_AVX2_STATE[cpu as usize].store(if ok != 0 { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
+
+#[no_mangle]
+pub extern "C" fn simd_guard_begin(use_xsave: i32) -> i32 {
+    let mut cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu >= 32 {
+        cpu = 0;
+    }
+    unsafe {
+        let d = SIM_SAVE_DEPTH[cpu as usize];
+        if d >= 4 {
+            return 0;
+        }
+        SIM_SAVE_DEPTH[cpu as usize] = d + 1;
+        let a = core::ptr::addr_of_mut!(SIM_SAVE_AREA[cpu as usize][d as usize]) as *mut u8;
+        asm!("clts", options(nostack));
+        if use_xsave != 0 {
+            let (lo, hi) = xgetbv0();
+            asm!(
+                "xsave [{p}]",
+                p = in(reg) a,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack)
+            );
+        } else {
+            asm!("fxsave [{p}]", p = in(reg) a, options(nostack));
+        }
+        1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn simd_guard_end(use_xsave: i32) {
+    let mut cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu >= 32 {
+        cpu = 0;
+    }
+    unsafe {
+        let d = SIM_SAVE_DEPTH[cpu as usize];
+        if d <= 0 {
+            return;
+        }
+        SIM_SAVE_DEPTH[cpu as usize] = d - 1;
+        let a = core::ptr::addr_of_mut!(SIM_SAVE_AREA[cpu as usize][(d - 1) as usize]) as *mut u8;
+        if use_xsave != 0 {
+            let (lo, hi) = xgetbv0();
+            asm!(
+                "xrstor [{p}]",
+                p = in(reg) a,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack)
+            );
+        } else {
+            asm!("fxrstor [{p}]", p = in(reg) a, options(nostack));
+        }
+    }
+    sched_fpu_set_ts();
+}
+
+pub(crate) fn sched_fpu_set_ts() {
+    let mut v: u64;
+    unsafe { asm!("mov {v}, cr0", v = out(reg) v, options(nostack)) };
+    v |= 8;
+    unsafe { asm!("mov cr0, {v}", v = in(reg) v, options(nostack)) };
+}
+
+/* ---------- filas ---------- */
+unsafe fn alloc_task() -> *mut Task {
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if TASKS[i].id == 0 {
+                return core::ptr::addr_of_mut!(TASKS[i]);
+            }
+        }
+        for i in 0..MAX_TASKS {
+            if TASKS[i].state == TASK_DEAD {
+                fpu_forget(core::ptr::addr_of_mut!(TASKS[i]));
+                TASKS[i] = Task::ZERO;
+                return core::ptr::addr_of_mut!(TASKS[i]);
+            }
+        }
+        core::ptr::null_mut()
+    }
+}
+
+fn rq_contains(cpu: usize, x: *mut Task) -> bool {
+    unsafe {
+        let mut g = 0usize;
+        let mut p = RUNQ[cpu];
+        while !p.is_null() && g < MAX_TASKS + 2 {
+            if p == x {
+                return true;
+            }
+            p = (*p).next;
+            g += 1;
+        }
+        false
+    }
+}
+
+fn rq_contains_any(x: *mut Task) -> bool {
+    let mut n = acpi::acpi_cpu_count();
+    if n <= 0 {
+        n = 1;
+    }
+    for c in 0..n as usize {
+        if rq_contains(c, x) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rq_push(cpu: usize, t: *mut Task) {
+    unsafe {
+        if rq_contains_any(t) {
+            return;
+        }
+        (*t).next = core::ptr::null_mut();
+        if RUNQ[cpu].is_null() {
+            RUNQ[cpu] = t;
+            return;
+        }
+        let mut p = RUNQ[cpu];
+        let mut guard = 0usize;
+        while !(*p).next.is_null() && guard < MAX_TASKS {
+            p = (*p).next;
+            guard += 1;
+        }
+        if guard >= MAX_TASKS {
+            return;
+        }
+        (*p).next = t;
+    }
+}
+
+fn rq_pop(cpu: usize) -> *mut Task {
+    unsafe {
+        let t = RUNQ[cpu];
+        if !t.is_null() {
+            RUNQ[cpu] = (*t).next;
+        }
+        if !t.is_null() {
+            (*t).next = core::ptr::null_mut();
+        }
+        t
+    }
+}
+
+fn rq_count(cpu: usize) -> i32 {
+    unsafe {
+        let mut n = 0i32;
+        let mut p = RUNQ[cpu];
+        while !p.is_null() && n < (MAX_TASKS + 2) as i32 {
+            n += 1;
+            p = (*p).next;
+        }
+        n
+    }
+}
+
+fn send_resched(cpu: i32) {
+    let ids = acpi::acpi_lapic_ids();
+    let n = acpi::acpi_cpu_count();
+    if cpu < 0 || cpu >= n {
+        return;
+    }
+    let target = unsafe { ids.add(cpu as usize).read() };
+    if lapic::lapic_id() as u8 != target {
+        lapic::lapic_send_ipi(target, 0xFC);
+    }
+}
+
+extern "C" fn idle_fn() -> ! {
+    loop {
+        unsafe { asm!("hlt", options(nostack)) };
+    }
+}
+
+fn worker_cpu_count() -> i32 {
+    let mut n = acpi::acpi_cpu_count();
+    if n <= 0 {
+        n = 1;
+    }
+    // Último núcleo reservado incondicionalmente (ver sched.c:
+    // liberar todos com GPU congelou o HW; basicgfx ainda não é
+    // concorrente-seguro). Reabilitar só após auditoria + soak.
+    if n > 1 {
+        n -= 1;
+    }
+    n
+}
+
+fn is_render_cpu(cpu: i32) -> bool {
+    let n = acpi::acpi_cpu_count();
+    let n = if n <= 0 { 1 } else { n };
+    n > 1 && cpu == n - 1
+}
+
+const KSTACK_PAGES: u32 = 4;
+
+fn alloc_kstack(pages_out: *mut u32) -> *mut u8 {
+    let base = pmm::alloc_pages_rust(KSTACK_PAGES);
+    if base.is_null() {
+        if !pages_out.is_null() {
+            unsafe { pages_out.write(0) };
+        }
+        return core::ptr::null_mut();
+    }
+    if !pages_out.is_null() {
+        unsafe { pages_out.write(KSTACK_PAGES) };
+    }
+    base
+}
+
+unsafe fn setup_idle(cpu: usize, make_current: bool) {
+    unsafe {
+        let t = alloc_task();
+        if t.is_null() {
+            return;
+        }
+        let mut sp = 0u32;
+        let stack = alloc_kstack(&mut sp);
+        if stack.is_null() {
+            return;
+        }
+        let mut top = stack as u64 + sp as u64 * 4096;
+        top -= core::mem::size_of::<InterruptFrame>() as u64;
+        let f = top as *mut InterruptFrame;
+        kstring::memset(f as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
+        (*f).rip = idle_fn as usize as u64;
+        (*f).cs = 0x08;
+        (*f).rflags = 0x202;
+        (*f).rsp = top + core::mem::size_of::<InterruptFrame>() as u64;
+        (*f).ss = 0x10;
+        (*t).rsp = top;
+        (*t).id = NEXT_ID;
+        NEXT_ID += 1;
+        (*t).stack_base = stack;
+        (*t).stack_pages = sp;
+        {
+            let ip = b"kernel-idle-cpu";
+            let mut n = 0usize;
+            while n < ip.len() {
+                (*t).name[n] = ip[n];
+                n += 1;
+            }
+            (*t).name[n] = b'0' + (cpu % 10) as u8;
+            n += 1;
+            (*t).name[n] = 0;
+        }
+        (*t).entry_rip = idle_fn as usize as u64;
+        (*t).entry_rsp = 0;
+        (*t).entry_arg = 0;
+        (*t).entry_cs = 0x08;
+        (*t).entry_ss = 0x10;
+        (*t).priority = 0;
+        (*t).quantum = DEFAULT_QUANTUM;
+        IDLE_TASK[cpu] = t;
+        if make_current {
+            (*t).state = TASK_RUNNING;
+            CURRENT_CPU[cpu] = t;
+        } else {
+            (*t).state = TASK_READY;
+            rq_push(cpu, t);
+        }
+        TASK_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_init() {
+    fpu_detect();
+    spinlock::spinlock_init(core::ptr::addr_of_mut!(SCHED_LOCK));
+    crate::gdt::gdt_fix_ist1();
+    unsafe {
+        KERNEL_CR3 = vmm::vmm_kernel_pml4() as u64;
+        kstring::memset(core::ptr::addr_of_mut!(TASKS) as *mut u8, 0, core::mem::size_of::<[Task; MAX_TASKS]>());
+        kstring::memset(core::ptr::addr_of_mut!(RUNQ) as *mut u8, 0, core::mem::size_of::<[*mut Task; MAX_CPUS]>());
+        kstring::memset(core::ptr::addr_of_mut!(CURRENT_CPU) as *mut u8, 0, core::mem::size_of::<[*mut Task; MAX_CPUS]>());
+        kstring::memset(core::ptr::addr_of_mut!(IDLE_TASK) as *mut u8, 0, core::mem::size_of::<[*mut Task; MAX_CPUS]>());
+        let bsp = core::ptr::addr_of_mut!(TASKS[0]);
+        let kp = b"kernel-main";
+        let mut n = 0usize;
+        while n < kp.len() {
+            (*bsp).name[n] = kp[n];
+            n += 1;
+        }
+        (*bsp).name[n] = 0;
+        (*bsp).id = NEXT_ID;
+        NEXT_ID += 1;
+        (*bsp).state = TASK_RUNNING;
+        (*bsp).rsp = 0;
+        (*bsp).entry_cs = 0x08;
+        (*bsp).entry_ss = 0x10;
+        (*bsp).priority = 0;
+        (*bsp).quantum = DEFAULT_QUANTUM;
+        CURRENT_CPU[0] = bsp;
+        TASK_COUNT.store(1, Ordering::Relaxed);
+        let mut ncpu = acpi::acpi_cpu_count();
+        if ncpu <= 0 {
+            ncpu = 1;
+        }
+        for c in 0..ncpu as usize {
+            setup_idle(c, c != 0);
+        }
+        SCHED_STARTED = 1;
+    }
+    serial::swrite(b"[KLOG] Scheduler inicializado\n\0".as_ptr());
+}
+
+#[no_mangle]
+pub extern "C" fn sched_is_running() -> i32 {
+    unsafe { SCHED_STARTED }
+}
+
+fn pick_next(cpu: i32) -> *mut Task {
+    unsafe {
+        if is_render_cpu(cpu) {
+            return IDLE_TASK[cpu as usize];
+        }
+        let n = worker_cpu_count();
+        let my_count = rq_count(cpu as usize);
+        let mut steal_target = -1i32;
+        let mut steal_count = 0i32;
+        for k in 1..n {
+            let o = (cpu + k) % n;
+            let c = rq_count(o as usize);
+            if c > steal_count && c > my_count + 1 {
+                steal_count = c;
+                steal_target = o;
+            }
+        }
+        if steal_target >= 0 {
+            for _ in 0..MAX_TASKS {
+                let t = rq_pop(steal_target as usize);
+                if t.is_null() {
+                    break;
+                }
+                if t == IDLE_TASK[steal_target as usize] {
+                    rq_push(steal_target as usize, t);
+                    continue;
+                }
+                if (*t).state == TASK_READY {
+                    STAT_STEALS[cpu as usize].fetch_add(1, Ordering::Relaxed);
+                    return t;
+                }
+            }
+        }
+        for _ in 0..MAX_TASKS {
+            let t = rq_pop(cpu as usize);
+            if t.is_null() {
+                break;
+            }
+            if (*t).state == TASK_READY || (*t).state == TASK_RUNNING {
+                return t;
+            }
+        }
+        IDLE_TASK[cpu as usize]
+    }
+}
+
+fn log_hex(tag: *const u8, v_in: u64) {
+    let mut hx = [0u8; 17];
+    let mut v = v_in;
+    for i in (0..16).rev() {
+        let d = (v & 0xF) as i32;
+        hx[i] = if d < 10 { b'0' + d as u8 } else { b'a' + (d - 10) as u8 };
+        v >>= 4;
+    }
+    hx[16] = 0;
+    serial::write_raw_cstr(tag);
+    serial::write_raw_cstr(hx.as_ptr());
+}
+
+fn log_dec(tag: *const u8, v_in: i32) {
+    let mut nb = [0u8; 16];
+    let mut ni = 0usize;
+    let mut tmp = [0u8; 12];
+    let mut tj = 0usize;
+    let mut v = v_in;
+    serial::write_raw_cstr(tag);
+    if v < 0 {
+        serial::write_raw_cstr(b"-\0".as_ptr());
+        v = -v;
+    }
+    if v == 0 {
+        tmp[tj] = b'0';
+        tj += 1;
+    }
+    while v > 0 {
+        tmp[tj] = b'0' + (v % 10) as u8;
+        tj += 1;
+        v /= 10;
+    }
+    while tj > 0 {
+        tj -= 1;
+        nb[ni] = tmp[tj];
+        ni += 1;
+    }
+    nb[ni] = 0;
+    serial::write_raw_cstr(nb.as_ptr());
+}
+
+fn fix_frame(t: *mut Task) -> u64 {
+    unsafe {
+        if t.is_null() || (*t).stack_base.is_null() || (*t).rsp == 0 || (*t).entry_rip == 0 {
+            return if t.is_null() { 0 } else { (*t).rsp };
+        }
+        let lo = (*t).stack_base as u64;
+        let hi = lo + ((*t).stack_pages as u64) << 12;
+        if ((*t).rsp >= lo && (*t).rsp < hi) || smp::smp_rsp_in_syscall_stack((*t).rsp) != 0 {
+            return (*t).rsp;
+        }
+        static FF_LEFT: AtomicI32 = AtomicI32::new(12);
+        if FF_LEFT.fetch_sub(1, Ordering::Relaxed) >= 0 {
+            let mut sfl: u64 = 0;
+            serial::serial_lock_begin(&mut sfl);
+            serial::write_raw_cstr(b"[KLOG] FIXFRAME tid=\0".as_ptr());
+            log_dec(b"\0".as_ptr(), (*t).id);
+            log_hex(b" rsp=\0".as_ptr(), (*t).rsp);
+            log_hex(b" stack=\0".as_ptr(), lo);
+            serial::write_raw_cstr(b"\n\0".as_ptr());
+            serial::serial_lock_end(sfl);
+        }
+        let nf = (hi - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
+        kstring::memset(nf as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
+        (*nf).rip = (*t).entry_rip;
+        (*nf).cs = if (*t).entry_cs != 0 { (*t).entry_cs as u64 } else { 0x08 };
+        (*nf).rflags = 0x202;
+        (*nf).ss = if (*t).entry_ss != 0 { (*t).entry_ss as u64 } else { 0x10 };
+        (*nf).rsp = if (*nf).cs == 0x23 { (*t).entry_rsp } else { hi };
+        (*nf).rdi = (*t).entry_arg;
+        (*nf).int_no = 48;
+        (*t).rsp = nf as u64;
+        (*t).rsp
+    }
+}
+
+fn read_gs8() -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe {
+        asm!("rdmsr", in("ecx") 0xC000_0101u32, out("eax") lo, out("edx") hi, options(nostack));
+    }
+    let base = ((hi as u64) << 32) | lo as u64;
+    unsafe { (base.wrapping_add(8) as *const u64).read() }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_check_gs8(out: *mut u64) -> i32 {
+    let g8 = read_gs8();
+    if !out.is_null() {
+        unsafe { out.write(g8) };
+    }
+    let cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu as usize >= MAX_CPUS {
+        return 1;
+    }
+    unsafe {
+        let cur = CURRENT_CPU[cpu as usize];
+        if cur.is_null() || (*cur).stack_base.is_null() {
+            return 1;
+        }
+        let lo = (*cur).stack_base as u64;
+        let hi = lo + (((*cur).stack_pages as u64) << 12);
+        if g8 >= lo && g8 <= hi {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
+    let frame_addr = f as u64;
+    let cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu as usize >= MAX_CPUS {
+        return frame_addr;
+    }
+    let cu = cpu as usize;
+    let mut slf0: u64 = 0;
+    if spinlock::spinlock_try_acquire_irqsave(core::ptr::addr_of_mut!(SCHED_LOCK), &mut slf0) == 0 {
+        static BUSY_LOG_LEFT: AtomicI32 = AtomicI32::new(6);
+        if BUSY_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) >= 0 {
+            let mut sfl: u64 = 0;
+            serial::serial_lock_begin(&mut sfl);
+            serial::write_raw_cstr(b"[KLOG] tick pula: sched_lock ocupado owner_cpu=\0".as_ptr());
+            let oc = LOCK_OWNER_CPU.load(Ordering::Relaxed);
+            if oc < 0 {
+                serial::write_raw_cstr(b"-1\0".as_ptr());
+            } else {
+                let mut nb = [0u8; 24];
+                let mut ni = 0usize;
+                let mut tmp = [0u8; 12];
+                let mut tj = 0usize;
+                let mut v = oc;
+                if v == 0 {
+                    tmp[tj] = b'0';
+                    tj += 1;
+                }
+                while v > 0 {
+                    tmp[tj] = b'0' + (v % 10) as u8;
+                    tj += 1;
+                    v /= 10;
+                }
+                while tj > 0 {
+                    tj -= 1;
+                    nb[ni] = tmp[tj];
+                    ni += 1;
+                }
+                nb[ni] = 0;
+                serial::write_raw_cstr(nb.as_ptr());
+            }
+            serial::write_raw_cstr(b" owner_rip=\0".as_ptr());
+            log_hex(b"\0".as_ptr(), LOCK_OWNER_RIP.load(Ordering::Relaxed));
+            serial::write_raw_cstr(b"\n\0".as_ptr());
+            serial::serial_lock_end(sfl);
+        }
+        return frame_addr;
+    }
+    lock_owner_track();
+    unsafe {
+        if charge_stats {
+            STAT_TICKS[cu].fetch_add(1, Ordering::Relaxed);
+            if CURRENT_CPU[cu] == IDLE_TASK[cu] {
+                STAT_IDLE[cu].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if KERNEL_CR3 == 0 {
+            sched_lock_release(slf0);
+            return frame_addr;
+        }
+        let now = timer::timer_get_ticks();
+        for i in 0..MAX_TASKS {
+            if TASKS[i].state == TASK_BLOCKED && TASKS[i].wake_tick != 0 && now >= TASKS[i].wake_tick {
+                TASKS[i].state = TASK_READY;
+                TASKS[i].wake_tick = 0;
+                let mut ncpu = worker_cpu_count();
+                if ncpu <= 0 {
+                    ncpu = 1;
+                }
+                let target = ((i as i32 + cpu) % ncpu) as usize;
+                rq_push(target, core::ptr::addr_of_mut!(TASKS[i]));
+            }
+        }
+        for i in 0..MAX_TASKS {
+            if TASKS[i].state != TASK_DEAD || TASKS[i].id == 0 {
+                continue;
+            }
+            let mut in_use = false;
+            for c in 0..MAX_CPUS {
+                if CURRENT_CPU[c] == core::ptr::addr_of_mut!(TASKS[i]) {
+                    in_use = true;
+                    break;
+                }
+            }
+            if in_use {
+                continue;
+            }
+            if rq_contains_any(core::ptr::addr_of_mut!(TASKS[i])) {
+                continue;
+            }
+            if !TASKS[i].stack_base.is_null() {
+                for p in 0..TASKS[i].stack_pages {
+                    pmm::free_page_rust((TASKS[i].stack_base as *mut u8).add((p * 4096) as usize));
+                }
+            }
+            if TASKS[i].cr3 != 0 {
+                vmm::vmm_release_user_pml4(TASKS[i].cr3 as *mut u64);
+            }
+            TASKS[i] = Task::ZERO;
+        }
+        let cur = CURRENT_CPU[cu];
+        if cur.is_null() {
+            sched_lock_release(slf0);
+            return frame_addr;
+        }
+        if ((*f).cs & 3) == 3 && (*cur).cr3 == 0 {
+            sched_lock_release(slf0);
+            return frame_addr;
+        }
+        (*cur).rsp = frame_addr;
+        if charge_stats && cur != IDLE_TASK[cu] {
+            (*cur).cpu_ticks += 1;
+        }
+        if !(*cur).stack_base.is_null() {
+            let lo = (*cur).stack_base as u64;
+            let hi = lo + (((*cur).stack_pages as u64) << 12);
+            if (frame_addr < lo || frame_addr >= hi) && smp::smp_rsp_in_syscall_stack(frame_addr) == 0 {
+                static BF2_LEFT: AtomicI32 = AtomicI32::new(8);
+                if BF2_LEFT.fetch_sub(1, Ordering::Relaxed) >= 0 {
+                    let g8 = read_gs8();
+                    let mut sfl: u64 = 0;
+                    serial::serial_lock_begin(&mut sfl);
+                    serial::write_raw_cstr(b"[KLOG] BADF2 cpu=\0".as_ptr());
+                    log_dec(b"\0".as_ptr(), cpu);
+                    log_dec(b" tid=\0".as_ptr(), (*cur).id);
+                    log_hex(b" cs=\0".as_ptr(), (*f).cs);
+                    log_hex(b" rip=\0".as_ptr(), (*f).rip);
+                    log_hex(b" gs8=\0".as_ptr(), g8);
+                    serial::write_raw_cstr(b"\n\0".as_ptr());
+                    serial::serial_lock_end(sfl);
+                }
+            }
+        }
+        fix_frame(cur);
+        if charge_stats && cur != IDLE_TASK[cu] {
+            if (*cur).quantum > 0 {
+                (*cur).quantum -= 1;
+            }
+            if (*cur).quantum == 0 {
+                if (*cur).state == TASK_RUNNING {
+                    (*cur).state = TASK_READY;
+                    rq_push(cu, cur);
+                }
+                (*cur).quantum = DEFAULT_QUANTUM;
+                let mut next = pick_next(cpu);
+                if next.is_null() {
+                    next = cur;
+                }
+                if (*next).state == TASK_DEAD {
+                    next = if !IDLE_TASK[cu].is_null() { IDLE_TASK[cu] } else { cur };
+                }
+                (*next).state = TASK_RUNNING;
+                CURRENT_CPU[cu] = next;
+                if next != cur {
+                    STAT_SWITCHES[cu].fetch_add(1, Ordering::Relaxed);
+                    sched_fpu_set_ts();
+                }
+                switch_to(next, cu);
+                sched_lock_release(slf0);
+                fix_frame(next);
+                return if (*next).rsp != 0 { (*next).rsp } else { frame_addr };
+            }
+        }
+        if (*cur).state == TASK_RUNNING {
+            (*cur).state = TASK_READY;
+            rq_push(cu, cur);
+        }
+        let mut next = pick_next(cpu);
+        if next.is_null() {
+            next = cur;
+        }
+        if (*next).state == TASK_DEAD {
+            next = if !IDLE_TASK[cu].is_null() { IDLE_TASK[cu] } else { cur };
+        }
+        (*next).state = TASK_RUNNING;
+        CURRENT_CPU[cu] = next;
+        if next != cur {
+            STAT_SWITCHES[cu].fetch_add(1, Ordering::Relaxed);
+            sched_fpu_set_ts();
+        }
+        switch_to(next, cu);
+        sched_lock_release(slf0);
+        fix_frame(next);
+        if (*next).rsp != 0 {
+            (*next).rsp
+        } else {
+            frame_addr
+        }
+    }
+}
+
+unsafe fn switch_to(next: *mut Task, cpu: usize) {
+    unsafe {
+        let target_cr3 = if (*next).cr3 != 0 { (*next).cr3 } else { KERNEL_CR3 };
+        let cur_cr3v = vmm::vmm_get_cr3();
+        if target_cr3 != 0 && target_cr3 != cur_cr3v {
+            let p = target_cr3 as *mut u64;
+            for i in 0..256 {
+                let e = p.add(i).read();
+                if e & 1 != 0 {
+                    p.add(i).write(e | 4);
+                }
+            }
+            asm!("mov cr3, {v}", v = in(reg) target_cr3, options(nostack));
+        }
+        let rsp0_val = if !(*next).stack_base.is_null() {
+            (*next).stack_base as u64 + (*next).stack_pages as u64 * 4096
+        } else {
+            smp::local_bootstrap_rsp(cpu)
+        };
+        if rsp0_val != 0 {
+            gdt::set_rsp0_rust(cpu, rsp0_val);
+            smp::local_syscall_rsp_set(cpu, rsp0_val);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_charge_work(cpu: i32, entries: u64) {
+    if cpu < 0 || cpu as usize >= MAX_CPUS || entries == 0 {
+        return;
+    }
+    STAT_TICKS[cpu as usize].fetch_add(entries, Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn sched_tick(f: *mut InterruptFrame) -> u64 {
+    tick_common(f, true)
+}
+
+#[no_mangle]
+pub extern "C" fn sched_tick_nocount(f: *mut InterruptFrame) -> u64 {
+    tick_common(f, false)
+}
+
+extern "C" fn task_trampoline(entry: usize) {
+    let f: extern "C" fn() = unsafe { core::mem::transmute(entry) };
+    f();
+    let f1 = sched_lock_acquire();
+    let cpu = smp::smp_cpu_index_rust();
+    unsafe {
+        if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+            let cur = CURRENT_CPU[cpu as usize];
+            if !cur.is_null() {
+                (*cur).state = TASK_DEAD;
+                TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+    sched_lock_release(f1);
+    loop {
+        unsafe { asm!("sti; hlt", options(nostack)) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_spawn(entry: Option<extern "C" fn()>, name: *const u8) -> i32 {
+    let mut ksp = 0u32;
+    let stack = alloc_kstack(&mut ksp);
+    if stack.is_null() {
+        return -1;
+    }
+    let entry_addr = match entry {
+        Some(e) => e as usize as u64,
+        None => 0,
+    };
+    let fl = sched_lock_acquire();
+    let t = unsafe { alloc_task() };
+    if t.is_null() {
+        sched_lock_release(fl);
+        for i in 0..ksp {
+            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
+        }
+        return -1;
+    }
+    unsafe {
+        let mut top = stack as u64 + ksp as u64 * 4096;
+        top -= core::mem::size_of::<InterruptFrame>() as u64;
+        let f = top as *mut InterruptFrame;
+        kstring::memset(f as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
+        (*f).rip = task_trampoline as usize as u64;
+        (*f).cs = 0x08;
+        (*f).rflags = 0x202;
+        (*f).rsp = top + core::mem::size_of::<InterruptFrame>() as u64;
+        (*f).ss = 0x10;
+        (*f).rdi = entry_addr;
+        (*t).rsp = top;
+        (*t).state = TASK_READY;
+        (*t).id = NEXT_ID;
+        NEXT_ID += 1;
+        (*t).parent_id = sched_current_id();
+        (*t).stack_base = stack;
+        (*t).stack_pages = ksp;
+        TASK_COUNT.fetch_add(1, Ordering::Relaxed);
+        (*t).priority = 0;
+        (*t).quantum = DEFAULT_QUANTUM;
+        (*t).entry_rip = task_trampoline as usize as u64;
+        (*t).entry_rsp = top + core::mem::size_of::<InterruptFrame>() as u64;
+        (*t).entry_arg = entry_addr;
+        (*t).entry_cs = 0x08;
+        (*t).entry_ss = 0x10;
+        if !name.is_null() {
+            let mut bn = name;
+            let mut q = name;
+            while *q != 0 {
+                if *q == b'/' {
+                    bn = q.add(1);
+                }
+                q = q.add(1);
+            }
+            let mut i = 0usize;
+            while i < 31 && *bn.add(i) != 0 {
+                (*t).name[i] = *bn.add(i);
+                i += 1;
+            }
+            (*t).name[i] = 0;
+        } else {
+            let d = b"kernel-servico";
+            let mut i = 0usize;
+            while i < d.len() {
+                (*t).name[i] = d[i];
+                i += 1;
+            }
+            (*t).name[i] = 0;
+        }
+        let mut ncpu = worker_cpu_count();
+        if ncpu <= 0 {
+            ncpu = 1;
+        }
+        let target = (SPAWN_RR.fetch_add(1, Ordering::Relaxed) % ncpu) as usize;
+        rq_push(target, t);
+        let tid = (*t).id;
+        sched_lock_release(fl);
+        send_resched(target as i32);
+        tid
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_yield() {
+    unsafe { asm!("int 0x49", options(nostack)) };
+}
+
+#[no_mangle]
+pub extern "C" fn sched_task_count() -> i32 {
+    TASK_COUNT.load(Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn sched_block_current() {
+    let fl = sched_lock_acquire();
+    let cpu = smp::smp_cpu_index_rust();
+    unsafe {
+        if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+            let cur = CURRENT_CPU[cpu as usize];
+            if !cur.is_null() && cur != IDLE_TASK[cpu as usize] {
+                (*cur).state = TASK_BLOCKED;
+            }
+        }
+    }
+    sched_lock_release(fl);
+    sched_yield();
+}
+
+#[no_mangle]
+pub extern "C" fn sched_wake(id: i32) {
+    let fl = sched_lock_acquire();
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if TASKS[i].id == id && TASKS[i].state != TASK_DEAD {
+                TASKS[i].wake_pending = 1;
+                if TASKS[i].state == TASK_BLOCKED {
+                    TASKS[i].state = TASK_READY;
+                    TASKS[i].wake_tick = 0;
+                    let mut ncpu = worker_cpu_count();
+                    if ncpu <= 0 {
+                        ncpu = 1;
+                    }
+                    let target = (SPAWN_RR.fetch_add(1, Ordering::Relaxed) % ncpu) as usize;
+                    rq_push(target, core::ptr::addr_of_mut!(TASKS[i]));
+                    sched_lock_release(fl);
+                    send_resched(target as i32);
+                    return;
+                }
+                break;
+            }
+        }
+    }
+    sched_lock_release(fl);
+}
+
+#[no_mangle]
+pub extern "C" fn sched_spawn_user(
+    entry: u64,
+    user_rsp: u64,
+    cr3: u64,
+    name: *const u8,
+    bss_flat: *const u64,
+    bss_n_in: i32,
+) -> i32 {
+    let mut ksp = 0u32;
+    let stack = alloc_kstack(&mut ksp);
+    if stack.is_null() {
+        return -1;
+    }
+    let fl = sched_lock_acquire();
+    let t = unsafe { alloc_task() };
+    if t.is_null() {
+        sched_lock_release(fl);
+        for i in 0..ksp {
+            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
+        }
+        return -1;
+    }
+    unsafe {
+        let mut top = stack as u64 + ksp as u64 * 4096;
+        top -= core::mem::size_of::<InterruptFrame>() as u64;
+        let f = top as *mut InterruptFrame;
+        kstring::memset(f as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
+        (*f).rip = entry;
+        (*f).cs = 0x23;
+        (*f).rflags = 0x202;
+        (*f).rsp = user_rsp;
+        (*f).ss = 0x1b;
+        (*t).rsp = top;
+        (*t).cr3 = cr3;
+        (*t).state = TASK_READY;
+        (*t).id = NEXT_ID;
+        NEXT_ID += 1;
+        (*t).parent_id = sched_current_id();
+        (*t).heap_brk = 0x4000_0000;
+        (*t).stack_top_dyn = (user_rsp + 0xFFF) & !0xFFFu64;
+        (*t).stack_dyn_bottom = (*t).stack_top_dyn - 16 * 4096;
+        (*t).demand_bss_n = 0;
+        let mut bss_n = bss_n_in;
+        if !bss_flat.is_null() && bss_n > 0 {
+            if bss_n > 4 {
+                bss_n = 4;
+            }
+            (*t).demand_bss_n = bss_n;
+            for bi in 0..bss_n {
+                (*t).demand_bss[bi as usize][0] = bss_flat.add((bi * 2) as usize).read();
+                (*t).demand_bss[bi as usize][1] = bss_flat.add((bi * 2 + 1) as usize).read();
+            }
+        }
+        (*t).priority = 0;
+        (*t).quantum = DEFAULT_QUANTUM;
+        (*t).stack_base = stack;
+        (*t).stack_pages = ksp;
+        TASK_COUNT.fetch_add(1, Ordering::Relaxed);
+        (*t).entry_rip = entry;
+        (*t).entry_rsp = user_rsp;
+        (*t).entry_arg = 0;
+        (*t).entry_cs = 0x23;
+        (*t).entry_ss = 0x1b;
+        if !name.is_null() {
+            let mut bn = name;
+            let mut q = name;
+            while *q != 0 {
+                if *q == b'/' {
+                    bn = q.add(1);
+                }
+                q = q.add(1);
+            }
+            let mut i = 0usize;
+            while i < 31 && *bn.add(i) != 0 {
+                (*t).name[i] = *bn.add(i);
+                i += 1;
+            }
+            (*t).name[i] = 0;
+        }
+        let mut ncpu = worker_cpu_count();
+        if ncpu <= 0 {
+            ncpu = 1;
+        }
+        let target = (SPAWN_RR.fetch_add(1, Ordering::Relaxed) % ncpu) as usize;
+        rq_push(target, t);
+        let tid = (*t).id;
+        sched_lock_release(fl);
+        send_resched(target as i32);
+        tid
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_kill_current(code: i32) {
+    let fl = sched_lock_acquire();
+    let cpu = smp::smp_cpu_index_rust();
+    unsafe {
+        if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+            let cur = CURRENT_CPU[cpu as usize];
+            if !cur.is_null() && cur != IDLE_TASK[cpu as usize] {
+                (*cur).exit_code = code;
+                (*cur).state = TASK_ZOMBIE;
+                fpu_forget(cur);
+                TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+    sched_lock_release(fl);
+    sched_yield();
+    loop {
+        unsafe { asm!("hlt", options(nostack)) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_kill(id: i32) {
+    if id <= 0 {
+        return;
+    }
+    let fl = sched_lock_acquire();
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if TASKS[i].id == id && TASKS[i].state != TASK_DEAD {
+                TASKS[i].state = TASK_DEAD;
+                fpu_forget(core::ptr::addr_of_mut!(TASKS[i]));
+                TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+    sched_lock_release(fl);
+}
+
+#[no_mangle]
+pub extern "C" fn sched_sleep_ms(ms: u32) {
+    let target = timer::timer_get_ticks() + ((ms as u64) + 9) / 10;
+    let mut blocked_once = false;
+    loop {
+        let fl = sched_lock_acquire();
+        let cpu = smp::smp_cpu_index_rust();
+        let done = unsafe {
+            if cpu < 0 || cpu as usize >= MAX_CPUS {
+                true
+            } else {
+                let cur = CURRENT_CPU[cpu as usize];
+                if cur.is_null()
+                    || cur == IDLE_TASK[cpu as usize]
+                    || timer::timer_get_ticks() >= target
+                    || (blocked_once && (*cur).wake_tick == 0)
+                {
+                    true
+                } else if (*cur).wake_pending != 0 {
+                    (*cur).wake_pending = 0;
+                    true
+                } else {
+                    (*cur).wake_tick = target;
+                    (*cur).state = TASK_BLOCKED;
+                    blocked_once = true;
+                    false
+                }
+            }
+        };
+        sched_lock_release(fl);
+        if done {
+            break;
+        }
+        sched_yield();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_stats(ticks: *mut u64, switches: *mut u64, steals: *mut u64, cpu: i32) {
+    if cpu < 0 || cpu as usize >= MAX_CPUS {
+        return;
+    }
+    unsafe {
+        if !ticks.is_null() {
+            ticks.write(STAT_TICKS[cpu as usize].load(Ordering::Relaxed));
+        }
+        if !switches.is_null() {
+            switches.write(STAT_SWITCHES[cpu as usize].load(Ordering::Relaxed));
+        }
+        if !steals.is_null() {
+            steals.write(STAT_STEALS[cpu as usize].load(Ordering::Relaxed));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_cpu_count() -> i32 {
+    let mut n = acpi::acpi_cpu_count();
+    if n < 1 {
+        n = 1;
+    }
+    if n > 16 {
+        n = 16;
+    }
+    n
+}
+
+#[no_mangle]
+pub extern "C" fn sched_cpu_usage(cpu: i32, total_ticks: *mut u64, idle_ticks: *mut u64) {
+    if cpu < 0 || cpu as usize >= MAX_CPUS {
+        return;
+    }
+    unsafe {
+        if !total_ticks.is_null() {
+            total_ticks.write(STAT_TICKS[cpu as usize].load(Ordering::Relaxed));
+        }
+        if !idle_ticks.is_null() {
+            idle_ticks.write(STAT_IDLE[cpu as usize].load(Ordering::Relaxed));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_current_cr3() -> u64 {
+    let cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu as usize >= MAX_CPUS {
+        return 0;
+    }
+    let fl = sched_lock_acquire();
+    let cr3 = unsafe {
+        let c = CURRENT_CPU[cpu as usize];
+        if c.is_null() {
+            0
+        } else {
+            (*c).cr3
+        }
+    };
+    sched_lock_release(fl);
+    cr3
+}
+
+#[no_mangle]
+pub extern "C" fn sched_task_alive(id: i32) -> i32 {
+    if id <= 0 {
+        return 0;
+    }
+    let fl = sched_lock_acquire();
+    let mut alive = 0;
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if TASKS[i].id == id && TASKS[i].state != TASK_DEAD {
+                alive = 1;
+                break;
+            }
+        }
+    }
+    sched_lock_release(fl);
+    alive
+}
+
+#[no_mangle]
+pub extern "C" fn sched_task_state(id: i32) -> i32 {
+    if id <= 0 {
+        return -1;
+    }
+    let fl = sched_lock_acquire();
+    let mut st = -1;
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if TASKS[i].id == id {
+                st = TASKS[i].state;
+                break;
+            }
+        }
+    }
+    sched_lock_release(fl);
+    st
+}
+
+#[no_mangle]
+pub extern "C" fn sched_reap_task(id: i32) {
+    if id <= 0 {
+        return;
+    }
+    let mut cr3 = 0u64;
+    let fl = sched_lock_acquire();
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if TASKS[i].id == id && (TASKS[i].state == TASK_ZOMBIE || TASKS[i].state == TASK_DEAD) {
+                if !TASKS[i].stack_base.is_null() {
+                    for p in 0..TASKS[i].stack_pages {
+                        pmm::free_page_rust(TASKS[i].stack_base.add((p * 4096) as usize));
+                    }
+                }
+                cr3 = TASKS[i].cr3;
+                fpu_forget(core::ptr::addr_of_mut!(TASKS[i]));
+                TASKS[i] = Task::ZERO;
+                break;
+            }
+        }
+    }
+    sched_lock_release(fl);
+    if cr3 != 0 {
+        vmm::vmm_release_user_pml4(cr3 as *mut u64);
+    }
+}
+
+unsafe fn task_mem_bytes(t: *const Task) -> u64 {
+    unsafe {
+        if t.is_null() || (*t).cr3 == 0 {
+            return 0;
+        }
+        const AMASK: u64 = 0x000F_FFFF_FFFF_F000;
+        let pml4 = (*t).cr3 as *const u64;
+        let e0 = pml4.read();
+        if e0 & 1 == 0 {
+            return 0;
+        }
+        let pdpt = (e0 & AMASK) as *const u64;
+        let mut bytes = 0u64;
+        for pdpti in 0..512 {
+            let pe = pdpt.add(pdpti).read();
+            if pe & 1 == 0 || pe & (1u64 << 52) == 0 {
+                continue;
+            }
+            let pd = (pe & AMASK) as *const u64;
+            for pdi in 0..512 {
+                let pde = pd.add(pdi).read();
+                if pde & 1 == 0 || pde & (1 << 7) != 0 || pde & (1u64 << 52) == 0 {
+                    continue;
+                }
+                let pt = (pde & AMASK) as *const u64;
+                for pti in 0..512 {
+                    let le = pt.add(pti).read();
+                    if le & 1 == 0 {
+                        continue;
+                    }
+                    let va = ((pdpti as u64) << 30) | ((pdi as u64) << 21) | ((pti as u64) << 12);
+                    if le & AMASK != va {
+                        bytes += 4096;
+                    }
+                }
+            }
+        }
+        bytes
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_list(out: *mut SchedTaskInfo, max: i32) -> i32 {
+    if out.is_null() || max <= 0 {
+        return 0;
+    }
+    let fl = sched_lock_acquire();
+    let mut n = 0usize;
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if n >= max as usize {
+                break;
+            }
+            if TASKS[i].id == 0 || TASKS[i].state == TASK_DEAD || TASKS[i].state == TASK_ZOMBIE {
+                continue;
+            }
+            let o = out.add(n);
+            (*o).id = TASKS[i].id;
+            (*o).state = TASKS[i].state;
+            if TASKS[i].name[0] != 0 {
+                let mut j = 0usize;
+                while j < 31 {
+                    (*o).name[j] = TASKS[i].name[j];
+                    if TASKS[i].name[j] == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                (*o).name[31] = 0;
+            } else {
+                let mut tmp = [0u8; 20];
+                let mut j = 0usize;
+                if TASKS[i].entry_rip == idle_fn as usize as u64 {
+                    let ip = b"kernel-idle-cpu";
+                    while j < ip.len() {
+                        tmp[j] = ip[j];
+                        j += 1;
+                    }
+                    let mut v = TASKS[i].id;
+                    let mut u = [0u8; 8];
+                    let mut k = 0usize;
+                    if v == 0 {
+                        u[k] = b'0';
+                        k += 1;
+                    } else {
+                        while v > 0 {
+                            u[k] = b'0' + (v % 10) as u8;
+                            k += 1;
+                            v /= 10;
+                        }
+                    }
+                    while k > 0 {
+                        k -= 1;
+                        tmp[j] = u[k];
+                        j += 1;
+                    }
+                    tmp[j] = 0;
+                } else {
+                    let lbl: &[u8] = if TASKS[i].entry_cs == 0x23 {
+                        b"kernel-servico"
+                    } else {
+                        b"kernel-main"
+                    };
+                    while j < lbl.len() {
+                        tmp[j] = lbl[j];
+                        j += 1;
+                    }
+                    tmp[j] = 0;
+                }
+                let mut jj = 0usize;
+                while jj < 31 && tmp[jj] != 0 {
+                    (*o).name[jj] = tmp[jj];
+                    jj += 1;
+                }
+                (*o).name[jj] = 0;
+            }
+            (*o).cpu_ticks = TASKS[i].cpu_ticks;
+            (*o).mem_bytes = task_mem_bytes(core::ptr::addr_of!(TASKS[i]));
+            (*o).parent_id = TASKS[i].parent_id;
+            (*o).flags = 0;
+            if TASKS[i].entry_cs == 0x08 || TASKS[i].entry_cs == 0 {
+                (*o).flags |= 1;
+            }
+            if TASKS[i].entry_rip == idle_fn as usize as u64 {
+                (*o).flags |= 2 | 1;
+            }
+            n += 1;
+        }
+    }
+    sched_lock_release(fl);
+    n as i32
+}
+
+#[no_mangle]
+pub extern "C" fn sched_waitpid(pid: i32, status: *mut i32) -> i32 {
+    let me = sched_current_id();
+    loop {
+        let fl = sched_lock_acquire();
+        let mut found: i32 = -2;
+        unsafe {
+            for i in 0..MAX_TASKS {
+                if TASKS[i].id == 0 {
+                    continue;
+                }
+                if pid > 0 && TASKS[i].id != pid {
+                    continue;
+                }
+                if pid == -1 && TASKS[i].parent_id != me {
+                    continue;
+                }
+                if TASKS[i].state == TASK_ZOMBIE {
+                    let rid = TASKS[i].id;
+                    let code = TASKS[i].exit_code;
+                    if !TASKS[i].stack_base.is_null() {
+                        for p in 0..TASKS[i].stack_pages {
+                            pmm::free_page_rust(TASKS[i].stack_base.add((p * 4096) as usize));
+                        }
+                    }
+                    if TASKS[i].cr3 != 0 {
+                        vmm::vmm_release_user_pml4(TASKS[i].cr3 as *mut u64);
+                    }
+                    fpu_forget(core::ptr::addr_of_mut!(TASKS[i]));
+                    TASKS[i] = Task::ZERO;
+                    found = rid;
+                    sched_lock_release(fl);
+                    if !status.is_null() {
+                        *status = code;
+                    }
+                    return rid;
+                }
+            }
+            let mut has = false;
+            for i in 0..MAX_TASKS {
+                if TASKS[i].id == 0 {
+                    continue;
+                }
+                if pid > 0 && TASKS[i].id == pid {
+                    has = true;
+                    break;
+                }
+                if pid == -1 && TASKS[i].parent_id == me && TASKS[i].state != TASK_DEAD {
+                    has = true;
+                    break;
+                }
+            }
+            if !has {
+                found = -1;
+            }
+        }
+        sched_lock_release(fl);
+        if found == -1 {
+            return -1;
+        }
+        sched_sleep_ms(10);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_current_id() -> i32 {
+    let cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu as usize >= MAX_CPUS {
+        return 0;
+    }
+    unsafe {
+        let cur = CURRENT_CPU[cpu as usize];
+        if cur.is_null() {
+            0
+        } else {
+            (*cur).id
+        }
+    }
+}
+
+fn wq_lock(wq: *mut WaitQueue) {
+    loop {
+        let mut v = 1u32;
+        unsafe {
+            asm!(
+                "xchg [{p}], {v:e}",
+                p = in(reg) core::ptr::addr_of_mut!((*wq).lock) as *mut u32,
+                v = inout(reg) v,
+                options(nostack)
+            );
+        }
+        if v == 0 {
+            break;
+        }
+        while unsafe { core::ptr::addr_of!((*wq).lock).read_volatile() } != 0 {
+            unsafe { asm!("pause", options(nostack)) };
+        }
+    }
+}
+
+fn wq_unlock(wq: *mut WaitQueue) {
+    let mut v = 0u32;
+    unsafe {
+        asm!(
+            "xchg [{p}], {v:e}",
+            p = in(reg) core::ptr::addr_of_mut!((*wq).lock) as *mut u32,
+            v = inout(reg) v,
+            options(nostack)
+        );
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn waitqueue_init(wq: *mut WaitQueue) {
+    unsafe {
+        (*wq).lock = 0;
+        (*wq).count = 0;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn waitqueue_wait(wq: *mut WaitQueue) {
+    let cpu = smp::smp_cpu_index_rust();
+    let cur = if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+        unsafe { CURRENT_CPU[cpu as usize] }
+    } else {
+        core::ptr::null_mut()
+    };
+    if cur.is_null() {
+        return;
+    }
+    wq_lock(wq);
+    unsafe {
+        if (*wq).count < 16 {
+            (*wq).ids[(*wq).count as usize] = (*cur).id;
+            (*wq).count += 1;
+        }
+    }
+    wq_unlock(wq);
+    sched_block_current();
+}
+
+#[no_mangle]
+pub extern "C" fn waitqueue_wake_one(wq: *mut WaitQueue) {
+    wq_lock(wq);
+    let mut wake_id = 0;
+    let mut has = false;
+    unsafe {
+        if (*wq).count > 0 {
+            wake_id = (*wq).ids[0];
+            for i in 1..(*wq).count as usize {
+                (*wq).ids[i - 1] = (*wq).ids[i];
+            }
+            (*wq).count -= 1;
+            has = true;
+        }
+    }
+    wq_unlock(wq);
+    if has {
+        sched_wake(wake_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn waitqueue_wake_all(wq: *mut WaitQueue) {
+    wq_lock(wq);
+    let n = unsafe { (*wq).count } as usize;
+    let mut ids = [0i32; 16];
+    for i in 0..n {
+        ids[i] = unsafe { (*wq).ids[i] };
+    }
+    unsafe { (*wq).count = 0 };
+    wq_unlock(wq);
+    for i in 0..n {
+        sched_wake(ids[i]);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn waitqueue_remove(wq: *mut WaitQueue, id: i32) {
+    wq_lock(wq);
+    unsafe {
+        for i in 0..(*wq).count as usize {
+            if (*wq).ids[i] == id {
+                for j in (i + 1)..(*wq).count as usize {
+                    (*wq).ids[j - 1] = (*wq).ids[j];
+                }
+                (*wq).count -= 1;
+                break;
+            }
+        }
+    }
+    wq_unlock(wq);
+}
+
+#[no_mangle]
+pub extern "C" fn waitqueue_add(wq: *mut WaitQueue, id: i32) {
+    wq_lock(wq);
+    unsafe {
+        for i in 0..(*wq).count as usize {
+            if (*wq).ids[i] == id {
+                wq_unlock(wq);
+                return;
+            }
+        }
+        if (*wq).count < 16 {
+            (*wq).ids[(*wq).count as usize] = id;
+            (*wq).count += 1;
+        }
+    }
+    wq_unlock(wq);
+}
+
+fn current_task() -> *mut Task {
+    let cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu as usize >= MAX_CPUS {
+        return core::ptr::null_mut();
+    }
+    unsafe { CURRENT_CPU[cpu as usize] }
+}
+
+const VFS_O_CREAT: u32 = 0x40;
+const VFS_O_TRUNC: u32 = 0x200;
+const VFS_O_APPEND: u32 = 0x400;
+
+#[no_mangle]
+pub extern "C" fn sched_fd_open(path: *const u8, flags: u32) -> i32 {
+    if path.is_null() {
+        return -1;
+    }
+    let mut st = ext2::VfsStat {
+        inode: 0,
+        typ: 0,
+        size: 0,
+    };
+    let mut exists = ext2::vfs_stat(path, &mut st) == 0;
+    if flags & VFS_O_CREAT != 0 && !exists {
+        if ext2::vfs_create(path) != 0 {
+            return -1;
+        }
+        exists = ext2::vfs_stat(path, &mut st) == 0;
+    }
+    if !exists {
+        return -1;
+    }
+    if st.typ == 2 {
+        return -1;
+    }
+    if flags & VFS_O_TRUNC != 0 {
+        ext2::vfs_write(path, b"\0".as_ptr(), 0);
+    }
+    let fl = sched_lock_acquire();
+    let cur = current_task();
+    if cur.is_null() {
+        sched_lock_release(fl);
+        return -1;
+    }
+    let mut fd = -1i32;
+    unsafe {
+        for i in 0..TASK_FD_MAX {
+            if (*cur).fds[i].used == 0 {
+                fd = i as i32;
+                break;
+            }
+        }
+        if fd < 0 {
+            sched_lock_release(fl);
+            return -1;
+        }
+        let e = &mut (*cur).fds[fd as usize];
+        e.used = 1;
+        e.flags = flags;
+        e.off = 0;
+        let mut i = 0usize;
+        while i < 127 && *path.add(i) != 0 {
+            e.path[i] = *path.add(i);
+            i += 1;
+        }
+        e.path[i] = 0;
+    }
+    sched_lock_release(fl);
+    fd
+}
+
+#[no_mangle]
+pub extern "C" fn sched_fd_close(fd: i32) -> i32 {
+    let fl = sched_lock_acquire();
+    let cur = current_task();
+    if cur.is_null() || fd < 0 || fd as usize >= TASK_FD_MAX || unsafe { (*cur).fds[fd as usize].used } == 0 {
+        sched_lock_release(fl);
+        return -1;
+    }
+    unsafe {
+        let e = &mut (*cur).fds[fd as usize];
+        e.used = 0;
+        e.path[0] = 0;
+        e.off = 0;
+        e.flags = 0;
+    }
+    sched_lock_release(fl);
+    0
+}
+
+/// Copia path/off/flags do fd sob lock; None se inválido.
+fn fd_snapshot(fd: i32) -> Option<([u8; 128], u64, u32)> {
+    let fl = sched_lock_acquire();
+    let cur = current_task();
+    if cur.is_null() || fd < 0 || fd as usize >= TASK_FD_MAX || unsafe { (*cur).fds[fd as usize].used } == 0 {
+        sched_lock_release(fl);
+        return None;
+    }
+    let r = unsafe {
+        let e = &(*cur).fds[fd as usize];
+        (e.path, e.off, e.flags)
+    };
+    sched_lock_release(fl);
+    Some(r)
+}
+
+fn fd_advance(fd: i32, off: u64, r: i32) {
+    if r <= 0 {
+        return;
+    }
+    let fl = sched_lock_acquire();
+    let cur = current_task();
+    if !cur.is_null() && fd >= 0 && (fd as usize) < TASK_FD_MAX && unsafe { (*cur).fds[fd as usize].used } != 0 {
+        unsafe {
+            (*cur).fds[fd as usize].off = off + r as u64;
+        }
+    }
+    sched_lock_release(fl);
+}
+
+#[no_mangle]
+pub extern "C" fn sched_fd_read(fd: i32, buf: *mut u8, len: i32) -> i32 {
+    if buf.is_null() || len <= 0 {
+        return -1;
+    }
+    let (path, off, _flags) = match fd_snapshot(fd) {
+        Some(v) => v,
+        None => return -1,
+    };
+    let r = ext2::vfs_read_at(path.as_ptr(), buf, len as usize, off as usize);
+    fd_advance(fd, off, r);
+    r
+}
+
+#[no_mangle]
+pub extern "C" fn sched_fd_write(fd: i32, buf: *const u8, len: i32) -> i32 {
+    if buf.is_null() || len < 0 {
+        return -1;
+    }
+    let (path, mut off, flags) = match fd_snapshot(fd) {
+        Some(v) => v,
+        None => return -1,
+    };
+    if flags & VFS_O_APPEND != 0 {
+        let mut st = ext2::VfsStat {
+            inode: 0,
+            typ: 0,
+            size: 0,
+        };
+        if ext2::vfs_stat(path.as_ptr(), &mut st) == 0 {
+            off = st.size as u64;
+        }
+    }
+    let r = ext2::vfs_write_at(path.as_ptr(), buf, len as usize, off as usize);
+    fd_advance(fd, off, r);
+    r
+}
+
+#[no_mangle]
+pub extern "C" fn sched_fd_lseek(fd: i32, off_in: i32, whence: i32) -> i32 {
+    let (path, cur_off, _flags) = match fd_snapshot(fd) {
+        Some(v) => v,
+        None => return -1,
+    };
+    let base: u64 = if whence == 0 {
+        0
+    } else if whence == 1 {
+        cur_off
+    } else if whence == 2 {
+        let mut st = ext2::VfsStat {
+            inode: 0,
+            typ: 0,
+            size: 0,
+        };
+        if ext2::vfs_stat(path.as_ptr(), &mut st) != 0 {
+            return -1;
+        }
+        st.size as u64
+    } else {
+        return -1;
+    };
+    let mut n = base as i64 + off_in as i64;
+    if n < 0 {
+        n = 0;
+    }
+    let fl = sched_lock_acquire();
+    let cur = current_task();
+    if !cur.is_null() && fd >= 0 && (fd as usize) < TASK_FD_MAX && unsafe { (*cur).fds[fd as usize].used } != 0 {
+        unsafe {
+            (*cur).fds[fd as usize].off = n as u64;
+        }
+    }
+    sched_lock_release(fl);
+    n as i32
+}
+
+#[no_mangle]
+pub extern "C" fn sched_fd_stat(fd: i32, size: *mut u32, typ: *mut u32) -> i32 {
+    let (path, _off, _flags) = match fd_snapshot(fd) {
+        Some(v) => v,
+        None => return -1,
+    };
+    let mut st = ext2::VfsStat {
+        inode: 0,
+        typ: 0,
+        size: 0,
+    };
+    if ext2::vfs_stat(path.as_ptr(), &mut st) != 0 {
+        return -1;
+    }
+    unsafe {
+        if !size.is_null() {
+            size.write(st.size);
+        }
+        if !typ.is_null() {
+            typ.write(st.typ as u32);
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sched_user_demand_grow(addr: u64) -> i32 {
+    let cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || cpu as usize >= MAX_CPUS {
+        return 0;
+    }
+    unsafe {
+        let cur = CURRENT_CPU[cpu as usize];
+        if cur.is_null() || (*cur).cr3 == 0 {
+            return 0;
+        }
+        let page = addr & !0xFFFu64;
+        let mut is_stack = false;
+        let mut is_heap = false;
+        let mut is_bss = false;
+        if (*cur).stack_top_dyn != 0
+            && page >= (*cur).stack_top_dyn - 4 * 1024 * 1024
+            && page < (*cur).stack_dyn_bottom
+        {
+            is_stack = true;
+        }
+        if page >= 0x4000_0000 && page < (*cur).heap_brk {
+            is_heap = true;
+        }
+        if !is_stack && !is_heap {
+            for i in 0..(*cur).demand_bss_n {
+                if i >= 4 {
+                    break;
+                }
+                if page >= (*cur).demand_bss[i as usize][0] && page < (*cur).demand_bss[i as usize][1] {
+                    is_bss = true;
+                    break;
+                }
+            }
+        }
+        if !is_stack && !is_heap && !is_bss {
+            return 0;
+        }
+        let pg = pmm::alloc_page_rust();
+        if pg.is_null() {
+            return 0;
+        }
+        kstring::memset(pg, 0, 4096);
+        if vmm::vmm_map_page_in(
+            (*cur).cr3 as *mut u64,
+            page,
+            pg as u64,
+            vmm::FLAG_PRESENT | vmm::FLAG_WRITE | vmm::FLAG_USER,
+        ) != 0
+        {
+            pmm::free_page_rust(pg);
+            return 0;
+        }
+        if is_stack && page < (*cur).stack_dyn_bottom {
+            (*cur).stack_dyn_bottom = page;
+        }
+        1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_sbrk(inc: i64) -> u64 {
+    let cpu = smp::smp_cpu_index_rust();
+    let fl = sched_lock_acquire();
+    let cur = if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+        unsafe { CURRENT_CPU[cpu as usize] }
+    } else {
+        core::ptr::null_mut()
+    };
+    if cur.is_null() || unsafe { (*cur).cr3 == 0 || (*cur).heap_brk == 0 } {
+        sched_lock_release(fl);
+        return u64::MAX;
+    }
+    let old = unsafe { (*cur).heap_brk };
+    if inc == 0 {
+        sched_lock_release(fl);
+        return old;
+    }
+    let new_brk = old.wrapping_add(inc as u64);
+    let heap_base = 0x4000_0000u64;
+    let heap_limit = 0x7F80_0000u64;
+    if new_brk < heap_base || new_brk > heap_limit {
+        sched_lock_release(fl);
+        return u64::MAX;
+    }
+    unsafe { (*cur).heap_brk = new_brk };
+    sched_lock_release(fl);
+    old
+}
