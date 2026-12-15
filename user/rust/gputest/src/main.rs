@@ -1066,8 +1066,23 @@ pub extern "C" fn _start() -> ! {
                         slp(250);
                         if rc == 0 {
                             trixie_irongfx::fx_check(&mut ws);
+                            // O fx_map acima desmapeia a arena inteira:
+                            // B (usada no sample_copy) precisa nascer de
+                            // novo antes de qualquer leitura pelo VA.
+                            let _ = trixie_irongfx::fx_surface_destroy(&mut b);
+                            let _ = trixie_irongfx::fx_surface_create2(
+                                &mut b,
+                                64,
+                                64,
+                                FX_FMT_DEPTH24,
+                            );
                             let mut wn2 = wn;
-                            if my_geo(tid, &mut wn2) && ws.w > 48 && ws.h > 48 {
+                            if my_geo(tid, &mut wn2)
+                                && ws.mapped != 0
+                                && !ws.base.is_null()
+                                && ws.w > 48
+                                && ws.h > 48
+                            {
                                 draw_quad(&mut ws);
                                 trixie_irongfx::fx_present(&mut ws);
                                 slp(350);
