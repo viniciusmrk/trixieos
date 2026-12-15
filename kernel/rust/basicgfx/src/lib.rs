@@ -1121,6 +1121,18 @@ fn init_inner(fb: *const FbInfo) {
             FLIP_REMAP_OK = ok;
         }
         FLIP_READY = if ready_cond && FLIP_REMAP_OK != 0 { 1 } else { 0 };
+        // DIAG #977 (tela preta no HW): destino do present vs scanout.
+        sl(b"[KLOG] BasicGfx: diag FRONT=\0");
+        shex(FRONT.addr as u32);
+        sl(b" FLIP_READY=\0");
+        shex(FLIP_READY as u32);
+        sl(b" GGTT0=\0");
+        shex(FLIP_GGTT[0]);
+        sl(b" GGTT1=\0");
+        shex(FLIP_GGTT[1]);
+        sl(b" GGTT2=\0");
+        shex(FLIP_GGTT[2]);
+        sl(b"\n\0");
         CLIP_X = 0;
         CLIP_Y = 0;
         CLIP_W = FRONT.width;

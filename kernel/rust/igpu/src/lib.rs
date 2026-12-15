@@ -480,9 +480,11 @@ pub unsafe extern "C" fn rs_igpu_cursor_regs(mmio: *mut u8, slot: u32) {
         return;
     }
     unsafe {
-        mwr(mmio, 0x70084, slot << 12);
-        mwr(mmio, 0x70088, (100u32 << 16) | 100u32);
+        // Ordem do i915 (i9xx_cursor_update_arm): CNTR, POS e
+        // BASE por ultimo (o write do BASE arma o update).
         mwr(mmio, 0x70080, 0x27);
+        mwr(mmio, 0x70088, (100u32 << 16) | 100u32);
+        mwr(mmio, 0x70084, slot << 12);
         let _ = mrd(mmio, 0x70080);
     }
 }
@@ -1958,6 +1960,30 @@ fn blt_init() {
                 sl2(b"[KLOG] IGPU: blitter BCS OK (fill+copy verificados)\n\0");
                 return;
             }
+            // DIAG #977: separa "comandos nao chegaram a DRAM" de
+            // "executaram mas nao escreveram": ring[0] pos-clflush
+            // deve ser o XY_COLOR_BLT (0x94300004); PTEs relidos do HW.
+            clflush_range(ring_ptr() as *const u8, 512);
+            sl2(b"[KLOG] IGPU: blitter diag ring0=\0");
+            shex(ring_ptr().read_volatile());
+            sl2(b" ring1=\0");
+            shex(ring_ptr().add(1).read_volatile());
+            sl2(b" HEAD=\0");
+            shex(rd(BCS_HEAD));
+            sl2(b" TAIL=\0");
+            shex(rd(BCS_TAIL));
+            sl2(b" MODE=\0");
+            shex(rd(BCS_MI_MODE));
+            sl2(b"\n\0");
+            sl2(b"[KLOG] IGPU: blitter diag PTEs slot=\0");
+            sdec2(slot);
+            for k in 0..7u32 {
+                sl2(b" [\0");
+                sdec2(k);
+                sl2(b"]=\0");
+                shex((gtt as *mut u64).add((slot + k) as usize).read_volatile() as u32);
+            }
+            sl2(b"\n\0");
             sl2(b"[KLOG] IGPU: blitter self-test FALHOU st=\0");
             sdec2((-st) as u32);
             sl2(b" scratch[0]=\0");
@@ -2294,6 +2320,16 @@ fn drv_init(blt_test: i32) {
                     dump_ggtt_summary(surf);
                     if blt_test != 0 {
                         plane_adopt();
+                        // DIAG #977 (tela preta): o que o HW esta'
+                        // escaneando de fato (SURFLIVE) e o CONF do
+                        // pipe A vs transcoder EDP.
+                        sl2(b"[KLOG] IGPU: diag SURFLIVE_A=\0");
+                        shex(rd(0x701AC));
+                        sl2(b" PIPEACONF=\0");
+                        shex(rd(0x70008));
+                        sl2(b" TRANSEDPCONF=\0");
+                        shex(rd(0x6F008));
+                        sl2(b"\n\0");
                     } else {
                         sl2(b"[KLOG] IGPU: plane primario nao adotado (cmdline igpu_blt=0)\n\0");
                     }
