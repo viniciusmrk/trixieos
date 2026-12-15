@@ -1548,19 +1548,21 @@ fn pump_one(from_submit: i32) -> u32 {
 /// Espera de ~10ms/tick em pauses com sched_yield entre lotes.
 fn wait_ticks(n: i32) {
     unsafe {
-        let mut total = n * 250000;
-        let mut done = 0i32;
-        while done < total {
-            let chunk = if total - done > 100000 { 100000 } else { total - done };
-            for _ in 0..chunk {
-                pause();
+        // Espera por RELOGIO (ticks do sistema, 10ms/tick), nao por
+        // contagem de pause: em HW lento, 250k pauses/tick viravam
+        // centenas de ms descontrolados segurando a thread de
+        // servico USB (mouse congelado = "sistema travando" #910).
+        let t0 = (ops().ticks)();
+        loop {
+            if (ops().ticks)().wrapping_sub(t0) >= n as u64 {
+                break;
             }
-            done += chunk;
             if (ops().sched_running)() != 0 {
                 (ops().yield_)();
+            } else {
+                pause();
             }
         }
-        let _ = &mut total;
     }
 }
 unsafe extern "C" fn wait_ticks_cb(n: i32) {
@@ -1591,7 +1593,11 @@ fn cmd_submit(lo: u32, hi: u32, status: u32, control: u32, out_cc: *mut u32, out
         let mut result = -1i32;
         let (mut my_cc, mut my_slot) = (0xFFu32, 0u32);
         let mut timed_out = 1i32;
-        for _ in 0..3000000 {
+        // Teto por TEMPO (~50ms), nao por iteracoes: bombear eventos
+        // sem limite (3M) prendia a thread de servico drenando o
+        // event ring durante recovery (#910: mouse congelado).
+        let t0 = (ops().ticks)();
+        loop {
             pump_one(1);
             let (cnt, lcc, lslot) = snap_cmd();
             if cnt != seq0 && (expect_slot == 0 || lslot == expect_slot) {
@@ -1599,6 +1605,9 @@ fn cmd_submit(lo: u32, hi: u32, status: u32, control: u32, out_cc: *mut u32, out
                 my_slot = lslot;
                 result = if lcc == 1 { 0 } else { -1 };
                 timed_out = 0;
+                break;
+            }
+            if (ops().ticks)().wrapping_sub(t0) > 5 {
                 break;
             }
             pause();
