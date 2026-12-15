@@ -15,9 +15,11 @@ fn panic_handler(_info: &PanicInfo) -> ! {
 }
 
 mod acpi;
+mod app;
 mod blk;
 mod console;
 mod driver;
+mod elfexec;
 mod ext2;
 mod font8x16;
 mod gdt;

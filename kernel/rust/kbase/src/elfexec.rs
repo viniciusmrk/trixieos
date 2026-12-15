@@ -1,0 +1,182 @@
+//! Carregador ELF de usuário (porta de elf.c): PT_LOADs em novo
+//! PML4, BSS sob demanda (demand pager), pilha de 64KB no topo
+//! de 2GB (cresce até 4MB via fault).
+
+use crate::ext2;
+use crate::heap;
+use crate::kstring;
+use crate::pmm;
+use crate::vmm;
+
+const PT_LOAD: u32 = 1;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+
+#[repr(C, packed)]
+struct Elf64Ehdr {
+    e_ident: [u8; 16],
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+}
+
+#[repr(C, packed)]
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+#[no_mangle]
+pub extern "C" fn elf_load_user(
+    path: *const u8,
+    entry_out: *mut u64,
+    pml4_out: *mut u64,
+    stack_top_out: *mut u64,
+    bss_ranges: *mut [u64; 2],
+    bss_n_out: *mut i32,
+) -> i32 {
+    unsafe {
+        if !bss_n_out.is_null() {
+            *bss_n_out = 0;
+        }
+        let mut st = crate::ext2::VfsStat {
+            inode: 0,
+            typ: 0,
+            size: 0,
+        };
+        if ext2::vfs_stat(path, &mut st) != 0 {
+            return -1;
+        }
+        if (st.size as usize) < core::mem::size_of::<Elf64Ehdr>() || st.size > 32 * 1024 * 1024 {
+            return -1;
+        }
+        let buf = heap::kmalloc(st.size as usize);
+        if buf.is_null() {
+            return -1;
+        }
+        let rd = ext2::vfs_read(path, buf, st.size as usize);
+        if rd < st.size as i32 {
+            heap::kfree(buf);
+            return -1;
+        }
+        let eh = buf as *const Elf64Ehdr;
+        if (*eh).e_ident[0] != 0x7F
+            || (*eh).e_ident[1] != b'E'
+            || (*eh).e_ident[2] != b'L'
+            || (*eh).e_ident[3] != b'F'
+        {
+            heap::kfree(buf);
+            return -1;
+        }
+        if (*eh).e_phentsize as usize != core::mem::size_of::<Elf64Phdr>() {
+            heap::kfree(buf);
+            return -1;
+        }
+        let pml4 = vmm::vmm_new_user_pml4();
+        if pml4.is_null() {
+            heap::kfree(buf);
+            return -1;
+        }
+        for i in 0..(*eh).e_phnum {
+            let ph = (buf.add((*eh).e_phoff as usize + i as usize * (*eh).e_phentsize as usize))
+                as *const Elf64Phdr;
+            if (*ph).p_type != PT_LOAD {
+                continue;
+            }
+            let seg_start = (*ph).p_vaddr & !0xFFFu64;
+            let seg_end = ((*ph).p_vaddr + (*ph).p_memsz + 0xFFF) & !0xFFFu64;
+            let mut file_end = ((*ph).p_vaddr + (*ph).p_filesz + 0xFFF) & !0xFFFu64;
+            if file_end > seg_end {
+                file_end = seg_end;
+            }
+            let mut flags = vmm::FLAG_PRESENT | vmm::FLAG_USER;
+            if (*ph).p_flags & PF_W != 0 {
+                flags |= vmm::FLAG_WRITE;
+            }
+            let _ = PF_X;
+            if file_end < seg_end && !bss_ranges.is_null() && !bss_n_out.is_null() && *bss_n_out < 4 {
+                let idx = *bss_n_out as usize;
+                (*bss_ranges.add(idx))[0] = file_end;
+                (*bss_ranges.add(idx))[1] = seg_end;
+                *bss_n_out += 1;
+            }
+            let mut va = seg_start;
+            while va < file_end {
+                let pg = pmm::alloc_page_rust();
+                if pg.is_null() {
+                    heap::kfree(buf);
+                    return -1;
+                }
+                kstring::memset(pg, 0, 4096);
+                if vmm::vmm_map_page_in(pml4, va, pg as u64, flags) != 0 {
+                    heap::kfree(buf);
+                    return -1;
+                }
+                va += 0x1000;
+            }
+            let mut off = 0u64;
+            while off < (*ph).p_filesz {
+                let va = (*ph).p_vaddr + off;
+                let pa = vmm::vmm_virt_to_phys_in(pml4, va);
+                if pa == 0 {
+                    off += 0x1000;
+                    continue;
+                }
+                let mut chunk = 0x1000u64 - (va & 0xFFF);
+                if chunk > (*ph).p_filesz - off {
+                    chunk = (*ph).p_filesz - off;
+                }
+                kstring::memcpy(
+                    pa as *mut u8,
+                    buf.add((*ph).p_offset as usize + off as usize),
+                    chunk as usize,
+                );
+                off += chunk;
+            }
+        }
+        let stack_top = 0x0000_0000_8000_0000u64;
+        let mut va = stack_top - 16 * 0x1000;
+        while va < stack_top {
+            let pg = pmm::alloc_page_rust();
+            if pg.is_null() {
+                heap::kfree(buf);
+                return -1;
+            }
+            kstring::memset(pg, 0, 4096);
+            vmm::vmm_map_page_in(
+                pml4,
+                va,
+                pg as u64,
+                vmm::FLAG_PRESENT | vmm::FLAG_WRITE | vmm::FLAG_USER,
+            );
+            va += 0x1000;
+        }
+        if !entry_out.is_null() {
+            *entry_out = (*eh).e_entry;
+        }
+        if !pml4_out.is_null() {
+            *pml4_out = pml4 as u64;
+        }
+        if !stack_top_out.is_null() {
+            *stack_top_out = stack_top;
+        }
+        heap::kfree(buf);
+        0
+    }
+}
