@@ -39,5 +39,6 @@ mod sched;
 mod serial;
 mod smp;
 mod spinlock;
+mod syscall;
 mod timer;
 mod vmm;
