@@ -9,7 +9,6 @@
 #include <kernel/timer.h>
 #include <kernel/vmm.h>
 #include <kernel/vfs.h>
-#include <kernel/drivers/video/basicgfx.h>
 
 static uint64_t kernel_cr3;
 

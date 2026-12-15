@@ -8,7 +8,6 @@
 #include <kernel/lapic.h>
 #include <kernel/port.h>
 #include <kernel/sched.h>
-#include <kernel/drivers/video/basicgfx.h>
 #include <kernel/drivers/gpu/igpu.h>
 #include <kernel/smp.h>
 #include <stdint.h>

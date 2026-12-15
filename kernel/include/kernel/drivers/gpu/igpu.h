@@ -6,6 +6,24 @@
  * no padrao intel_ring_begin/advance do i915; o driver de
  * hardware (probe/GGTT/cursor) continua igpu_* abaixo. */
 
+/* Tipos publicos do IronGFX no kernel. O winbuf e opaco para os
+ * chamadores: geometria, GGTT, VA de CPU, dirty e mapeamento so sao
+ * acessados pelas operacoes irongfx_winbuf_* da fachada. */
+typedef struct {
+    uint32_t *addr;
+    uint32_t width, height, pitch, bpp;
+    uint8_t rpos, rsz, gpos, gsz, bpos, bsz;
+} irongfx_fb_t;
+typedef struct { uint64_t ops, timeouts, max_backlog, drain_cycles, flush_seq, done_seq, backlog, tsc_hz; uint64_t flips; uint32_t flip_on; uint32_t pad; uint64_t gpu_batches; uint64_t gpu_fallbacks; uint64_t present_rechecks; uint64_t gpu_win_blits; uint64_t gpu_win_cpu; uint64_t gpu_busy_tsc; uint64_t gpu_bmp_blits; uint64_t ggtt_free_slots; uint64_t ggtt_total_slots; uint64_t stolen_mb; } irongfx_render_stats_t;
+typedef struct irongfx_winbuf irongfx_winbuf_t;
+typedef struct {
+    uint32_t w, h, pitch, ggtt, gen;
+    uint8_t *buf; /* base no VA do kernel (mapa de paginas/GPU flush) */
+    int dirty;
+    int user_mapped;
+    int owner_tid;
+} irongfx_winbuf_info_t;
+
 void igpu_init(int blt_test); /* blt_test!=0 roda self-test do BCS (padrao; igpu_blt=0 desliga) */
 int igpu_present(void);
 uint16_t igpu_device_id(void);
@@ -79,7 +97,7 @@ int irongfx_render_enqueue_rect(int x, int y, int w, int h, uint32_t rgb);
 int irongfx_render_enqueue_text(int x, int y, const char *s, uint32_t fg, uint32_t bg);
 int irongfx_render_enqueue_putpx(int x, int y, uint32_t rgb);
 int irongfx_render_enqueue_bmp(const char *path, int x, int y, int w, int h, int radius);
-int irongfx_render_enqueue_blit(void *wb, int x, int y);
+int irongfx_render_enqueue_blit(irongfx_winbuf_t *wb, int x, int y);
 void irongfx_render_flush_wait(void);
 void irongfx_render_drain(void);
 void irongfx_render_set_clip(int x, int y, int w, int h);
@@ -87,9 +105,65 @@ void irongfx_render_reset_clip(void);
 int irongfx_render_clip_state(int *x0, int *y0, int *x1, int *y1);
 void irongfx_present(void);
 void irongfx_present_rect(int x, int y, int w, int h);
-int irongfx_winbuf_blit_gpu(void *wb, int x, int y);
+int irongfx_winbuf_blit_gpu(irongfx_winbuf_t *wb, int x, int y);
 void igpu_cursor_set_pos(int x, int y);
 void igpu_handle_irq(void); /* vetor 50 (MSI vblank); noop sem GPU/MSI */
 uint32_t igpu_rps_request(uint32_t mhz); /* pede freq da GT (clamp 200..950); devolve CAGF */
 uint32_t igpu_rps_freq(void); /* ultima leitura do CAGF (MHz), 0 = sem RPS */
+
+/* ---- Fachada publica completa do IronGFX no kernel ----
+ * Responsabilidade da API grafica: desenho, apresentacao, fila,
+ * winbufs/superficies, consultas e ciclo de vida do framebuffer.
+ * O BasicGfx e apenas o executor generico chamado por esta camada. */
+void irongfx_init(const irongfx_fb_t *fb);
+int irongfx_load_psf2(const char *path);
+void irongfx_set_render_offload_override(int v);
+uint32_t irongfx_width(void);
+uint32_t irongfx_height(void);
+void irongfx_get_fb(irongfx_fb_t *out);
+uint32_t irongfx_back_ggtt(void);
+uint32_t irongfx_back_pitch(void);
+int irongfx_back_surface(uint8_t **out_va);
+void irongfx_set_flip_hold(int h);
+void irongfx_render_stats(irongfx_render_stats_t *o);
+irongfx_winbuf_t *irongfx_winbuf_create(uint32_t w, uint32_t h);
+void irongfx_winbuf_destroy(irongfx_winbuf_t *wb);
+void irongfx_winbuf_bind(irongfx_winbuf_t *wb);
+void irongfx_winbuf_unbind(void);
+void irongfx_winbuf_blit(irongfx_winbuf_t *wb, int x, int y);
+void irongfx_winbuf_blit_clip(irongfx_winbuf_t *wb, int x, int y, int cx0, int cy0, int cx1, int cy1);
+void irongfx_winbuf_clear_dirty(irongfx_winbuf_t *wb);
+void irongfx_winbuf_free_zombies_for(int owner_tid);
+int irongfx_winbuf_is_dirty(irongfx_winbuf_t *wb);
+int irongfx_winbuf_get_info(irongfx_winbuf_t *wb, irongfx_winbuf_info_t *out);
+void irongfx_winbuf_mark_dirty(irongfx_winbuf_t *wb);
+void irongfx_winbuf_mark_user_mapped(irongfx_winbuf_t *wb, int owner_tid);
+void irongfx_winbuf_prepare_present(irongfx_winbuf_t *wb);
+void irongfx_winbuf_prepare_display(irongfx_winbuf_t *wb);
+void irongfx_winbuf_copy_contents(irongfx_winbuf_t *dst, irongfx_winbuf_t *src, uint32_t w, uint32_t h);
+void irongfx_winbuf_flush_rect(irongfx_winbuf_t *wb, int x, int y, int w, int h);
+
+/* ---- Objetos IronGFX do kernel (ctx/superficies/filas) ----
+ * As tabelas e o ciclo de vida vivem em kernel/src/irongfx.c: o
+ * IronGFX e o dono dos handles; syscall.c so traduz ponteiros de
+ * usuario, consulta o registro de janelas e despacha. Assim uma
+ * correcao aqui vale para todo executor de video (BasicGfx hoje,
+ * Bochs/futuros amanha) sem tocar nos chamadores. */
+typedef struct { uint64_t va; uint32_t w,h,pitch; uint32_t gpu; uint32_t gen; uint32_t pad; } fx_info_t;
+#define FX_ARENA_VA 0x10000000ULL
+#define FX_ARENA_PAGES 16384u
+#define FX_QUEUE_MAX 8
+#define FX_ENGINE_BCS 0
+#define FX_ENGINE_RCS 1
+int irongfx_surface_create_impl(uint32_t w, uint32_t h, uint32_t bpp, uint32_t format, fx_info_t *o);
+int irongfx_surface_resolve_arb(uint32_t gen, int owner, uint32_t *ggtt, uint32_t *pitch, int *w, int *h, uint64_t *va);
+int irongfx_surface_destroy_handle(uint32_t gen, int owner, int server_tid);
+void irongfx_surfaces_free_owner(int owner);
+uint32_t irongfx_ctx_alloc_handle(int owner);
+int irongfx_handle_validate(uint32_t hnd, int owner);
+void irongfx_ctxs_free_owner(int owner);
+uint32_t irongfx_queue_create_handle(int owner, int engine);
+int irongfx_queue_check(uint32_t gen, int owner); /* engine se dono ok, senao -1 */
+int irongfx_queue_destroy_handle(uint32_t gen, int owner);
+void irongfx_queues_free_owner(int owner);
 #endif

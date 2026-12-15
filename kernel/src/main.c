@@ -18,7 +18,6 @@
 #include <kernel/driver.h>
 #include <kernel/module.h>
 #include <kernel/console.h>
-#include <kernel/drivers/video/basicgfx.h>
 #include <kernel/drivers/video/bochs.h>
 #include <kernel/acpi.h>
 #include <kernel/lapic.h>
@@ -427,8 +426,8 @@ void kmain(uint32_t magic, uint32_t info_addr) {
                             boot_step("iGPU probe: OK", 0x007CFC00);
     /* Fila de render: render_offload=off/on forca (padrao: off se BCS ok) */
     { const char *cl = find_cmdline((void *)(uint64_t)g_mb_info);
-      if (cmdline_has_token(cl, "render_offload=off")) basicgfx_set_render_offload_override(0);
-      else if (cmdline_has_token(cl, "render_offload=on")) basicgfx_set_render_offload_override(1); }
+      if (cmdline_has_token(cl, "render_offload=off")) irongfx_set_render_offload_override(0);
+      else if (cmdline_has_token(cl, "render_offload=on")) irongfx_set_render_offload_override(1); }
     bochs_gpu_init(); /* GPU virtual QEMU (Bochs): mesmo papel do igpu na fila */
     lapic_init(acpi_lapic_addr()); boot_step("LAPIC: OK", 0x007CFC00);
     ioapic_init(acpi_ioapic_addr()); boot_step("IOAPIC: OK", 0x007CFC00);
@@ -583,13 +582,13 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     console_init(g_fb.addr, g_fb.width, g_fb.height, g_fb.pitch, g_fb.bpp,
                  g_fb.red_pos, g_fb.red_size, g_fb.green_pos, g_fb.green_size, g_fb.blue_pos, g_fb.blue_size);
     {
-        basicgfx_fb_t fbi = { .addr=g_fb.addr, .width=g_fb.width, .height=g_fb.height, .pitch=g_fb.pitch, .bpp=g_fb.bpp,
+        irongfx_fb_t fbi = { .addr=g_fb.addr, .width=g_fb.width, .height=g_fb.height, .pitch=g_fb.pitch, .bpp=g_fb.bpp,
                          .rpos=g_fb.red_pos, .rsz=g_fb.red_size, .gpos=g_fb.green_pos, .gsz=g_fb.green_size, .bpos=g_fb.blue_pos, .bsz=g_fb.blue_size };
-        basicgfx_init(&fbi);
-        if(basicgfx_load_psf2("/system/fonts/font.psf")!=0)
-            basicgfx_load_psf2("/boot/font.psf");
+        irongfx_init(&fbi);
+        if(irongfx_load_psf2("/system/fonts/font.psf")!=0)
+            irongfx_load_psf2("/boot/font.psf");
     }
-    boot_step("BasicGfx/console: OK", 0x007CFC00);
+    boot_step("IronGFX/BasicGfx: OK", 0x007CFC00);
 
     for(volatile int d=0; d<1000000; ++d) __asm__ volatile("pause");
     klog("TrixieOS: sleep_ms OK");
@@ -836,12 +835,12 @@ void kmain(uint32_t magic, uint32_t info_addr) {
                     serial_write("mount "); serial_write(vfs_mount_info()); serial_write("\n"); cy+=16;
                 } else if (strcmp(line, "gfx") == 0) {
                     char b[16];
-                    fb_draw_string(cx, cy, "basicgfx: ", 0x00D0D0D0, 0x00101828);
-                    u32_to_dec(b, basicgfx_width()); fb_draw_string(cx+56, cy, b, 0x00FFD700, 0x00101828);
+                    fb_draw_string(cx, cy, "irongfx: ", 0x00D0D0D0, 0x00101828);
+                    u32_to_dec(b, irongfx_width()); fb_draw_string(cx+56, cy, b, 0x00FFD700, 0x00101828);
                     fb_draw_string(cx+56+32, cy, "x", 0x00D0D0D0, 0x00101828);
-                    u32_to_dec(b, basicgfx_height()); fb_draw_string(cx+56+48, cy, b, 0x00FFD700, 0x00101828);
+                    u32_to_dec(b, irongfx_height()); fb_draw_string(cx+56+48, cy, b, 0x00FFD700, 0x00101828);
                     fb_draw_string(cx+56+96, cy, " backbuffer OK", 0x007CFC00, 0x00101828);
-                    serial_write("basicgfx ok\n"); cy += 16;
+                    serial_write("irongfx ok\n"); cy += 16;
                 } else if (strcmp(line, "gtest") == 0) {
                     irongfx_sync_from_front();
                     irongfx_fill_rect(420, 80, 220, 100, 0x00336699);

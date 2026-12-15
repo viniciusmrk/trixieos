@@ -1,5 +1,4 @@
 #include <kernel/logapp.h>
-#include <kernel/drivers/video/basicgfx.h>
 #include <kernel/drivers/gpu/igpu.h>
 #include <kernel/serial.h>
 #include <kernel/string.h>

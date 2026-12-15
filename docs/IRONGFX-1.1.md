@@ -81,7 +81,7 @@ build/HW. `FX_ERR_GPU` segue p/ "engine existe, falhou/indisponivel".
   sentinela; telemetria busy ja existe pos-1.0).
 - `syscall.c`: tabelas `fx_queues[8]` (dono, engine, gen) no padrao
   de `fx_surfs`; resolve superificies como o caso 84; submit sob
-  `basicgfx_lock()` reutilizando `irongfx_begin/emit_*/end_fence`;
+  `irongfx_lock()` reutilizando `irongfx_begin/emit_*/end_fence`;
   clflush das origens (padrao 84). Nenhuma espera sob lock: wait
   (98) dorme fora de qualquer lock.
 - `libirongfx`: `fx_queue_create/destroy/submit/fence_wait`,

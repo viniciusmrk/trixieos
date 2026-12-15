@@ -48,11 +48,13 @@ USB xHCI: o driver xHCI genérico inicializa o controlador (ownership universal,
 
 USB EHCI: o driver EHCI genérico inicializa o controlador (reset, periodic list, async list), enumera dispositivos, e implementa usb_hcd_ops_t. Ele cobre dispositivos USB 2.0. EHCI/UHCI são detectados, mas MSC sobre EHCI/UHCI ainda não está implementado; boot por USB depende de caminho xHCI no estado atual.
 
-## 7. BASICGFX MADURO (NÚCLEO DA CAMADA GRÁFICA)
+## 7. IRONGFX (API PÚBLICA) + BASICGFX (EXECUTOR)
 
-O basicgfx é o núcleo da camada gráfica. Ele é bem maduro, com todos os recursos necessários para uma GUI moderna. O basicgfx tem framebuffer (GOP via Multiboot2 tag 8), double buffer (back buffer em RAM, front buffer na tela), dirty rects (múltiplos, com merge), SSE2 (swap, fill, blending), blending (alpha, add, multiply, screen, overlay), anti-aliasing (Wu para linhas, cobertura para formas), texto bitmap 4-bit alpha, imagens (blit, blit_scaled bilinear), paths (Bézier, fill scanline), gradientes (linear, radial, com dithering Bayer 4×4), cantos arredondados, sombras (alpha), temas (default, dark). O basicgfx é embutido no kernel (não módulo) e inicializado na Fase C do boot.
+O IronGFX é a API pública de desenho/apresentação do kernel e de userspace: superfícies mapeadas, damage, filas/fences, submissões copy/fill/present e decisão CPU×GPU. As syscalls, o boot, a IPI de render e o servidor gráfico chamam apenas `irongfx_*`/`fx_*`.
 
-O basicgfx tem API bem definida (basicgfx_set_buffer, basicgfx_swap_buffers, basicgfx_mark_dirty, basicgfx_clear, basicgfx_put_pixel, basicgfx_fill_rect, basicgfx_fill_circle, basicgfx_draw_line, basicgfx_draw_line_aa, basicgfx_fill_gradient_linear, basicgfx_fill_gradient_radial, basicgfx_draw_text, basicgfx_draw_image, basicgfx_blit, basicgfx_blit_scaled, basicgfx_fill_path, basicgfx_set_clip, basicgfx_set_blend). O basicgfx usa stride dinâmico (pitch / 4), nunca assume 1024x768. Ele suporta múltiplas resoluções (Full HD, HD, 1366x768, 1024x768) via tag 8 do Multiboot2.
+O BasicGfx é só o driver executor genérico de framebuffer, chamado pela fachada IronGFX: GOP via Multiboot2 tag 8, front/back buffers, winbufs, primitivas básicas por CPU/fallback, fila básica de renderização e plumbing de present/flip de baixo nível. Ele não é a API pública nem dono das decisões de submissão/aceleração; quando há BCS disponível, o IronGFX/IGPU executa copy/fill/present pela GPU.
+
+O executor usa stride dinâmico (pitch), nunca assume 1024x768. Ele suporta múltiplas resoluções (Full HD, HD, 1366x768, 1024x768) via tag 8 do Multiboot2.
 
 ## 8. GUI INSPIRADA NO MACOS
 
