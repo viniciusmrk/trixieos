@@ -1,0 +1,15 @@
+[package]
+name = "trixie-kbase"
+version = "0.1.0"
+edition = "2021"
+description = "Primitivas do kernel TrixieOS em Rust: string, serial+bootlog, spinlock, heap, timer/RTC, console fb, panic/klog, logapp"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = false

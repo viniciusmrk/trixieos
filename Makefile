@@ -57,8 +57,10 @@ RS_PCI_DIR := kernel/rust/pci
 RS_PCI_LIB := $(RS_PCI_DIR)/target/x86_64-unknown-none/release/libtrixie_pci.a
 RS_IRONGFX_DIR := kernel/rust/irongfx
 RS_IRONGFX_LIB := $(RS_IRONGFX_DIR)/target/x86_64-unknown-none/release/libtrixie_irongfx_kernel.a
-OBJS_NORAM += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB)
-OBJS += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB)
+RS_KBASE_DIR := kernel/rust/kbase
+RS_KBASE_LIB := $(RS_KBASE_DIR)/target/x86_64-unknown-none/release/libtrixie_kbase.a
+OBJS_NORAM += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB) $(RS_KBASE_LIB)
+OBJS += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_PMM_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB) $(RS_KBASE_LIB)
 
 vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
 
@@ -160,6 +162,9 @@ $(RS_PCI_LIB): $(RS_PCI_DIR)/src/lib.rs $(RS_PCI_DIR)/Cargo.toml
 
 $(RS_IRONGFX_LIB): $(RS_IRONGFX_DIR)/src/lib.rs $(RS_IRONGFX_DIR)/Cargo.toml
 	cd $(RS_IRONGFX_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
+
+$(RS_KBASE_LIB): $(wildcard $(RS_KBASE_DIR)/src/*.rs) $(RS_KBASE_DIR)/Cargo.toml
+	cd $(RS_KBASE_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
 
 # Modulo Intel no contrato attic: crate Rust em code-model=small
 # (texto so' com relocs relativos; ponteiros absolutos em dados
