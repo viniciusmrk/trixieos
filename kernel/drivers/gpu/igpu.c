@@ -24,7 +24,7 @@ typedef struct {
     void (*map_mmio)(uint64_t addr, uint64_t sz);
     void *(*alloc_page)(void);
     void (*free_page)(void *p);
-    uint64_t (*virt_to_phys)(uint64_t virt);
+    void *(*alloc_pages)(uint32_t count);
 } igpu_ops_t;
 
 static void op_dev_at(int idx, uint8_t *out){
@@ -48,7 +48,7 @@ static const igpu_ops_t igpu_ops = {
     .map_mmio = op_map_mmio,
     .alloc_page = pmm_alloc_page,
     .free_page = pmm_free_page,
-    .virt_to_phys = vmm_virt_to_phys,
+    .alloc_pages = pmm_alloc_pages,
 };
 
 static igpu_exports_t g_exp;

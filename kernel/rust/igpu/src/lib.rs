@@ -742,7 +742,7 @@ pub struct IgpuOps {
     pub map_mmio: unsafe extern "C" fn(u64, u64),
     pub alloc_page: unsafe extern "C" fn() -> *mut u8,
     pub free_page: unsafe extern "C" fn(*mut u8),
-    pub virt_to_phys: unsafe extern "C" fn(u64) -> u64,
+    pub alloc_pages: unsafe extern "C" fn(u32) -> *mut u8,
 }
 static mut IOPS: Option<IgpuOps> = None;
 fn iops() -> &'static IgpuOps {
@@ -815,13 +815,12 @@ static mut PRI_ADOPTED: i32 = 0;
 static mut GGTT_ALLOC_READY: i32 = 0;
 static GGTT_LOCK: AtomicU32 = AtomicU32::new(0);
 
-#[repr(align(4096))]
-struct Page4096([u32; 1024]);
-#[repr(align(4096))]
-struct Ring16k([u32; 4096]);
-static mut BLT_RING: Ring16k = Ring16k([0; 4096]);
-static mut BLT_SCRATCH: Page4096 = Page4096([0; 1024]);
-static mut BLT_FENCE: Page4096 = Page4096([0; 1024]);
+// Buffers de DMA alocados em runtime (nunca estaticos): paginas
+// PMM identidade VA==phys por construcao — o phys do GGTT sai
+// direto do ponteiro, sem traducao VA->phys no escuro.
+static mut BLT_RING_PG: *mut u32 = core::ptr::null_mut();
+static mut BLT_SCRATCH_PG: *mut u32 = core::ptr::null_mut();
+static mut BLT_FENCE_PG: *mut u32 = core::ptr::null_mut();
 static mut BLT_FENCE_SRC_GGTT: u32 = 0;
 static mut BLT_FENCE_DST_GGTT: u32 = 0;
 static mut BLT_FENCE_SEQ: u32 = 0;
@@ -855,11 +854,9 @@ const BLT_HWS_PGA: u32 = 0x4280; // GEN7: pagina de status do BCS
 // primaria de conclusao; mailbox (MI_STORE) fica como fallback.
 static mut BLT_HWSP_OK: i32 = 0;
 static mut BLT_HWSP_GGTT: u32 = 0;
-#[repr(align(4096))]
-struct HwspPage([u32; 1024]);
-static mut BLT_HWSP: HwspPage = HwspPage([0; 1024]);
+static mut BLT_HWSP_PG: *mut u8 = core::ptr::null_mut();
 fn hwsp_seq() -> u32 {
-    unsafe { (core::ptr::addr_of!(BLT_HWSP) as *const u32).add(0x100 / 4).read_volatile() }
+    unsafe { (BLT_HWSP_PG as *const u32).add(0x100 / 4).read_volatile() }
 }
 
 // ---- RPS: pedido de frequencia da GT (GEN6_RPNSWREQ) ----
@@ -1261,7 +1258,7 @@ fn cursor_init() {
             clflush_range(CUR_PG[k] as *const u8, 4096);
         }
         for k in 0..4 {
-            (gtt as *mut u64).add((slot + k as u32) as usize).write_volatile(((iops().virt_to_phys)(CUR_PG[k] as u64)) | 1);
+            (gtt as *mut u64).add((slot + k as u32) as usize).write_volatile((CUR_PG[k] as u64) | 1);
         }
         core::arch::asm!("sfence", options(nostack));
         rs_igpu_ggtt_invalidate(MMIO_BASE);
@@ -1279,13 +1276,13 @@ fn cursor_init() {
 
 // ---- BCS batch ----
 fn ring_ptr() -> *mut u32 {
-    unsafe { (&raw mut BLT_RING) as *mut u32 }
+    unsafe { BLT_RING_PG }
 }
 fn scratch_ptr() -> *mut u32 {
-    unsafe { (&raw mut BLT_SCRATCH) as *mut u32 }
+    unsafe { BLT_SCRATCH_PG }
 }
 fn fence_ptr() -> *mut u32 {
-    unsafe { (&raw mut BLT_FENCE) as *mut u32 }
+    unsafe { BLT_FENCE_PG }
 }
 fn account_busy() {
     unsafe {
@@ -1770,7 +1767,7 @@ fn ring_start() -> i32 {
         {
             // Pagina zerada ANTES do registro: linha de base do poll
             // (o dump vivo do i915 mostra seqno inicial em +0x100).
-            core::ptr::write_bytes(core::ptr::addr_of!(BLT_HWSP) as *mut u8, 0, 4096);
+            core::ptr::write_bytes(BLT_HWSP_PG, 0, 4096);
             sfence();
             // set_hwsp do i915 grava o OFFSET GGTT DA PAGINA inteira
             // (i915_ggtt_offset(status_page.vma)) — nao o offset do
@@ -1891,6 +1888,17 @@ fn blt_init() {
         BLT_OK = 0;
         BLT_DEAD = 0;
         BLT_TAIL_OFF = 0;
+        // DMA do BCS alocado sob demanda: ring contiguo 16KB +
+        // paginas de scratch/fence/hwsp (phys = VA, identidade PMM).
+        BLT_RING_PG = (iops().alloc_pages)(4) as *mut u32;
+        BLT_SCRATCH_PG = (iops().alloc_page)() as *mut u32;
+        BLT_FENCE_PG = (iops().alloc_page)() as *mut u32;
+        BLT_HWSP_PG = (iops().alloc_page)();
+        if BLT_RING_PG.is_null() || BLT_SCRATCH_PG.is_null() || BLT_FENCE_PG.is_null() || BLT_HWSP_PG.is_null() {
+            sl2(b"[KLOG] IGPU: blitter: sem paginas p/ ring/scratch/fence/hwsp\n\0");
+            BLT_DEAD = 1;
+            return;
+        }
         sl2(b"[KLOG] IGPU: blitter BCS: init (self-test)\n\0");
         let gtt = MMIO_BASE.add(0x200000) as *mut u32;
         let mut slot = 0u32;
@@ -1913,10 +1921,10 @@ fn blt_init() {
             sl2(b"[KLOG] IGPU: blitter: sem 7 slots GGTT livres\n\0");
             return;
         }
-        let ring_phys = (iops().virt_to_phys)(ring_ptr() as u64);
-        let scratch_phys = (iops().virt_to_phys)(scratch_ptr() as u64);
-        let fence_phys = (iops().virt_to_phys)(fence_ptr() as u64);
-        let hwsp_phys = (iops().virt_to_phys)(core::ptr::addr_of!(BLT_HWSP) as u64);
+        let ring_phys = ring_ptr() as u64;
+        let scratch_phys = scratch_ptr() as u64;
+        let fence_phys = fence_ptr() as u64;
+        let hwsp_phys = BLT_HWSP_PG as u64;
         sl2(b"[KLOG] IGPU: blitter phys ring=\0");
         shex((ring_phys >> 32) as u32);
         shex(ring_phys as u32);

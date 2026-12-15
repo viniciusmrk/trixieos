@@ -96,6 +96,8 @@ static int elf_load_drv(const uint8_t *elf, size_t elfsz, void *api, uint8_t **o
     const Elf64_Ehdr *e = (const Elf64_Ehdr*)elf;
     if (!(e->e_ident[0]==0x7f && e->e_ident[1]=='E' && e->e_ident[2]=='L' && e->e_ident[3]=='F')) return -1;
     if (e->e_ident[4] != 2 || e->e_machine != 0x3E || e->e_type != 3) return -1; /* 64-bit, x86-64, ET_DYN */
+    if (e->e_phentsize != 56) return -1;
+    if (e->e_phoff > elfsz || (size_t)e->e_phnum * 56 > elfsz - e->e_phoff) return -1;
     const Elf64_Phdr *ph = (const Elf64_Phdr*)(elf + e->e_phoff);
     uint64_t minv = ~0ull, maxv = 0;
     const Elf64_Phdr *dyn = 0;

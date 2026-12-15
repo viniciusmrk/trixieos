@@ -22,6 +22,15 @@ mudou a convenção de nome e a disciplina de classificação.
 6. **Implementação em Rust** (padrão atual dos drivers embutidos),
    atrás de shim C fino quando precisar exportar símbolo C.
    Código DMA/MMIO compila em `-O0`.
+7. **DMA alocado, nunca estático**: buffers de DMA (ring, scratch,
+   fences) nascem de `alloc_page(s)` em runtime — o físico sai
+   direto do ponteiro (identidade PMM documentada), sem tradução
+   VA→phys no escuro e sem arrays gigantes na BSS do módulo.
+8. **Contrato com o loader**: ELF `ET_DYN` PIC; o loader aplica
+   apenas RELATIVE/GLOB_DAT/JUMP_SLOT (e 64/PC32/32 defensivos),
+   valida bounds de phdrs e `RELAENT`, resolve só a ksym mínima
+   (`memcpy`/`memset`/string) e chama `drv_entry(api)` uma vez.
+   Depois disso o módulo não toca o loader de novo.
 
 ## GPU (classe PCI 0x03)
 
