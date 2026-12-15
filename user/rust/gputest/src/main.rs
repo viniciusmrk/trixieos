@@ -542,16 +542,20 @@ pub extern "C" fn _start() -> ! {
                     g1 = px(&f, 4, 4);
                     g4 = px(&f, 60, 60);
                     va_ok = g1 == 0x334455 && g4 == 0x334455;
-                    let mut q: FxQueue = core::mem::zeroed();
-                    if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
-                        let op = FxOp {
-                            op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
-                            src_tid: f.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
-                        };
-                        gpu_ok = qsubmit_wait(&mut q, &op) == 0
-                            && px(&b, 4, 4) == 0x334455
-                            && px(&b, 60, 60) == 0x334455;
-                        let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                    let mut t: FxSurface = core::mem::zeroed();
+                    if trixie_irongfx::fx_surface_create2(&mut t, 64, 64, FX_FMT_ARGB8888) == 0 {
+                        let mut q: FxQueue = core::mem::zeroed();
+                        if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                            let op = FxOp {
+                                op: 1 /* COPY */, dst_tid: t.handle as i32, dx: 0, dy: 0,
+                                src_tid: f.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
+                            };
+                            gpu_ok = qsubmit_wait(&mut q, &op) == 0
+                                && px(&t, 4, 4) == 0x334455
+                                && px(&t, 60, 60) == 0x334455;
+                            let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                        }
+                        let _ = trixie_irongfx::fx_surface_destroy(&mut t);
                     }
                     let _ = trixie_irongfx::fx_surface_destroy(&mut f);
                 }
@@ -1042,6 +1046,15 @@ pub extern "C" fn _start() -> ! {
                     trixie_irongfx::fx_fill(&mut ws, 0, 0, qw, qh, 0xEEEEEE);
                     trixie_irongfx::fx_reset_clip(&mut ws);
                     trixie_irongfx::fx_present(&mut ws);
+                    // winclip-wb: o fill clipado pousou no winbuf?
+                    // (separa lib/pend do servidor/flip)
+                    {
+                        let wbv = sample_copy(&mut q, &b, 0, 10, 10);
+                        let mut ln = Line::new();
+                        ln.s(b"[KLOG] GPUTEST winclip-wb=");
+                        ln.hex6(wbv);
+                        ln.emit();
+                    }
                     slp(300);
                     let mut ok = false;
                     let (mut g1, mut g4) = (0u32, 0u32);
