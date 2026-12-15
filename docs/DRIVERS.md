@@ -69,6 +69,31 @@ mudou a convenção de nome e a disciplina de classificação.
 | USB host | 0x0C/0x03 | xHCI/EHCI/OHCI: rings, slots, enumeração | `usb_hcd_ops` |
 | Entrada | 0x09 / HID USB / PS2 | decodifica eventos de teclado/mouse | fila de eventos de entrada |
 
+## Essenciais embutidos vs `.drv` por vendor
+
+Alguns drivers são **essenciais e embutidos no kernel** — nunca
+`.drv` carregável:
+
+- **BasicGfx** (framebuffer GOP + executor genérico + fallback):
+  é o piso gráfico mínimo de toda máquina, com ou sem GPU vendor.
+  Sem ele não há console, boot gráfico nem fallback de desenho.
+- Núcleo (sched, VMM, PMM, heap, USB host essencial, AHCI de boot
+  quando aplicável pelo desenho atual): idem.
+
+Os **`.drv` de vendor são sob demanda, selecionados pelo match PCI
+em runtime** — a imagem pode conter vários, mas só o da máquina
+presente vincula:
+
+- máquina **Intel** → só o `.drv` Intel de GPU carrega; AMD/NVIDIA
+  nem são sondados (`pci_probe_all` só chama `probe` em match de
+  vendor/device/classe — vendor diferente falha antes do probe);
+- máquina **AMD/NVIDIA** → idem, só o `.drv` dela; o Intel é ignorado;
+- **nenhuma** GPU vendor reconhecida → sistema sobe no BasicGfx
+  embutido (GOP + desenho CPU), sem erro de boot.
+
+O mesmo vale para áudio/rede: o `.drv` só vincula com o hardware
+presente; ausente, o subsistema sobe sem aquele dispositivo.
+
 ## Regra de decisão
 
 1. A **classe PCI** escolhe o subsistema (`DRV_SUB_*`).

@@ -154,7 +154,9 @@ int pci_probe_all(void) {
                 ++bound;
                 serial_write("[KLOG] DRIVER bind ");
                 serial_write(d->name);
-                serial_write("\n");
+                serial_write(" (");
+                serial_write(driver_subsystem_name(d->subsystem));
+                serial_write(")\n");
                 break;
             }
         }
