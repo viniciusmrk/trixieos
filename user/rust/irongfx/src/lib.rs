@@ -1821,23 +1821,52 @@ unsafe fn present_current(s: *mut FxSurface) {
                 }
             }
         }
-        for i in 0..(s.ncur.max(0) as usize) {
-            let r = s.cur[i];
-            if r.w <= 0 || r.h <= 0 {
-                continue;
+        if s.kind == 1 {
+            // Desktop: UM present por frame (uniao dos retangulos).
+            // Present por retangulo fazia o 1o girar o flip e os
+            // demais copiarem BCS sobre o buffer EM EXIBICAO —
+            // frame rasgado ao vivo (fundo/paredes sobre as
+            // janelas a cada atualizacao, HW #953).
+            let (mut ux0, mut uy0, mut ux1, mut uy1) = (0i32, 0i32, 0i32, 0i32);
+            let mut any = false;
+            for i in 0..(s.ncur.max(0) as usize) {
+                let r = s.cur[i];
+                if r.w <= 0 || r.h <= 0 {
+                    continue;
+                }
+                if !any {
+                    ux0 = r.x;
+                    uy0 = r.y;
+                    ux1 = r.x + r.w;
+                    uy1 = r.y + r.h;
+                    any = true;
+                } else {
+                    if r.x < ux0 { ux0 = r.x; }
+                    if r.y < uy0 { uy0 = r.y; }
+                    if r.x + r.w > ux1 { ux1 = r.x + r.w; }
+                    if r.y + r.h > uy1 { uy1 = r.y + r.h; }
+                }
             }
-            if s.kind == 1 {
-                sys_fx_desktop_present(s.handle, r.x, r.y, r.w, r.h);
-            } else if s.kind == 3 {
-                // Superficie arbitraria (render target): nao tem
-                // present p/ o desktop — quem apresenta e' COPY/
-                // PRESENT explicito na fila. Mandar p/ o caminho do
-                // desktop girava flip sob o CR3 errado (remap da
-                // arena no processo chamador) e dessincronizava o
-                // servidor (HW #936/#941: quad stale + wallpaper
-                // piscando sobre as janelas).
-            } else {
-                sys_fx_damage(r.x, r.y, r.w, r.h);
+            if any && ux1 > ux0 && uy1 > uy0 {
+                sys_fx_desktop_present(s.handle, ux0, uy0, ux1 - ux0, uy1 - uy0);
+            }
+        } else {
+            for i in 0..(s.ncur.max(0) as usize) {
+                let r = s.cur[i];
+                if r.w <= 0 || r.h <= 0 {
+                    continue;
+                }
+                if s.kind == 3 {
+                    // Superficie arbitraria (render target): nao tem
+                    // present p/ o desktop — quem apresenta e' COPY/
+                    // PRESENT explicito na fila. Mandar p/ o caminho do
+                    // desktop girava flip sob o CR3 errado (remap da
+                    // arena no processo chamador) e dessincronizava o
+                    // servidor (HW #936/#941: quad stale + wallpaper
+                    // piscando sobre as janelas).
+                } else {
+                    sys_fx_damage(r.x, r.y, r.w, r.h);
+                }
             }
         }
         s.cur_on = 0;
