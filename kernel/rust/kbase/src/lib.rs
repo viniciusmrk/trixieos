@@ -27,6 +27,7 @@ mod heap;
 mod idt;
 mod initramfs;
 mod ioapic;
+mod kmain;
 mod kpanic;
 mod kstring;
 mod lapic;

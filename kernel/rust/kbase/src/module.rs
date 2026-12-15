@@ -450,7 +450,7 @@ pub extern "C" fn module_load_path(path: *const u8) -> i32 {
 }
 
 /* ---------- loaders por subsistema ---------- */
-pub type DrvLoadFn = extern "C" fn(*const u8) -> i32;
+pub type DrvLoadFn = unsafe extern "C" fn(*const u8) -> i32;
 
 static mut LOADERS: [(i32, Option<DrvLoadFn>); 8] = [(0, None); 8];
 static mut LOADER_N: usize = 0;
@@ -603,7 +603,7 @@ pub extern "C" fn module_load_scan(root: *const u8) -> i32 {
                         serial::swrite(b"\n\0".as_ptr());
                         match lf {
                             Some(f) => {
-                                if f(full.as_ptr()) == 0 {
+                                if unsafe { f(full.as_ptr()) } == 0 {
                                     loaded += 1;
                                 } else {
                                     serial::swrite(b"[KLOG] DRV falhou \0".as_ptr());

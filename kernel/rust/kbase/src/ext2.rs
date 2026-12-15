@@ -110,6 +110,7 @@ impl Ext2Inode {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VfsNode {
     pub name: [u8; 64],
     pub inode: u32,

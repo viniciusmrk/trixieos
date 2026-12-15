@@ -91,7 +91,7 @@ dirs:
 	@mkdir -p $(BUILD)
 
 $(BUILD)/buildnum.h: FORCE | dirs
-	@N=$$(cat BUILDNUM 2>/dev/null || echo 0); N=$$((N+1)); echo $$N > BUILDNUM; printf '#define TRIXIE_BUILD_NUM %s\n' "$$N" > $@; echo "Build: $$N"
+	@N=$$(cat BUILDNUM 2>/dev/null || echo 0); N=$$((N+1)); echo $$N > BUILDNUM; printf '#define TRIXIE_BUILD_NUM %s\n' "$$N" > $@; printf 'pub const TRIXIE_BUILD_NUM: u32 = %s;\n' "$$N" > $(BUILD)/buildnum.rs; echo "Build: $$N"
 
 FORCE:
 .PHONY: FORCE
@@ -158,7 +158,7 @@ $(RS_PCI_LIB): $(RS_PCI_DIR)/src/lib.rs $(RS_PCI_DIR)/Cargo.toml
 $(RS_IRONGFX_LIB): $(RS_IRONGFX_DIR)/src/lib.rs $(RS_IRONGFX_DIR)/Cargo.toml
 	cd $(RS_IRONGFX_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
 
-$(RS_KBASE_LIB): $(wildcard $(RS_KBASE_DIR)/src/*.rs) $(RS_KBASE_DIR)/Cargo.toml
+$(RS_KBASE_LIB): $(wildcard $(RS_KBASE_DIR)/src/*.rs) $(RS_KBASE_DIR)/Cargo.toml $(BUILD)/buildnum.h
 	cd $(RS_KBASE_DIR) && $(CARGO_BIN) build --release --target x86_64-unknown-none
 
 # Modulo Intel no contrato attic: crate Rust em code-model=small
