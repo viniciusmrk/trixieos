@@ -34,10 +34,11 @@ mudou a convenção de nome e a disciplina de classificação.
 - **Não faz**: desenho de janelas, composição, política de damage
   (isso é IronGFX + servidor gráfico).
 - **Atual**: `intel-HSW-GPU` (Intel BCS/RCS via IronGFX;
-  registrado no nucleo de drivers por match PCI 8086/classe 0x03 —
-  o codigo Rust ainda linkado embutido nesta fase; o
-  empacotamento `.drv` executavel pelo loader, com PIC/simbolos
-  resolvidos, e' a etapa seguinte), `bochs` (QEMU).
+  registrado no nucleo de drivers por match PCI 8086/classe 0x03 e
+  empacotado na imagem em `/system/drivers/gpu/intel-HSW-GPU.drv`
+  — payload da build atual com entry stub; a execucao pelo loader
+  (PIC/simbolos resolvidos) e' a etapa seguinte, e o codigo segue
+  linkado embutido vinculando por match), `bochs` (QEMU).
   O **BasicGfx não é driver de GPU de hardware**: é o executor
   genérico de framebuffer GOP embutido, fallback quando nenhum
   `.drv` de GPU vincula.
@@ -97,6 +98,9 @@ presente vincula:
 
 O mesmo vale para áudio/rede: o `.drv` só vincula com o hardware
 presente; ausente, o subsistema sobe sem aquele dispositivo.
+
+Tudo do SO no rootfs fica sob **`/sistema`** (unificado — não
+existe `/system` em inglês na imagem).
 
 ## Regra de decisão
 

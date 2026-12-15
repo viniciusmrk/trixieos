@@ -6,10 +6,14 @@
 #include <kernel/string.h>
 #include <kernel/spinlock.h>
 #include <kernel/driver.h>
+#include <kernel/drv_api.h>
+#include <kernel/module.h>
 
-/* Shim do driver Intel completo em Rust (kernel/rust/igpu, estagio 3):
- * probe, dumps, GGTT, cursor, BCS (batch/self-test/recovery) vivem
- * no crate; sem cargo, o igpu.c C original compila da #else. */
+/* Shim do driver Intel: a implementacao Rust vive no modulo
+ * carregavel intel-HSW-GPU.drv (kernel/rust/igpu, ELF PIC); este
+ * arquivo so' despacha pela tabela de exports preenchida pelo
+ * drv_entry do modulo. Sem o .drv carregado, tudo responde os
+ * defaults seguros de "sem GPU" e o sistema sobe no BasicGfx. */
 typedef struct {
     void (*serial)(const char *s);
     uint32_t (*pci_rd32)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off);
@@ -45,58 +49,27 @@ static const igpu_ops_t igpu_ops = {
     .free_page = pmm_free_page,
 };
 
-extern void rs_igpu_drv_init(const igpu_ops_t *ops, int blt_test);
-extern int rs_igpu_drv_present(void);
-extern uint16_t rs_igpu_drv_device_id(void);
-extern const char *rs_igpu_drv_model_name(void);
-extern int rs_igpu_drv_backlight_set(int pct);
-extern int rs_igpu_drv_backlight_get(void);
-extern void rs_igpu_drv_ggtt_stats(uint32_t *f, uint32_t *t, uint32_t *s);
-extern int rs_igpu_drv_pw_get(void);
-extern void rs_igpu_drv_pw_put(void);
-extern uint32_t rs_igpu_drv_frame_counter(void);
-extern int rs_igpu_drv_wait_vblank(uint32_t f);
-extern uint64_t rs_igpu_drv_bar0(void);
-extern volatile uint32_t *rs_igpu_drv_mmio(void);
-extern uint32_t rs_igpu_drv_mmio_read32(uint32_t reg);
-extern void rs_igpu_drv_mmio_write32(uint32_t reg, uint32_t v);
-extern int rs_igpu_drv_cursor_active(void);
-extern void rs_igpu_drv_cursor_set_pos(int x, int y);
-extern int rs_igpu_drv_ready(void);
-extern int rs_igpu_drv_recover(void);
-extern uint32_t rs_igpu_drv_fb_ggtt_offset(void);
-extern int rs_igpu_drv_plane_set_surf(uint32_t ggtt_off);
-extern uint32_t rs_igpu_drv_plane_surf_live(void);
-extern int rs_igpu_drv_plane_wait_live(uint32_t ggtt_off);
-extern int rs_igpu_drv_plane_evade_vblank(void);
-extern int rs_igpu_drv_plane_adopted(void);
-extern uint32_t rs_igpu_drv_ggtt_map_pages(const uint64_t *phys, uint32_t npages);
-extern uint32_t rs_igpu_drv_ggtt_map_scanout(const uint64_t *phys, uint32_t npages);
-extern void rs_igpu_drv_ggtt_unmap(uint32_t ggtt_off, uint32_t npages);
-extern int rs_igpu_drv_copy_rect(uint32_t dst, uint32_t dp, int dx, int dy, uint32_t src, uint32_t sp, int sx, int sy, int w, int h);
-extern int rs_igpu_drv_begin(void);
-extern void rs_igpu_drv_emit_copy(uint32_t dst, uint32_t dp, int dx, int dy, uint32_t src, uint32_t sp, int sx, int sy, int w, int h);
-extern void rs_igpu_drv_emit_fill(uint32_t dst, uint32_t p, int x, int y, int w, int h, uint32_t cor);
-extern uint32_t rs_igpu_drv_end_fence(void);
-extern int rs_igpu_drv_end(void);
-extern int rs_igpu_drv_wait_idle(void);
-extern int rs_igpu_drv_wait_fence(uint32_t seq);
-extern int rs_igpu_drv_fence_done(uint32_t seq);
-extern uint64_t rs_igpu_drv_busy_cycles(void);
-extern void rs_igpu_drv_vblank_irq_handler(void);
-extern uint32_t rs_igpu_drv_rps_request(uint32_t mhz);
-extern uint32_t rs_igpu_drv_rps_freq(void);
+static igpu_exports_t g_exp;
+static int g_drv_ok;
+
+int igpu_load_module(const char *path){
+    drv_api_t api;
+    memset(&g_exp, 0, sizeof(g_exp));
+    api.exports = &g_exp;
+    int r = module_load_drv(path, &api);
+    if (r == 0) g_drv_ok = 1;
+    return r;
+}
 
 /* Driver Intel de GPU como modulo de vendor `intel-HSW-GPU`
  * (subsistema GPU): so' e' sondado em match PCI (vendor 8086 +
  * classe 0x03); numa maquina sem Intel, o probe nem roda e o
- * sistema sobe no BasicGfx embutido. O codigo Rust ainda esta'
- * linkado embutido nesta fase — o loader .drv (PIC/relocacoes)
- * e' a etapa seguinte do empacotamento. */
+ * sistema sobe no BasicGfx embutido. */
 static int g_igpu_blt_test;
 static int igpu_probe(const pci_device_t *dev){
     (void)dev;
-    rs_igpu_drv_init(&igpu_ops, g_igpu_blt_test);
+    if (!g_drv_ok) return -1;
+    g_exp.init(&igpu_ops, g_igpu_blt_test);
     return 0;
 }
 static driver_t intel_hsw_gpu_driver = {
@@ -117,44 +90,47 @@ void igpu_init(int blt_test){
     g_igpu_blt_test = blt_test;
     if (driver_register(&intel_hsw_gpu_driver) == 0) pci_probe_all();
 }
-int igpu_present(void){ return rs_igpu_drv_present(); }
-uint16_t igpu_device_id(void){ return rs_igpu_drv_device_id(); }
-const char *igpu_model_name(void){ return rs_igpu_drv_model_name(); }
-int igpu_backlight_set(int p){ return rs_igpu_drv_backlight_set(p); }
-int igpu_backlight_get(void){ return rs_igpu_drv_backlight_get(); }
-void igpu_ggtt_stats(uint32_t *f, uint32_t *t, uint32_t *s){ rs_igpu_drv_ggtt_stats(f,t,s); }
-int igpu_power_well_get_display(void){ return rs_igpu_drv_pw_get(); }
-void igpu_power_well_put_display(void){ rs_igpu_drv_pw_put(); }
-uint32_t igpu_frame_counter(void){ return rs_igpu_drv_frame_counter(); }
-int igpu_wait_vblank(uint32_t f){ return rs_igpu_drv_wait_vblank(f); }
-uint64_t igpu_bar0(void){ return rs_igpu_drv_bar0(); }
-volatile uint32_t *igpu_mmio(void){ return rs_igpu_drv_mmio(); }
-uint32_t igpu_mmio_read32(uint32_t r){ return rs_igpu_drv_mmio_read32(r); }
-void igpu_mmio_write32(uint32_t r, uint32_t v){ rs_igpu_drv_mmio_write32(r,v); }
-int igpu_cursor_active(void){ return rs_igpu_drv_cursor_active(); }
-void igpu_cursor_set_pos(int x, int y){ rs_igpu_drv_cursor_set_pos(x,y); }
-int irongfx_ready(void){ return rs_igpu_drv_ready(); }
-int irongfx_recover(void){ return rs_igpu_drv_recover(); }
-uint32_t igpu_fb_ggtt_offset(void){ return rs_igpu_drv_fb_ggtt_offset(); }
-int igpu_plane_set_surf(uint32_t g){ return rs_igpu_drv_plane_set_surf(g); }
-uint32_t igpu_plane_surf_live(void){ return rs_igpu_drv_plane_surf_live(); }
-int igpu_plane_wait_live(uint32_t g){ return rs_igpu_drv_plane_wait_live(g); }
-int igpu_plane_evade_vblank(void){ return rs_igpu_drv_plane_evade_vblank(); }
-int igpu_primary_plane_adopted(void){ return rs_igpu_drv_plane_adopted(); }
-uint32_t igpu_ggtt_map_pages(const uint64_t *p, uint32_t n){ return rs_igpu_drv_ggtt_map_pages(p,n); }
-uint32_t igpu_ggtt_map_scanout(const uint64_t *p, uint32_t n){ return rs_igpu_drv_ggtt_map_scanout(p,n); }
-void igpu_ggtt_unmap(uint32_t g, uint32_t n){ rs_igpu_drv_ggtt_unmap(g,n); }
-int irongfx_copy_rect(uint32_t d,uint32_t dp,int dx,int dy,uint32_t s,uint32_t sp,int sx,int sy,int w,int h){ return rs_igpu_drv_copy_rect(d,dp,dx,dy,s,sp,sx,sy,w,h); }
-int irongfx_begin(void){ return rs_igpu_drv_begin(); }
-void irongfx_emit_copy(uint32_t d,uint32_t dp,int dx,int dy,uint32_t s,uint32_t sp,int sx,int sy,int w,int h){ rs_igpu_drv_emit_copy(d,dp,dx,dy,s,sp,sx,sy,w,h); }
-void irongfx_emit_fill(uint32_t d,uint32_t p,int x,int y,int w,int h,uint32_t c){ rs_igpu_drv_emit_fill(d,p,x,y,w,h,c); }
-uint32_t irongfx_end_fence(void){ return rs_igpu_drv_end_fence(); }
-int irongfx_end(void){ return rs_igpu_drv_end(); }
-int irongfx_wait_idle(void){ return rs_igpu_drv_wait_idle(); }
-int irongfx_wait_fence(uint32_t s){ return rs_igpu_drv_wait_fence(s); }
-int irongfx_fence_done(uint32_t s){ return rs_igpu_drv_fence_done(s); }
-uint64_t irongfx_gpu_busy_cycles(void){ return rs_igpu_drv_busy_cycles(); }
-void igpu_handle_irq(void){ rs_igpu_drv_vblank_irq_handler(); }
-uint32_t igpu_rps_request(uint32_t mhz){ return rs_igpu_drv_rps_request(mhz); }
-uint32_t igpu_rps_freq(void){ return rs_igpu_drv_rps_freq(); }
 
+int igpu_present(void){ return g_drv_ok ? g_exp.present() : (0); }
+uint16_t igpu_device_id(void){ return g_drv_ok ? g_exp.device_id() : (0); }
+int igpu_backlight_set(int p){ return g_drv_ok ? g_exp.backlight_set(p) : (-1); }
+int igpu_backlight_get(void){ return g_drv_ok ? g_exp.backlight_get() : (-1); }
+int igpu_power_well_get_display(void){ return g_drv_ok ? g_exp.pw_get() : (0); }
+void igpu_power_well_put_display(void){ if (g_drv_ok) g_exp.pw_put(); }
+uint32_t igpu_frame_counter(void){ return g_drv_ok ? g_exp.frame_counter() : (0); }
+int igpu_wait_vblank(uint32_t f){ return g_drv_ok ? g_exp.wait_vblank(f) : (-1); }
+uint64_t igpu_bar0(void){ return g_drv_ok ? g_exp.bar0() : (0); }
+uint32_t igpu_mmio_read32(uint32_t r){ return g_drv_ok ? g_exp.mmio_read32(r) : (0xFFFFFFFFu); }
+void igpu_mmio_write32(uint32_t r, uint32_t v){ if (g_drv_ok) g_exp.mmio_write32(r,v); }
+const char *igpu_model_name(void){ return g_drv_ok ? g_exp.model_name() : (0); }
+volatile uint32_t *igpu_mmio(void){ return g_drv_ok ? g_exp.mmio() : (0); }
+int igpu_cursor_active(void){ return g_drv_ok ? g_exp.cursor_active() : (0); }
+void igpu_cursor_set_pos(int x, int y){ if (g_drv_ok) g_exp.cursor_set_pos(x,y); }
+int irongfx_ready(void){ return g_drv_ok ? g_exp.ready() : (0); }
+int irongfx_recover(void){ return g_drv_ok ? g_exp.recover() : (0); }
+uint32_t igpu_fb_ggtt_offset(void){ return g_drv_ok ? g_exp.fb_ggtt_offset() : (0); }
+int igpu_plane_set_surf(uint32_t g){ return g_drv_ok ? g_exp.plane_set_surf(g) : (-1); }
+uint32_t igpu_plane_surf_live(void){ return g_drv_ok ? g_exp.plane_surf_live() : (0); }
+int igpu_plane_wait_live(uint32_t g){ return g_drv_ok ? g_exp.plane_wait_live(g) : (-1); }
+int igpu_plane_evade_vblank(void){ return g_drv_ok ? g_exp.plane_evade_vblank() : (-1); }
+int igpu_primary_plane_adopted(void){ return g_drv_ok ? g_exp.plane_adopted() : (0); }
+uint32_t igpu_ggtt_map_pages(const uint64_t *p, uint32_t n){ return g_drv_ok ? g_exp.ggtt_map_pages(p,n) : (~0u); }
+uint32_t igpu_ggtt_map_scanout(const uint64_t *p, uint32_t n){ return g_drv_ok ? g_exp.ggtt_map_scanout(p,n) : (~0u); }
+void igpu_ggtt_unmap(uint32_t g, uint32_t n){ if (g_drv_ok) g_exp.ggtt_unmap(g,n); }
+int irongfx_copy_rect(uint32_t d,uint32_t dp,int dx,int dy,uint32_t s,uint32_t sp,int sx,int sy,int w,int h){ return g_drv_ok ? g_exp.copy_rect(d,dp,dx,dy,s,sp,sx,sy,w,h) : (-1); }
+int irongfx_begin(void){ return g_drv_ok ? g_exp.begin() : (-1); }
+void irongfx_emit_copy(uint32_t d,uint32_t dp,int dx,int dy,uint32_t s,uint32_t sp,int sx,int sy,int w,int h){ if (g_drv_ok) g_exp.emit_copy(d,dp,dx,dy,s,sp,sx,sy,w,h); }
+void irongfx_emit_fill(uint32_t d,uint32_t p,int x,int y,int w,int h,uint32_t c){ if (g_drv_ok) g_exp.emit_fill(d,p,x,y,w,h,c); }
+uint32_t irongfx_end_fence(void){ return g_drv_ok ? g_exp.end_fence() : (0); }
+int irongfx_end(void){ return g_drv_ok ? g_exp.end() : (-1); }
+int irongfx_wait_idle(void){ return g_drv_ok ? g_exp.wait_idle() : (-1); }
+int irongfx_wait_fence(uint32_t s){ return g_drv_ok ? g_exp.wait_fence(s) : (-1); }
+int irongfx_fence_done(uint32_t s){ return g_drv_ok ? g_exp.fence_done(s) : (0); }
+uint64_t irongfx_gpu_busy_cycles(void){ return g_drv_ok ? g_exp.busy_cycles() : (0); }
+void igpu_handle_irq(void){ if (g_drv_ok) g_exp.vblank_irq_handler(); }
+uint32_t igpu_rps_request(uint32_t mhz){ return g_drv_ok ? g_exp.rps_request(mhz) : (0); }
+uint32_t igpu_rps_freq(void){ return g_drv_ok ? g_exp.rps_freq() : (0); }
+void igpu_ggtt_stats(uint32_t *f, uint32_t *t, uint32_t *s){
+    if (g_drv_ok) { g_exp.ggtt_stats(f, t, s); return; }
+    if (f) *f = 0; if (t) *t = 0; if (s) *s = 0;
+}

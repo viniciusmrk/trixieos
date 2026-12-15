@@ -33,13 +33,13 @@ const CUR_H: i32 = 16;
 const CUR_BOX_W: usize = (CUR_W + 4) as usize;
 const CUR_BOX_H: usize = (CUR_H + 4) as usize;
 
-const THEME_TITLE_A: &[u8] = b"/sistema/temas/padrao/titlebar-a.bmp\0";
-const THEME_TITLE_I: &[u8] = b"/sistema/temas/padrao/titlebar-i.bmp\0";
-const THEME_WINBG_A: &[u8] = b"/sistema/temas/padrao/winbg-a.bmp\0";
-const THEME_WINBG_I: &[u8] = b"/sistema/temas/padrao/winbg-i.bmp\0";
-const THEME_TOPBAR: &[u8] = b"/sistema/temas/padrao/topbar.bmp\0";
-const THEME_DOCK: &[u8] = b"/sistema/temas/padrao/dock.bmp\0";
-const THEME_WALLPAPER: &[u8] = b"/sistema/temas/padrao/wallpaper.bmp\0";
+const THEME_TITLE_A: &[u8] = b"/system/temas/padrao/titlebar-a.bmp\0";
+const THEME_TITLE_I: &[u8] = b"/system/temas/padrao/titlebar-i.bmp\0";
+const THEME_WINBG_A: &[u8] = b"/system/temas/padrao/winbg-a.bmp\0";
+const THEME_WINBG_I: &[u8] = b"/system/temas/padrao/winbg-i.bmp\0";
+const THEME_TOPBAR: &[u8] = b"/system/temas/padrao/topbar.bmp\0";
+const THEME_DOCK: &[u8] = b"/system/temas/padrao/dock.bmp\0";
+const THEME_WALLPAPER: &[u8] = b"/system/temas/padrao/wallpaper.bmp\0";
 
 // ---------- syscalls ----------
 

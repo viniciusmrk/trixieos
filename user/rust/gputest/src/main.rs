@@ -288,7 +288,7 @@ pub extern "C" fn _start() -> ! {
         let mut ws: FxSurface = core::mem::zeroed();
         let windowed = trixie_irongfx::fx_init(&mut ws) == 1 && ws.kind == 0;
         if !windowed {
-            let path = b"/sistema/servidor-grafico/bin/gputest\0";
+            let path = b"/system/servidor-grafico/bin/gputest\0";
             let title = b"gputest\0";
             let rc = sc(47, path.as_ptr() as i64, title.as_ptr() as i64, 0, 0, 0, 0);
             if rc == 0 {

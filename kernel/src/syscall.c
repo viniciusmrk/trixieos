@@ -1244,7 +1244,7 @@ static int proc_exec_tid(const char *path, char *const argv[], int *tid_out) {
      * caminho conhecido grava o tid aqui mesmo, sem depender de
      * leitura posterior de global (outro spawn entre o retorno e a
      * leitura trocava o tid e desktop mapeado/presente morriam). */
-    { const char *srv_path = "/sistema/servidor-grafico/bin/servidor-grafico";
+    { const char *srv_path = "/system/servidor-grafico/bin/servidor-grafico";
       int issrv = 1; const char *a=path, *b=srv_path;
       while (*b) { if (*a++ != *b++) { issrv=0; break; } }
       if (issrv && *a==0) syscall_set_gfx_server_tid(tid); }

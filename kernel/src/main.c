@@ -281,7 +281,7 @@ static void stress_task(void) { for(int i=0;i<100;++i){ __atomic_fetch_add(&stre
  * o kernel so fornece drivers + syscalls. Retorna quando ele sai. */
 static int launch_graphics_server(int wait_dead){
     if (!vfs_is_mounted()) return -1;
-    if (proc_exec("/sistema/servidor-grafico/bin/servidor-grafico", 0) != 0) return -1;
+    if (proc_exec("/system/servidor-grafico/bin/servidor-grafico", 0) != 0) return -1;
     /* tid do servidor registrado em proc_exec (por construcao);
      * proc_last_task_id aqui seria leitura tardia de global. */
     int srv = proc_last_task_id();
@@ -306,7 +306,7 @@ static int launch_graphics_server(int wait_dead){
  * o logsvc ainda dorme 5s internos antes do primeiro flush. */
 static void logsvc_launcher(void){
     sched_sleep_ms(3000);
-    if (proc_exec("/sistema/servidor-grafico/bin/logsvc", 0) == 0)
+    if (proc_exec("/system/servidor-grafico/bin/logsvc", 0) == 0)
         serial_write("[KLOG] logsvc iniciado (disco)\n");
     log_service_start();
 }
@@ -316,7 +316,7 @@ static void logsvc_launcher(void){
  * com o warm do servidor recem-nascido. Falha = so o serial. */
 static void gputest_launcher(void){
     sched_sleep_ms(9000);
-    if (proc_exec("/sistema/servidor-grafico/bin/gputest", 0) == 0)
+    if (proc_exec("/system/servidor-grafico/bin/gputest", 0) == 0)
         serial_write("[KLOG] gputest iniciado (disco)\n");
 }
 
@@ -420,10 +420,6 @@ void kmain(uint32_t magic, uint32_t info_addr) {
     keyboard_init();        boot_step("Teclado PS/2: OK", 0x007CFC00);
     ps2mouse_init();        boot_step("Mouse PS/2: OK", 0x007CFC00);
 
-    /* Self-test do BCS roda por padrao (so toca paginas proprias,
-     * com timeouts+fallback); igpu_blt=0 na cmdline desliga. */
-    igpu_init(!cmdline_has_token(find_cmdline((void *)(uint64_t)g_mb_info), "igpu_blt=0"));
-                            boot_step("iGPU probe: OK", 0x007CFC00);
     /* Fila de render: render_offload=off/on forca (padrao: off se BCS ok) */
     { const char *cl = find_cmdline((void *)(uint64_t)g_mb_info);
       if (cmdline_has_token(cl, "render_offload=off")) irongfx_set_render_offload_override(0);
@@ -579,6 +575,14 @@ void kmain(uint32_t magic, uint32_t info_addr) {
         serial_write("\n");
     }
 
+    /* GPU Intel como modulo .drv carregavel (fora do kernel):
+     * carrega do rootfs e vincula por match PCI; sem o modulo,
+     * o sistema sobe no BasicGfx/GOP embutido. */
+    igpu_load_module("/system/driver/gpu/intel-HSW-GPU.drv");
+    /* Self-test do BCS roda por padrao (so toca paginas proprias,
+     * com timeouts+fallback); igpu_blt=0 na cmdline desliga. */
+    igpu_init(!cmdline_has_token(find_cmdline((void *)(uint64_t)g_mb_info), "igpu_blt=0"));
+    boot_step("iGPU probe: OK", 0x007CFC00);
     console_init(g_fb.addr, g_fb.width, g_fb.height, g_fb.pitch, g_fb.bpp,
                  g_fb.red_pos, g_fb.red_size, g_fb.green_pos, g_fb.green_size, g_fb.blue_pos, g_fb.blue_size);
     {

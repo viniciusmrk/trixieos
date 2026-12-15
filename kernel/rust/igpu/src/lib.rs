@@ -2572,3 +2572,107 @@ pub extern "C" fn rs_igpu_drv_busy_cycles() -> u64 {
     }
 }
 
+
+// ---------- entry do modulo .drv (drv_api.h) ----------
+
+#[repr(C)]
+pub struct IgpuExports {
+    pub init: usize,
+    pub present: usize,
+    pub device_id: usize,
+    pub model_name: usize,
+    pub backlight_set: usize,
+    pub backlight_get: usize,
+    pub ggtt_stats: usize,
+    pub pw_get: usize,
+    pub pw_put: usize,
+    pub frame_counter: usize,
+    pub wait_vblank: usize,
+    pub bar0: usize,
+    pub mmio: usize,
+    pub mmio_read32: usize,
+    pub mmio_write32: usize,
+    pub cursor_active: usize,
+    pub cursor_set_pos: usize,
+    pub ready: usize,
+    pub recover: usize,
+    pub fb_ggtt_offset: usize,
+    pub plane_set_surf: usize,
+    pub plane_surf_live: usize,
+    pub plane_wait_live: usize,
+    pub plane_evade_vblank: usize,
+    pub plane_adopted: usize,
+    pub ggtt_map_pages: usize,
+    pub ggtt_map_scanout: usize,
+    pub ggtt_unmap: usize,
+    pub copy_rect: usize,
+    pub begin: usize,
+    pub emit_copy: usize,
+    pub emit_fill: usize,
+    pub end_fence: usize,
+    pub end: usize,
+    pub wait_idle: usize,
+    pub wait_fence: usize,
+    pub fence_done: usize,
+    pub busy_cycles: usize,
+    pub vblank_irq_handler: usize,
+    pub rps_request: usize,
+    pub rps_freq: usize,
+}
+
+#[repr(C)]
+pub struct DrvApi {
+    pub exports: *mut IgpuExports,
+}
+
+#[no_mangle]
+pub extern "C" fn drv_entry(api: *mut DrvApi) -> i32 {
+    unsafe {
+        if api.is_null() || (*api).exports.is_null() {
+            return -1;
+        }
+        let e = &mut *(*api).exports;
+        e.init = rs_igpu_drv_init as usize;
+        e.present = rs_igpu_drv_present as usize;
+        e.device_id = rs_igpu_drv_device_id as usize;
+        e.model_name = rs_igpu_drv_model_name as usize;
+        e.backlight_set = rs_igpu_drv_backlight_set as usize;
+        e.backlight_get = rs_igpu_drv_backlight_get as usize;
+        e.ggtt_stats = rs_igpu_drv_ggtt_stats as usize;
+        e.pw_get = rs_igpu_drv_pw_get as usize;
+        e.pw_put = rs_igpu_drv_pw_put as usize;
+        e.frame_counter = rs_igpu_drv_frame_counter as usize;
+        e.wait_vblank = rs_igpu_drv_wait_vblank as usize;
+        e.bar0 = rs_igpu_drv_bar0 as usize;
+        e.mmio = rs_igpu_drv_mmio as usize;
+        e.mmio_read32 = rs_igpu_drv_mmio_read32 as usize;
+        e.mmio_write32 = rs_igpu_drv_mmio_write32 as usize;
+        e.cursor_active = rs_igpu_drv_cursor_active as usize;
+        e.cursor_set_pos = rs_igpu_drv_cursor_set_pos as usize;
+        e.ready = rs_igpu_drv_ready as usize;
+        e.recover = rs_igpu_drv_recover as usize;
+        e.fb_ggtt_offset = rs_igpu_drv_fb_ggtt_offset as usize;
+        e.plane_set_surf = rs_igpu_drv_plane_set_surf as usize;
+        e.plane_surf_live = rs_igpu_drv_plane_surf_live as usize;
+        e.plane_wait_live = rs_igpu_drv_plane_wait_live as usize;
+        e.plane_evade_vblank = rs_igpu_drv_plane_evade_vblank as usize;
+        e.plane_adopted = rs_igpu_drv_plane_adopted as usize;
+        e.ggtt_map_pages = rs_igpu_drv_ggtt_map_pages as usize;
+        e.ggtt_map_scanout = rs_igpu_drv_ggtt_map_scanout as usize;
+        e.ggtt_unmap = rs_igpu_drv_ggtt_unmap as usize;
+        e.copy_rect = rs_igpu_drv_copy_rect as usize;
+        e.begin = rs_igpu_drv_begin as usize;
+        e.emit_copy = rs_igpu_drv_emit_copy as usize;
+        e.emit_fill = rs_igpu_drv_emit_fill as usize;
+        e.end_fence = rs_igpu_drv_end_fence as usize;
+        e.end = rs_igpu_drv_end as usize;
+        e.wait_idle = rs_igpu_drv_wait_idle as usize;
+        e.wait_fence = rs_igpu_drv_wait_fence as usize;
+        e.fence_done = rs_igpu_drv_fence_done as usize;
+        e.busy_cycles = rs_igpu_drv_busy_cycles as usize;
+        e.vblank_irq_handler = rs_igpu_drv_vblank_irq_handler as usize;
+        e.rps_request = rs_igpu_drv_rps_request as usize;
+        e.rps_freq = rs_igpu_drv_rps_freq as usize;
+        0
+    }
+}

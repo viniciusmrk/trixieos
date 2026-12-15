@@ -12,16 +12,20 @@ ROOT_SECTOR=133120
 ROOT_SIZE=560968704
 
 mkdir -p "$STAGE" build/qemu
+rm -rf "$STAGE/system" "$STAGE/sistema"  # arvore limpa: so /sistema (unificado)
 cp -a rootfs/. "$STAGE/"
 # Wallpaper do mascote gerado na build (sem IM, o servidor usa o gradiente)
 if command -v convert >/dev/null 2>&1; then
-  python3 assets/theme/gen_wallpaper.py "$STAGE/sistema/temas/padrao/wallpaper.bmp" >/dev/null 2>&1 \
+  python3 assets/theme/gen_wallpaper.py "$STAGE/system/temas/padrao/wallpaper.bmp" >/dev/null 2>&1 \
     || echo "aviso: wallpaper nao gerado (fallback: gradiente)"
 fi
 mkdir -p "$STAGE/var/log"
 rm -f "$STAGE/var/log/boot.log"   # imagem sempre limpa: log so apos boot
 
 make -j4
+make build/intel-HSW-GPU.drv
+mkdir -p "$STAGE/system/driver/gpu"
+cp build/intel-HSW-GPU.drv "$STAGE/system/driver/gpu/intel-HSW-GPU.drv"
 objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 
@@ -41,18 +45,18 @@ build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador
 python3 scripts/mk-txpk.py "$STAGE/usuario/exemplo.txpk" "$STAGE/aplicativos/Calculadora/bin/calculadora" calculadora || echo "aviso: exemplo.txpk nao gerado"
 build_app_rs configuracoes configuracoes "$STAGE/aplicativos/Configuracoes/bin/configuracoes"
 # Servidor grafico: binario completo em Rust (user/rust/server).
-mkdir -p "$STAGE/sistema/servidor-grafico/bin"
+mkdir -p "$STAGE/system/servidor-grafico/bin"
 (cd user/rust/server && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/server falhou" >&2; exit 1; }
-cp user/rust/server/target/x86_64-unknown-none/release/servidor-grafico "$STAGE/sistema/servidor-grafico/bin/servidor-grafico"
+cp user/rust/server/target/x86_64-unknown-none/release/servidor-grafico "$STAGE/system/servidor-grafico/bin/servidor-grafico"
 # logsvc em Rust (user/rust/logsvc, no_std).
 (cd user/rust/logsvc && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/logsvc falhou" >&2; exit 1; }
-cp user/rust/logsvc/target/x86_64-unknown-none/release/logsvc "$STAGE/sistema/servidor-grafico/bin/logsvc"
+cp user/rust/logsvc/target/x86_64-unknown-none/release/logsvc "$STAGE/system/servidor-grafico/bin/logsvc"
 # gputest: bateria da API IronGFX (roda 1x/boot, veredito no boot.log).
 (cd user/rust/gputest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/gputest falhou" >&2; exit 1; }
-cp user/rust/gputest/target/x86_64-unknown-none/release/gputest "$STAGE/sistema/servidor-grafico/bin/gputest"
+cp user/rust/gputest/target/x86_64-unknown-none/release/gputest "$STAGE/system/servidor-grafico/bin/gputest"
 
 mkdir -p "$STAGE/system/kernel"
 cp build/kernel.stripped.elf "$STAGE/system/kernel/kernel.elf"
