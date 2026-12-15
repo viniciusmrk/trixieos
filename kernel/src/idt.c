@@ -9,6 +9,7 @@
 #include <kernel/port.h>
 #include <kernel/sched.h>
 #include <kernel/drivers/gpu/igpu.h>
+#include <kernel/syscall.h>
 #include <kernel/smp.h>
 #include <stdint.h>
 
@@ -119,7 +120,10 @@ uint64_t isr_handler(struct interrupt_frame *f) {
     /* IGPU vblank MSI (vector 50): ack no driver + EOI */
     if (f->int_no == 50) {
         igpu_handle_irq();
-        irongfx_present_pending();
+        /* Nao gira o flip aqui: girar no meio da composicao exibe
+         * frame parcial (wallpaper sobre as janelas). So' acorda o
+         * servidor; ele completa entre frames via fx_present_pending. */
+        syscall_wake_gfx_server();
         lapic_eoi();
         return (uint64_t)f;
     }

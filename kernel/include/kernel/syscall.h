@@ -37,5 +37,7 @@ int  syscall_win_count(void);
 app_win_t *syscall_win_at(int idx);
 app_win_t *syscall_win_get(int tid);
 void syscall_win_push_event(int tid, int type, int key, int mx, int my, int mb);
+void syscall_set_gfx_server_tid(int tid);
+void syscall_wake_gfx_server(void);
 void syscall_win_attach_pending(int tid);
 #endif

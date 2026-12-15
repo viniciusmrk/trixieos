@@ -923,6 +923,15 @@ pub unsafe extern "C" fn fx_queue_submit(q: *mut FxQueue, ops: *const FxOp, nops
 }
 
 #[no_mangle]
+/// Completa flip adiado (latch pendente) na thread do chamador.
+/// So' o servidor deve chamar, entre frames — nunca no meio de
+/// uma composicao (exibiria frame parcial).
+#[no_mangle]
+pub unsafe extern "C" fn fx_present_pending() {
+    unsafe { sc(106, 0, 0, 0, 0, 0, 0) };
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fx_fence_wait(q: *mut FxQueue, fence: u32, timeout_ms: u32) -> i32 {
     if q.is_null() || unsafe { (*q).handle } == 0 {
         set_err(FX_ERR_INVAL);

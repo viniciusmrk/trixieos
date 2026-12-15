@@ -1932,6 +1932,30 @@ fn present_locked() {
         if BACK.is_null() || (rs_damage_count() == 0 && rs_damage_full() == 0) {
             return;
         }
+        // CPU escreveu no BACK via VA (texto/fills do compositor):
+        // display e GPU leem via GGTT UC e nao veem linha suja em
+        // cache. Flush do damage antes de exibir (flip) ou copiar
+        // (fallback BCS) — sem isto, partes CPU ficam velhas no
+        // frame exibido enquanto as GPU estao novas (fragmenta).
+        if rs_damage_full() != 0 {
+            clflush_range(BACK, BACK_SIZE as usize);
+        } else {
+            for i in 0..rs_damage_count() as i32 {
+                let mut rr = [0u32; 4];
+                dmg_get(i, rr.as_mut_ptr());
+                let (mut x0, mut y0, mut x1, mut y1) = (rr[0], rr[1], rr[2], rr[3]);
+                if x1 > FRONT.width { x1 = FRONT.width; }
+                if y1 > FRONT.height { y1 = FRONT.height; }
+                if x0 < x1 && y0 < y1 {
+                    for yy in y0..y1 {
+                        clflush_range(
+                            BACK.add((yy as u64 * FRONT.pitch as u64) as usize + (x0 as u64 * 4) as usize),
+                            ((x1 - x0) * 4) as usize,
+                        );
+                    }
+                }
+            }
+        }
         let mut done = 0i32;
         let mut bcs_tried = 0i32;
         if FLIP_ENABLED != 0 && FLIP_READY != 0 && irongfx_ready() != 0 {
@@ -3967,6 +3991,10 @@ pub extern "C" fn rs_basic_drv_front_ggtt() -> u32 {
 /// Completa flip adiado no IRQ de vblank (vetor 50): se o latch ja'
 /// aconteceu, present_locked gira+precopia na hora, mesmo sem novo
 /// present do servidor. Trylock: IRQ nunca bloqueia no GFX_LOCK.
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_flip_pending() -> i32 {
+    unsafe { if FLIP_PENDING != 0 { 1 } else { 0 } }
+}
 #[no_mangle]
 pub extern "C" fn rs_basic_drv_present_pending() {
     unsafe {

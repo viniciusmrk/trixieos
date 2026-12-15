@@ -864,6 +864,11 @@ pub extern "C" fn _start() -> ! {
             }
             srvlogic::rs_srv_clamp_cursor(mx, my, w_scr, h_scr, &mut mx, &mut my);
 
+            /* Flip adiado completa AQUI (entre frames, nunca no
+             * meio da composicao): gira+precopia antes de desenhar
+             * o proximo frame no buffer novo. */
+            trixie_irongfx::fx_present_pending();
+
             if dock_cmd {
                 /* pin/unpin imediato do Configuracoes (syscall 104) */
                 dock_cmd = false;
@@ -1226,32 +1231,32 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                     if moved {
-                        if nowt - last_drag_tick < 2 {
+                        if nowt - last_drag_tick < 3 {
                             continue;
                         }
                         last_drag_tick = nowt;
                     }
                 }
-                /* Throttle de cursor (~50Hz): pacote de mouse a 125Hz+
+                /* Throttle de cursor (~30Hz): pacote de mouse a 125Hz+
                  * redesenhando a cena a cada um saturava a CPU com
                  * apps abertos. Vale mesmo com janela suja (dirty de
-                 * present atrasado <=20ms e' imperceptivel); clique,
+                 * present atrasado <=30ms e' imperceptivel); clique,
                  * hover, tecla e drag nunca sao adiados. */
                 if mouse_changed && !hov_changed && mb == last_mb && nkeys == 0
                     && drag_tid <= 0 && !menu_open && !DRV_CHANGED && !dock_force_full
-                    && sys_ticks() - last_frame_tick < 2
+                    && sys_ticks() - last_frame_tick < 3
                 {
                     continue;
                 }
-                /* Pacing de composicao (~50fps): o wake-on-damage
+                /* Pacing de composicao (~30fps): o wake-on-damage
                  * acorda o servidor a cada present de cliente; sem
                  * teto, app falando rapido fazia o loop recompor em
                  * rajada e o sistema arrastava. Clique, drag, menu
                  * e tecla nunca esperam. */
                 if any_dirty && drag_tid <= 0 && !menu_open && nkeys == 0 && mb == last_mb {
                     let el = sys_ticks() - last_frame_tick;
-                    if el < 2 {
-                        sys_sleep_ms(((2 - el) * 10) as i64);
+                    if el < 3 {
+                        sys_sleep_ms(((3 - el) * 10) as i64);
                     }
                 }
                 if !any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin

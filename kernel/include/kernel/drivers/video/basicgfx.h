@@ -81,6 +81,7 @@ uint32_t basicgfx_back_ggtt(void);
 uint32_t basicgfx_front_ggtt(void); /* GGTT do buffer em scanout (FLIP_DISP) */
 void basicgfx_set_flip_remap_cr3(uint64_t cr3); /* CR3 do servidor p/ remap da rotacao */
 void basicgfx_present_pending(void); /* completa flip adiado (vblank IRQ) */
+int basicgfx_flip_pending(void); /* 1 = flip adiado aguardando server */
 void basicgfx_set_flip_hold(int h);
 int basicgfx_back_surface(uint8_t **out_va);
 void basicgfx_present_rect(int x,int y,int w,int h);

@@ -44,6 +44,7 @@ typedef struct { uint32_t w,h,pitch,bpp; } fb_info_t;
 static char pending_app[32];
 static int gfx_server_tid;
 void syscall_set_gfx_server_tid(int tid){ gfx_server_tid = tid; }
+void syscall_wake_gfx_server(void){ if (gfx_server_tid > 0) sched_wake(gfx_server_tid); }
 /* Wake de damage p/ o servidor: a cada janela marcada dirty
  * (fx_damage/fb_present/submit), o get_event bloqueante do
  * servidor acorda na hora — sem isto ele so' percebia o frame
@@ -319,6 +320,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                          * servidor p/ compor na hora (so' ele bloqueia) */
                         has = 1;
                     }
+                    if (!has && me == gfx_server_tid && irongfx_flip_pending() != 0) {
+                        /* flip adiado p/ completar: acorda o servidor
+                         * p/ girar entre frames (nunca no IRQ, que
+                         * poderia exibir frame meio composto) */
+                        has = 1;
+                    }
                     if (!has && !w0) {
                         /* teclado bufferizado? try nao consome se vazio */
                         int k0 = keyboard_try_getchar();
@@ -345,7 +352,8 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     if ((w1 && w1->qc > 0) ||
                         usb_mouse_report_count() != seen_usb ||
                         ps2mouse_packet_count() != seen_ps2 ||
-                        (me == gfx_server_tid && gfx_dmg_seq != seen_dmg)) {
+                        (me == gfx_server_tid && gfx_dmg_seq != seen_dmg) ||
+                        (me == gfx_server_tid && irongfx_flip_pending() != 0)) {
                         if (timeout_ms) {
                             seen_usb = usb_mouse_report_count();
                             seen_ps2 = ps2mouse_packet_count();
@@ -1157,6 +1165,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 sched_sleep_ms(2);
             }
         }
+        case 106: /* fx_present_pending: servidor completa flip adiado entre frames */
+            if (sched_current_id() != gfx_server_tid) return (uint64_t)(int64_t)-1;
+            irongfx_present_pending();
+            return 0;
         default:
             serial_write("[KLOG] unknown syscall\n");
             return (uint64_t)-1;

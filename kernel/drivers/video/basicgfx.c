@@ -156,6 +156,7 @@ extern uint32_t rs_basic_drv_back_ggtt(void);
 extern uint32_t rs_basic_drv_front_ggtt(void);
 extern void rs_basic_drv_set_flip_remap_cr3(uint64_t cr3);
 extern void rs_basic_drv_present_pending(void);
+extern int rs_basic_drv_flip_pending(void);
 extern void rs_basic_drv_set_flip_hold(int h);
 extern int rs_basic_drv_back_surface(uint8_t **out_va);
 extern uint32_t rs_basic_drv_back_pitch(void);
@@ -225,6 +226,7 @@ uint32_t basicgfx_back_ggtt(void){ return rs_basic_drv_back_ggtt(); }
 uint32_t basicgfx_front_ggtt(void){ return rs_basic_drv_front_ggtt(); }
 void basicgfx_set_flip_remap_cr3(uint64_t cr3){ rs_basic_drv_set_flip_remap_cr3(cr3); }
 void basicgfx_present_pending(void){ rs_basic_drv_present_pending(); }
+int basicgfx_flip_pending(void){ return rs_basic_drv_flip_pending(); }
 void basicgfx_set_flip_hold(int h){ rs_basic_drv_set_flip_hold(h); }
 int basicgfx_back_surface(uint8_t **out_va){ return rs_basic_drv_back_surface(out_va); }
 uint32_t basicgfx_back_pitch(void){ return rs_basic_drv_back_pitch(); }
