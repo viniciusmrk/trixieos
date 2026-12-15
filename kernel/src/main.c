@@ -843,16 +843,16 @@ void kmain(uint32_t magic, uint32_t info_addr) {
                     fb_draw_string(cx+56+96, cy, " backbuffer OK", 0x007CFC00, 0x00101828);
                     serial_write("basicgfx ok\n"); cy += 16;
                 } else if (strcmp(line, "gtest") == 0) {
-                    basicgfx_sync_from_front();
-                    basicgfx_fill_rect(420, 80, 220, 100, 0x00336699);
-                    basicgfx_fill_rect(430, 90, 200, 80, 0x00112233);
-                    basicgfx_draw_string(440, 98, "basicgfx present", 0x00FFFFFF, 0x00112233);
-                    basicgfx_draw_string(440, 116, "dirty-rect OK", 0x007CFC00, 0x00112233);
-                    basicgfx_fill_rect_alpha(450, 136, 120, 20, 0x00FF0000, 120);
-                    basicgfx_draw_line(440, 160, 620, 160, 0x00FFD700);
-                    basicgfx_draw_rect(418, 78, 224, 104, 0x00FFFFFF);
-                    basicgfx_fill_circle(610, 110, 18, 0x0000CC66);
-                    basicgfx_present();
+                    irongfx_sync_from_front();
+                    irongfx_fill_rect(420, 80, 220, 100, 0x00336699);
+                    irongfx_fill_rect(430, 90, 200, 80, 0x00112233);
+                    irongfx_draw_string(440, 98, "irongfx present", 0x00FFFFFF, 0x00112233);
+                    irongfx_draw_string(440, 116, "dirty-rect OK", 0x007CFC00, 0x00112233);
+                    irongfx_fill_rect_alpha(450, 136, 120, 20, 0x00FF0000, 120);
+                    irongfx_draw_line(440, 160, 620, 160, 0x00FFD700);
+                    irongfx_draw_rect(418, 78, 224, 104, 0x00FFFFFF);
+                    irongfx_fill_circle(610, 110, 18, 0x0000CC66);
+                    irongfx_present();
                     fb_draw_string(cx, cy, "gtest desenhado (canto superior direito)", 0x00A0A0A0, 0x00101828);
                     serial_write("gtest ok\n"); cy += 16;
                 } else if (strcmp(line, "selftest") == 0) {

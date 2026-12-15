@@ -137,7 +137,7 @@ uint64_t isr_handler(struct interrupt_frame *f) {
     }
     /* Renderizacao: drena a fila de composicao (ultimo nucleo) */
     if (f->int_no == 0xFA) {
-        basicgfx_render_drain();
+        irongfx_render_drain();
         lapic_eoi();
         return (uint64_t)f;
     }

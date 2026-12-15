@@ -1,13 +1,14 @@
 #include <kernel/logapp.h>
 #include <kernel/drivers/video/basicgfx.h>
+#include <kernel/drivers/gpu/igpu.h>
 #include <kernel/serial.h>
 #include <kernel/string.h>
 
 /* Built-in in-kernel log app: renders serial_bootlog_data() (RAM), no disk. */
 void log_app_render(uint32_t x, uint32_t y, uint32_t w, uint32_t h){
     if(w < 16 || h < 16) return;
-    basicgfx_set_clip(x, y, w, h);
-    basicgfx_fill_rect(x, y, w, h, 0x00101828);
+    irongfx_set_clip(x, y, w, h);
+    irongfx_fill_rect(x, y, w, h, 0x00101828);
 
     const char *data = serial_bootlog_data();
     uint32_t len = serial_bootlog_size();
@@ -30,10 +31,10 @@ void log_app_render(uint32_t x, uint32_t y, uint32_t w, uint32_t h){
         if(bi > maxc) buf[maxc]=0;
         /* strip trailing CR */
         if(bi>0 && buf[bi-1]=='\r') buf[bi-1]=0;
-        basicgfx_draw_string(x + 4, cy, buf, 0x00CCFFCC, 0x00101828);
+        irongfx_draw_string(x + 4, cy, buf, 0x00CCFFCC, 0x00101828);
         cy += 16;
     }
-    basicgfx_reset_clip();
+    irongfx_reset_clip();
 }
 
 void log_app_register(void){ /* apps sao descobertos pelo compositor via /aplicativos */ }

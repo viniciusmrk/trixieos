@@ -331,44 +331,44 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         }
         case 11: /* fb_clear(rgb) */ {
             app_win_t *wn=win_current();
-            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_clear((uint32_t)f->rdi)) return 0;
-            basicgfx_lock();
-            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_clear((uint32_t)f->rdi); basicgfx_winbuf_unbind(); }
-            else if(wn){ basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h); basicgfx_fill_rect(wn->x,wn->y,wn->w,wn->h,(uint32_t)f->rdi); basicgfx_reset_clip(); }
-            else { int cx0,cy0,cx1,cy1; basicgfx_winbuf_unbind(); if(basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1)) basicgfx_fill_rect((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0),(uint32_t)f->rdi); else basicgfx_clear((uint32_t)f->rdi); }
-            basicgfx_unlock();
+            if(!wn && irongfx_render_offload_active() && irongfx_render_enqueue_clear((uint32_t)f->rdi)) return 0;
+            irongfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); irongfx_clear((uint32_t)f->rdi); basicgfx_winbuf_unbind(); }
+            else if(wn){ irongfx_set_clip(wn->x,wn->y,wn->w,wn->h); irongfx_fill_rect(wn->x,wn->y,wn->w,wn->h,(uint32_t)f->rdi); irongfx_reset_clip(); }
+            else { int cx0,cy0,cx1,cy1; basicgfx_winbuf_unbind(); if(irongfx_render_clip_state(&cx0,&cy0,&cx1,&cy1)) irongfx_fill_rect((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0),(uint32_t)f->rdi); else irongfx_clear((uint32_t)f->rdi); }
+            irongfx_unlock();
             return 0;
         }
         case 12: /* fb_fill_rect(x,y,w,h,rgb) */ {
             int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
-            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_fill(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
-            basicgfx_lock();
-            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); basicgfx_winbuf_unbind(); }
-            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h); } else { basicgfx_winbuf_unbind(); c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } basicgfx_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) basicgfx_reset_clip(); }
-            basicgfx_unlock();
+            if(!wn && irongfx_render_offload_active() && irongfx_render_enqueue_fill(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
+            irongfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); irongfx_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); basicgfx_winbuf_unbind(); }
+            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; irongfx_set_clip(wn->x,wn->y,wn->w,wn->h); } else { basicgfx_winbuf_unbind(); c_on=irongfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) irongfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } irongfx_fill_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) irongfx_reset_clip(); }
+            irongfx_unlock();
             return 0;
         }
         case 13: /* fb_draw_rect(x,y,w,h,rgb) */ {
             int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
-            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_rect(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
-            basicgfx_lock();
-            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); basicgfx_winbuf_unbind(); }
-            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h); } else { basicgfx_winbuf_unbind(); c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } basicgfx_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) basicgfx_reset_clip(); }
-            basicgfx_unlock();
+            if(!wn && irongfx_render_offload_active() && irongfx_render_enqueue_rect(x,y,(int)f->rdx,(int)f->r10,(uint32_t)f->r8)) return 0;
+            irongfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); irongfx_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); basicgfx_winbuf_unbind(); }
+            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; irongfx_set_clip(wn->x,wn->y,wn->w,wn->h); } else { basicgfx_winbuf_unbind(); c_on=irongfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) irongfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } irongfx_draw_rect((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) irongfx_reset_clip(); }
+            irongfx_unlock();
             return 0;
         }
         case 14: /* fb_text(x,y,str,fg,bg) */ if (f->rdx) {
             int x=(int)f->rdi, y=(int)f->rsi; app_win_t *wn=win_current();
-            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_text(x,y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8)) return 0;
-            basicgfx_lock();
-            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); basicgfx_winbuf_unbind(); }
-            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h); } else { basicgfx_winbuf_unbind(); c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } basicgfx_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) basicgfx_reset_clip(); }
-            basicgfx_unlock();
+            if(!wn && irongfx_render_offload_active() && irongfx_render_enqueue_text(x,y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8)) return 0;
+            irongfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); irongfx_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); basicgfx_winbuf_unbind(); }
+            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){ x+=wn->x; y+=wn->y; irongfx_set_clip(wn->x,wn->y,wn->w,wn->h); } else { basicgfx_winbuf_unbind(); c_on=irongfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) irongfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } irongfx_draw_string((uint32_t)x,(uint32_t)y,(const char*)(uintptr_t)f->rdx,(uint32_t)f->r10,(uint32_t)f->r8); if(wn||c_on) irongfx_reset_clip(); }
+            irongfx_unlock();
         } return 0;
         case 15: /* fb_present */ { 
             app_win_t *wn=win_current(); 
             if(wn && wn->wb){ 
-                basicgfx_lock();
+                irongfx_lock();
                 basicgfx_winbuf_t *wb=wn->wb;
                 uint32_t sz = wb->pitch * wb->h;
                 if(wb->buf && sz>0 && sz < 8*1024*1024){
@@ -381,10 +381,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     if (wb->ggtt_off != ~0u && irongfx_ready()) clflush_range(wb->buf, sz);
                 }
                 wb->dirty=1;
-                basicgfx_unlock();
-            } else if (basicgfx_render_offload_active()) {
-                basicgfx_render_flush_wait(); /* composicao + flush no ultimo nucleo */
-            } else basicgfx_present();
+                irongfx_unlock();
+            } else if (irongfx_render_offload_active()) {
+                irongfx_render_flush_wait(); /* composicao + flush no ultimo nucleo */
+            } else irongfx_present();
             return 0;
         }
         case 16: { /* get_event(out*, timeout_ms) -> 1 se evento, 0 se timeout */
@@ -498,21 +498,21 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 80: /* input_counts: reports USB (low32) | pacotes PS/2 (high32) */ return ((uint64_t)ps2mouse_packet_count() << 32) | usb_mouse_report_count();
         case 19: /* fb_put_pixel(x,y,rgb) */ {
             int x=(int)f->rdi,y=(int)f->rsi; app_win_t *wn=win_current();
-            if(!wn && basicgfx_render_offload_active() && basicgfx_render_enqueue_putpx(x,y,(uint32_t)f->rdx)) return 0;
-            basicgfx_lock();
-            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); basicgfx_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); basicgfx_winbuf_unbind(); }
-            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){x+=wn->x;y+=wn->y;} else { basicgfx_winbuf_unbind(); c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } basicgfx_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); if(c_on) basicgfx_reset_clip(); }
-            basicgfx_unlock();
+            if(!wn && irongfx_render_offload_active() && irongfx_render_enqueue_putpx(x,y,(uint32_t)f->rdx)) return 0;
+            irongfx_lock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); irongfx_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); basicgfx_winbuf_unbind(); }
+            else { int c_on=0,cx0=0,cy0=0,cx1=0,cy1=0; if(wn){x+=wn->x;y+=wn->y;} else { basicgfx_winbuf_unbind(); c_on=irongfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) irongfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0)); } irongfx_put_pixel((uint32_t)x,(uint32_t)y,(uint32_t)f->rdx); if(c_on) irongfx_reset_clip(); }
+            irongfx_unlock();
             return 0;
         }
         case 20: /* fb_draw_bmp(path,x,y) */ {
             if(!f->rdi) return (uint64_t)-1;
             int x=(int)f->rsi,y=(int)f->rdx; app_win_t *wn=win_current();
-            basicgfx_lock();
+            irongfx_lock();
             int r;
-            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); r=basicgfx_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); basicgfx_winbuf_unbind(); }
-            else { if(wn){x+=wn->x;y+=wn->y; basicgfx_set_clip(wn->x,wn->y,wn->w,wn->h);} r=basicgfx_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); if(wn) basicgfx_reset_clip(); }
-            basicgfx_unlock();
+            if(wn && wn->wb){ basicgfx_winbuf_bind(wn->wb); r=irongfx_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); basicgfx_winbuf_unbind(); }
+            else { if(wn){x+=wn->x;y+=wn->y; irongfx_set_clip(wn->x,wn->y,wn->w,wn->h);} r=irongfx_draw_bmp_file((const char*)(uintptr_t)f->rdi,x,y); if(wn) irongfx_reset_clip(); }
+            irongfx_unlock();
             return (uint64_t)(int64_t)r;
         }
         case 30: /* vfs_read(path,buf,max) */ {
@@ -622,7 +622,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     basicgfx_winbuf_t *wb=wn->wb;
                     int dead_tid=wn->tid;
                     syscall_win_unregister(dead_tid);
-                    if(wb){ basicgfx_lock(); basicgfx_winbuf_destroy(wb); basicgfx_unlock(); }
+                    if(wb){ irongfx_lock(); basicgfx_winbuf_destroy(wb); irongfx_unlock(); }
                     basicgfx_winbuf_free_zombies_for(dead_tid);
                     fx_surf_free_owner(dead_tid); fx_ctx_free_owner(dead_tid); fx_queue_free_owner(dead_tid);
                     sched_reap_task(dead_tid); /* libera stack + paginas do processo */
@@ -644,21 +644,21 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         case 61: { /* win_blit(tid): copia winbuf da janela p/ framebuffer (sem present) */
             int tid=(int)f->rdi; app_win_t *wn=win_by_tid(tid);
             if(!wn||!wn->wb) return (uint64_t)-1;
-            if (basicgfx_render_offload_active() && basicgfx_render_enqueue_blit(wn->wb, wn->x, wn->y)) return 0; /* blit no nucleo de render */
+            if (irongfx_render_offload_active() && irongfx_render_enqueue_blit(wn->wb, wn->x, wn->y)) return 0; /* blit no nucleo de render */
             /* winbuf/backbuffer podem nao estar mapeados no CR3 do chamador */
             uint64_t saved_cr3 = sched_current_cr3();
             if (saved_cr3) vmm_switch_pml4(vmm_kernel_pml4());
             __asm__ volatile("cli");
-            basicgfx_lock();
+            irongfx_lock();
             /* Composicao na GPU (IronGFX/BCS): conteudo da janela vai
              * winbuf->backbuffer por XY_SRC_COPY_BLT; sem GPU/sem GGTT
              * cai no memcpy CPU clipado. Assincrono — a fence do
              * present (mesmo ring) garante a ordem. */
-            if (!basicgfx_winbuf_blit_gpu(wn->wb, wn->x, wn->y)) {
-                int cx0,cy0,cx1,cy1; if(basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1)) basicgfx_winbuf_blit_clip(wn->wb,wn->x,wn->y,cx0,cy0,cx1,cy1); else basicgfx_winbuf_blit(wn->wb, wn->x, wn->y);
+            if (!irongfx_winbuf_blit_gpu(wn->wb, wn->x, wn->y)) {
+                int cx0,cy0,cx1,cy1; if(irongfx_render_clip_state(&cx0,&cy0,&cx1,&cy1)) basicgfx_winbuf_blit_clip(wn->wb,wn->x,wn->y,cx0,cy0,cx1,cy1); else basicgfx_winbuf_blit(wn->wb, wn->x, wn->y);
             }
             basicgfx_winbuf_clear_dirty(wn->wb);
-            basicgfx_unlock();
+            irongfx_unlock();
             __asm__ volatile("sti");
             if (saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
             return 0;
@@ -695,7 +695,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 __asm__ volatile("cli");
                 basicgfx_winbuf_t *nwb=basicgfx_winbuf_create((uint32_t)cw,(uint32_t)ch);
                 if(nwb){
-                    basicgfx_lock();
+                    irongfx_lock();
                     int copy_w = wn->w<cw?wn->w:cw;
                     int copy_h = wn->h<ch?wn->h:ch;
                     for(int row=0; row<copy_h; row++)
@@ -707,7 +707,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                     basicgfx_winbuf_t *old=wn->wb;
                     wn->wb=nwb; wn->w=cw; wn->h=ch; wn->wb->dirty=1;
                     basicgfx_winbuf_destroy(old); /* devolve paginas/VA (ainda sob o gfx_lock) */
-                    basicgfx_unlock();
+                    irongfx_unlock();
                 }
                 __asm__ volatile("sti");
                 if (saved_cr3) vmm_switch_pml4((uint64_t*)(uintptr_t)saved_cr3);
@@ -743,10 +743,10 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             return 0;
         }
         case 71: /* fb_set_clip(x,y,w,h): clip do produtor (damage) p/ fila */
-            basicgfx_render_set_clip((int)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10);
+            irongfx_render_set_clip((int)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10);
             return 0;
         case 72: /* fb_reset_clip */
-            basicgfx_render_reset_clip();
+            irongfx_render_reset_clip();
             return 0;
         case 76: /* cursor_set_pos(x,y): 1 se cursor HW ativo (servidor dispensa cursor software) */
             if (igpu_cursor_active()) { igpu_cursor_set_pos((int)f->rdi,(int)f->rsi); return 1; }
@@ -782,12 +782,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
         }
         case 67: { /* draw_bmp_scaled(path,x,y,w,h,radius) */
             if(!f->rdi) return (uint64_t)-1;
-            if(!win_current() && basicgfx_render_offload_active() && basicgfx_render_enqueue_bmp((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9)) return 0;
-            basicgfx_lock();
-            { int cx0,cy0,cx1,cy1; int c_on=basicgfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) basicgfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0));
-              int r=basicgfx_draw_bmp_file_scaled_r((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9);
-              if(c_on) basicgfx_reset_clip();
-              basicgfx_unlock();
+            if(!win_current() && irongfx_render_offload_active() && irongfx_render_enqueue_bmp((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9)) return 0;
+            irongfx_lock();
+            { int cx0,cy0,cx1,cy1; int c_on=irongfx_render_clip_state(&cx0,&cy0,&cx1,&cy1); if(c_on) irongfx_set_clip((uint32_t)cx0,(uint32_t)cy0,(uint32_t)(cx1-cx0),(uint32_t)(cy1-cy0));
+              int r=irongfx_draw_bmp_scaled_r((const char*)(uintptr_t)f->rdi,(int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8,(int)f->r9);
+              if(c_on) irongfx_reset_clip();
+              irongfx_unlock();
               return (uint64_t)(int64_t)r; }
         }
         case 50: { /* open(path,flags) */ if(!f->rdi) return (uint64_t)-1; return (uint64_t)(int64_t)sched_fd_open((const char*)(uintptr_t)f->rdi,(uint32_t)f->rsi); }
@@ -804,16 +804,16 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
             uint64_t cr3=sched_current_cr3();
             if(!cr3) return (uint64_t)-1;
-            basicgfx_lock();
+            irongfx_lock();
             app_win_t *wn=win_current();
-            if(!wn||!wn->wb||!wn->wb->buf){ basicgfx_unlock(); return (uint64_t)-1; }
+            if(!wn||!wn->wb||!wn->wb->buf){ irongfx_unlock(); return (uint64_t)-1; }
             basicgfx_winbuf_t *wb=wn->wb;
             /* Offset intra-pagina do buffer (defensivo: winbuf PMM e'
              * alinhado, mas o mesmo furo do desktop nao pode voltar). */
             uint64_t sbase81=(uint64_t)(uintptr_t)wb->buf;
             uint32_t soff81=(uint32_t)(sbase81 & 4095ull);
             uint32_t npages=(uint32_t)(((uint64_t)soff81 + (uint64_t)wb->pitch*wb->h + 4095ull)/4096ull);
-            if(npages==0||npages>FX_ARENA_PAGES){ basicgfx_unlock(); return (uint64_t)-1; }
+            if(npages==0||npages>FX_ARENA_PAGES){ irongfx_unlock(); return (uint64_t)-1; }
             /* Marca ANTES de soltar o lock: destroy vira zumbi e as
              * paginas ficam vivas durante o mapeamento. O loop roda
              * FORA do gfx_lock — segura-lo atraves de shootdowns de
@@ -824,7 +824,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             uint32_t sw=wb->w, sh=wb->h, spitch=wb->pitch, sgen=wb->gen;
             uint32_t sgpu=(wb->ggtt_off!=~0u && irongfx_ready())?1u:0u;
             int owner=wb->owner_tid;
-            basicgfx_unlock();
+            irongfx_unlock();
             uint64_t *pml4=(uint64_t*)(uintptr_t)cr3;
             uint64_t *phys=(uint64_t*)kmalloc((size_t)npages*sizeof(uint64_t));
             if(!phys) return (uint64_t)-1;
@@ -840,9 +840,9 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             }
             kfree(phys);
             if(!ok) return (uint64_t)-1;
-            basicgfx_lock();
+            irongfx_lock();
             basicgfx_winbuf_free_zombies_for(owner);
-            basicgfx_unlock();
+            irongfx_unlock();
             o->va=FX_ARENA_VA+soff81; o->w=sw; o->h=sh; o->pitch=spitch;
             o->gpu=sgpu; o->gen=sgen; o->pad=sw?(spitch/sw):4u; /* bpp (3 ou 4) */
             return 0;
@@ -858,12 +858,12 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(x+w>(int)wb->w) w=(int)wb->w-x;
             if(y+h>(int)wb->h) h=(int)wb->h-y;
             if(w<=0||h<=0) return 0;
-            basicgfx_lock();
+            irongfx_lock();
             if(wb->ggtt_off!=~0u && irongfx_ready()){
                 for(int r=0;r<h;r++) clflush_range(wb->buf + (size_t)(y+r)*wb->pitch + (size_t)x*4u, (size_t)w*4u);
             }
             wb->dirty=1;
-            basicgfx_unlock();
+            irongfx_unlock();
             return 0;
         }
         case 84: { /* fx_copy_gpu(desc*): copia BCS sincrona entre
@@ -889,7 +889,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             if(w>sw-d.sx) w=sw-d.sx;
             if(h>sh-d.sy) h=sh-d.sy;
             if(w<=0||h<=0) return 0;
-            basicgfx_lock();
+            irongfx_lock();
             if(swb && swb->buf){
                 for(int r=0;r<h;r++) clflush_range(swb->buf + (size_t)(d.sy+r)*sp + (size_t)d.sx*4u, (size_t)w*4u);
             }
@@ -898,7 +898,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 if(dwb) dwb->dirty=1;
                 else irongfx_mark_desktop_dirty((uint32_t)d.dx,(uint32_t)d.dy,(uint32_t)w,(uint32_t)h);
             }
-            basicgfx_unlock();
+            irongfx_unlock();
             return rc==0?0:(uint64_t)-1;
         }
         case 88: { /* fx_map_desktop(out*): servidor mapeia o backbuffer e
@@ -911,13 +911,13 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             touch_user_range((uint64_t)(uintptr_t)o, sizeof(*o));
             uint64_t cr3=sched_current_cr3();
             if(!cr3) return (uint64_t)-1;
-            basicgfx_lock();
+            irongfx_lock();
             basicgfx_set_flip_hold(1);
             uint8_t *sbuf=0;
-            if(basicgfx_back_surface(&sbuf)!=0 || !sbuf){ basicgfx_unlock(); return (uint64_t)-1; }
+            if(basicgfx_back_surface(&sbuf)!=0 || !sbuf){ irongfx_unlock(); return (uint64_t)-1; }
             uint32_t sw=basicgfx_width(), sh=basicgfx_height(), spitch=basicgfx_back_pitch();
             uint32_t sgpu=(basicgfx_back_ggtt()!=~0u && irongfx_ready())?1u:0u;
-            basicgfx_unlock();
+            irongfx_unlock();
             /* Coleta a partir da PAGINA alinhada do backbuffer: o
              * back pode vir de kmalloc (offset intra-pagina != 0);
              * coletar sbuf+i*4096 preservava o offset na pagina 0 e
@@ -960,7 +960,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 if (!bad_logged) { bad_logged = 1; serial_write("[KLOG] fx_desktop_present recusado: handle/dono invalido\n"); }
                 return (uint64_t)-1;
             }
-            basicgfx_present_rect((int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8);
+            irongfx_present_rect((int)f->rsi,(int)f->rdx,(int)f->r10,(int)f->r8);
             return 0;
         }
         case 92: { /* fx_surface_create(w,h,out*): superficie arbitrária mapeada */
@@ -1120,7 +1120,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
             const char *p=(const char*)(uintptr_t)f->rdi;
             if(!p) return (uint64_t)-1;
             char pbuf[160]; int pi=0; for(; pi<159 && p[pi]; pi++) pbuf[pi]=p[pi]; pbuf[pi]=0;
-            basicgfx_warm_bmp_file(pbuf,(int)f->rsi,(int)f->rdx);
+            irongfx_warm_bmp(pbuf,(int)f->rsi,(int)f->rdx);
             return 0;
         }
         case 94: { /* fx_caps_query(out*): caps 1.1 versionado */
@@ -1222,7 +1222,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 } else bad=1; /* op reservada/desconhecida: rejeita atomico */
             }
             if(bad){ kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-1; }
-            basicgfx_lock();
+            irongfx_lock();
             for(uint32_t i=0;i<s.nops;i++) if((ops[i].op==FX_OP_COPY||ops[i].op==FX_OP_PRESENT) && !skip[i]){
                 const char *sbuf = rs[i].wb ? (const char*)rs[i].wb->buf : (const char*)(uintptr_t)rs[i].va;
                 if(sbuf){
@@ -1230,7 +1230,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                         clflush_range(sbuf + (size_t)(ops[i].sy+r)*rs[i].pitch + (size_t)ops[i].sx*4u, (size_t)ops[i].w*4u);
                 }
             }
-            if(irongfx_begin()!=0){ basicgfx_unlock(); kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-3; }
+            if(irongfx_begin()!=0){ irongfx_unlock(); kfree(ops); kfree(rd); kfree(rs); kfree(skip); return (uint64_t)(int64_t)-3; }
             for(uint32_t i=0;i<s.nops;i++){
                 if(skip[i]) continue;
                 fx_op_t *op=&ops[i];
@@ -1247,7 +1247,7 @@ uint64_t syscall_handler_c(syscall_frame_t *f) {
                 }
             }
             fence_out=irongfx_end_fence();
-            basicgfx_unlock();
+            irongfx_unlock();
             kfree(ops); kfree(rd); kfree(rs); kfree(skip);
             if(!fence_out) return (uint64_t)(int64_t)-3;
             s.fence_out=fence_out; *us=s;

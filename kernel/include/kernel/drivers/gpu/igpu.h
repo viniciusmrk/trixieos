@@ -51,6 +51,43 @@ int irongfx_wait_fence(uint32_t seq); /* 0 = espera o ultimo batch */
 int irongfx_fence_done(uint32_t seq); /* 1.1: poll nao-bloqueante (1=concluida) */
 uint64_t irongfx_gpu_busy_cycles(void); /* ciclos TSC acumulados com ring BCS nao-vazio (GPU%) */
 void irongfx_mark_desktop_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h); /* IronGFX: regiao escrita pela submissao entra no damage do present */
+
+/* Fachada publica do IronGFX no kernel: syscalls/boot/IPI chamam
+ * estas funcoes; a implementacao instrui o BasicGfx (executor
+ * generico de framebuffer) ou o BCS/IGPU conforme a submissao. */
+void irongfx_lock(void);
+void irongfx_unlock(void);
+void irongfx_set_clip(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+void irongfx_reset_clip(void);
+void irongfx_clear(uint32_t rgb);
+void irongfx_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
+void irongfx_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
+void irongfx_draw_string(uint32_t x, uint32_t y, const char *s, uint32_t fg, uint32_t bg);
+void irongfx_fill_rect_alpha(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb, uint8_t alpha);
+void irongfx_draw_line(int x0, int y0, int x1, int y1, uint32_t rgb);
+void irongfx_fill_circle(int cx, int cy, int r, uint32_t rgb);
+void irongfx_sync_from_front(void);
+void irongfx_put_pixel(uint32_t x, uint32_t y, uint32_t rgb);
+int irongfx_draw_bmp_file(const char *path, int x, int y);
+int irongfx_draw_bmp_scaled_r(const char *path, int x, int y, int dw, int dh, int radius);
+void irongfx_warm_bmp(const char *path, int dw, int dh);
+int irongfx_render_offload_active(void);
+int irongfx_render_reserved(void);
+int irongfx_render_enqueue_clear(uint32_t rgb);
+int irongfx_render_enqueue_fill(int x, int y, int w, int h, uint32_t rgb);
+int irongfx_render_enqueue_rect(int x, int y, int w, int h, uint32_t rgb);
+int irongfx_render_enqueue_text(int x, int y, const char *s, uint32_t fg, uint32_t bg);
+int irongfx_render_enqueue_putpx(int x, int y, uint32_t rgb);
+int irongfx_render_enqueue_bmp(const char *path, int x, int y, int w, int h, int radius);
+int irongfx_render_enqueue_blit(void *wb, int x, int y);
+void irongfx_render_flush_wait(void);
+void irongfx_render_drain(void);
+void irongfx_render_set_clip(int x, int y, int w, int h);
+void irongfx_render_reset_clip(void);
+int irongfx_render_clip_state(int *x0, int *y0, int *x1, int *y1);
+void irongfx_present(void);
+void irongfx_present_rect(int x, int y, int w, int h);
+int irongfx_winbuf_blit_gpu(void *wb, int x, int y);
 void igpu_cursor_set_pos(int x, int y);
 void igpu_handle_irq(void); /* vetor 50 (MSI vblank); noop sem GPU/MSI */
 uint32_t igpu_rps_request(uint32_t mhz); /* pede freq da GT (clamp 200..950); devolve CAGF */
