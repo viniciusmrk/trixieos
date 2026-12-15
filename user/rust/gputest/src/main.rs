@@ -171,12 +171,87 @@ unsafe fn qsubmit_wait(q: &mut FxQueue, op: &FxOp) -> i32 {
     }
 }
 
+unsafe fn slp(ms: i64) {
+    unsafe { sc(17, ms, 0, 0, 0, 0, 0) };
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinInfo {
+    tid: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    title: [u8; 48],
+    minimized: i32,
+    dirty: i32,
+    maximized: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+}
+
+/// Geometria atual da propria janela (syscall 60 win_list).
+unsafe fn my_geo(tid: i32, out: &mut WinInfo) -> bool {
+    unsafe {
+        let mut buf: [WinInfo; 16] = core::mem::zeroed();
+        let n = sc(60, buf.as_mut_ptr() as i64, 16, 0, 0, 0, 0);
+        let mut i = 0i64;
+        while i < n && i < 16 {
+            if buf[i as usize].tid == tid {
+                *out = buf[i as usize];
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+/// Copia 8x8 de (src_tid, sx, sy) p/ B e devolve o pixel central lido
+/// (0xFFFFFFFE = submit/fence falhou).
+unsafe fn sample_copy(q: &mut FxQueue, b: &FxSurface, src_tid: i32, sx: i32, sy: i32) -> u32 {
+    unsafe {
+        let op = FxOp {
+            op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 0,
+            src_tid, sx, sy, w: 8, h: 8, color: 0,
+        };
+        if qsubmit_wait(q, &op) != 0 {
+            return 0xFFFF_FFFE;
+        }
+        px(b, 4, 4)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     unsafe {
         let mut fail = false;
         let mut a: FxSurface = core::mem::zeroed();
         let mut b: FxSurface = core::mem::zeroed();
+
+        // Janela propria: o kernel spawna o gputest sem janela; aqui
+        // detectamos (fx_init kind=0) e, sem janela, spawnamos uma
+        // instancia de nos mesmos via launch_gui (syscall 47) e
+        // saimos — o filho roda a suite inteira (incl. composicao
+        // de janela real) e fica residente com a janela aberta.
+        let mut ws: FxSurface = core::mem::zeroed();
+        let windowed = trixie_irongfx::fx_init(&mut ws) == 1 && ws.kind == 0;
+        if !windowed {
+            let path = b"/sistema/servidor-grafico/bin/gputest\0";
+            let title = b"gputest\0";
+            let rc = sc(47, path.as_ptr() as i64, title.as_ptr() as i64, 0, 0, 0, 0);
+            if rc == 0 {
+                sys_exit();
+            }
+            // launch falhou: segue a suite sem janela (residente).
+        }
 
         // 1) caps / ABI -------------------------------------------------
         let caps = trixie_irongfx::fx_caps(&a);
@@ -282,7 +357,7 @@ pub extern "C" fn _start() -> ! {
                     } else {
                         -1
                     };
-                    if src_rc == 0 && w_rc == 0 {
+                    if src_rc == 0 && w_rc == 0 && px(&b, 40, 40) == 0x00FF00 {
                         ln.s(b"ok");
                     } else {
                         ln.s(b"fail");
@@ -424,6 +499,258 @@ pub extern "C" fn _start() -> ! {
                 }
             }
 
+            // 6c2) batch multi-op num submit so': FILL + COPY + FILL
+            // com fence unica; confere os tres efeitos.
+            {
+                let mut q: FxQueue = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let ops = [
+                        FxOp { op: 2 /* FILL */, dst_tid: b.handle as i32, dx: 48, dy: 0, src_tid: 0, sx: 0, sy: 0, w: 16, h: 16, color: 0x102030 },
+                        FxOp { op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 0, dy: 56, src_tid: a.handle as i32, sx: 0, sy: 0, w: 8, h: 8, color: 0 },
+                        FxOp { op: 2 /* FILL */, dst_tid: b.handle as i32, dx: 0, dy: 48, src_tid: 0, sx: 0, sy: 0, w: 8, h: 8, color: 0x405060 },
+                    ];
+                    let mut f5: u32 = 0;
+                    let rc = trixie_irongfx::fx_queue_submit(&mut q, ops.as_ptr(), 3, &mut f5);
+                    let wrc = if rc == 0 && f5 != 0 {
+                        trixie_irongfx::fx_fence_wait(&mut q, f5, 2000)
+                    } else {
+                        -1
+                    };
+                    ok = rc == 0
+                        && wrc == 0
+                        && px(&b, 52, 4) == 0x102030
+                        && px(&b, 4, 60) == px(&a, 4, 4)
+                        && px(&b, 4, 52) == 0x405060;
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST batch=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.emit();
+                if !ok {
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] GPUTEST batch-dbg fill=");
+                    d.hex6(px(&b, 52, 4));
+                    d.s(b" copy=");
+                    d.hex6(px(&b, 4, 60));
+                    d.s(b" exp=");
+                    d.hex6(px(&a, 4, 4));
+                    d.s(b" fill2=");
+                    d.hex6(px(&b, 4, 52));
+                    d.emit();
+                }
+            }
+
+            // 6c3) pipeline: 50 submits sem esperar entre eles; a
+            // ultima fence drena tudo e o conteudo final e' o do
+            // ultimo submit (ordem do ring preservada).
+            {
+                let mut q: FxQueue = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let mut last_f: u32 = 0;
+                    let mut all_rc = true;
+                    let mut i = 0u32;
+                    while i < 50 {
+                        let op = FxOp {
+                            op: 2 /* FILL */, dst_tid: b.handle as i32, dx: 0, dy: 0,
+                            src_tid: 0, sx: 0, sy: 0, w: 4, h: 4, color: i,
+                        };
+                        let mut fi: u32 = 0;
+                        if trixie_irongfx::fx_queue_submit(&mut q, &op, 1, &mut fi) != 0 {
+                            all_rc = false;
+                            break;
+                        }
+                        last_f = fi;
+                        i += 1;
+                    }
+                    let wrc = if all_rc && last_f != 0 {
+                        trixie_irongfx::fx_fence_wait(&mut q, last_f, 2000)
+                    } else {
+                        -1
+                    };
+                    ok = all_rc && wrc == 0 && px(&b, 2, 2) == 49;
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST pipe=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.s(b" last=");
+                ln.hex6(px(&b, 2, 2));
+                ln.emit();
+            }
+
+            // 6c4) bordas: FILL/COPY parcialmente fora da superficie
+            // sao clampados pelo kernel; damage gigante nao crasha.
+            {
+                let mut q: FxQueue = core::mem::zeroed();
+                let mut ok = false;
+                if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0 {
+                    let ops = [
+                        FxOp { op: 2 /* FILL */, dst_tid: b.handle as i32, dx: 56, dy: 56, src_tid: 0, sx: 0, sy: 0, w: 32, h: 32, color: 0xA0B0C0 },
+                        FxOp { op: 1 /* COPY */, dst_tid: b.handle as i32, dx: 60, dy: 0, src_tid: a.handle as i32, sx: 0, sy: 0, w: 16, h: 16, color: 0 },
+                    ];
+                    let mut f6: u32 = 0;
+                    let rc = trixie_irongfx::fx_queue_submit(&mut q, ops.as_ptr(), 2, &mut f6);
+                    let wrc = if rc == 0 && f6 != 0 {
+                        trixie_irongfx::fx_fence_wait(&mut q, f6, 2000)
+                    } else {
+                        -1
+                    };
+                    trixie_irongfx::fx_damage(&mut a, -50, -50, 9999, 9999);
+                    ok = rc == 0
+                        && wrc == 0
+                        && px(&b, 63, 63) == 0xA0B0C0
+                        && px(&b, 60, 4) == px(&a, 0, 4);
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST edge=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.emit();
+                if !ok {
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] GPUTEST edge-dbg corner=");
+                    d.hex6(px(&b, 63, 63));
+                    d.s(b" copy=");
+                    d.hex6(px(&b, 60, 4));
+                    d.s(b" exp=");
+                    d.hex6(px(&a, 0, 4));
+                    d.emit();
+                }
+            }
+
+            // 6c5) primitivas da lib em superficie fresca: put_pixel,
+            // rect (outline), rounded (canto transparente), texto.
+            {
+                let mut d8: FxSurface = core::mem::zeroed();
+                let mut ok = false;
+                let mut got1 = 0u32;
+                let mut got2 = 0u32;
+                let mut got3 = 0u32;
+                let mut got4 = 0u32;
+                if trixie_irongfx::fx_surface_create2(&mut d8, 64, 64, FX_FMT_ARGB8888) == 0 {
+                    trixie_irongfx::fx_fill(&mut d8, 0, 0, 64, 64, 0x202020);
+                    trixie_irongfx::fx_put_pixel(&mut d8, 1, 1, 0xFF0001);
+                    trixie_irongfx::fx_rect(&mut d8, 4, 4, 20, 20, 0x00FF00);
+                    trixie_irongfx::fx_fill_rounded(&mut d8, 32, 32, 24, 24, 8, 0x0000FF);
+                    let sum0 = checksum(&d8);
+                    trixie_irongfx::fx_text(&mut d8, 4, 40, b"GPU\0".as_ptr(), 0xFFFFFF, 0x202020);
+                    let sum1 = checksum(&d8);
+                    got1 = px(&d8, 1, 1);
+                    got2 = px(&d8, 4, 4);
+                    got3 = px(&d8, 32, 32);
+                    got4 = px(&d8, 44, 44);
+                    ok = got1 == 0xFF0001
+                        && got2 == 0x00FF00
+                        && px(&d8, 14, 14) == 0x202020
+                        && px(&d8, 23, 23) == 0x00FF00
+                        && got3 == 0x202020
+                        && got4 == 0x0000FF
+                        && sum1 != sum0;
+                    let _ = trixie_irongfx::fx_surface_destroy(&mut d8);
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST prim=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.emit();
+                if !ok {
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] GPUTEST prim-dbg px=");
+                    d.hex6(got1);
+                    d.s(b" rect=");
+                    d.hex6(got2);
+                    d.s(b" canto=");
+                    d.hex6(got3);
+                    d.s(b" centro=");
+                    d.hex6(got4);
+                    d.emit();
+                }
+            }
+
+            // 6c6) formatos: RGB888 (bpp3) cria/preenche/le; DEPTH24
+            // idem em superficie fresca.
+            {
+                let mut e: FxSurface = core::mem::zeroed();
+                let mut g: FxSurface = core::mem::zeroed();
+                let re = trixie_irongfx::fx_surface_create2(&mut e, 32, 32, 2 /* RGB888 */);
+                let rg = trixie_irongfx::fx_surface_create2(&mut g, 32, 32, FX_FMT_DEPTH24);
+                let mut ok = re == 0 && rg == 0 && e.mapped != 0 && g.mapped != 0;
+                if ok {
+                    let se0 = checksum(&e);
+                    trixie_irongfx::fx_fill(&mut e, 0, 0, 32, 32, 0x334455);
+                    let se1 = checksum(&e);
+                    trixie_irongfx::fx_fill(&mut g, 0, 0, 32, 32, 0x667788);
+                    let sg1 = checksum(&g);
+                    // RGB888: 3 bytes/pixel — amostras em B, G, R.
+                    let row0 = unsafe { e.base.read() } as u32;
+                    let _ = row0;
+                    let b_ok = unsafe { e.base.add(2).read() } as u32 == 0x33;
+                    ok = se1 != se0 && sg1 != 0x811C9DC5 && b_ok;
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST fmt=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.emit();
+                if re == 0 {
+                    let _ = trixie_irongfx::fx_surface_destroy(&mut e);
+                }
+                if rg == 0 {
+                    let _ = trixie_irongfx::fx_surface_destroy(&mut g);
+                }
+            }
+
+            // 6c7) limite de superficies simultaneas: cria ate'
+            // falhar (honesto), destroi tudo, recria 1.
+            {
+                let mut created: [FxSurface; 16] = unsafe { core::mem::zeroed() };
+                let mut n = 0usize;
+                let mut i = 0usize;
+                while i < 16 {
+                    if trixie_irongfx::fx_surface_create2(&mut created[i], 48, 48, FX_FMT_ARGB8888) != 0 {
+                        break;
+                    }
+                    n += 1;
+                    i += 1;
+                }
+                let mut j = 0usize;
+                while j < n {
+                    let _ = trixie_irongfx::fx_surface_destroy(&mut created[j]);
+                    j += 1;
+                }
+                let mut one: FxSurface = core::mem::zeroed();
+                let again = trixie_irongfx::fx_surface_create2(&mut one, 48, 48, FX_FMT_ARGB8888) == 0;
+                if again {
+                    let _ = trixie_irongfx::fx_surface_destroy(&mut one);
+                }
+                let ok = n >= 8 && again;
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST maxsurf=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok {
+                    fail = true;
+                }
+                ln.s(b" n=");
+                ln.dec(n as u64);
+                ln.emit();
+            }
+
             // 6d) ida-e-volta pelo backbuffer do desktop: A -> desktop
             // (tid -2) -> B, le de volta e confere os quadrantes.
             // INFORMATIVO: o servidor pode redesenhar a regiao entre a
@@ -486,6 +813,231 @@ pub extern "C" fn _start() -> ! {
                 ln.emit();
                 if !ok {
                     quad_dbg(b"scan-dbg", &b);
+                }
+            }
+
+            // 6g) JANELA REAL (composicao do servidor): padrao em
+            // quadrantes na propria janela -> present -> le de volta
+            // do frontbuffer na posicao conteudo. E' o caminho que
+            // fragmentava em HW e o scan de superficie nao via.
+            if windowed {
+                let tid = sc(44, 0, 0, 0, 0, 0, 0) as i32;
+                let mut wn = WinInfo {
+                    tid: 0, x: 0, y: 0, w: 0, h: 0, wx: 0, wy: 0, ww: 0, wh: 0,
+                    title: [0; 48], minimized: 0, dirty: 0, maximized: 0,
+                    rx: 0, ry: 0, rw: 0, rh: 0,
+                };
+                let have_geo = my_geo(tid, &mut wn);
+                let qw = if ws.w > 0 { (ws.w / 2) as i32 } else { 0 };
+                let qh = if ws.h > 0 { (ws.h / 2) as i32 } else { 0 };
+                let draw_quad = |s8: &mut FxSurface| {
+                    let w2 = (s8.w / 2) as i32;
+                    let h2 = (s8.h / 2) as i32;
+                    let wf = s8.w as i32;
+                    let hf = s8.h as i32;
+                    trixie_irongfx::fx_fill(s8, 0, 0, w2, h2, 0xFF0000);
+                    trixie_irongfx::fx_fill(s8, w2, 0, wf - w2, h2, 0x00FF00);
+                    trixie_irongfx::fx_fill(s8, 0, h2, w2, hf - h2, 0x0000FF);
+                    trixie_irongfx::fx_fill(s8, w2, h2, wf - w2, hf - h2, 0xFFFF00);
+                };
+                let mut q: FxQueue = core::mem::zeroed();
+                let qok = trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_BCS) == 0;
+
+                // winquad: padrao completo + readback front e back.
+                {
+                    draw_quad(&mut ws);
+                    trixie_irongfx::fx_present(&mut ws);
+                    slp(350);
+                    let mut okf = false;
+                    let mut okb = false;
+                    let (mut g1, mut g2, mut g3, mut g4) = (0u32, 0u32, 0u32, 0u32);
+                    if have_geo && qok && qw > 24 && qh > 24 {
+                        g1 = sample_copy(&mut q, &b, -3, wn.x + 10, wn.y + 10);
+                        g2 = sample_copy(&mut q, &b, -3, wn.x + ws.w as i32 - 18, wn.y + 10);
+                        g3 = sample_copy(&mut q, &b, -3, wn.x + 10, wn.y + ws.h as i32 - 18);
+                        g4 = sample_copy(&mut q, &b, -3, wn.x + ws.w as i32 - 18, wn.y + ws.h as i32 - 18);
+                        okf = g1 == 0xFF0000 && g2 == 0x00FF00 && g3 == 0x0000FF && g4 == 0xFFFF00;
+                        let b1 = sample_copy(&mut q, &b, -2, wn.x + 10, wn.y + 10);
+                        let b4 = sample_copy(&mut q, &b, -2, wn.x + ws.w as i32 - 18, wn.y + ws.h as i32 - 18);
+                        okb = b1 == 0xFF0000 && b4 == 0xFFFF00;
+                    }
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST winquad=");
+                    ln.s(if okf { b"ok" } else { b"fail" });
+                    if !okf {
+                        fail = true;
+                    }
+                    ln.s(b" winback=");
+                    ln.s(if okb { b"ok" } else { b"fail" });
+                    ln.emit();
+                    if !okf {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST winquad-dbg TL=");
+                        d.hex6(g1);
+                        d.s(b" TR=");
+                        d.hex6(g2);
+                        d.s(b" BL=");
+                        d.hex6(g3);
+                        d.s(b" BR=");
+                        d.hex6(g4);
+                        d.emit();
+                    }
+                }
+
+                // winclip: fill so' fora do clip nao pode vazar p/
+                // a janela; dentro do clip altera so' o recorte.
+                {
+                    trixie_irongfx::fx_set_clip(&mut ws, 0, 0, qw, ws.h as i32);
+                    trixie_irongfx::fx_fill(&mut ws, qw, 0, ws.w as i32 - qw, ws.h as i32, 0xFF00FF);
+                    trixie_irongfx::fx_fill(&mut ws, 0, 0, qw, qh, 0xEEEEEE);
+                    trixie_irongfx::fx_reset_clip(&mut ws);
+                    trixie_irongfx::fx_present(&mut ws);
+                    slp(300);
+                    let mut ok = false;
+                    let (mut g1, mut g4) = (0u32, 0u32);
+                    if have_geo && qok && qw > 24 {
+                        g1 = sample_copy(&mut q, &b, -3, wn.x + 10, wn.y + 10);
+                        g4 = sample_copy(&mut q, &b, -3, wn.x + ws.w as i32 - 18, wn.y + ws.h as i32 - 18);
+                        ok = g1 == 0xEEEEEE && g4 == 0xFFFF00;
+                    }
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST winclip=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok {
+                        fail = true;
+                    }
+                    ln.emit();
+                    if !ok {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST winclip-dbg in=");
+                        d.hex6(g1);
+                        d.s(b" out=");
+                        d.hex6(g4);
+                        d.emit();
+                    }
+                }
+
+                // winpresentrect: mudanca parcial via present_rect
+                // altera so' o retangulo no frontbuffer.
+                {
+                    draw_quad(&mut ws);
+                    trixie_irongfx::fx_present(&mut ws);
+                    slp(250);
+                    trixie_irongfx::fx_fill(&mut ws, 16, 16, 20, 20, 0xFFFFFF);
+                    trixie_irongfx::fx_present_rect(&mut ws, 16, 16, 20, 20);
+                    slp(300);
+                    let mut ok = false;
+                    let (mut g1, mut g2) = (0u32, 0u32);
+                    if have_geo && qok {
+                        g1 = sample_copy(&mut q, &b, -3, wn.x + 22, wn.y + 22);
+                        g2 = sample_copy(&mut q, &b, -3, wn.x + 60, wn.y + 60);
+                        ok = g1 == 0xFFFFFF && g2 == 0xFF0000;
+                    }
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST winrect=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok {
+                        fail = true;
+                    }
+                    ln.emit();
+                    if !ok {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST winrect-dbg in=");
+                        d.hex6(g1);
+                        d.s(b" out=");
+                        d.hex6(g2);
+                        d.emit();
+                    }
+                }
+
+                // winmove: move a propria janela (syscall 64),
+                // redesenha/apresenta e confere na posicao nova;
+                // a posicao antiga nao pode mais mostrar o padrao.
+                {
+                    draw_quad(&mut ws);
+                    trixie_irongfx::fx_present(&mut ws);
+                    slp(250);
+                    let mut ok = false;
+                    let mut old_gone = false;
+                    let mut g1 = 0u32;
+                    if have_geo && qok {
+                        let rc = sc(64, tid as i64, (wn.wx + 48) as i64, (wn.wy + 24) as i64, 0, 0, 0);
+                        slp(200);
+                        let mut wn2 = wn;
+                        if rc == 0 && my_geo(tid, &mut wn2) {
+                            trixie_irongfx::fx_present(&mut ws);
+                            slp(350);
+                            g1 = sample_copy(&mut q, &b, -3, wn2.x + 10, wn2.y + 10);
+                            let gold = sample_copy(&mut q, &b, -3, wn.x + 10, wn.y + 10);
+                            ok = g1 == 0xFF0000;
+                            old_gone = gold != 0xFF0000;
+                            wn = wn2;
+                        }
+                    }
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST winmove=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok {
+                        fail = true;
+                    }
+                    ln.s(b" old=");
+                    ln.s(if old_gone { b"gone" } else { b"STALE" });
+                    ln.emit();
+                    if !ok {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST winmove-dbg got=");
+                        d.hex6(g1);
+                        d.emit();
+                    }
+                }
+
+                // winresize: encolhe (syscall 66), remaps via
+                // fx_check, redesenha e confere; restaura e repete.
+                {
+                    let (owx, owy, oww, owh) = (wn.wx, wn.wy, wn.ww, wn.wh);
+                    let mut ok = false;
+                    let mut g1 = 0u32;
+                    if have_geo && qok && oww > 420 && owh > 340 {
+                        let rc = sc(66, tid as i64, owx as i64, owy as i64, (oww - 240) as i64, (owh - 180) as i64, 0);
+                        slp(250);
+                        if rc == 0 {
+                            trixie_irongfx::fx_check(&mut ws);
+                            let mut wn2 = wn;
+                            if my_geo(tid, &mut wn2) && ws.w > 48 && ws.h > 48 {
+                                draw_quad(&mut ws);
+                                trixie_irongfx::fx_present(&mut ws);
+                                slp(350);
+                                g1 = sample_copy(&mut q, &b, -3, wn2.x + 10, wn2.y + 10);
+                                let g4 = sample_copy(&mut q, &b, -3, wn2.x + ws.w as i32 - 18, wn2.y + ws.h as i32 - 18);
+                                ok = g1 == 0xFF0000 && g4 == 0xFFFF00;
+                                wn = wn2;
+                            }
+                        }
+                        // restaura o tamanho original p/ a janela ficar utilizavel
+                        let _ = sc(66, tid as i64, owx as i64, owy as i64, oww as i64, owh as i64, 0);
+                        slp(250);
+                        trixie_irongfx::fx_check(&mut ws);
+                        draw_quad(&mut ws);
+                        trixie_irongfx::fx_present(&mut ws);
+                        slp(300);
+                    }
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST winresize=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok {
+                        fail = true;
+                    }
+                    ln.emit();
+                    if !ok {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST winresize-dbg got=");
+                        d.hex6(g1);
+                        d.emit();
+                    }
+                }
+
+                if qok {
+                    let _ = trixie_irongfx::fx_queue_destroy(&mut q);
                 }
             }
 
@@ -640,6 +1192,42 @@ pub extern "C" fn _start() -> ! {
             ln.s(if fail { b"FAIL" } else { b"PASS" });
             ln.emit();
         }
+        // Mensagem VISIVEL de concluido na propria janela: fundo
+        // escuro, moldura verde (pass) ou vermelha (fail) e texto.
+        if windowed {
+            let cor = if fail { 0xFF4040 } else { 0x40FF70 };
+            trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x101418);
+            trixie_irongfx::fx_rect(
+                &mut ws,
+                6,
+                6,
+                (ws.w as i32 - 12).max(0),
+                (ws.h as i32 - 12).max(0),
+                cor,
+            );
+            trixie_irongfx::fx_text(
+                &mut ws,
+                40,
+                60,
+                b"GPUTEST CONCLUIDO\0".as_ptr(),
+                0xFFFFFF,
+                0x101418,
+            );
+            trixie_irongfx::fx_text(
+                &mut ws,
+                40,
+                100,
+                if fail {
+                    b"RESULTADO: FAIL - ver boot.log\0".as_ptr()
+                } else {
+                    b"RESULTADO: PASS\0".as_ptr()
+                },
+                cor,
+                0x101418,
+            );
+            trixie_irongfx::fx_present(&mut ws);
+        }
+
         // Fica residente (dormindo) apos o veredito: assim o servico
         // aparece na aba Processos do Monitor como "gputest" e da'
         // pra conferir na hora que ele rodou (e ha'
