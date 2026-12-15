@@ -33,7 +33,7 @@ static mut READY: bool = false;
 /// `gtt_present` deve ser valido para `max_entries` leituras u32
 /// (somente a janela consultada e lida).
 #[no_mangle]
-pub unsafe extern "C" fn rs_ggtt_init(first_slot: u32, max_entries: u32, gtt_present: *const u32) {
+pub unsafe extern "C" fn rs_ggtt_init(first_slot: u32, max_entries: u32, gtt_present: *const u64) {
     let max_entries = max_entries.min(GGTT_MAX_ENTRIES);
     unsafe {
         BITMAP = [0; WORDS];
@@ -2064,7 +2064,7 @@ fn ggtt_alloc_init_locked(gtt: *mut u32) {
         if max_entries > GGTT_MAX_ENTRIES {
             max_entries = GGTT_MAX_ENTRIES;
         }
-        rs_ggtt_init(8192, max_entries, gtt as *const u32);
+        rs_ggtt_init(8192, max_entries, gtt as *const u64);
         GGTT_ALLOC_READY = 1;
         sl2(b"[KLOG] IGPU: GGTT alocador bitmap (Rust): \0");
         sdec2(rs_ggtt_free_count());
@@ -2097,7 +2097,7 @@ fn drv_ggtt_map_pages_attr(phys: *const u64, npages: u32, attr: u32) -> u32 {
         // coerente com o LLC (enum i915_cache_level) e le da DRAM.
         // Superficie WB-LLC escaneada = fragmentacao (#856/#872).
         for k in 0..npages {
-            gtt.add((found + k) as usize).write_volatile((phys.add(k as usize).read() as u32) | attr);
+            (gtt as *mut u64).add((found + k) as usize).write_volatile(phys.add(k as usize).read() | (attr as u64));
         }
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
@@ -2114,7 +2114,7 @@ fn drv_ggtt_unmap(ggtt_off: u32, npages: u32) {
         let gtt = MMIO_BASE.add(0x200000) as *mut u32;
         let fl = ggtt_lock_acquire();
         for k in 0..npages {
-            gtt.add((first + k) as usize).write_volatile(0);
+            (gtt as *mut u64).add((first + k) as usize).write_volatile(0);
         }
         rs_ggtt_free_run(first, npages);
         sfence();

@@ -121,7 +121,7 @@ static int elf_load_drv(const uint8_t *elf, size_t elfsz, void *api, uint8_t **o
     uint64_t ndyn = dyn->p_filesz / sizeof(Elf64_Dyn);
     const Elf64_Sym *syms = 0; const char *strtab = 0;
     const Elf64_Rela *rela = 0, *jmprel = 0;
-    uint64_t relasz = 0, jmprelsz = 0, syment = sizeof(Elf64_Sym);
+    uint64_t relasz = 0, jmprelsz = 0, syment = sizeof(Elf64_Sym), relaent = sizeof(Elf64_Rela);
     uint64_t symtab_v = 0, strtab_v = 0;
     for (uint64_t i=0;i<ndyn;++i){
         switch (dyntab[i].d_tag) {
@@ -132,11 +132,13 @@ static int elf_load_drv(const uint8_t *elf, size_t elfsz, void *api, uint8_t **o
             case DT_JMPREL_E: jmprel = (const Elf64_Rela*)elf_v2o(e, dyntab[i].d_val); break;
             case DT_PLTRELSZ_E: jmprelsz = dyntab[i].d_val; break;
             case DT_SYMENT_E: syment = dyntab[i].d_val; break;
+            case DT_RELAENT_E: relaent = dyntab[i].d_val; break;
         }
     }
     syms = (const Elf64_Sym*)elf_v2o(e, symtab_v);
     strtab = (const char*)elf_v2o(e, strtab_v);
     if (!syms || !strtab) { kfree(alloc); return -1; }
+    if (rela && relaent != sizeof(Elf64_Rela)) { kfree(alloc); return -1; }
     if (rela && elf_apply_relas(e, alloc, bias, minv, rela, relasz / sizeof(Elf64_Rela), syms, strtab) != 0) { kfree(alloc); return -1; }
     if (jmprel && elf_apply_relas(e, alloc, bias, minv, jmprel, jmprelsz / sizeof(Elf64_Rela), syms, strtab) != 0) { kfree(alloc); return -1; }
     /* entry: drv_entry na dynsym */
