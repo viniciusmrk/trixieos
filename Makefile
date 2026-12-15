@@ -57,8 +57,8 @@ RS_IRONGFX_DIR := kernel/rust/irongfx
 RS_IRONGFX_LIB := $(RS_IRONGFX_DIR)/target/x86_64-unknown-none/release/libtrixie_irongfx_kernel.a
 RS_KBASE_DIR := kernel/rust/kbase
 RS_KBASE_LIB := $(RS_KBASE_DIR)/target/x86_64-unknown-none/release/libtrixie_kbase.a
-OBJS_NORAM += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB) $(RS_KBASE_LIB)
-OBJS += $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB) $(RS_KBASE_LIB)
+OBJS_NORAM += $(RS_KBASE_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB)
+OBJS += $(RS_KBASE_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB)
 
 vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
 

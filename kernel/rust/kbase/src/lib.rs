@@ -16,6 +16,7 @@ fn panic_handler(_info: &PanicInfo) -> ! {
 
 mod acpi;
 mod console;
+mod driver;
 mod font8x16;
 mod gdt;
 mod heap;
@@ -25,6 +26,8 @@ mod kpanic;
 mod kstring;
 mod lapic;
 mod logapp;
+mod module;
+mod pci;
 mod pic;
 mod pmm;
 mod serial;
