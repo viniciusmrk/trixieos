@@ -1436,14 +1436,15 @@ fn damage_add_local(x: u32, y: u32, w: u32, h: u32) {
     unsafe { rs_damage_add(x, y, w, h, basicgfx_width(), basicgfx_height()) };
 }
 
+/// Chamado pelo BasicGfx a cada primitiva desenhada num winbuf.
+/// NAO marca `dirty` do winbuf: o servidor compoe quando ve esse
+/// dirty, e marcar por primitiva o fazia ler o buffer no meio do
+/// redesenho (janelas piscando, HW #1059/#1061: upd-partial
+/// leaked o fundo nao-apresentado). O dirty e' marcado apenas no
+/// present do app (syscall 15: prepare_present + mark_dirty) -
+/// modelo apresentar=tornar visivel.
 #[no_mangle]
-pub extern "C" fn rs_irongfx_winbuf_mark_current() {
-    unsafe {
-        if !CUR_WB_FACADE.is_null() {
-            (*CUR_WB_FACADE).dirty = 1;
-        }
-    }
-}
+pub extern "C" fn rs_irongfx_winbuf_mark_current() {}
 
 extern "C" {
     fn rs_basic_drv_set_target(buf: *mut u8, pitch: u32, w: u32, h: u32);
