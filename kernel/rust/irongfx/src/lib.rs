@@ -1714,8 +1714,16 @@ fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
         }
         let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
         let (sx, sy) = (ix0 - x, iy0 - y);
-        // Sem clflush por linha: winbuf WB-LLC e' coerente com a GT e
-        // o destino (scanout WT) nao precisa de flush p/ visibilidade.
+        // Flush do retangulo ANTES do BCS: a GPU le o winbuf pela GGTT
+        // e escritas WB da CPU podem nao ter descido (o #1031 era
+        // estavel porque o blit era CPU, sempre coerente). Custo
+        // proporcional ao retangulo copiado.
+        for row in 0..ih {
+            clflush_range(
+                sbuf.add(((sy + row) as u64 * (*wb).pitch as u64) as usize + (sx as u64 * BPPB as u64) as usize),
+                (iw * BPPB as i32) as usize,
+            );
+        }
         if irongfx_begin() != 0 {
             gpu_win_cpu_incr();
             return 0;

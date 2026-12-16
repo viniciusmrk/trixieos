@@ -1395,12 +1395,25 @@ pub extern "C" fn _start() -> ! {
                 if have_geo && qok {
                     a0 = poll_sample(&mut q, &b, -3, wn.x + 40, wn.y + 40, 0x112233);
                 }
-                // "redesenho do Monitor": fundo novo SEM present
+                // "redesenho do Monitor": fundo novo SEM present,
+                // amostrando VARIAS vezes durante o redesenho (o
+                // Monitor roda continuo; uma leitura unica nao pega
+                // o meio). Qualquer amostra != A e' vazamento.
                 trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x445566);
-                slp(120); // tempo de um frame do compositor (~30fps)
-                let b1 = if have_geo && qok {
-                    sample_copy(&mut q, &b, -3, wn.x + 40, wn.y + 40)
-                } else { 0 };
+                let mut b1 = 0u32;
+                for k in 0..4 {
+                    // pedacos do "grafico" desenhados entre amostras
+                    trixie_irongfx::fx_fill(&mut ws, 20 + k * 40, 30, 24, 80, 0x778899);
+                    slp(40);
+                    let v = if have_geo && qok {
+                        sample_copy(&mut q, &b, -3, wn.x + 40, wn.y + 40)
+                    } else { 0 };
+                    if k == 0 {
+                        b1 = v;
+                    } else if v != b1 {
+                        b1 = 0xBADBAD;
+                    }
+                }
                 // restaura
                 trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x112233);
                 trixie_irongfx::fx_present(&mut ws);
