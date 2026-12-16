@@ -1384,7 +1384,43 @@ pub extern "C" fn _start() -> ! {
                         d.emit();
                     }
                 }
-                // 6h4) rajada: varios presents seguidos; vence o ultimo.
+                // 6h3b) desenho sem present nao pode vazar: simula o
+            // Monitor (pinta o fundo inteiro, depois os detalhes, e
+            // apresenta). Entre o fundo e o present o compositor
+            // so' pode ver o frame APRESENTADO anterior.
+            {
+                trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x112233);
+                trixie_irongfx::fx_present(&mut ws);
+                let mut a0 = 0u32;
+                if have_geo && qok {
+                    a0 = poll_sample(&mut q, &b, -3, wn.x + 40, wn.y + 40, 0x112233);
+                }
+                // "redesenho do Monitor": fundo novo SEM present
+                trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x445566);
+                slp(120); // tempo de um frame do compositor (~30fps)
+                let b1 = if have_geo && qok {
+                    sample_copy(&mut q, &b, -3, wn.x + 40, wn.y + 40)
+                } else { 0 };
+                // restaura
+                trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x112233);
+                trixie_irongfx::fx_present(&mut ws);
+                let ok = a0 == 0x112233 && b1 != 0x445566;
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST upd-partial=");
+                ln.s(if ok { b"ok" } else { b"fail" });
+                if !ok { fail = true; }
+                ln.emit();
+                if !ok {
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] GPUTEST upd-partial-dbg presented=");
+                    d.hex6(a0);
+                    d.s(b" leaked=");
+                    d.hex6(b1);
+                    d.emit();
+                }
+            }
+
+            // 6h4) rajada: varios presents seguidos; vence o ultimo.
                 {
                     let cores = [0x111111u32, 0x222222, 0x333333, 0x444444, 0x555555, 0x666666, 0x777777, 0x888888];
                     for c in cores {
