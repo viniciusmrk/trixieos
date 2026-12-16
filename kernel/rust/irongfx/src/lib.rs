@@ -2028,9 +2028,19 @@ fn present_locked() {
                 if PRESENT_PENDING_VERIFIED != 0 {
                     BLT_PRESENT_VERIFIED = 1;
                     if FLIP_READY != 0 && FLIP_ENABLED == 0 {
-                        FLIP_ENABLED = 1;
-                        sl(b"[KLOG] IronGFX: present BCS verificado ok\n\0");
-                        sl(b"[KLOG] IronGFX: flip double-buffer ativo\n\0");
+                        // So liga o flip com o latch PROVADO: arma o SURF
+                        // do DRAW e espera o SURFLIVE confirmar. Sem latch
+                        // (HW #1038+: telas piscando ao girar buffers), o
+                        // present por copia BCS segue — nunca girar buffer
+                        // sem saber que o hardware troca de fato.
+                        let probe = FLIP_GGTT[FLIP_DRAW as usize];
+                        if igpu_plane_set_surf(probe) == 0 && igpu_plane_wait_live(probe) == 0 {
+                            FLIP_ENABLED = 1;
+                            sl(b"[KLOG] IronGFX: present BCS verificado ok\n\0");
+                            sl(b"[KLOG] IronGFX: flip double-buffer ativo (latch provado)\n\0");
+                        } else {
+                            sl(b"[KLOG] IronGFX: flip nao latcheia, copia BCS fica\n\0");
+                        }
                     }
                 }
             } else {
