@@ -399,14 +399,34 @@ fn ggtt_unmap_range(ggtt_off: u32, npages: u32) {
 
 /// Inicializa o alocador: GSM pelo GGMS (vol.12), varre os PTEs
 /// vivos da janela GTTADR marcando ocupados (BIOS/GOP incluso).
+/// Primeiro slot da região gerenciada: abaixo disso ficam fb/BIOS
+/// (intocados, marcados pela varredura); daqui em diante o miniport
+/// zera os PTEs e os mantém livres — runs contíguos garantidos
+/// (backbuffers/winbufs pedem centenas de páginas; a janela acima
+/// dos ~8K tem entradas esparsas da BIOS que fragmentavam o espaço).
+const GGTT_MANAGED_FIRST: u32 = 16384;
+
 fn ggtt_init(entries: u32) {
     unsafe {
         GGTT_ENTRIES = entries.min(GGTT_CAP_ENTRIES).min(GGTT_MAX_ENTRIES);
         for w in GGTT_BITS.iter_mut() {
             *w = 0;
         }
-        for slot in 0..GGTT_ENTRIES {
+        let managed = GGTT_MANAGED_FIRST.min(GGTT_ENTRIES);
+        for slot in 0..managed {
             ggtt_set(slot, ggtt_pte_read(slot) & 1 != 0);
+        }
+        for slot in managed..GGTT_ENTRIES {
+            gtt_ptr().add(slot as usize).write_volatile(0);
+            ggtt_set(slot, false);
+        }
+        if GGTT_ENTRIES > managed {
+            clflush_range(
+                gtt_ptr().add(managed as usize) as *const u8,
+                ((GGTT_ENTRIES - managed) * 4) as usize,
+            );
+            sfence();
+            ggtt_invalidate();
         }
         GGTT_READY = 1;
         sl2(b"[KLOG] IGPU: GGTT alocador: \0");
@@ -451,6 +471,7 @@ static mut HWSP_GGTT: u32 = 0;
 static mut TAIL_DW: u32 = 0; // próximo offset de escrita no ring (dwords)
 static mut BATCH_START_DW: u32 = 0;
 static mut LAST_FENCE: u32 = 0;
+static mut FENCE_ISSUED_U64: u64 = 0;
 static mut BUSY_CYCLES: u64 = 0;
 static mut BUSY_T0: u64 = 0;
 
@@ -575,10 +596,11 @@ fn blt_end() -> i32 {
         if BLT_DEAD != 0 {
             return -1;
         }
-        LAST_FENCE = LAST_FENCE.wrapping_add(1);
-        if LAST_FENCE == 0 {
-            LAST_FENCE = 1; // seq 0 = "nenhum"
+        FENCE_ISSUED_U64 += 1;
+        if (FENCE_ISSUED_U64 as u32) == 0 {
+            FENCE_ISSUED_U64 += 1; // seq 0 = "nenhum": pula o wrap
         }
+        LAST_FENCE = FENCE_ISSUED_U64 as u32;
         let seq = LAST_FENCE;
         emit_flush_store(MAILBOX_GGTT, seq);
         // Offsets do ring sao multiplos de 8B: o TAIL e' arredondado
@@ -614,7 +636,7 @@ fn wait_fence_ns(seq_in: u32, allow_recover: bool) -> i32 {
         if seq == 0 {
             return 1;
         }
-        if (seq as i32).wrapping_sub(LAST_FENCE as i32) > 0 {
+        if seq_in != 0 && fence_is_future(seq) {
             return -1;
         }
         let t0 = rdtsc();
@@ -654,6 +676,24 @@ fn wait_fence_ns(seq_in: u32, allow_recover: bool) -> i32 {
         0
     }
 }
+
+/// Seq futuro (nunca emitido) pela época u64: reconstrói o candidato
+/// linear do seq32 perto do total emitido; > emitido = futuro.
+/// (A guarda i32 antiga aceitava bogus 0xFFFFFFF0 como "36 atrás".)
+fn fence_is_future(seq: u32) -> bool {
+    unsafe {
+        let issued = FENCE_ISSUED_U64;
+        let mut cand = seq as u64;
+        while cand + 0x8000_0000 < issued {
+            cand += 1u64 << 32;
+        }
+        while cand > issued + 0x8000_0000 && cand >= (1u64 << 32) {
+            cand -= 1u64 << 32;
+        }
+        cand > issued
+    }
+}
+
 fn fence_done(seq: u32) -> i32 {
     unsafe {
         if seq == 0 {
@@ -662,7 +702,7 @@ fn fence_done(seq: u32) -> i32 {
         if BLT_DEAD != 0 {
             return 0;
         }
-        if (seq as i32).wrapping_sub(LAST_FENCE as i32) > 0 {
+        if fence_is_future(seq) {
             return 0; // seq futuro nunca emitido
         }
         let mut got = mailbox_seq();
@@ -856,6 +896,7 @@ fn try_recover() -> i32 {
         TAIL_DW = 0;
         mailbox_ptr().write_volatile(0);
         LAST_FENCE = 0;
+        FENCE_ISSUED_U64 = 0;
         let mut ok = ring_program();
         if ok == 0 {
             wr(BCS_MI_MODE, 1u32 << 24); // Stop off (masked)
@@ -1035,19 +1076,15 @@ fn rcs_self_test() -> i32 {
         let mb = core::ptr::addr_of_mut!(RCS_MAILBOX) as *mut u32;
         mb.write_volatile(0);
         clflush_range(mb as *const u8, 8);
-        // PIPE_CONTROL: dw0 tipo3/sub3/op2/len3; dw1 stall(20)+RTflush(12)
-        ring.add(0).write_volatile(0x7A00_0003);
-        ring.add(1).write_volatile((1u32 << 20) | (1u32 << 12));
-        ring.add(2).write_volatile(0);
+        // MI_FLUSH_DW direto no ring (mesmo batch que o BCS usa;
+        // PIPE_CONTROL fora p/ isolar a causa no HW #1034)
+        ring.add(0).write_volatile(0x1304_4002);
+        ring.add(1).write_volatile(RCS_MAILBOX_GGTT | (1u32 << 2));
+        ring.add(2).write_volatile(1);
         ring.add(3).write_volatile(0);
-        // MI_FLUSH_DW: PostSync=WriteImmediate, GGTT, QWord seq=1
-        ring.add(4).write_volatile(0x1304_4002);
-        ring.add(5).write_volatile(RCS_MAILBOX_GGTT | (1u32 << 2));
-        ring.add(6).write_volatile(1);
-        ring.add(7).write_volatile(0);
-        clflush_range(ring as *const u8, 32);
+        clflush_range(ring as *const u8, 16);
         sfence();
-        wr(RCS_TAIL, 32);
+        wr(RCS_TAIL, 16);
         let t0 = rdtsc();
         loop {
             clflush_range(mb as *const u8, 4);
@@ -1121,7 +1158,7 @@ fn rcs_init() {
         }
         if rcs_self_test() == 0 {
             RCS_OK = 1;
-            sl2(b"[KLOG] IGPU: RCS ring OK (PIPE_CONTROL+flush store)\n\0");
+            sl2(b"[KLOG] IGPU: RCS ring OK (flush store)\n\0");
         } else {
             sl2(b"[KLOG] IGPU: RCS self-test FALHOU (BCS segue)\n\0");
         }
