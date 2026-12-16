@@ -571,6 +571,13 @@ fn blt_end() -> i32 {
         }
         let seq = LAST_FENCE;
         emit_store_imm(MAILBOX_GGTT, seq);
+        // Offsets do ring sao multiplos de 8B: o TAIL e' arredondado
+        // para baixo pela HW. Sem pad, um batch com numero impar de
+        // dwords perde o ultimo (HW #1031: HEAD=TAIL=0x20 com 9
+        // dwords emitidos; o store da fence nunca era buscado).
+        if TAIL_DW & 1 != 0 {
+            blt_emit(&[0]); // MI_NOOP de padding ate alinhar em 8B
+        }
         // clflush só do trecho escrito neste batch (com wrap em 2 faixas)
         if BATCH_START_DW <= TAIL_DW {
             clflush_range(
@@ -717,8 +724,8 @@ fn self_test() -> i32 {
         emit_fill(SCRATCH_GGTT, 64, 0, 0, 16, 16, 0xDEAD_BEEF);
         let _ = blt_end();
         if wait_fence_ns(0, false) <= 0 {
-            diag_failure(1);
-            return 1;
+            diag_failure(2);
+            return 2;
         }
         clflush_range(scratch_ptr() as *const u8, 4096);
         for i in 0..256 {
