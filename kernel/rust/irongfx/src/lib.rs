@@ -2110,31 +2110,21 @@ fn present_locked() {
                     // flip e cai p/ a copia neste mesmo present — nunca
                     // perder o frame; o damage fica intacto p/ a copia.
                     let flip_target = FLIP_GGTT[FLIP_DRAW as usize];
-                    let mut latched = igpu_plane_surf_live() == flip_target;
+                    let latched = igpu_plane_surf_live() == flip_target;
                     if !latched {
-                        let tw = fx_rdtsc();
-                        if igpu_plane_wait_live(flip_target) == 0 {
-                            latched = true;
-                        }
-                        PRESENT_WAIT_CYC.fetch_add(fx_rdtsc().wrapping_sub(tw), core::sync::atomic::Ordering::Relaxed);
-                    }
-                    if !latched {
-                        // Sem latch ainda: adia o giro p/ o proximo
-                        // present (o SURF ja esta armado e latcheia no
-                        // vblank), mas apresenta ESTE frame por copia
-                        // logo abaixo — nunca perder o frame e nunca
-                        // esperar o vblank sob o GFX_LOCK (o wait_live
-                        // do #1039 travava IRQs/thread por ate 50ms por
-                        // present: jitter e flicker de conteudo
-                        // dinamico no HW #1042).
+                        // Sem latch: o SURF armado trocaria no proximo
+                        // vblank e o conteudo copiado abaixo sumiria
+                        // (janelas piscando, HW #1043). Restaura o SURF
+                        // do buffer EXIBIDO antes de copiar e desiste do
+                        // flip por ora; sem espera bloqueante no present
+                        // (o wait sob GFX_LOCK travava o sistema,
+                        // HW #1052).
+                        let _ = igpu_plane_set_surf(FLIP_GGTT[FLIP_DISP as usize]);
                         FLIP_DEFER_COUNT += 1;
-                        if FLIP_DEFER_COUNT >= 3 {
+                        if FLIP_DEFER_COUNT >= 2 {
                             FLIP_DEFER_COUNT = 0;
                             FLIP_ENABLED = 0;
-                            FLIP_PENDING = 0;
-                            sl(b"[KLOG] IronGFX: flip sem latch (3x), copia assume\n\0");
-                        } else {
-                            FLIP_PENDING = 1;
+                            sl(b"[KLOG] IronGFX: flip sem latch, copia assume\n\0");
                         }
                     }
                     if latched {

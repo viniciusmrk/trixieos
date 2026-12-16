@@ -1036,9 +1036,12 @@ pub extern "C" fn rs_usb_ms_watchdog_due(
     if epstate != 1 {
         return 1;
     }
-    if dq != expected {
-        return 1;
-    }
+    // Endpoint Running: o dequeue em memoria so' e' atualizado quando
+    // o endpoint PARA (spec xHCI) — comparar com o esperado e' sempre
+    // falso positivo e disparava recovery em mouse saudavel (HW
+    // #1052: epstate=1 entregando eventos e watchdog due). Running
+    // saudavel so' vira due pelo timeout de 500ms sem reports acima.
+    let _ = (dq, expected);
     0
 }
 
