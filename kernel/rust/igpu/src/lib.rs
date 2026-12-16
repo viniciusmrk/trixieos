@@ -260,16 +260,35 @@ static mut GGTT_ENTRIES: u32 = 0;
 static mut GGTT_READY: i32 = 0;
 static GGTT_LOCK: AtomicU32 = AtomicU32::new(0);
 
-fn ggtt_lock() {
+/// Lock IRQ-safe (token de flags): cli durante a secao critica
+/// impede o dono de ser preemptado no meio — spin sem mascara
+/// deadlockava na troca de contexto (tela congelada no start
+/// desktop, HW #1035+). Spin limitado com log de diagnostico.
+fn ggtt_lock_acquire() -> u64 {
+    let f: u64;
+    unsafe {
+        core::arch::asm!("pushfq; pop {}", out(reg) f, options(nostack));
+        core::arch::asm!("cli", options(nostack));
+    }
+    let mut tries = 0u32;
     while GGTT_LOCK
         .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
+        tries += 1;
+        if tries > 20_000_000 {
+            sl2(b"[KLOG] IGPU: ggtt_lock: dono nao liberou (>20M spins)\n\0");
+            tries = 0;
+        }
         pause();
     }
+    f
 }
-fn ggtt_unlock() {
+fn ggtt_lock_release(f: u64) {
     GGTT_LOCK.store(0, Ordering::Release);
+    unsafe {
+        core::arch::asm!("push {}; popfq", in(reg) f, options(nostack));
+    }
 }
 fn ggtt_bit(slot: u32) -> bool {
     unsafe { (GGTT_BITS[(slot >> 6) as usize] >> (slot & 63)) & 1 != 0 }
@@ -352,6 +371,11 @@ static INV_LOCK: AtomicU32 = AtomicU32::new(0);
 fn ggtt_invalidate() {
     // Serializa o GFX_FLSH_CNTL (patch i915 2019): invalides
     // concorrentes de threads/APs nao se intercalam no MMIO.
+    let iflags: u64;
+    unsafe {
+        core::arch::asm!("pushfq; pop {}", out(reg) iflags, options(nostack));
+        core::arch::asm!("cli", options(nostack));
+    }
     while INV_LOCK
         .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -366,6 +390,9 @@ fn ggtt_invalidate() {
         let _ = rd(0x101008);
     }
     INV_LOCK.store(0, Ordering::Release);
+    unsafe {
+        core::arch::asm!("push {}; popfq", in(reg) iflags, options(nostack));
+    }
 }
 /// Mapeia `npages` físicas (array u64) com `flags` de cache.
 /// Retorna offset GGTT ou !0. Chaveado: PTEs -> clflush -> invalidate.
@@ -374,10 +401,10 @@ fn ggtt_map_array(phys: *const u64, npages: u32, flags: u32) -> u32 {
         if phys.is_null() || npages == 0 || MMIO_BASE.is_null() || GGTT_READY == 0 {
             return !0u32;
         }
-        ggtt_lock();
+        let fl = ggtt_lock_acquire();
         let at = ggtt_alloc_run(npages);
         if at < 0 {
-            ggtt_unlock();
+            ggtt_lock_release(fl);
             sl2(b"[KLOG] IGPU: GGTT: sem run contiguo de \0");
             sdec2(npages);
             sl2(b" slots\n\0");
@@ -389,7 +416,7 @@ fn ggtt_map_array(phys: *const u64, npages: u32, flags: u32) -> u32 {
         }
         clflush_range(gtt_ptr().add(first as usize) as *const u8, (npages * 4) as usize);
         sfence();
-        ggtt_unlock();
+        ggtt_lock_release(fl);
         ggtt_invalidate();
         sl2(b"[KLOG] IGPU: GGTT map ok slot=\0");
         sdec2(first);
@@ -405,14 +432,14 @@ fn ggtt_unmap_range(ggtt_off: u32, npages: u32) {
             return;
         }
         let first = ggtt_off >> 12;
-        ggtt_lock();
+        let fl = ggtt_lock_acquire();
         for k in 0..npages {
             gtt_ptr().add((first + k) as usize).write_volatile(0);
         }
         clflush_range(gtt_ptr().add(first as usize) as *const u8, (npages * 4) as usize);
         ggtt_free_run(first, npages);
         sfence();
-        ggtt_unlock();
+        ggtt_lock_release(fl);
         ggtt_invalidate();
     }
 }
@@ -947,16 +974,16 @@ fn bcs_init() {
         LAST_FENCE = 0;
         MAILBOX_GGTT = 0;
         sl2(b"[KLOG] IGPU: blitter BCS: init (self-test)\n\0");
-        ggtt_lock();
+        let fl = ggtt_lock_acquire();
         let at = ggtt_alloc_run(7);
         if at < 0 {
-            ggtt_unlock();
+            ggtt_lock_release(fl);
             sl2(b"[KLOG] IGPU: blitter: sem 7 slots GGTT livres\n\0");
             BLT_DEAD = 1;
             return;
         }
         let slot = at as u32;
-        ggtt_unlock();
+        ggtt_lock_release(fl);
         let ring_phys = ring_ptr() as u64;
         let scratch_phys = scratch_ptr() as u64;
         let mailbox_phys = mailbox_ptr() as u64;
@@ -969,14 +996,14 @@ fn bcs_init() {
         shex(scratch_phys as u32);
         sl2(b"\n\0");
         // ring UC (vol.02c), scratch/mailbox/hwsp WB-LLC (poll via LLC)
-        ggtt_lock();
+        let fl = ggtt_lock_acquire();
         for k in 0..4u32 {
             ggtt_pte_write(slot + k, ring_phys + (k as u64) * 4096, PTE_UC);
         }
         ggtt_pte_write(slot + 4, scratch_phys, PTE_WB);
         ggtt_pte_write(slot + 5, mailbox_phys, PTE_WB);
         ggtt_pte_write(slot + 6, hwsp_phys, PTE_WB);
-        ggtt_unlock();
+        ggtt_lock_release(fl);
         RING_GGTT = slot << 12;
         SCRATCH_GGTT = (slot + 4) << 12;
         MAILBOX_GGTT = (slot + 5) << 12;
@@ -1139,25 +1166,25 @@ fn rcs_init() {
     unsafe {
         RCS_OK = 0;
         sl2(b"[KLOG] IGPU: RCS: init (ring+self-test)\n\0");
-        ggtt_lock();
+        let fl = ggtt_lock_acquire();
         let at = ggtt_alloc_run(6);
         if at < 0 {
-            ggtt_unlock();
+            ggtt_lock_release(fl);
             sl2(b"[KLOG] IGPU: RCS: sem 6 slots GGTT livres\n\0");
             return;
         }
         let slot = at as u32;
-        ggtt_unlock();
+        ggtt_lock_release(fl);
         let ring_phys = core::ptr::addr_of_mut!(RCS_RING) as u64;
         let mb_phys = core::ptr::addr_of_mut!(RCS_MAILBOX) as u64;
         let hwsp_phys = core::ptr::addr_of_mut!(RCS_HWSP) as u64;
-        ggtt_lock();
+        let fl = ggtt_lock_acquire();
         for k in 0..4u32 {
             ggtt_pte_write(slot + k, ring_phys + (k as u64) * 4096, PTE_UC);
         }
         ggtt_pte_write(slot + 4, mb_phys, PTE_WB);
         ggtt_pte_write(slot + 5, hwsp_phys, PTE_WB);
-        ggtt_unlock();
+        ggtt_lock_release(fl);
         RCS_RING_GGTT = slot << 12;
         RCS_MAILBOX_GGTT = (slot + 4) << 12;
         RCS_HWSP_GGTT = (slot + 5) << 12;
@@ -1426,15 +1453,15 @@ fn cursor_init() {
         if MMIO_BASE.is_null() || GGTT_READY == 0 {
             return;
         }
-        ggtt_lock();
+        let fl = ggtt_lock_acquire();
         let at = ggtt_alloc_run(4);
         if at < 0 {
-            ggtt_unlock();
+            ggtt_lock_release(fl);
             sl2(b"[KLOG] IGPU: cursor HW: sem 4 slots GGTT livres\n\0");
             return;
         }
         let slot = at as u32;
-        ggtt_unlock();
+        ggtt_lock_release(fl);
         for k in 0..4u32 {
             let pg = core::ptr::addr_of_mut!(CUR_PAGES[k as usize]) as *mut u8;
             core::ptr::write_bytes(pg, 0, 4096);
@@ -1443,12 +1470,12 @@ fn cursor_init() {
         for k in 0..4u32 {
             clflush_range(core::ptr::addr_of_mut!(CUR_PAGES[k as usize]) as *const u8, 4096);
         }
-        ggtt_lock();
+        let fl = ggtt_lock_acquire();
         for k in 0..4u32 {
             let phys = core::ptr::addr_of_mut!(CUR_PAGES[k as usize]) as u64;
             ggtt_pte_write(slot + k, phys, PTE_UC);
         }
-        ggtt_unlock();
+        ggtt_lock_release(fl);
         clflush_range(gtt_ptr().add(slot as usize) as *const u8, 16);
         sfence();
         ggtt_invalidate();
