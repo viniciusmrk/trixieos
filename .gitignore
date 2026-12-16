@@ -44,3 +44,9 @@ user/rust/arquivos/target/
 user/rust/arquivos/Cargo.lock
 kernel/rust/pci/target/
 kernel/rust/pci/Cargo.lock
+kernel/rust/kbase/target/
+kernel/rust/igpu/target-mod/
+kernel/rust/igpu/target-pic/
+/BOOTX64.EFI
+/embed.cfg
+/grub.cfg

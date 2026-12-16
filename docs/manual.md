@@ -1,10 +1,20 @@
 # MANUAL COMPLETO DO SISTEMA — TrixieOS (SEM VESA, BOOT VIA GRUB-UEFI/GOP)
 
+> **ATUALIZAÇÃO (dez/2026)**: o kernel foi portado **100% para Rust**
+> (não restam `.c` no kernel; asm só em `boot/isr/syscall/trampoline/
+> gdt_flush`). Onde este manual diz "C11", leia "Rust (crates em
+> `kernel/rust/*`, exports C via aliases `#[no_mangle]`). O driver
+> Intel atual foi reescrito do **PRM Haswell** (builds #1031+) e o
+> BasicGfx hoje é executor de raster/fallback: framebuffer, damage,
+> winbufs, present e flip pertencem ao **IronGFX**, e o flip de
+> scanout está desligado por decisão (present por cópia BCS
+> sincronizada). Ver `README.md` e `docs/PLANO-PRM-WINDOWS.md`.
+
 Este documento único contém todas as especificações do TrixieOS: arquitetura, boot, kernel, SMP, módulos, sistema de arquivos, drivers, basicgfx, GUI, terminal, fontes e roadmap. O sistema é construído do zero com GRUB-UEFI, kernel 64 bits (x86_64) com SMP, módulos (.drv) carregados independentemente, partição ext3, drivers genéricos (AHCI, xHCI, EHCI), basicgfx maduro, GUI inspirada no macOS e terminal estilo Linux. O VESA foi removido: o framebuffer é obtido exclusivamente via Multiboot2 tag 8 (GOP em UEFI), eliminando o código legado de BIOS/VBE.
 
 ## 1. VISÃO GERAL E DECISÕES
 
-O TrixieOS é um sistema operacional modular de 64 bits (x86_64), com boot via GRUB-UEFI, kernel com SMP ativado, módulos (.drv) carregados independentemente, partição ext3 (com journaling), drivers genéricos para SATA AHCI, USB xHCI e USB EHCI, basicgfx maduro, GUI inspirada no macOS, e terminal estilo Linux. O kernel é escrito em C11 freestanding e NASM. O sistema é modular: drivers essenciais embutidos, drivers opcionais como módulos. O boot pode ser feito de dispositivos SATA (disco interno) ou USB (pendrive).
+O TrixieOS é um sistema operacional modular de 64 bits (x86_64), com boot via GRUB-UEFI, kernel com SMP ativado, módulos (.drv) carregados independentemente, partição ext3 (com journaling), drivers genéricos para SATA AHCI, USB xHCI e USB EHCI, basicgfx maduro, GUI inspirada no macOS, e terminal estilo Linux. O kernel é escrito em Rust (freestanding) com stubs NASM de boot/syscall. O sistema é modular: drivers essenciais embutidos, drivers opcionais como módulos. O boot pode ser feito de dispositivos SATA (disco interno) ou USB (pendrive).
 
 Decisão registrada: o VESA foi removido do projeto. O framebuffer é obtido exclusivamente via Multiboot2 tag 8 (GOP em UEFI). Não há código VESA/VBE no kernel. O boot é UEFI-only (sem BIOS legado). O GRUB configura o modo gráfico via GOP e passa o framebuffer para o kernel. O kernel lê a tag 8 e inicializa o basicgfx. Se a tag 8 estiver ausente ou inválida (fb_type != 1), o kernel aborta (panic documentado). Não há fallback para modo texto (EGA) nem para VESA.
 
@@ -20,7 +30,7 @@ A tag 8 do Multiboot2 tem a estrutura: type (8), size, address (endereço físic
 
 ## 3. KERNEL 64 BITS COM SMP
 
-O kernel é 64 bits (x86_64), escrito em C11 freestanding e NASM. Ele roda em Long Mode (modo 64 bits), com paginação de 4 níveis (PML4), GDT 64 bits, IDT 64 bits, e syscall/sysret (para userland futuro). O kernel usa registradores de 64 bits, endereçamento de 64 bits, e SSE2 para operações vetoriais (swap, blending). O kernel tem SMP ativado: todos os núcleos são acordados no boot (INIT-SIPI-SIPI), e o scheduler distribui tarefas entre eles. O kernel tem per-CPU data, spinlocks, Local APIC Timer (preempção por núcleo) e scheduler SMP (runqueue por núcleo).
+O kernel é 64 bits (x86_64), escrito em Rust (freestanding) com stubs NASM de boot/syscall. Ele roda em Long Mode (modo 64 bits), com paginação de 4 níveis (PML4), GDT 64 bits, IDT 64 bits, e syscall/sysret (para userland futuro). O kernel usa registradores de 64 bits, endereçamento de 64 bits, e SSE2 para operações vetoriais (swap, blending). O kernel tem SMP ativado: todos os núcleos são acordados no boot (INIT-SIPI-SIPI), e o scheduler distribui tarefas entre eles. O kernel tem per-CPU data, spinlocks, Local APIC Timer (preempção por núcleo) e scheduler SMP (runqueue por núcleo).
 
 Sequência de inicialização SMP: BSP (Bootstrap Processor) inicializa GDT, IDT, PMM, VMM, heap. BSP lê ACPI MADT para descobrir os APIC IDs dos APs. BSP envia INIT-SIPI-SIPI para cada AP (com polling). APs acordam no trampolim, configuram pilha, e entram no scheduler. BSP e APs rodam o scheduler SMP.
 

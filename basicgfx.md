@@ -1,4 +1,12 @@
 ```markdown
+
+> **ATUALIZAÇÃO (dez/2026)**: o papel do BasicGfx mudou — ele deixou
+> de ser o dono do framebuffer/present e hoje é o **executor de
+> raster por CPU** (primitivas, texto, BMP, fila de render) atrás da
+> fachada **IronGFX**, que é dona de framebuffer, damage, winbufs,
+> present e flip (flip desligado por decisão). Com a GPU Intel bound,
+> o `drv_init` do BasicGfx não roda. Estruturas `src/gfx/*.c` citadas
+> abaixo foram portadas para `kernel/rust/basicgfx|irongfx`.
 MANUAL COMPLETO DO DRIVER BASICGFX — TrixieOS
 
 Este documento único contém todas as especificações do driver BasicGfx do TrixieOS. O BasicGfx é o **driver básico genérico de framebuffer** — papel equivalente ao Microsoft Basic Display Driver: expõe o framebuffer linear fornecido pelo firmware (GOP via Multiboot2 tag 8), buffers front/back, winbufs, dirty rectangles e apresentação. Ele é o caminho seguro que funciona em qualquer hardware com GOP, **sem prometer aceleração**.

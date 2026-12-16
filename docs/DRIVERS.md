@@ -22,8 +22,8 @@ classificação, não o desenho do loader.
 5. **Validação no load**: magic, versão, tamanho e CRC32 conferidos
    pelo loader; a varredura de `/system/driver` só aceita arquivos
    terminados em `.drv` (um por subsistema, na subpasta dele).
-6. **Implementação em Rust** (padrão atual dos drivers embutidos),
-   atrás de shim C fino quando precisar exportar símbolo C.
+6. **Implementação em Rust** (kernel 100% Rust; exports C via
+   aliases `#[no_mangle]` nas crates — não restam `.c` no kernel).
    Código DMA/MMIO compila em `-O0`.
 7. **DMA na BSS do módulo**: buffers de DMA (ring, scratch,
    fences, cursor) são estáticos na imagem do `.drv`. Isso é
@@ -46,7 +46,9 @@ classificação, não o desenho do loader.
 - **Marca**: classe 0x03 (0x00 VGA, 0x01 XGA, 0x02 3D); vendor/device
   refinam (ex.: Intel 8086:0A16, Bochs 1234:1111).
 - **Responsabilidade**: modos/scanout do display, engines de
-  aceleração 2D/3D, GGTT/aperture, cursor HW, flip/vblank, backlight.
+  aceleração 2D/3D, GGTT/aperture, cursor HW, vblank, backlight.
+  Present por cópia BCS do damage (flip de scanout desligado por
+  decisão — ver `docs/PLANO-PRM-WINDOWS.md`).
 - **Oferece**: um **backend executor atrás do IronGFX** — nunca API
   pública. Quem chama de fora enxerga só `irongfx_*`/`fx_*`.
 - **Não faz**: desenho de janelas, composição, política de damage
