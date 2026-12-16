@@ -517,8 +517,7 @@ pub extern "C" fn rs_irongfx_winbuf_prepare_present(wb: *mut Winbuf) {
             core::ptr::copy_nonoverlapping(b.buf, b.display_buf, sz);
         }
         if b.ggtt_off != !0u32 && irongfx_ready() != 0 {
-            // O blit da GPU le o display_buf (ggtt mapeia ele).
-            clflush_range(b.display_buf, sz);
+            clflush_range(b.buf, sz);
         }
     }
 }
@@ -1554,21 +1553,6 @@ fn winbuf_create(w: u32, h: u32) -> *mut Winbuf {
         (*wb).display_buf = (*wb).buf;
         (*wb).display_pages = (*wb).pages;
         (*wb).display_pmm_backed = 0;
-        // Com GPU pronta: display_buf SEPARADO do buf de desenho.
-        // O app desenha no buf (redesenho em pedacos) e o compositor
-        // so' ve' o display_buf, trocado atomicamente no present
-        // (prepare_present) — sem estados intermediarios na tela
-        // (piscar do Monitor, HW #1054). Modelo DIB/GDI do Windows.
-        if irongfx_ready() != 0 && BPPB == 4 {
-            let mut dpages = 0u32;
-            let dbuf = winbuf_alloc_pmm(sz, &mut dpages);
-            if !dbuf.is_null() {
-                (*wb).display_buf = dbuf;
-                (*wb).display_pages = dpages;
-                (*wb).display_pmm_backed = 1;
-                memset0(dbuf, sz as usize);
-            }
-        }
         memset0((*wb).buf, sz as usize);
         WINBUF_GEN_CTR += 1;
         if WINBUF_GEN_CTR == 0 {
