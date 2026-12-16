@@ -1268,15 +1268,25 @@ fn plane_wait_live(ggtt_off: u32) -> i32 {
     unsafe {
         let v = ggtt_off & 0xFFFF_F000;
         let t0 = rdtsc();
+        // Espera com IRQs LIGADAS: o chamador (present) segura o
+        // GFX_LOCK com cli — esperar de cli travava timer/mouse por
+        // ate ~50ms/present (jitter/flicker, HW #1042). Aqui o poll
+        // roda com sti e o cli e' restaurado ao sair (o lock de
+        // apresentacao continua serializando quem apresenta).
+        core::arch::asm!("sti", options(nostack));
+        let mut r = -1;
         loop {
             if plane_surf_live() == v {
-                return 0;
+                r = 0;
+                break;
             }
             if rdtsc().wrapping_sub(t0) > 150_000_000 {
-                return -1;
+                break;
             }
             pause();
         }
+        core::arch::asm!("cli", options(nostack));
+        r
     }
 }
 fn frame_counter() -> u32 {

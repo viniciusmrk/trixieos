@@ -2110,7 +2110,10 @@ fn present_locked() {
                     // flip e cai p/ a copia neste mesmo present — nunca
                     // perder o frame; o damage fica intacto p/ a copia.
                     let flip_target = FLIP_GGTT[FLIP_DRAW as usize];
-                    let latched = igpu_plane_surf_live() == flip_target;
+                    let mut latched = igpu_plane_surf_live() == flip_target;
+                    if !latched && igpu_plane_wait_live(flip_target) == 0 {
+                        latched = true;
+                    }
                     if !latched {
                         // Sem latch ainda: adia o giro p/ o proximo
                         // present (o SURF ja esta armado e latcheia no
