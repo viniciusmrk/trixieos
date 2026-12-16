@@ -39,9 +39,10 @@ do miniport lógico, nunca API.
 
 ## Fases
 
-- **F0 — BCS validado no HW** (atual): reescrita PRM do miniport
-  (PTE DWord vol.05, ring vol.02c, fence `MI_FLUSH_DW` vol.02b).
-  Aceite: `blitter BCS OK` + `store_flush ok=1` + GPUTEST engines>0.
+- **F0 — BCS validado no HW** ✅ (builds #1034/#1040, 16/dez/2026):
+  reescrita PRM do miniport (PTE DWord vol.05, ring vol.02c, fence
+  `MI_FLUSH_DW` vol.02b). Aceite atingido: `blitter BCS OK` +
+  `store_flush ok=1` + GPUTEST `engines>0` + desktop no HW.
 - **F1 — RCS textured-quad (PRM vol.07 + estruturas vol.02d)**:
   legacy ring RCS, batch buffer seguro via GGTT, shaders **fixos**
   escritos à mão em ISA Gen7.5 (textured quad + alfa blend),
