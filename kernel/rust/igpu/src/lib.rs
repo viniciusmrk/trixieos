@@ -478,6 +478,16 @@ fn account_busy() {
 /// MI_STORE_DATA_IMM (vol.02b): dw0 opcode 0x20[28:23] + UseGlobalGTT
 /// bit22 (obrigatório com PPGTT off) + len=2 -> 0x10000002.
 /// Comando privilegiado: só executa direto no ring (vol.06).
+/// MI_FLUSH_DW (vol.02b, BlitterCS): flush interno + store QWord com
+/// Post-Sync=Write Immediate; dw1 bit2 = endereco GGTT. Apos este
+/// comando completar, o acesso da CPU fica coerente (usage note do
+/// PRM) — e' o mecanismo de fence do BCS. O MI_STORE_DATA_IMM
+/// direto no ring nao pousa neste HW (#1031/#1032: fill ok, mailbox
+/// store perdido com HEAD==TAIL drenado).
+fn emit_flush_store(addr_ggtt: u32, data: u32) {
+    // dw0: opcode 0x26, TLB-invalidate(18), PostSync=1 (bits15:14), len=2 (QW)
+    blt_emit(&[0x1304_4002, addr_ggtt | (1u32 << 2), data, 0]);
+}
 fn emit_store_imm(addr_ggtt: u32, data: u32) {
     blt_emit(&[0x1000_0002, addr_ggtt, data]);
 }
@@ -570,7 +580,7 @@ fn blt_end() -> i32 {
             LAST_FENCE = 1; // seq 0 = "nenhum"
         }
         let seq = LAST_FENCE;
-        emit_store_imm(MAILBOX_GGTT, seq);
+        emit_flush_store(MAILBOX_GGTT, seq);
         // Offsets do ring sao multiplos de 8B: o TAIL e' arredondado
         // para baixo pela HW. Sem pad, um batch com numero impar de
         // dwords perde o ultimo (HW #1031: HEAD=TAIL=0x20 com 9
@@ -616,7 +626,7 @@ fn wait_fence_ns(seq_in: u32, allow_recover: bool) -> i32 {
                 return 1;
             }
             spin += 1;
-            if spin & 0x3FF == 0 {
+            if spin & 0xFFF == 0 {
                 clflush_range(mailbox_ptr() as *const u8, 4);
             }
             if rdtsc().wrapping_sub(t0) > 900_000_000 {
@@ -761,7 +771,7 @@ fn self_test() -> i32 {
         scratch_ptr().add(512).write_volatile(0);
         clflush_range(scratch_ptr() as *const u8, 4096);
         if blt_begin() == 0 {
-            emit_store_imm(SCRATCH_GGTT + 0x800, 0xCAFE_BABE);
+            emit_flush_store(SCRATCH_GGTT + 0x800, 0xCAFE_BABE);
             let _ = blt_end();
             let _ = wait_fence_ns(0, false);
         }
@@ -778,7 +788,7 @@ fn self_test() -> i32 {
             }
             pause();
         }
-        sl2(b"[KLOG] IGPU: blitter diag store_imm=\0");
+        sl2(b"[KLOG] IGPU: blitter diag store_flush=\0");
         shex(scratch_ptr().add(512).read_volatile());
         sl2(b" ok=\0");
         shex(ok as u32);
@@ -1098,7 +1108,13 @@ fn plane_adopt() -> i32 {
             sl2(b"[KLOG] IGPU: plane primario adotado (mesmos valores do GOP)\n\0");
             0
         } else {
-            sl2(b"[KLOG] IGPU: plane primario: readback difere\n\0");
+            // Rollback (padrao D044 do SaguiOS): devolve os valores do GOP.
+            wr(PRI_STRIDE, stride);
+            wr(PRI_OFFSET, off);
+            wr(PRI_CTL, ctl);
+            wr(PRI_SURF, surf);
+            let _ = rd(PRI_SURF);
+            sl2(b"[KLOG] IGPU: plane primario: readback difere (GOP restaurado)\n\0");
             2
         }
     }
