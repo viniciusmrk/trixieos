@@ -1896,7 +1896,7 @@ fn try_recover() {
         // PRM vol.02c BCS_MI_MODE (0x2209C): Stop Ring (bit8) + esperar
         // Ring Idle (bit9 RO) antes de mexer no ring — parada limpa do
         // parser, sem estado intermediario estranho pos-wedge.
-        gt_wr(BCS_MI_MODE, rd(BCS_MI_MODE) | (1u32 << 8));
+        gt_wr(BCS_MI_MODE, (1u32 << 24) | (1u32 << 8)); // masked write: mask bit24 -> valor bit8
         for _ in 0..200000 {
             if rd(BCS_MI_MODE) & (1u32 << 9) != 0 {
                 break;
@@ -1956,7 +1956,7 @@ fn try_recover() {
         }
         // limpa Stop Ring (parser volta a aceitar comandos se o ring
         // reiniciou; inofensivo se o BCS morreu — ring desligado)
-        gt_wr(BCS_MI_MODE, rd(BCS_MI_MODE) & !(1u32 << 8));
+        gt_wr(BCS_MI_MODE, (1u32 << 24)); // masked write: zera o valor do bit8 (Stop Ring off)
         BLT_RECOVERING = 0;
     }
 }
