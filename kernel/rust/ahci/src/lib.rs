@@ -9,6 +9,8 @@
 
 #![no_std]
 
+pub mod mmio;
+
 use core::panic::PanicInfo;
 
 #[panic_handler]

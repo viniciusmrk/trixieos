@@ -19,117 +19,6 @@ fn panic(_info: &PanicInfo) -> ! {
     }
 }
 
-const MAX_RECTS: usize = 32;
-const MERGE_SLACK: u32 = 4096;
-
-#[derive(Clone, Copy)]
-struct Rect {
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-}
-
-static mut RECTS: [Rect; MAX_RECTS] = [Rect { x0: 0, y0: 0, x1: 0, y1: 0 }; MAX_RECTS];
-static mut COUNT: u32 = 0;
-static mut FULL: bool = false;
-
-#[no_mangle]
-pub extern "C" fn rs_damage_clear() {
-    unsafe {
-        COUNT = 0;
-        FULL = false;
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn rs_damage_count() -> u32 {
-    unsafe { COUNT }
-}
-
-#[no_mangle]
-pub extern "C" fn rs_damage_full() -> i32 {
-    unsafe { FULL as i32 }
-}
-
-/// Escreve {x0,y0,x1,y1} do retangulo `i` em `out[0..4]`.
-/// Fora da faixa: zeros.
-///
-/// # Safety
-/// `out` deve ser valido para 4 escritas de u32.
-#[no_mangle]
-pub unsafe extern "C" fn rs_damage_get(i: u32, out: *mut u32) {
-    if out.is_null() {
-        return;
-    }
-    unsafe {
-        let v = if i < COUNT {
-            let r = RECTS[i as usize];
-            [r.x0, r.y0, r.x1, r.y1]
-        } else {
-            [0, 0, 0, 0]
-        };
-        core::ptr::copy_nonoverlapping(v.as_ptr(), out, 4);
-    }
-}
-
-/// Porta de `mark_dirty` (sem a parte winbuf, que fica no C):
-/// clipa em [0,front_w)x[0,front_h), funde por uniao quando nao
-/// infla (slack de 4096px^2), anexa ate o limite, senao `full`.
-#[no_mangle]
-pub extern "C" fn rs_damage_add(x: u32, y: u32, w: u32, h: u32, front_w: u32, front_h: u32) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    unsafe {
-        if FULL {
-            return;
-        }
-        let x0 = x;
-        let y0 = y;
-        let mut x1 = x.wrapping_add(w);
-        let mut y1 = y.wrapping_add(h);
-        if x1 > front_w {
-            x1 = front_w;
-        }
-        if y1 > front_h {
-            y1 = front_h;
-        }
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        for i in 0..COUNT as usize {
-            let r = RECTS[i];
-            let ix0 = x0.min(r.x0);
-            let iy0 = y0.min(r.y0);
-            let ix1 = x1.max(r.x1);
-            let iy1 = y1.max(r.y1);
-            let area_r = (r.x1 - r.x0).wrapping_mul(r.y1 - r.y0);
-            let area_n = (x1 - x0).wrapping_mul(y1 - y0);
-            let area_u = (ix1 - ix0).wrapping_mul(iy1 - iy0);
-            if area_u <= area_r.wrapping_add(area_n).wrapping_add(MERGE_SLACK) {
-                RECTS[i] = Rect { x0: ix0, y0: iy0, x1: ix1, y1: iy1 };
-                return;
-            }
-        }
-        if (COUNT as usize) < MAX_RECTS {
-            RECTS[COUNT as usize] = Rect { x0, y0, x1, y1 };
-            COUNT += 1;
-        } else {
-            FULL = true;
-        }
-    }
-}
-
-// ---------------- estagio 2: clip/pack/blend puros ----------------
-
-/// Porta de `clip_rect`: intersecta [x,x+w)x[y,y+h) com o clip
-/// (cx,cy,cw,ch). Escreve {x,y,w,h} em `out` e retorna 1, ou 0
-/// se vazio (out intocado, como no C).
-///
-/// # Safety
-/// `out` valido para 4 escritas de u32.
-#[no_mangle]
 pub unsafe extern "C" fn rs_basic_clip_rect(
     x: u32, y: u32, w: u32, h: u32,
     cx: u32, cy: u32, cw: u32, ch: u32,
@@ -732,7 +621,6 @@ static mut RT_CLIP_W: u32 = 0;
 static mut RT_CLIP_H: u32 = 0;
 static mut RT_IS_WINBUF: i32 = 0;
 static mut WINBUF_DIRTY: i32 = 0;
-static mut CUR_WB: *mut Winbuf = core::ptr::null_mut();
 static mut FRONT_STD32: i32 = 0;
 static mut UM_RM: u32 = 0;
 static mut UM_GM: u32 = 0;
@@ -741,33 +629,9 @@ static mut BLT_BACK_GGTT: u32 = !0u32;
 static mut BLT_PGPHYS: [u64; 4096] = [0; 4096];
 static mut BACK2: *mut u8 = core::ptr::null_mut();
 static mut BLT_BACK2_GGTT: u32 = !0u32;
-static mut FLIP_CPU: [*mut u8; 3] = [core::ptr::null_mut(); 3];
-static mut FLIP_GGTT: [u32; 3] = [0; 3];
-static mut FLIP_DISP: i32 = 0;
-static mut FLIP_DRAW: i32 = 1;
-static mut FLIP_FREE: i32 = 2;
-static mut FLIP_READY: i32 = 0;
-static mut FLIP_ENABLED: i32 = 0;
-static mut FLIP_HOLD: i32 = 0;
-static mut FLIP_PENDING: i32 = 0; // flip adiado: completar no vblank
-static mut FLIP_REMAP_CR3: u64 = 0;
-const FX_ARENA_VA_FLIP: u64 = 0x1000_0000;
-const FLIP_MAX_PAGES: usize = 2048;
-static mut FLIP_PHYS: [[u64; FLIP_MAX_PAGES]; 3] = [[0; FLIP_MAX_PAGES]; 3];
-static mut FLIP_NPAGES: u32 = 0;
-static mut FLIP_REMAP_OK: i32 = 0;
-static mut FLIP_LAST_TICK: u64 = 0;
-static mut FLIP_COUNT: u64 = 0;
-static mut GPU_BATCHES: u64 = 0;
-static mut GPU_FALLBACKS: u64 = 0;
-static mut PRESENT_RECHECKS: u64 = 0;
 static mut GPU_WIN_BLITS: u64 = 0;
 static mut GPU_WIN_CPU: u64 = 0;
 static mut GPU_BMP_BLITS: u64 = 0;
-static mut PRESENT_FRAMES: u32 = 0;
-static mut PRESENT_PENDING_FENCE: u32 = 0;
-static mut PRESENT_PENDING_VERIFIED: i32 = 0;
-static mut BLT_PRESENT_VERIFIED: i32 = 0;
 static mut GFX_BACK_VA_BASE: u64 = 0x0000_0001_0000_0000;
 static GFX_LOCK: AtomicU32 = AtomicU32::new(0);
 static GLYPH_LOCK: AtomicU32 = AtomicU32::new(0);
@@ -799,13 +663,52 @@ unsafe fn read_px(p: *const u8) -> u32 {
         }
     }
 }
+extern "C" {
+    fn rs_damage_add(x: u32, y: u32, w: u32, h: u32, front_w: u32, front_h: u32);
+    fn rs_damage_clear();
+    fn rs_damage_count() -> u32;
+    fn rs_damage_full() -> i32;
+    fn rs_damage_get(i: u32, out: *mut u32);
+}
+
+extern "C" {
+    fn rs_irongfx_winbuf_mark_current();
+}
+
+extern "C" {
+    fn rs_irongfx_present();
+    fn rs_irongfx_present_rect(x: i32, y: i32, w: i32, h: i32);
+    fn rs_irongfx_present_locked();
+    fn rs_irongfx_sync_from_front();
+    fn rs_irongfx_front_ggtt() -> u32;
+    fn rs_irongfx_flip_pending() -> i32;
+    fn rs_irongfx_present_pending();
+    fn rs_irongfx_set_flip_remap_cr3(cr3: u64);
+    fn rs_irongfx_set_flip_hold(h: i32);
+    fn rs_irongfx_flip_setup(
+        front_addr: *mut u8,
+        back: *mut u8,
+        back2: *mut u8,
+        ggtt0: u32,
+        ggtt1: u32,
+        ggtt2: u32,
+        npages: u32,
+        ready_cond: i32,
+    );
+    fn rs_irongfx_flip_stats(
+        flips: *mut u64,
+        flip_on: *mut u32,
+        gpu_batches: *mut u64,
+        gpu_fallbacks: *mut u64,
+        present_rechecks: *mut u64,
+    );
+}
+
 fn mark_dirty(x: u32, y: u32, w: u32, h: u32) {
     unsafe {
         if RT_IS_WINBUF != 0 {
             WINBUF_DIRTY = 1;
-            if !CUR_WB.is_null() {
-                (*CUR_WB).dirty = 1;
-            }
+            unsafe { rs_irongfx_winbuf_mark_current() };
             return;
         }
         rs_damage_add(x, y, w, h, FRONT.width, FRONT.height);
@@ -1077,62 +980,18 @@ fn init_inner(fb: *const FbInfo) {
                 sl(b"[KLOG] BasicGfx: sem backbuffer2, flip indisponivel\n\0");
             }
         }
-        FLIP_CPU[0] = FRONT.addr as *mut u8;
-        FLIP_GGTT[0] = igpu_fb_ggtt_offset();
-        FLIP_CPU[1] = BACK;
-        FLIP_GGTT[1] = BLT_BACK_GGTT;
-        FLIP_CPU[2] = BACK2;
-        FLIP_GGTT[2] = BLT_BACK2_GGTT;
-        FLIP_DISP = 0;
-        FLIP_DRAW = 1;
-        FLIP_FREE = 2;
-        FLIP_ENABLED = 0;
-        FLIP_LAST_TICK = 0;
         let ready_cond = !BACK.is_null() && !BACK2.is_null() && BLT_BACK_GGTT != !0u32 && BLT_BACK2_GGTT != !0u32;
-        FLIP_READY = if ready_cond { 1 } else { 0 };
-        FLIP_NPAGES = (BACK_SIZE + 4095) / 4096;
-        FLIP_REMAP_OK = 0;
-        if ready_cond && (FLIP_NPAGES as usize) <= FLIP_MAX_PAGES {
-            let mut ok = 1;
-            let phys_base = FLIP_PHYS.as_mut_ptr() as *mut u64;
-            for k in 0..3usize {
-                let cpu_k = FLIP_CPU[k];
-                if cpu_k.is_null() {
-                    ok = 0;
-                    break;
-                }
-                for i in 0..FLIP_NPAGES {
-                    let mut pa = (gops().virt_to_phys)((cpu_k as u64) + (i as u64) * 4096);
-                    if pa == 0 {
-                        pa = (cpu_k as u64) + (i as u64) * 4096;
-                    }
-                    if pa == 0 {
-                        ok = 0;
-                        break;
-                    }
-                    // aritmetica de ponteiro: sem bounds-check (o
-                    // compilador virava o else em spin de panic aqui)
-                    phys_base.add(k * FLIP_MAX_PAGES + i as usize).write(pa);
-                }
-                if ok == 0 {
-                    break;
-                }
-            }
-            FLIP_REMAP_OK = ok;
-        }
-        FLIP_READY = if ready_cond && FLIP_REMAP_OK != 0 { 1 } else { 0 };
-        // DIAG #977 (tela preta no HW): destino do present vs scanout.
-        sl(b"[KLOG] BasicGfx: diag FRONT=\0");
-        shex(FRONT.addr as u32);
-        sl(b" FLIP_READY=\0");
-        shex(FLIP_READY as u32);
-        sl(b" GGTT0=\0");
-        shex(FLIP_GGTT[0]);
-        sl(b" GGTT1=\0");
-        shex(FLIP_GGTT[1]);
-        sl(b" GGTT2=\0");
-        shex(FLIP_GGTT[2]);
-        sl(b"\n\0");
+        let flip_npages = (BACK_SIZE + 4095) / 4096;
+        rs_irongfx_flip_setup(
+            FRONT.addr as *mut u8,
+            BACK,
+            BACK2,
+            igpu_fb_ggtt_offset(),
+            BLT_BACK_GGTT,
+            BLT_BACK2_GGTT,
+            flip_npages,
+            if ready_cond { 1 } else { 0 },
+        );
         CLIP_X = 0;
         CLIP_Y = 0;
         CLIP_W = FRONT.width;
@@ -1881,304 +1740,6 @@ fn draw_string(mut x: u32, mut y: u32, s: *const u8, fg: u32, bgc: u32) {
     }
 }
 
-// ---- present ----
-fn sync_draw_from_displayed() {
-    unsafe {
-        let dst = FLIP_CPU[FLIP_DRAW as usize];
-        let src = FLIP_CPU[FLIP_DISP as usize];
-        if !dst.is_null() && !src.is_null() && dst != src {
-            core::ptr::copy_nonoverlapping(src, dst, BACK_SIZE as usize);
-        }
-    }
-}
-fn present_rect_copy(x0: u32, y0: u32, x1: u32, y1: u32) {
-    unsafe {
-        let bytes = (x1 - x0) * BPPB;
-        let sbuf = if !FLIP_CPU[FLIP_DRAW as usize].is_null() { FLIP_CPU[FLIP_DRAW as usize] } else { BACK };
-        let dbuf = if !FLIP_CPU[FLIP_DISP as usize].is_null() { FLIP_CPU[FLIP_DISP as usize] } else { FRONT.addr as *mut u8 };
-        for y in y0..y1 {
-            let src = sbuf.add((y as u64 * FRONT.pitch as u64) as usize + (x0 * BPPB) as usize);
-            let dst = dbuf.add((y as u64 * FRONT.pitch as u64) as usize + (x0 * BPPB) as usize);
-            copy_row(dst, src, bytes);
-            // DIAG #980 (tela preta no HW): o destino FRONT e' o
-            // aperture GGTT mapeado WB — linhas sujas podem nao
-            // descer a DRAM antes do scanout ler (so' apareciam
-            // boot text/botoes evacuados por eviction). Flush por
-            // linha copia o damage exato p/ a memoria escaneada.
-            clflush_range(dst, bytes as usize);
-        }
-    }
-}
-fn dmg_get(i: i32, out: *mut u32) {
-    unsafe { rs_damage_get(i as u32, out) };
-}
-fn present_locked() {
-    unsafe {
-        if RT_IS_WINBUF != 0 {
-            WINBUF_DIRTY = 1;
-            return;
-        }
-        if PRESENT_PENDING_FENCE != 0 {
-            let f = PRESENT_PENDING_FENCE;
-            PRESENT_PENDING_FENCE = 0;
-            if irongfx_wait_fence(f) != 0 {
-                GPU_BATCHES += 1;
-                if PRESENT_PENDING_VERIFIED != 0 {
-                    BLT_PRESENT_VERIFIED = 1;
-                    if FLIP_READY != 0 && FLIP_ENABLED == 0 {
-                        FLIP_ENABLED = 1;
-                        sl(b"[KLOG] BasicGfx: present BCS verificado ok\n\0");
-                        sl(b"[KLOG] BasicGfx: flip double-buffer ativo\n\0");
-                    }
-                }
-            } else {
-                GPU_FALLBACKS += 1;
-                BLT_PRESENT_VERIFIED = 0;
-                if FLIP_ENABLED != 0 {
-                    // Flip desligando apos dreno falho: o buffer de
-                    // desenho pode estar atrasado (precopia perdida
-                    // no reset). Ressincroniza draw := exibido para o
-                    // present por copia CPU/damage seguir coerente
-                    // (sem isto, mover janela fragmenta a tela).
-                    FLIP_ENABLED = 0;
-                    sync_draw_from_displayed();
-                }
-                sl(b"[KLOG] BasicGfx: fence do present anterior timeout - CPU assume\n\0");
-            }
-            PRESENT_PENDING_VERIFIED = 0;
-        }
-        if BACK.is_null() || (rs_damage_count() == 0 && rs_damage_full() == 0) {
-            return;
-        }
-        // CPU escreveu no BACK via VA (texto/fills do compositor):
-        // display e GPU leem via GGTT UC e nao veem linha suja em
-        // cache. Flush do damage antes de exibir (flip) ou copiar
-        // (fallback BCS) — sem isto, partes CPU ficam velhas no
-        // frame exibido enquanto as GPU estao novas (fragmenta).
-        if rs_damage_full() != 0 {
-            clflush_range(BACK, BACK_SIZE as usize);
-        } else {
-            for i in 0..rs_damage_count() as i32 {
-                let mut rr = [0u32; 4];
-                dmg_get(i, rr.as_mut_ptr());
-                let (mut x0, mut y0, mut x1, mut y1) = (rr[0], rr[1], rr[2], rr[3]);
-                if x1 > FRONT.width { x1 = FRONT.width; }
-                if y1 > FRONT.height { y1 = FRONT.height; }
-                if x0 < x1 && y0 < y1 {
-                    for yy in y0..y1 {
-                        clflush_range(
-                            BACK.add((yy as u64 * FRONT.pitch as u64) as usize + (x0 as u64 * 4) as usize),
-                            ((x1 - x0) * 4) as usize,
-                        );
-                    }
-                }
-            }
-        }
-        let mut done = 0i32;
-        let mut bcs_tried = 0i32;
-        if FLIP_ENABLED != 0 && FLIP_READY != 0 && irongfx_ready() != 0 {
-            let now = (gops().ticks)();
-            if FLIP_LAST_TICK == 0 || now.wrapping_sub(FLIP_LAST_TICK) >= 2 {
-                // Evasao (modelo intel_vblank_evade): so foge da janela
-                // pre-latch; NAO espera o blank inteiro (era ate ~1
-                // frame por flip = lentidao percebida no #874/#878).
-                let _ = igpu_plane_evade_vblank();
-                if igpu_plane_set_surf(FLIP_GGTT[FLIP_DRAW as usize]) == 0 {
-                    // So gira os ponteiros (e precopia) quando o latch
-                    // REAL ja' aconteceu (SURFLIVE == buffer armado).
-                    // Girar sem latch deixava o buffer de desenho sem
-                    // precopia (conteudo velho da rotacao) — artefato +
-                    // redesenho completo. Sem latch: nao gira nada, o
-                    // proximo present completa (damage ja' limpo abaixo).
-                    if igpu_plane_surf_live() != FLIP_GGTT[FLIP_DRAW as usize] {
-                        // Flip adiado (latch nao chegou): NAO limpa o
-                        // damage — o proximo present completa. Limpar
-                        // aqui perdia o conteudo desenhado e embolava
-                        // o buffer de desenho com o exibido (fragmenta).
-                        // Agenda a conclusao no proximo vblank (IRQ):
-                        // sem isto, um frame so' com damage deferido
-                        // ficava preso no backbuffer ate' outro present.
-                        FLIP_PENDING = 1;
-                        return;
-                    } else {
-                    let old_disp = FLIP_DISP;
-                    FLIP_DISP = FLIP_DRAW;
-                    FLIP_DRAW = FLIP_FREE;
-                    FLIP_FREE = old_disp;
-                    BACK = FLIP_CPU[FLIP_DRAW as usize];
-                    BLT_BACK_GGTT = FLIP_GGTT[FLIP_DRAW as usize];
-                    if RT_IS_WINBUF == 0 {
-                        RT_BUF = BACK;
-                    }
-                    if FLIP_HOLD != 0 {
-                        // Mira sempre o CR3 registrado do servidor
-                        // (fx_map_desktop); sem registro, o presente.
-                        let cur3 = (gops().current_cr3)();
-                        let scr3 = if FLIP_REMAP_CR3 != 0 {
-                            FLIP_REMAP_CR3
-                        } else {
-                            cur3
-                        };
-                        if scr3 != 0 {
-                            let mrc = (gops().map_range_in)(
-                                scr3 as *mut u8,
-                                FX_ARENA_VA_FLIP,
-                                FLIP_PHYS[FLIP_DRAW as usize].as_ptr(),
-                                FLIP_NPAGES,
-                                VMM_PRESENT | VMM_WRITE | VMM_USER,
-                            );
-                            if mrc != 0 {
-                                static mut REMAP_FAIL_LOGGED: i32 = 0;
-                                if REMAP_FAIL_LOGGED == 0 {
-                                    REMAP_FAIL_LOGGED = 1;
-                                    sl(b"[KLOG] BasicGfx: remap flip FALHOU draw=\0");
-                                    sdec(FLIP_DRAW as u32);
-                                    sl(b" phys0=\0");
-                                    shex(FLIP_PHYS[FLIP_DRAW as usize][0] as u32);
-                                    sl(b"\n\0");
-                                }
-                            }
-                            if scr3 == cur3 {
-                                (gops().switch_pml4)(scr3 as *mut u8);
-                            }
-                        }
-                    }
-                    FLIP_LAST_TICK = now;
-                    FLIP_COUNT += 1;
-                    FLIP_PENDING = 0;
-                    if irongfx_begin() == 0 {
-                        bcs_tried = 1;
-                        irongfx_emit_copy(
-                            FLIP_GGTT[FLIP_DRAW as usize],
-                            FRONT.pitch,
-                            0,
-                            0,
-                            FLIP_GGTT[FLIP_DISP as usize],
-                            FRONT.pitch,
-                            0,
-                            0,
-                            FRONT.width as i32,
-                            FRONT.height as i32,
-                        );
-                        let _ = irongfx_end();
-                        if irongfx_wait_idle() == 0 {
-                            FLIP_ENABLED = 0;
-                            // Precopia BCS falhou (recovery no caminho):
-                            // o novo buffer de desenho esta parcial —
-                            // ressincroniza por copia CPU do exibido.
-                            sync_draw_from_displayed();
-                            sl(b"[KLOG] BasicGfx: precopia do flip falhou, copia assume\n\0");
-                        }
-                    } else {
-                        FLIP_ENABLED = 0;
-                    }
-                    done = 1;
-                    } // fecha o else (latch confirmado -> gira+precopia)
-                } else {
-                    FLIP_ENABLED = 0;
-                    sl(b"[KLOG] BasicGfx: flip falhou no SURF, copia assume\n\0");
-                }
-            }
-        }
-        if done == 0 && BLT_BACK_GGTT != !0u32 && irongfx_ready() != 0 && irongfx_begin() == 0 {
-            bcs_tried = 1;
-            let (mut bx0, mut by0, mut bx1, mut by1) = (FRONT.width, FRONT.height, 0u32, 0u32);
-            let fboff = FLIP_GGTT[FLIP_DISP as usize];
-            if rs_damage_full() != 0 {
-                irongfx_emit_copy(fboff, FRONT.pitch, 0, 0, BLT_BACK_GGTT, FRONT.pitch, 0, 0, FRONT.width as i32, FRONT.height as i32);
-                bx0 = 0;
-                by0 = 0;
-                bx1 = FRONT.width;
-                by1 = FRONT.height;
-            } else {
-                for i in 0..rs_damage_count() as i32 {
-                    let mut rr = [0u32; 4];
-                    dmg_get(i, rr.as_mut_ptr());
-                    let (mut x0, mut y0, mut x1, mut y1) = (rr[0], rr[1], rr[2], rr[3]);
-                    if x1 > FRONT.width {
-                        x1 = FRONT.width;
-                    }
-                    if y1 > FRONT.height {
-                        y1 = FRONT.height;
-                    }
-                    if x0 < x1 && y0 < y1 {
-                        irongfx_emit_copy(fboff, FRONT.pitch, x0 as i32, y0 as i32, BLT_BACK_GGTT, FRONT.pitch, x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
-                        if x0 < bx0 {
-                            bx0 = x0;
-                        }
-                        if y0 < by0 {
-                            by0 = y0;
-                        }
-                        if x1 > bx1 {
-                            bx1 = x1;
-                        }
-                        if y1 > by1 {
-                            by1 = y1;
-                        }
-                    }
-                }
-            }
-            PRESENT_PENDING_FENCE = irongfx_end_fence();
-            if PRESENT_PENDING_FENCE != 0 {
-                if BLT_PRESENT_VERIFIED != 0 {
-                    PRESENT_FRAMES = PRESENT_FRAMES.wrapping_add(1);
-                    if PRESENT_FRAMES & 2047 == 0 {
-                        BLT_PRESENT_VERIFIED = 0;
-                        PRESENT_RECHECKS += 1;
-                        sl(b"[KLOG] BasicGfx: reamostragem periodica do present BCS\n\0");
-                    }
-                }
-                if BLT_PRESENT_VERIFIED != 0 {
-                    done = 1;
-                } else if bx1 > bx0 && by1 > by0 && (bx1 - bx0) >= 64 && (by1 - by0) >= 64 {
-                    PRESENT_PENDING_VERIFIED = 1;
-                    done = 1;
-                } else {
-                    done = 1;
-                }
-            }
-        }
-        if done == 0 {
-            if bcs_tried != 0 {
-                GPU_FALLBACKS += 1;
-            }
-            if rs_damage_full() != 0 {
-                present_rect_copy(0, 0, FRONT.width, FRONT.height);
-            } else {
-                for i in 0..rs_damage_count() as i32 {
-                    let mut rr = [0u32; 4];
-                    dmg_get(i, rr.as_mut_ptr());
-                    let (mut x0, mut y0, mut x1, mut y1) = (rr[0], rr[1], rr[2], rr[3]);
-                    if x1 > FRONT.width {
-                        x1 = FRONT.width;
-                    }
-                    if y1 > FRONT.height {
-                        y1 = FRONT.height;
-                    }
-                    if x0 < x1 && y0 < y1 {
-                        present_rect_copy(x0, y0, x1, y1);
-                    }
-                }
-            }
-        }
-        rs_damage_clear();
-    }
-}
-fn present() {
-    let f = lock_acquire(&GFX_LOCK);
-    present_locked();
-    lock_release(&GFX_LOCK, f);
-}
-fn sync_from_front() {
-    unsafe {
-        if BACK.is_null() {
-            return;
-        }
-        core::ptr::copy_nonoverlapping(FRONT.addr as *const u8, BACK, BACK_SIZE as usize);
-        rs_damage_clear();
-    }
-}
-
 // ---- fila de renderizacao (offload p/ ultimo nucleo) ----
 const RQ_MAX: usize = 4096;
 const RQ_TEXT: usize = 160;
@@ -2346,7 +1907,7 @@ fn render_flush_wait() {
     unsafe {
         rq_ensure_init();
         if RQ_ACTIVE == 0 || (gops().cpu_index)() == RQ_RENDER_CPU {
-            present();
+            unsafe { rs_irongfx_present() };
             return;
         }
         RQ_FLUSH_SEQ += 1;
@@ -2377,7 +1938,7 @@ fn render_flush_wait() {
             (gops().sleep_ms)(1);
         }
         RQ_FLUSH_TIMEOUTS += 1;
-        present();
+            unsafe { rs_irongfx_present() };
     }
 }
 fn drain_blt_barrier() {
@@ -2432,39 +1993,6 @@ fn drain_fill(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
         fill_rect(x as u32, y as u32, w as u32, h as u32, rgb);
     }
 }
-fn winbuf_unbind() {
-    unsafe {
-        CUR_WB = core::ptr::null_mut();
-        RT_BUF = BACK;
-        RT_PITCH = FRONT.pitch;
-        RT_W = FRONT.width;
-        RT_H = FRONT.height;
-        RT_CLIP_X = 0;
-        RT_CLIP_Y = 0;
-        RT_CLIP_W = FRONT.width;
-        RT_CLIP_H = FRONT.height;
-        RT_IS_WINBUF = 0;
-        WINBUF_DIRTY = 0;
-    }
-}
-fn winbuf_bind(wb: *mut Winbuf) {
-    unsafe {
-        if wb.is_null() || (*wb).buf.is_null() {
-            return;
-        }
-        CUR_WB = wb;
-        RT_BUF = (*wb).buf;
-        RT_PITCH = (*wb).pitch;
-        RT_W = (*wb).w;
-        RT_H = (*wb).h;
-        RT_CLIP_X = 0;
-        RT_CLIP_Y = 0;
-        RT_CLIP_W = (*wb).w;
-        RT_CLIP_H = (*wb).h;
-        RT_IS_WINBUF = 1;
-        WINBUF_DIRTY = 0;
-    }
-}
 fn render_clip_state(out: *mut i32) -> i32 {
     unsafe {
         if RQ_CLIP_ON == 0 {
@@ -2477,6 +2005,12 @@ fn render_clip_state(out: *mut i32) -> i32 {
         1
     }
 }
+extern "C" {
+    fn rs_irongfx_winbuf_unbind();
+    fn rs_irongfx_winbuf_blit(wb: *mut u8, x: i32, y: i32);
+    fn rs_irongfx_winbuf_blit_clip(wb: *mut u8, x: i32, y: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32);
+}
+
 fn render_drain() {
     unsafe {
         if RQ_ACTIVE == 0 {
@@ -2505,12 +2039,12 @@ fn render_drain() {
             RQ_OPS_DONE += 1;
             if op == RQ_OP_FLUSH {
                 drain_blt_barrier();
-                present_locked();
+                unsafe { rs_irongfx_present_locked() };
                 lock_release(&GFX_LOCK, lfl);
                 RQ_DONE_SEQ.store(seq, Ordering::Release);
                 continue;
             }
-            winbuf_unbind();
+            unsafe { rs_irongfx_winbuf_unbind() };
             if has_clip != 0 {
                 set_clip(ccx0 as u32, ccy0 as u32, (ccx1 - ccx0) as u32, (ccy1 - ccy0) as u32);
             }
@@ -2577,9 +2111,9 @@ fn render_drain() {
                     }
                     if done_gpu == 0 {
                         if has_clip != 0 {
-                            winbuf_blit_clip(wb, x, y, ccx0, ccy0, ccx1, ccy1);
+                            unsafe { rs_irongfx_winbuf_blit_clip(wb as *mut u8, x, y, ccx0, ccy0, ccx1, ccy1) };
                         } else {
-                            winbuf_blit(wb, x, y);
+                            unsafe { rs_irongfx_winbuf_blit(wb as *mut u8, x, y) };
                         }
                     }
                     if !wb.is_null() {
@@ -2641,12 +2175,14 @@ fn render_stats(o: *mut RenderStats) {
         oo.flush_seq = RQ_FLUSH_SEQ;
         oo.done_seq = RQ_DONE_SEQ.load(Ordering::Relaxed);
         oo.tsc_hz = TSC_HZ;
-        oo.flips = FLIP_COUNT;
-        oo.flip_on = if FLIP_ENABLED != 0 { 1 } else { 0 };
+        let (mut fl, mut fon, mut gb, mut gf, mut pr) = (0u64, 0u32, 0u64, 0u64, 0u64);
+        rs_irongfx_flip_stats(&mut fl, &mut fon, &mut gb, &mut gf, &mut pr);
+        oo.flips = fl;
+        oo.flip_on = fon;
         oo.pad = 0;
-        oo.gpu_batches = GPU_BATCHES;
-        oo.gpu_fallbacks = GPU_FALLBACKS;
-        oo.present_rechecks = PRESENT_RECHECKS;
+        oo.gpu_batches = gb;
+        oo.gpu_fallbacks = gf;
+        oo.present_rechecks = pr;
         oo.gpu_win_blits = GPU_WIN_BLITS;
         oo.gpu_win_cpu = GPU_WIN_CPU;
         oo.gpu_busy_tsc = if irongfx_ready() != 0 { irongfx_gpu_busy_cycles() } else { 0 };
@@ -3293,418 +2829,6 @@ fn draw_bmp_scaled_r(path: *const u8, x: i32, y: i32, dw: i32, dh: i32, radius: 
     }
 }
 
-// ---- winbufs ----
-static mut WINBUF_VA_NEXT: u64 = 0x0000_0001_8000_0000;
-static mut WINBUF_ZOMBIES: *mut Winbuf = core::ptr::null_mut();
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VaRange {
-    va: u64,
-    pages: u32,
-}
-static mut WINBUF_VA_FREE: [VaRange; 32] = [VaRange { va: 0, pages: 0 }; 32];
-static mut WINBUF_VA_FREE_N: i32 = 0;
-static mut WINBUF_GEN_CTR: u32 = 0;
-
-fn winbuf_alloc_pmm(sz: u32, out_pages: *mut u32) -> *mut u8 {
-    unsafe {
-        let pages = (sz + 4095) / 4096;
-        let mut va = 0u64;
-        for i in 0..WINBUF_VA_FREE_N {
-            if WINBUF_VA_FREE[i as usize].pages == pages {
-                va = WINBUF_VA_FREE[i as usize].va;
-                WINBUF_VA_FREE_N -= 1;
-                WINBUF_VA_FREE[i as usize] = WINBUF_VA_FREE[WINBUF_VA_FREE_N as usize];
-                break;
-            }
-        }
-        if va == 0 {
-            va = WINBUF_VA_NEXT;
-            WINBUF_VA_NEXT += (pages as u64) * 4096;
-        }
-        let phys = (gops().kmalloc)((pages as u64) * 8) as *mut u64;
-        if phys.is_null() {
-            return core::ptr::null_mut();
-        }
-        for i in 0..pages {
-            let pg = (gops().pmm_alloc_page)();
-            if pg.is_null() {
-                (gops().kfree)(phys as *mut u8);
-                return core::ptr::null_mut();
-            }
-            phys.add(i as usize).write(pg as u64);
-        }
-        if (gops().map_range_in)((gops().kernel_pml4)(), va, phys, pages, VMM_PRESENT | VMM_WRITE) != 0 {
-            (gops().kfree)(phys as *mut u8);
-            return core::ptr::null_mut();
-        }
-        (gops().kfree)(phys as *mut u8);
-        if !out_pages.is_null() {
-            *out_pages = pages;
-        }
-        va as *mut u8
-    }
-}
-fn winbuf_release_range(va_buf: *mut u8, pages: u32) {
-    unsafe {
-        if va_buf.is_null() || pages == 0 {
-            return;
-        }
-        let base = va_buf as u64;
-        let mut off = 0u32;
-        while off < pages {
-            let chunk = if pages - off > 256 { 256 } else { pages - off };
-            let mut phys_list = [0u64; 256];
-            for j in 0..chunk {
-                phys_list[j as usize] = (gops().virt_to_phys)(base + ((off + j) as u64) * 4096);
-            }
-            (gops().unmap_range)(base + (off as u64) * 4096, chunk);
-            for j in 0..chunk {
-                if phys_list[j as usize] != 0 {
-                    (gops().pmm_free_page)(phys_list[j as usize] as *mut u8);
-                }
-            }
-            off += chunk;
-        }
-        if WINBUF_VA_FREE_N < 32 {
-            WINBUF_VA_FREE[WINBUF_VA_FREE_N as usize].va = base;
-            WINBUF_VA_FREE[WINBUF_VA_FREE_N as usize].pages = pages;
-            WINBUF_VA_FREE_N += 1;
-        }
-    }
-}
-fn winbuf_create(w: u32, h: u32) -> *mut Winbuf {
-    unsafe {
-        if w == 0 || h == 0 {
-            return core::ptr::null_mut();
-        }
-        let wb = (gops().kmalloc)(core::mem::size_of::<Winbuf>() as u64) as *mut Winbuf;
-        if wb.is_null() {
-            return core::ptr::null_mut();
-        }
-        core::ptr::write_bytes(wb as *mut u8, 0, core::mem::size_of::<Winbuf>());
-        let pitch = (w * BPPB + 63) & !63u32;
-        let sz = pitch * h;
-        let mut pages = 0u32;
-        (*wb).buf = winbuf_alloc_pmm(sz, &mut pages);
-        if (*wb).buf.is_null() {
-            (gops().kfree)(wb as *mut u8);
-            return core::ptr::null_mut();
-        }
-        (*wb).pages = pages;
-        (*wb).pmm_backed = 1;
-        (*wb).display_buf = (*wb).buf;
-        (*wb).display_pages = (*wb).pages;
-        (*wb).display_pmm_backed = 0;
-        memset0((*wb).buf, sz as usize);
-        WINBUF_GEN_CTR += 1;
-        if WINBUF_GEN_CTR == 0 {
-            WINBUF_GEN_CTR += 1;
-        }
-        (*wb).gen = WINBUF_GEN_CTR;
-        (*wb).ggtt_off = !0u32;
-        if irongfx_ready() != 0 && BPPB == 4 {
-            let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
-            let npages = (sz + 4095) / 4096;
-            let phys = (gops().kmalloc)((npages as u64) * 8) as *mut u64;
-            if !phys.is_null() {
-                let mut ok = 1;
-                for i in 0..npages {
-                    let pa = (gops().virt_to_phys)(sbuf as u64 + (i as u64) * 4096);
-                    phys.add(i as usize).write(pa);
-                    if pa == 0 || pa >= 0x1_0000_0000 {
-                        ok = 0;
-                        break;
-                    }
-                }
-                if ok != 0 {
-                    (*wb).ggtt_off = igpu_ggtt_map_pages(phys, npages);
-                }
-                (gops().kfree)(phys as *mut u8);
-            }
-        }
-        (*wb).w = w;
-        (*wb).h = h;
-        (*wb).pitch = pitch;
-        (*wb).dirty = 1;
-        wb
-    }
-}
-fn winbuf_destroy_real(wb: *mut Winbuf) {
-    unsafe {
-        if CUR_WB == wb {
-            winbuf_unbind();
-        }
-        if (*wb).ggtt_off != !0u32 {
-            let gp = if !(*wb).display_buf.is_null() && (*wb).display_buf != (*wb).buf && (*wb).display_pages != 0 { (*wb).display_pages } else { (*wb).pages };
-            igpu_ggtt_unmap((*wb).ggtt_off, gp);
-        }
-        if !(*wb).display_buf.is_null() && (*wb).display_buf != (*wb).buf && (*wb).display_pmm_backed == 0 {
-            (gops().kfree)((*wb).display_buf);
-        }
-        if !(*wb).buf.is_null() && (*wb).pmm_backed == 0 {
-            (gops().kfree)((*wb).buf);
-        }
-        if !(*wb).display_buf.is_null() && (*wb).display_buf != (*wb).buf && (*wb).display_pmm_backed != 0 {
-            winbuf_release_range((*wb).display_buf, (*wb).display_pages);
-        }
-        if !(*wb).buf.is_null() && (*wb).pmm_backed != 0 {
-            winbuf_release_range((*wb).buf, (*wb).pages);
-        }
-        (gops().kfree)(wb as *mut u8);
-    }
-}
-fn winbuf_destroy(wb: *mut Winbuf) {
-    unsafe {
-        if wb.is_null() {
-            return;
-        }
-        if (*wb).user_mapped != 0 {
-            (*wb).znext = WINBUF_ZOMBIES;
-            WINBUF_ZOMBIES = wb;
-            return;
-        }
-        winbuf_destroy_real(wb);
-    }
-}
-fn winbuf_free_zombies_for(owner: i32) {
-    unsafe {
-        let mut pp: *mut *mut Winbuf = &mut WINBUF_ZOMBIES;
-        while !(*pp).is_null() {
-            let z = *pp;
-            if (*z).owner_tid == owner {
-                *pp = (*z).znext;
-                (*z).znext = core::ptr::null_mut();
-                (*z).user_mapped = 0;
-                winbuf_destroy_real(z);
-            } else {
-                pp = &mut (*z).znext;
-            }
-        }
-    }
-}
-fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
-    unsafe {
-        static mut LOGGED_OK: i32 = 0;
-        static mut LOGGED_FB: i32 = 0;
-        if wb.is_null() || (*wb).buf.is_null() || BACK.is_null() {
-            return 0;
-        }
-        if irongfx_ready() == 0
-            || (*wb).ggtt_off == !0u32
-            || BLT_BACK_GGTT == !0u32
-            || BPPB != 4
-            || ((*wb).pitch & 15) != 0
-            || (FRONT.pitch & 15) != 0
-        {
-            GPU_WIN_CPU += 1;
-            if LOGGED_FB == 0 {
-                LOGGED_FB = 1;
-                sl(b"[KLOG] BasicGfx: win_blit GPU indisponivel ready=\0");
-                sdec(if irongfx_ready() != 0 { 1 } else { 0 });
-                sl(b" wggtt=\0");
-                shex((*wb).ggtt_off);
-                sl(b" bggtt=\0");
-                shex(BLT_BACK_GGTT);
-                sl(b" wpitch=\0");
-                sdec((*wb).pitch);
-                sl(b" bppb=\0");
-                sdec(BPPB);
-                sl(b" (CPU assume)\n\0");
-            }
-            return 0;
-        }
-        let (mut ix0, mut iy0) = (x, y);
-        let (mut ix1, mut iy1) = (x + (*wb).w as i32, y + (*wb).h as i32);
-        {
-            let mut cs = [0i32; 4];
-            if render_clip_state(cs.as_mut_ptr()) != 0 {
-                if ix0 < cs[0] {
-                    ix0 = cs[0];
-                }
-                if iy0 < cs[1] {
-                    iy0 = cs[1];
-                }
-                if ix1 > cs[2] {
-                    ix1 = cs[2];
-                }
-                if iy1 > cs[3] {
-                    iy1 = cs[3];
-                }
-            }
-        }
-        if ix0 < 0 {
-            ix0 = 0;
-        }
-        if iy0 < 0 {
-            iy0 = 0;
-        }
-        if ix1 > FRONT.width as i32 {
-            ix1 = FRONT.width as i32;
-        }
-        if iy1 > FRONT.height as i32 {
-            iy1 = FRONT.height as i32;
-        }
-        if ix1 <= ix0 || iy1 <= iy0 {
-            return 1;
-        }
-        let (iw, ih) = (ix1 - ix0, iy1 - iy0);
-        if iw * ih < 4096 {
-            GPU_WIN_CPU += 1;
-            return 0;
-        }
-        let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
-        let (sx, sy) = (ix0 - x, iy0 - y);
-        // Sem clflush por linha: winbuf WB-LLC e' coerente com a GT e
-        // o destino (scanout WT) nao precisa de flush p/ visibilidade.
-        if irongfx_begin() != 0 {
-            GPU_WIN_CPU += 1;
-            return 0;
-        }
-        irongfx_emit_copy(BLT_BACK_GGTT, FRONT.pitch, ix0, iy0, (*wb).ggtt_off, (*wb).pitch, sx, sy, iw, ih);
-        let wf = irongfx_end_fence();
-        if wf == 0 || irongfx_wait_fence(wf) == 0 {
-            GPU_WIN_CPU += 1;
-            return 0;
-        }
-        GPU_WIN_BLITS += 1;
-        if LOGGED_OK == 0 {
-            LOGGED_OK = 1;
-            sl(b"[KLOG] BasicGfx: win_blit via BCS ativo pitch=\0");
-            sdec((*wb).pitch);
-            sl(b" wggtt=\0");
-            shex((*wb).ggtt_off);
-            sl(b" bggtt=\0");
-            shex(BLT_BACK_GGTT);
-            sl(b" rect=\0");
-            sdec(ix0 as u32);
-            sl(b",\0");
-            sdec(iy0 as u32);
-            sl(b" \0");
-            sdec(iw as u32);
-            sl(b"x\0");
-            sdec(ih as u32);
-            sl(b" src=\0");
-            sdec(sx as u32);
-            sl(b",\0");
-            sdec(sy as u32);
-            sl(b"\n\0");
-        }
-        mark_dirty(ix0 as u32, iy0 as u32, iw as u32, ih as u32);
-        1
-    }
-}
-fn winbuf_blit(wb: *mut Winbuf, x: i32, y: i32) {
-    unsafe {
-        if wb.is_null() || (*wb).buf.is_null() || BACK.is_null() {
-            return;
-        }
-        let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
-        for row in 0..(*wb).h {
-            let dy = y + row as i32;
-            if dy < 0 || dy >= FRONT.height as i32 {
-                continue;
-            }
-            let (mut sx, mut sw) = (0u32, (*wb).w);
-            let mut dx = x;
-            if dx < 0 {
-                sx = (-dx) as u32;
-                dx = 0;
-            }
-            if (dx as u32) + sw - sx > FRONT.width {
-                sw = FRONT.width - dx as u32 + sx;
-            }
-            if sw <= sx {
-                continue;
-            }
-            let bytes = (sw - sx) * BPPB;
-            let src = sbuf.add((row as u64 * (*wb).pitch as u64) as usize + (sx * BPPB) as usize);
-            let dst = BACK.add((dy as u32 as u64 * FRONT.pitch as u64) as usize + (dx as u32 * BPPB) as usize);
-            copy_row(dst, src, bytes);
-        }
-        mark_dirty(if x < 0 { 0 } else { x } as u32, if y < 0 { 0 } else { y } as u32, (*wb).w, (*wb).h);
-    }
-}
-fn winbuf_blit_clip(wb: *mut Winbuf, x: i32, y: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32) {
-    unsafe {
-        if wb.is_null() || (*wb).buf.is_null() || BACK.is_null() {
-            return;
-        }
-        let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
-        let mut ix0 = x;
-        if ix0 < 0 {
-            ix0 = 0;
-        }
-        if ix0 < cx0 {
-            ix0 = cx0;
-        }
-        let mut iy0 = y;
-        if iy0 < 0 {
-            iy0 = 0;
-        }
-        if iy0 < cy0 {
-            iy0 = cy0;
-        }
-        let mut ix1 = x + (*wb).w as i32;
-        if ix1 > FRONT.width as i32 {
-            ix1 = FRONT.width as i32;
-        }
-        if ix1 > cx1 {
-            ix1 = cx1;
-        }
-        let mut iy1 = y + (*wb).h as i32;
-        if iy1 > FRONT.height as i32 {
-            iy1 = FRONT.height as i32;
-        }
-        if iy1 > cy1 {
-            iy1 = cy1;
-        }
-        if ix1 <= ix0 || iy1 <= iy0 {
-            return;
-        }
-        for dy in iy0..iy1 {
-            let row = (dy - y) as u32;
-            let src = sbuf.add((row as u64 * (*wb).pitch as u64) as usize + ((ix0 - x) as u32 * BPPB) as usize);
-            let dst = BACK.add((dy as u64 * FRONT.pitch as u64) as usize + (ix0 as u32 * BPPB) as usize);
-            copy_row(dst, src, ((ix1 - ix0) as u32) * BPPB);
-        }
-        mark_dirty(ix0 as u32, iy0 as u32, (ix1 - ix0) as u32, (iy1 - iy0) as u32);
-    }
-}
-fn winbuf_blit_scaled(wb: *mut Winbuf, x: i32, y: i32, dw: i32, dh: i32) {
-    unsafe {
-        if wb.is_null() || (*wb).buf.is_null() || BACK.is_null() || dw <= 0 || dh <= 0 {
-            return;
-        }
-        let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
-        for row in 0..dh {
-            let dy = y + row;
-            if dy < 0 || dy >= FRONT.height as i32 {
-                continue;
-            }
-            let sy = ((row as u64 * (*wb).h as u64) / dh as u64) as u32;
-            let srcrow = sbuf.add((sy as u64 * (*wb).pitch as u64) as usize);
-            let dstrow = BACK.add((dy as u32 as u64 * FRONT.pitch as u64) as usize);
-            for col in 0..dw {
-                let dx = x + col;
-                if dx < 0 || dx >= FRONT.width as i32 {
-                    continue;
-                }
-                let sx = ((col as u64 * (*wb).w as u64) / dw as u64) as u32;
-                let s = srcrow.add((sx * BPPB) as usize);
-                let d = dstrow.add((dx as u32 * BPPB) as usize);
-                d.write(s.read());
-                d.add(1).write(s.add(1).read());
-                d.add(2).write(s.add(2).read());
-                if BPPB == 4 {
-                    d.add(3).write(s.add(3).read());
-                }
-            }
-        }
-        mark_dirty(if x < 0 { 0 } else { x } as u32, if y < 0 { 0 } else { y } as u32, dw as u32, dh as u32);
-    }
-}
-
 fn gfx_lock() {
     unsafe {
         let f: u64;
@@ -3777,35 +2901,11 @@ pub extern "C" fn rs_basic_drv_draw_bmp_scaled_r(path: *const u8, x: i32, y: i32
 #[no_mangle]
 pub extern "C" fn rs_basic_drv_warm_bmp(path: *const u8, dw: i32, dh: i32) { bmp_warm(path, dw, dh) }
 #[no_mangle]
-pub extern "C" fn rs_basic_drv_present() { present() }
+pub extern "C" fn rs_basic_drv_present() { unsafe { rs_irongfx_present() } }
 #[no_mangle]
-pub extern "C" fn rs_basic_drv_present_rect(x: i32, y: i32, w: i32, h: i32) {
-    unsafe {
-        let f = lock_acquire(&GFX_LOCK);
-        let (mut x, mut y, mut w, mut h) = (x, y, w, h);
-        if x < 0 {
-            x = 0;
-        }
-        if y < 0 {
-            y = 0;
-        }
-        if x < FRONT.width as i32 && y < FRONT.height as i32 {
-            if x + w > FRONT.width as i32 {
-                w = FRONT.width as i32 - x;
-            }
-            if y + h > FRONT.height as i32 {
-                h = FRONT.height as i32 - y;
-            }
-            if w > 0 && h > 0 {
-                mark_dirty(x as u32, y as u32, w as u32, h as u32);
-            }
-        }
-        present_locked();
-        lock_release(&GFX_LOCK, f);
-    }
-}
+pub extern "C" fn rs_basic_drv_present_rect(x: i32, y: i32, w: i32, h: i32) { unsafe { rs_irongfx_present_rect(x, y, w, h) } }
 #[no_mangle]
-pub extern "C" fn rs_basic_drv_sync_from_front() { sync_from_front() }
+pub extern "C" fn rs_basic_drv_sync_from_front() { unsafe { rs_irongfx_sync_from_front() } }
 #[no_mangle]
 pub extern "C" fn rs_basic_drv_width() -> u32 { unsafe { FRONT.width } }
 #[no_mangle]
@@ -3948,34 +3048,6 @@ pub extern "C" fn rs_basic_drv_render_clip_state(x0: *mut i32, y0: *mut i32, x1:
 #[no_mangle]
 pub extern "C" fn rs_basic_drv_render_stats(o: *mut RenderStats) { render_stats(o) }
 #[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_create(w: u32, h: u32) -> *mut Winbuf { winbuf_create(w, h) }
-#[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_destroy(wb: *mut Winbuf) { winbuf_destroy(wb) }
-#[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_bind(wb: *mut Winbuf) { winbuf_bind(wb) }
-#[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_unbind() { winbuf_unbind() }
-#[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_blit(wb: *mut Winbuf, x: i32, y: i32) { winbuf_blit(wb, x, y) }
-#[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_blit_clip(wb: *mut Winbuf, x: i32, y: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32) { winbuf_blit_clip(wb, x, y, cx0, cy0, cx1, cy1) }
-#[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_blit_scaled(wb: *mut Winbuf, x: i32, y: i32, dw: i32, dh: i32) { winbuf_blit_scaled(wb, x, y, dw, dh) }
-#[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 { winbuf_blit_gpu(wb, x, y) }
-#[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_is_dirty(wb: *mut Winbuf) -> i32 {
-    unsafe { if wb.is_null() { 0 } else { (*wb).dirty } }
-}
-#[no_mangle]
-pub extern "C" fn rs_basic_drv_winbuf_clear_dirty(wb: *mut Winbuf) {
-    unsafe {
-        if !wb.is_null() {
-            (*wb).dirty = 0;
-        }
-    }
-}
-#[no_mangle]
 pub extern "C" fn rs_basic_drv_irongfx_mark_desktop_dirty(x: u32, y: u32, w: u32, h: u32) {
     unsafe {
         let prev = RT_IS_WINBUF;
@@ -3993,55 +3065,22 @@ pub extern "C" fn rs_basic_drv_back_ggtt() -> u32 {
     unsafe { BLT_BACK_GGTT }
 }
 #[no_mangle]
-pub extern "C" fn rs_basic_drv_front_ggtt() -> u32 {
-    unsafe {
-        // Buffer em scanout AGORA: com flip e' FLIP_GGTT[FLIP_DISP]
-        // (o apresentador BCS por copia tambem escreve nele, linha
-        // do fboff); sem flip pronto e' o framebuffer GOP.
-        if FLIP_READY != 0 {
-            FLIP_GGTT[FLIP_DISP as usize]
-        } else {
-            igpu_fb_ggtt_offset()
-        }
-    }
-}
+pub extern "C" fn rs_basic_drv_front_ggtt() -> u32 { unsafe { rs_irongfx_front_ggtt() } }
 #[no_mangle]
 /// Completa flip adiado no IRQ de vblank (vetor 50): se o latch ja'
 /// aconteceu, present_locked gira+precopia na hora, mesmo sem novo
 /// present do servidor. Trylock: IRQ nunca bloqueia no GFX_LOCK.
 #[no_mangle]
-pub extern "C" fn rs_basic_drv_flip_pending() -> i32 {
-    unsafe { if FLIP_PENDING != 0 { 1 } else { 0 } }
-}
+pub extern "C" fn rs_basic_drv_flip_pending() -> i32 { unsafe { rs_irongfx_flip_pending() } }
 #[no_mangle]
-pub extern "C" fn rs_basic_drv_present_pending() {
-    unsafe {
-        if FLIP_PENDING == 0 {
-            return;
-        }
-        if FLIP_READY == 0 || FLIP_ENABLED == 0 {
-            FLIP_PENDING = 0;
-            return;
-        }
-        let tok = match lock_try_acquire(&GFX_LOCK) {
-            Some(t) => t,
-            None => return,
-        };
-        let before = FLIP_DISP;
-        present_locked();
-        if FLIP_ENABLED == 0 || FLIP_DISP != before {
-            FLIP_PENDING = 0;
-        }
-        lock_release(&GFX_LOCK, tok);
-    }
-}
+pub extern "C" fn rs_basic_drv_present_pending() { unsafe { rs_irongfx_present_pending() } }
 #[no_mangle]
 pub extern "C" fn rs_basic_drv_set_flip_remap_cr3(cr3: u64) {
-    unsafe { FLIP_REMAP_CR3 = cr3 }
+    unsafe { rs_irongfx_set_flip_remap_cr3(cr3) }
 }
 #[no_mangle]
 pub extern "C" fn rs_basic_drv_set_flip_hold(h: i32) {
-    unsafe { FLIP_HOLD = h }
+    unsafe { rs_irongfx_set_flip_hold(h) }
 }
 #[no_mangle]
 pub extern "C" fn rs_basic_drv_back_surface(out_va: *mut *mut u8) -> i32 {
@@ -4058,7 +3097,6 @@ pub extern "C" fn rs_basic_drv_back_pitch() -> u32 {
     unsafe { FRONT.pitch }
 }
 #[no_mangle]
-pub extern "C" fn rs_basic_drv_free_zombies_for(owner: i32) { winbuf_free_zombies_for(owner) }
 
 
 // Aliases C (substituem o shim kernel/drivers/video/basicgfx.c).
@@ -4153,23 +3191,14 @@ pub extern "C" fn basicgfx_render_clip_state(x0: *mut i32, y0: *mut i32, x1: *mu
 #[no_mangle]
 pub extern "C" fn basicgfx_render_stats(o: *mut u8) -> () { unsafe { rs_basic_drv_render_stats(o as _) } }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_destroy(wb: *mut u8) -> () { unsafe { rs_basic_drv_winbuf_destroy(wb as _) } }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_bind(wb: *mut u8) -> () { unsafe { rs_basic_drv_winbuf_bind(wb as _) } }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_unbind() -> () { unsafe { rs_basic_drv_winbuf_unbind() } }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_blit(wb: *mut u8, x: i32, y: i32) -> () { unsafe { rs_basic_drv_winbuf_blit(wb as _, x, y) } }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_blit_clip(wb: *mut u8, x: i32, y: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32) -> () { unsafe { rs_basic_drv_winbuf_blit_clip(wb as _, x, y, cx0, cy0, cx1, cy1) } }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_blit_scaled(wb: *mut u8, x: i32, y: i32, dw: i32, dh: i32) -> () { unsafe { rs_basic_drv_winbuf_blit_scaled(wb as _, x, y, dw, dh) } }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_blit_gpu(wb: *mut u8, x: i32, y: i32) -> i32 { unsafe { rs_basic_drv_winbuf_blit_gpu(wb as _, x, y) } }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_is_dirty(wb: *mut u8) -> i32 { unsafe { rs_basic_drv_winbuf_is_dirty(wb as _) } }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_clear_dirty(wb: *mut u8) -> () { unsafe { rs_basic_drv_winbuf_clear_dirty(wb as _) } }
 #[no_mangle]
 pub extern "C" fn basicgfx_irongfx_mark_desktop_dirty(x: u32, y: u32, w: u32, h: u32) -> () { unsafe { rs_basic_drv_irongfx_mark_desktop_dirty(x, y, w, h) } }
 #[no_mangle]
@@ -4193,7 +3222,6 @@ pub extern "C" fn basicgfx_back_surface(out_va: *mut *mut u8) -> i32 { unsafe { 
 #[no_mangle]
 pub extern "C" fn basicgfx_back_pitch() -> u32 { unsafe { rs_basic_drv_back_pitch() } }
 #[no_mangle]
-pub extern "C" fn basicgfx_free_zombies_for(owner: i32) -> () { unsafe { rs_basic_drv_free_zombies_for(owner) } }
 
 // ---- ops do kernel montadas em Rust (substituem o shim C) ----
 extern "C" {
@@ -4301,7 +3329,6 @@ unsafe impl Sync for BasicgfxOps {}
 
 // Aliases com nomes irregulares do shim C original.
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_free_zombies_for(owner: i32) { rs_basic_drv_free_zombies_for(owner) }
 #[no_mangle]
 pub extern "C" fn basicgfx_draw_bmp_file(path: *const u8, x: i32, y: i32) -> i32 { rs_basic_drv_draw_bmp(path, x, y) }
 #[no_mangle]
@@ -4341,6 +3368,119 @@ pub extern "C" fn basicgfx_render_drain() { rs_basic_drv_drain() }
 #[no_mangle]
 pub extern "C" fn basicgfx_set_render_offload_override(v: i32) { rs_basic_drv_set_offload_override(v) }
 #[no_mangle]
-pub extern "C" fn basicgfx_winbuf_create(w: u32, h: u32) -> *mut u8 { rs_basic_drv_winbuf_create(w, h) as *mut u8 }
 #[no_mangle]
 pub extern "C" fn irongfx_mark_desktop_dirty(x: u32, y: u32, w: u32, h: u32) { rs_basic_drv_irongfx_mark_desktop_dirty(x, y, w, h) }
+
+// ---- alvo de raster p/ a fachada (IronGFX e' a API; aqui so' o driver executa) ----
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_set_target(buf: *mut u8, pitch: u32, w: u32, h: u32) {
+    unsafe {
+        RT_BUF = buf;
+        RT_PITCH = pitch;
+        RT_W = w;
+        RT_H = h;
+        RT_CLIP_X = 0;
+        RT_CLIP_Y = 0;
+        RT_CLIP_W = w;
+        RT_CLIP_H = h;
+        RT_IS_WINBUF = 1;
+        WINBUF_DIRTY = 0;
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_set_target_back() {
+    unsafe {
+        RT_BUF = BACK;
+        RT_PITCH = FRONT.pitch;
+        RT_W = FRONT.width;
+        RT_H = FRONT.height;
+        RT_CLIP_X = CLIP_X;
+        RT_CLIP_Y = CLIP_Y;
+        RT_CLIP_W = CLIP_W;
+        RT_CLIP_H = CLIP_H;
+        RT_IS_WINBUF = 0;
+        WINBUF_DIRTY = 0;
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_gpu_win_cpu_incr() {
+    unsafe { GPU_WIN_CPU += 1 };
+}
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_gpu_win_blits_incr() {
+    unsafe { GPU_WIN_BLITS += 1 };
+}
+
+// ---- accessors do executor p/ o present/flip do IronGFX ----
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_front_addr() -> *mut u8 { unsafe { FRONT.addr as *mut u8 } }
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_back_size() -> u32 { unsafe { BACK_SIZE } }
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_is_winbuf() -> i32 { unsafe { RT_IS_WINBUF } }
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_winbuf_dirty_set() { unsafe { WINBUF_DIRTY = 1 } }
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_set_back(buf: *mut u8, ggtt: u32) {
+    unsafe {
+        BACK = buf;
+        BLT_BACK_GGTT = ggtt;
+        if RT_IS_WINBUF == 0 {
+            RT_BUF = BACK;
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_try_lock(out_token: *mut u64) -> i32 {
+    unsafe {
+        match lock_try_acquire(&GFX_LOCK) {
+            Some(t) => {
+                *out_token = t;
+                1
+            }
+            None => 0,
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_unlock_token(token: u64) {
+    unsafe { lock_release(&GFX_LOCK, token) }
+}
+
+// ---- bind do executor (IronGFX dono do fb; drv_init NAO roda aqui) ----
+// Instala as ops do kernel e o alvo de raster (FRONT/BACK/RT_*)
+// p/ os desenhos do executor. Nenhuma alocacao/present aqui:
+// quem aloca e apresenta e' o IronGFX (ver irongfx_fb_init_gpu).
+#[no_mangle]
+pub extern "C" fn rs_basic_drv_bind_fb(fb: *const FbInfo, back: *mut u8, back_ggtt: u32) {
+    unsafe {
+        GOPS = Some(core::ptr::read(core::ptr::addr_of!(BASICGFX_OPS)));
+        FRONT = *fb;
+        BPPB = FRONT.bpp / 8;
+        if BPPB != 3 && BPPB != 4 {
+            BPPB = 4;
+        }
+        FRONT_STD32 = if FRONT.bpp == 32 && FRONT.rpos == 16 && FRONT.gpos == 8 && FRONT.bpos == 0 && FRONT.rsz == 8 && FRONT.gsz == 8 && FRONT.bsz == 8 { 1 } else { 0 };
+        BACK_SIZE = FRONT.pitch * FRONT.height;
+        BACK = back;
+        BLT_BACK_GGTT = back_ggtt;
+        CLIP_X = 0;
+        CLIP_Y = 0;
+        CLIP_W = FRONT.width;
+        CLIP_H = FRONT.height;
+        rs_damage_clear();
+        RT_BUF = BACK;
+        RT_PITCH = FRONT.pitch;
+        RT_W = FRONT.width;
+        RT_H = FRONT.height;
+        RT_CLIP_X = CLIP_X;
+        RT_CLIP_Y = CLIP_Y;
+        RT_CLIP_W = CLIP_W;
+        RT_CLIP_H = CLIP_H;
+        RT_IS_WINBUF = 0;
+        WINBUF_DIRTY = 0;
+        UM_RM = (1u32 << FRONT.rsz) - 1;
+        UM_GM = (1u32 << FRONT.gsz) - 1;
+        UM_BM = (1u32 << FRONT.bsz) - 1;
+    }
+}

@@ -57,8 +57,7 @@ RS_IRONGFX_DIR := kernel/rust/irongfx
 RS_IRONGFX_LIB := $(RS_IRONGFX_DIR)/target/x86_64-unknown-none/release/libtrixie_irongfx_kernel.a
 RS_KBASE_DIR := kernel/rust/kbase
 RS_KBASE_LIB := $(RS_KBASE_DIR)/target/x86_64-unknown-none/release/libtrixie_kbase.a
-OBJS_NORAM += $(RS_KBASE_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB)
-OBJS += $(RS_KBASE_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB)
+RS_LIBS := $(RS_KBASE_LIB) $(RS_GFX_LIB) $(RS_AHCI_LIB) $(RS_PS2_LIB) $(RS_KBD_LIB) $(RS_BOCHS_LIB) $(RS_USB_LIB) $(RS_PCI_LIB) $(RS_IRONGFX_LIB)
 
 vpath %.c kernel/src kernel/initramfs $(sort $(dir $(DRV_SRCS)))
 
@@ -72,8 +71,8 @@ all: $(KERNEL) $(KERNEL_BIN)
 
 # Passada 1: kernel sem ramdisk -> imagem plana (kernel+drivers)
 # Simbolos do ramdisk vazios aqui (passada 2 embute o kernel.bin real)
-$(KERNEL_STAGE1): $(OBJS_NORAM) kernel/linker.ld
-	$(LD) $(LDFLAGS) --defsym _binary_build_kernel_bin_start=_kernel_start --defsym _binary_build_kernel_bin_end=_kernel_start $(OBJS_NORAM) -o $@
+$(KERNEL_STAGE1): $(OBJS_NORAM) $(RS_LIBS) kernel/linker.ld
+	$(LD) $(LDFLAGS) --defsym _binary_build_kernel_bin_start=_kernel_start --defsym _binary_build_kernel_bin_end=_kernel_start $(OBJS_NORAM) --start-group $(RS_LIBS) --end-group -o $@
 
 $(KERNEL_FLAT): $(KERNEL_STAGE1)
 	objcopy -O binary $(KERNEL_STAGE1) $@
@@ -175,8 +174,8 @@ $(BUILD)/intel-HSW-GPU.elf: $(RS_IGPU_MOD_LIB)
 $(BUILD)/intel-HSW-GPU.drv: $(BUILD)/intel-HSW-GPU.elf scripts/mk_drv.py | dirs
 	python3 scripts/mk_drv.py $(BUILD)/intel-HSW-GPU.elf $@ intel-HSW-GPU
 
-$(KERNEL): $(BUILD)/buildnum.h $(OBJS) kernel/linker.ld
-	$(LD) $(LDFLAGS) $(OBJS) -o $@
+$(KERNEL): $(BUILD)/buildnum.h $(OBJS) $(RS_LIBS) kernel/linker.ld
+	$(LD) $(LDFLAGS) $(OBJS) --start-group $(RS_LIBS) --end-group -o $@
 	@echo "Kernel ELF: $(KERNEL)"
 
 iso: $(KERNEL) $(KERNEL_BIN)

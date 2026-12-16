@@ -3563,7 +3563,8 @@ fn ehci_probe(bus: u8, slot: u8, func: u8) {
     }
 }
 
-fn usb_poll() {
+#[no_mangle]
+pub extern "C" fn usb_poll() {
     unsafe {
         static mut LAST_POLL_TICK: u64 = 0;
         let now_tick = stim();
@@ -3957,3 +3958,202 @@ pub extern "C" fn rs_usb_drv_mouse_report_count() -> u32 {
 
 
 
+
+
+// Aliases C (substituem o shim kernel/drivers/usb/usb.c).
+#[no_mangle]
+pub extern "C" fn usb_set_enabled(en: i32) -> () { unsafe { rs_usb_drv_set_enabled(en) } }
+#[no_mangle]
+pub extern "C" fn usb_is_enabled() -> i32 { unsafe { rs_usb_drv_is_enabled() } }
+#[no_mangle]
+pub extern "C" fn usb_kbd_set_enabled(en: i32) -> () { unsafe { rs_usb_drv_kbd_set_enabled(en) } }
+#[no_mangle]
+pub extern "C" fn usb_xhci_present() -> i32 { unsafe { rs_usb_drv_xhci_present() } }
+#[no_mangle]
+pub extern "C" fn usb_ehci_present() -> i32 { unsafe { rs_usb_drv_ehci_present() } }
+#[no_mangle]
+pub extern "C" fn usb_uhci_present() -> i32 { unsafe { rs_usb_drv_uhci_present() } }
+#[no_mangle]
+pub extern "C" fn usb_xhci_ports() -> i32 { unsafe { rs_usb_drv_xhci_ports() } }
+#[no_mangle]
+pub extern "C" fn usb_ehci_ports() -> i32 { unsafe { rs_usb_drv_ehci_ports() } }
+#[no_mangle]
+pub extern "C" fn usb_xhci_ready() -> i32 { unsafe { rs_usb_drv_xhci_ready() } }
+#[no_mangle]
+pub extern "C" fn usb_xhci_connected() -> i32 { unsafe { rs_usb_drv_xhci_connected() } }
+#[no_mangle]
+pub extern "C" fn usb_hid_ready() -> i32 { unsafe { rs_usb_drv_hid_ready() } }
+#[no_mangle]
+pub extern "C" fn usb_mouse_ready() -> i32 { unsafe { rs_usb_drv_mouse_ready() } }
+#[no_mangle]
+pub extern "C" fn usb_mouse_x() -> i32 { unsafe { rs_usb_drv_mouse_x() } }
+#[no_mangle]
+pub extern "C" fn usb_mouse_y() -> i32 { unsafe { rs_usb_drv_mouse_y() } }
+#[no_mangle]
+pub extern "C" fn usb_mouse_btn() -> i32 { unsafe { rs_usb_drv_mouse_btn() } }
+#[no_mangle]
+pub extern "C" fn usb_mouse_get_delta(dx: *mut i32, dy: *mut i32) -> () { unsafe { rs_usb_drv_mouse_get_delta(dx as _, dy as _) } }
+#[no_mangle]
+pub extern "C" fn usb_mouse_report_count() -> u32 { unsafe { rs_usb_drv_mouse_report_count() } }
+
+// ---- ops do kernel montadas em Rust (substituem o shim C) ----
+extern "C" {
+    fn serial_write(s: *const u8);
+    fn timer_get_ticks() -> u64;
+    fn sched_sleep_ms(ms: u32);
+    fn sched_yield();
+    fn sched_is_running() -> i32;
+    fn pmm_alloc_page() -> *mut u8;
+    fn pmm_free_page(p: *mut u8);
+    fn vmm_map_mmio(addr: u64, sz: u64) -> i32;
+    fn pci_read_config32(bus: u8, slot: u8, func: u8, off: u8) -> u32;
+    fn pci_read_config16(bus: u8, slot: u8, func: u8, off: u8) -> u16;
+    fn pci_write_config32(bus: u8, slot: u8, func: u8, off: u8, v: u32);
+    fn pci_bar_size(d: *const PciDevM, idx: i32) -> u64;
+    fn pci_enable_mmio(d: *const PciDevM);
+    fn blk_register(bd: *mut u8) -> i32;
+    fn keyboard_push(c: u8);
+    fn input_wake_all();
+    fn irongfx_get_fb(out: *mut FbM);
+    fn sched_spawn(entry: usize, name: *const u8) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PciDevM {
+    bus: u8,
+    slot: u8,
+    func: u8,
+    vendor: u16,
+    device: u16,
+    class_id: u8,
+    subclass: u8,
+    progif: u8,
+    header_type: u8,
+    irq_line: u8,
+    irq_pin: u8,
+    _pad: u16,
+}
+
+#[repr(C)]
+struct FbM {
+    addr: *mut u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bpp: u32,
+    rpos: u8,
+    rsz: u8,
+    gpos: u8,
+    gsz: u8,
+    bpos: u8,
+    bsz: u8,
+    _pad: [u8; 2],
+}
+
+unsafe extern "C" fn op_map_mmio(addr: u64, sz: u64) {
+    vmm_map_mmio(addr, sz);
+}
+unsafe extern "C" fn op_bar_size(bus: u8, slot: u8, func: u8, idx: i32) -> u64 {
+    let d = PciDevM {
+        bus,
+        slot,
+        func,
+        vendor: 0,
+        device: 0,
+        class_id: 0,
+        subclass: 0,
+        progif: 0,
+        header_type: 0,
+        irq_line: 0,
+        irq_pin: 0,
+        _pad: 0,
+    };
+    pci_bar_size(&d, idx)
+}
+unsafe extern "C" fn op_enable_mmio(bus: u8, slot: u8, func: u8) {
+    let d = PciDevM {
+        bus,
+        slot,
+        func,
+        vendor: 0,
+        device: 0,
+        class_id: 0,
+        subclass: 0,
+        progif: 0,
+        header_type: 0,
+        irq_line: 0,
+        irq_pin: 0,
+        _pad: 0,
+    };
+    pci_enable_mmio(&d);
+}
+unsafe extern "C" fn op_blk_register(bd: *mut BlockDevice) -> i32 {
+    blk_register(bd as *mut u8)
+}
+unsafe extern "C" fn op_fb_wh() -> u64 {
+    let mut fb = FbM {
+        addr: core::ptr::null_mut(),
+        width: 0,
+        height: 0,
+        pitch: 0,
+        bpp: 0,
+        rpos: 0,
+        rsz: 0,
+        gpos: 0,
+        gsz: 0,
+        bpos: 0,
+        bsz: 0,
+        _pad: [0; 2],
+    };
+    irongfx_get_fb(&mut fb);
+    ((fb.height as u64) << 32) | fb.width as u64
+}
+
+static USB_OPS: UsbOps = UsbOps {
+    serial: serial_write,
+    ticks: timer_get_ticks,
+    sleep_ms: sched_sleep_ms,
+    yield_: sched_yield,
+    sched_running: sched_is_running,
+    alloc_page: pmm_alloc_page,
+    free_page: pmm_free_page,
+    map_mmio: op_map_mmio,
+    pci_rd32: pci_read_config32,
+    pci_rd16: pci_read_config16,
+    pci_wr32: pci_write_config32,
+    bar_size: op_bar_size,
+    enable_mmio: op_enable_mmio,
+    blk_register: op_blk_register,
+    keyboard_push: keyboard_push,
+    input_wake: input_wake_all,
+    gfx_fb_wh: op_fb_wh,
+};
+
+#[no_mangle]
+pub extern "C" fn usb_init() {
+    rs_usb_drv_init(&USB_OPS);
+}
+
+#[no_mangle]
+pub extern "C" fn usb_auto_detect() {
+    // Sem scan: hotplug é dirigido a evento (PSC) no driver.
+}
+
+static mut USB_SERVICE_STARTED: bool = false;
+
+#[no_mangle]
+pub extern "C" fn usb_service_start() {
+    unsafe {
+        if USB_SERVICE_STARTED {
+            return;
+        }
+        USB_SERVICE_STARTED = true;
+    }
+    unsafe {
+        sched_spawn(
+            rs_usb_drv_service_fn as usize,
+            b"usb-service\0".as_ptr(),
+        );
+    }
+}

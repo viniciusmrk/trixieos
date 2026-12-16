@@ -25,6 +25,7 @@ mod font8x16;
 mod gdt;
 mod heap;
 mod idt;
+mod igpu_shim;
 mod initramfs;
 mod ioapic;
 mod kmain;
