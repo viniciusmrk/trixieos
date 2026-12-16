@@ -1285,6 +1285,129 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
 
+                // 6h1) repeticao estatica: apresentar 4x sem desenhar
+                // nada nao pode mudar o que o scanout mostra.
+                {
+                    trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x3366AA);
+                    trixie_irongfx::fx_present(&mut ws);
+                    let (mut g0, mut g1, mut g4) = (0u32, 0u32, 0u32);
+                    if have_geo && qok {
+                        g0 = poll_sample(&mut q, &b, -3, wn.x + 40, wn.y + 40, 0x3366AA);
+                        for _ in 0..3 {
+                            trixie_irongfx::fx_present(&mut ws);
+                            slp(33);
+                        }
+                        g1 = sample_copy(&mut q, &b, -3, wn.x + 40, wn.y + 40);
+                        g4 = sample_copy(&mut q, &b, -3, wn.x + 200, wn.y + 120);
+                        if g4 == 0x3366AA { g4 = g1; } // segunda amostra util
+                    }
+                    let ok = g0 == 0x3366AA && g1 == 0x3366AA;
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST upd-static=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok { fail = true; }
+                    ln.emit();
+                    if !ok {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST upd-static-dbg first=");
+                        d.hex6(g0);
+                        d.s(b" after=");
+                        d.hex6(g1);
+                        d.emit();
+                    }
+                }
+                // 6h2) incremental: 2 presents parciais; a 2a copia
+                // nao pode apagar o que a 1a apresentou.
+                {
+                    trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x101010);
+                    trixie_irongfx::fx_present(&mut ws);
+                    slp(50);
+                    let half = (ws.w / 2) as i32;
+                    trixie_irongfx::fx_fill(&mut ws, 0, 0, half, ws.h as i32, 0xAA0000);
+                    trixie_irongfx::fx_present(&mut ws);
+                    slp(50);
+                    trixie_irongfx::fx_fill(&mut ws, half, 0, ws.w as i32 - half, ws.h as i32, 0x00AA00);
+                    trixie_irongfx::fx_present(&mut ws);
+                    let (mut gl, mut gr) = (0u32, 0u32);
+                    if have_geo && qok {
+                        gl = poll_sample(&mut q, &b, -3, wn.x + 8, wn.y + 8, 0xAA0000);
+                        gr = poll_sample(&mut q, &b, -3, wn.x + ws.w as i32 - 16, wn.y + 8, 0x00AA00);
+                    }
+                    let ok = gl == 0xAA0000 && gr == 0x00AA00;
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST upd-incr=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok { fail = true; }
+                    ln.emit();
+                    if !ok {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST upd-incr-dbg L=");
+                        d.hex6(gl);
+                        d.s(b" R=");
+                        d.hex6(gr);
+                        d.emit();
+                    }
+                }
+                // 6h3) corrida present x desenho: present retorna e
+                // ja sobrescrevemos; o front final tem de ser o
+                // ultimo conteudo, nunca uma mistura.
+                {
+                    for yy in (0..ws.h as i32).step_by(16) {
+                        for xx in (0..ws.w as i32).step_by(16) {
+                            let c = if ((xx / 16) + (yy / 16)) & 1 == 0 { 0xFF0000 } else { 0x00FF00 };
+                            trixie_irongfx::fx_fill(&mut ws, xx, yy, 16, 16, c);
+                        }
+                    }
+                    trixie_irongfx::fx_present(&mut ws);
+                    trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, 0x0000FF);
+                    trixie_irongfx::fx_present(&mut ws);
+                    let (mut g1, mut g2, mut g3) = (0u32, 0u32, 0u32);
+                    if have_geo && qok {
+                        g1 = poll_sample(&mut q, &b, -3, wn.x + 20, wn.y + 20, 0x0000FF);
+                        g2 = sample_copy(&mut q, &b, -3, wn.x + 60, wn.y + 60);
+                        g3 = sample_copy(&mut q, &b, -3, wn.x + 120, wn.y + 90);
+                    }
+                    let ok = g1 == 0x0000FF && g2 == 0x0000FF && g3 == 0x0000FF;
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST upd-race=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok { fail = true; }
+                    ln.emit();
+                    if !ok {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST upd-race-dbg a=");
+                        d.hex6(g1);
+                        d.s(b" b=");
+                        d.hex6(g2);
+                        d.s(b" c=");
+                        d.hex6(g3);
+                        d.emit();
+                    }
+                }
+                // 6h4) rajada: varios presents seguidos; vence o ultimo.
+                {
+                    let cores = [0x111111u32, 0x222222, 0x333333, 0x444444, 0x555555, 0x666666, 0x777777, 0x888888];
+                    for c in cores {
+                        trixie_irongfx::fx_fill(&mut ws, 0, 0, ws.w as i32, ws.h as i32, c);
+                        trixie_irongfx::fx_present(&mut ws);
+                    }
+                    let mut g = 0u32;
+                    if have_geo && qok {
+                        g = poll_sample(&mut q, &b, -3, wn.x + 40, wn.y + 40, 0x888888);
+                    }
+                    let ok = g == 0x888888;
+                    let mut ln = Line::new();
+                    ln.s(b"[KLOG] GPUTEST upd-burst=");
+                    ln.s(if ok { b"ok" } else { b"fail" });
+                    if !ok { fail = true; }
+                    ln.emit();
+                    if !ok {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] GPUTEST upd-burst-dbg got=");
+                        d.hex6(g);
+                        d.emit();
+                    }
+                }
                 if qok {
                     let _ = trixie_irongfx::fx_queue_destroy(&mut q);
                 }
