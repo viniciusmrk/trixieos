@@ -1358,24 +1358,7 @@ fn plane_evade_vblank() -> i32 {
 
 // cursor HW 64x64 ARGB
 static mut CUR_PAGES: [Page4096; 4] = [Page4096([0; 1024]); 4];
-const CURSOR_COV: [[u8; 10]; 16] = [
-    [233, 116, 0, 0, 0, 0, 0, 0, 0, 0],
-    [255, 255, 111, 0, 0, 0, 0, 0, 0, 0],
-    [255, 255, 254, 108, 0, 0, 0, 0, 0, 0],
-    [255, 255, 255, 254, 106, 0, 0, 0, 0, 0],
-    [255, 255, 255, 255, 254, 101, 0, 0, 0, 0],
-    [255, 255, 255, 255, 255, 254, 101, 0, 0, 0],
-    [255, 255, 255, 255, 255, 255, 253, 94, 0, 0],
-    [255, 255, 255, 255, 255, 255, 255, 253, 94, 0],
-    [255, 255, 255, 255, 255, 255, 255, 255, 253, 88],
-    [255, 255, 255, 255, 255, 255, 255, 255, 255, 240],
-    [255, 255, 255, 255, 255, 255, 165, 40, 40, 24],
-    [255, 255, 227, 182, 255, 255, 238, 10, 0, 0],
-    [255, 211, 29, 45, 255, 255, 255, 100, 0, 0],
-    [79, 15, 0, 0, 192, 255, 255, 207, 0, 0],
-    [0, 0, 0, 0, 84, 255, 255, 255, 40, 0],
-    [0, 0, 0, 0, 4, 221, 176, 65, 0, 0],
-];
+
 fn cur_pixel(x: i32, y: i32) -> *mut u32 {
     // imagem 64x64 ARGB em 4 páginas contíguas (pitch 256B)
     unsafe {
@@ -1399,6 +1382,45 @@ fn cursor_pos_pack(x: i32, y: i32) -> u32 {
     }
     v
 }
+/// Seta padrao do cursor HW: poligono classico (ponta no hotspot
+/// 0,0) rasterizado por scanline — interior branco, contorno preto,
+/// alfa cheio; fora do poligono, transparente. Substitui a antiga
+/// tabela de cobertura 10x16 (cursor miudo e escuro no HW #1034).
+fn cursor_draw_arrow() {
+    // vertices (x,y) da seta; ponta em (0,0), cauda embaixo a direita
+    const PTS: [(i32, i32); 7] = [(0, 0), (0, 18), (5, 13), (8, 20), (10, 19), (7, 12), (13, 12)];
+    // centro do pixel em coords dobradas (2*v+1), sem float
+    let inside = |px: i32, py: i32| -> bool {
+        let (cx, cy) = (2 * px + 1, 2 * py + 1);
+        let mut crossings = 0;
+        for e in 0..7 {
+            let (x1, y1) = PTS[e];
+            let (x2, y2) = PTS[(e + 1) % 7];
+            let (x1, y1, x2, y2) = (2 * x1, 2 * y1, 2 * x2, 2 * y2);
+            if (cy >= y1.min(y2) && cy < y1.max(y2)) || (cy >= y2.min(y1) && cy < y2.max(y1)) {
+                // x_int num/den comparado a cx sem divisao
+                let (xn, xd) = ((x1 as i64) * ((y2 - y1) as i64) + ((cy - y1) as i64) * ((x2 - x1) as i64),
+                                (y2 - y1) as i64);
+                let (xn, xd) = if xd < 0 { (-xn, -xd) } else { (xn, xd) };
+                if (cx as i64) * xd < xn {
+                    crossings += 1;
+                }
+            }
+        }
+        crossings & 1 == 1
+    };
+    for y in 0..24i32 {
+        for x in 0..16i32 {
+            if !inside(x, y) {
+                continue;
+            }
+            let edge = !inside(x - 1, y) || !inside(x + 1, y) || !inside(x, y - 1) || !inside(x, y + 1);
+            let cor = if edge { 0xFF00_0000 } else { 0xFFFF_FFFF };
+            unsafe { cur_pixel(x, y).write_volatile(cor) };
+        }
+    }
+}
+
 fn cursor_init() {
     unsafe {
         if MMIO_BASE.is_null() || GGTT_READY == 0 {
@@ -1417,15 +1439,7 @@ fn cursor_init() {
             let pg = core::ptr::addr_of_mut!(CUR_PAGES[k as usize]) as *mut u8;
             core::ptr::write_bytes(pg, 0, 4096);
         }
-        for y in 0..16i32 {
-            for x in 0..10i32 {
-                let c = CURSOR_COV[y as usize][x as usize] as u32;
-                if c == 0 {
-                    continue;
-                }
-                cur_pixel(x + 2, y + 2).write_volatile(((c * 3 / 5) << 24) | 0x05070A);
-            }
-        }
+        cursor_draw_arrow();
         for k in 0..4u32 {
             clflush_range(core::ptr::addr_of_mut!(CUR_PAGES[k as usize]) as *const u8, 4096);
         }
