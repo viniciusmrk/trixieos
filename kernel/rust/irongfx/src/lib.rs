@@ -1270,6 +1270,7 @@ extern "C" {
     fn irongfx_wait_idle() -> i32;
     fn igpu_plane_set_surf(ggtt_off: u32) -> i32;
     fn igpu_plane_surf_live() -> u32;
+    fn igpu_plane_wait_live(ggtt_off: u32) -> i32;
     fn igpu_plane_evade_vblank() -> i32;
     fn igpu_fb_ggtt_offset() -> u32;
     fn rs_basic_drv_is_winbuf() -> i32;
@@ -1878,6 +1879,7 @@ static mut FLIP_READY: i32 = 0;
 static mut FLIP_ENABLED: i32 = 0;
 static mut FLIP_HOLD: i32 = 0;
 static mut FLIP_PENDING: i32 = 0; // flip adiado: completar no vblank
+static mut FLIP_DEFER_COUNT: u32 = 0; // deferrals seguidos sem latch
 static mut FLIP_REMAP_CR3: u64 = 0;
 static mut FLIP_PHYS: [[u64; FLIP_MAX_PAGES]; 3] = [[0; FLIP_MAX_PAGES]; 3];
 static mut FLIP_NPAGES: u32 = 0;
@@ -2090,17 +2092,32 @@ fn present_locked() {
                     // precopia (conteudo velho da rotacao) — artefato +
                     // redesenho completo. Sem latch: nao gira nada, o
                     // proximo present completa (damage ja' limpo abaixo).
-                    if igpu_plane_surf_live() != FLIP_GGTT[FLIP_DRAW as usize] {
-                        // Flip adiado (latch nao chegou): NAO limpa o
-                        // damage — o proximo present completa. Limpar
-                        // aqui perdia o conteudo desenhado e embolava
-                        // o buffer de desenho com o exibido (fragmenta).
-                        // Agenda a conclusao no proximo vblank (IRQ):
-                        // sem isto, um frame so' com damage deferido
-                        // ficava preso no backbuffer ate' outro present.
-                        FLIP_PENDING = 1;
-                        return;
-                    } else {
+                    // Latch do SURF: espera curta (ate ~2 frames). Flip
+                    // adiado sem completar prendia o primeiro frame do
+                    // desktop com FLIP_READY=1 (HW #1038: tela congelada
+                    // no "start desktop", cursor HW parado na posicao
+                    // inicial). Apos 3 deferrals seguidos, desliga o
+                    // flip e cai p/ a copia neste mesmo present — nunca
+                    // perder o frame; o damage fica intacto p/ a copia.
+                    let flip_target = FLIP_GGTT[FLIP_DRAW as usize];
+                    let mut latched = igpu_plane_surf_live() == flip_target;
+                    if !latched && igpu_plane_wait_live(flip_target) == 0 {
+                        latched = true;
+                    }
+                    if !latched {
+                        FLIP_DEFER_COUNT += 1;
+                        if FLIP_DEFER_COUNT >= 3 {
+                            FLIP_DEFER_COUNT = 0;
+                            FLIP_ENABLED = 0;
+                            FLIP_PENDING = 0;
+                            sl(b"[KLOG] IronGFX: flip sem latch (3x), copia assume\n\0");
+                        } else {
+                            FLIP_PENDING = 1;
+                            return;
+                        }
+                    }
+                    if latched {
+                    FLIP_DEFER_COUNT = 0;
                     let old_disp = FLIP_DISP;
                     FLIP_DISP = FLIP_DRAW;
                     FLIP_DRAW = FLIP_FREE;
