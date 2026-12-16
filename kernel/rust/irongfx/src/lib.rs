@@ -2291,6 +2291,7 @@ fn irongfx_fb_init_gpu(fb: *const FbInfo) {
         let back_size = (*fb).pitch * (*fb).height;
         let bppb = BPPB;
         (gops().map_wc)((*fb).addr as u64, back_size as u64);
+        sl(b"[KLOG] IronGFX: fb_gpu passo1 map_wc ok\n\0");
         let mut back: *mut u8 = core::ptr::null_mut();
         let mut back_ggtt: u32 = !0u32;
         let npages = (back_size + 4095) / 4096;
@@ -2330,6 +2331,8 @@ fn irongfx_fb_init_gpu(fb: *const FbInfo) {
         if !back.is_null() {
             memset0(back, back_size as usize);
         }
+        sl(b"[KLOG] IronGFX: fb_gpu passo2 back ok ggtt_prev=\0");
+        shex(back_ggtt);
         if !back.is_null() && want_blit {
             let mut ok = 1;
             for i in 0..npages {

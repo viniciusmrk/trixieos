@@ -219,6 +219,9 @@ const FW_TC0: u32 = 0x13805C;
 
 fn gt_forcewake() {
     unsafe {
+        if fw_is_on() {
+            return; // ja acordada: reescrever o MT pode travar (classe 2014)
+        }
         wr(FW_MT, 0x0001_0001);
         let _ = rd(FW_MT); // posting read
         let t0 = rdtsc();
@@ -345,12 +348,24 @@ fn ggtt_pte_read(slot: u32) -> u32 {
 }
 /// Invalida a TLB da GT após mexer em PTEs (GFX_FLSH_CNTL bit0 +
 /// posting read, sob forcewake).
+static INV_LOCK: AtomicU32 = AtomicU32::new(0);
 fn ggtt_invalidate() {
+    // Serializa o GFX_FLSH_CNTL (patch i915 2019): invalides
+    // concorrentes de threads/APs nao se intercalam no MMIO.
+    while INV_LOCK
+        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        pause();
+    }
     unsafe {
-        gt_forcewake();
+        if !fw_is_on() {
+            gt_forcewake();
+        }
         wr(0x101008, 1);
         let _ = rd(0x101008);
     }
+    INV_LOCK.store(0, Ordering::Release);
 }
 /// Mapeia `npages` físicas (array u64) com `flags` de cache.
 /// Retorna offset GGTT ou !0. Chaveado: PTEs -> clflush -> invalidate.
@@ -374,8 +389,13 @@ fn ggtt_map_array(phys: *const u64, npages: u32, flags: u32) -> u32 {
         }
         clflush_range(gtt_ptr().add(first as usize) as *const u8, (npages * 4) as usize);
         sfence();
-        ggtt_invalidate();
         ggtt_unlock();
+        ggtt_invalidate();
+        sl2(b"[KLOG] IGPU: GGTT map ok slot=\0");
+        sdec2(first);
+        sl2(b" n=\0");
+        sdec2(npages);
+        sl2(b"\n\0");
         first << 12
     }
 }
@@ -392,8 +412,8 @@ fn ggtt_unmap_range(ggtt_off: u32, npages: u32) {
         clflush_range(gtt_ptr().add(first as usize) as *const u8, (npages * 4) as usize);
         ggtt_free_run(first, npages);
         sfence();
-        ggtt_invalidate();
         ggtt_unlock();
+        ggtt_invalidate();
     }
 }
 
