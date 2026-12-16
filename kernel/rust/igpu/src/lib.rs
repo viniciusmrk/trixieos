@@ -968,6 +968,166 @@ fn bcs_init() {
     }
 }
 
+
+// ---------- RCS: ring de render (F1 do plano PRM/Windows) ----------
+// Legacy ring do RenderCS (vol.02c: 0x2030/34/38/3C, MI_MODE 0x209C,
+// INSTPM 0x20C0; HWS_PGA GEN7 0x4080). Nesta etapa so' o ring vivo:
+// batch = PIPE_CONTROL (vol.02b RenderCS) + MI_FLUSH_DW store ->
+// mailbox proprio, sem tocar no caminho BCS (ready continua BCS).
+const RCS_TAIL: u32 = 0x2030;
+const RCS_HEAD: u32 = 0x2034;
+const RCS_START: u32 = 0x2038;
+const RCS_CTL: u32 = 0x203C;
+const RCS_MI_MODE: u32 = 0x209C;
+const RCS_INSTPM: u32 = 0x20C0;
+const RCS_FAULT: u32 = 0x4094;
+const RCS_HWS_PGA: u32 = 0x4080;
+
+static mut RCS_RING: RingBuf = RingBuf([0; 4096]);
+static mut RCS_MAILBOX: Page4096 = Page4096([0; 1024]);
+static mut RCS_HWSP: Page4096 = Page4096([0; 1024]);
+static mut RCS_RING_GGTT: u32 = 0;
+static mut RCS_MAILBOX_GGTT: u32 = 0;
+static mut RCS_HWSP_GGTT: u32 = 0;
+static mut RCS_OK: i32 = 0;
+
+fn rcs_ring_program() -> i32 {
+    unsafe {
+        gt_forcewake();
+        wr(RCS_CTL, 0);
+        wr(RCS_HEAD, 0);
+        let mut ok = 0;
+        for _ in 0..200_000 {
+            if rd(RCS_HEAD) == 0 {
+                ok = 1;
+                break;
+            }
+            pause();
+        }
+        if ok == 0 {
+            return -1;
+        }
+        wr(RCS_TAIL, 0);
+        wr(RCS_START, RCS_RING_GGTT);
+        wr(RCS_CTL, ((RING_PAGES - 1) << 12) | 1);
+        ok = 0;
+        for _ in 0..500_000 {
+            if rd(RCS_CTL) & 1 == 1 {
+                ok = 1;
+                break;
+            }
+            pause();
+        }
+        if ok == 0 {
+            return -1;
+        }
+        wr(RCS_HWS_PGA, RCS_HWSP_GGTT);
+        let _ = rd(RCS_HWS_PGA);
+        0
+    }
+}
+
+/// Self-test do ring RCS: PIPE_CONTROL (stall + RT flush) +
+/// MI_FLUSH_DW store seq=1 no mailbox RCS. 0 = ring vivo.
+fn rcs_self_test() -> i32 {
+    unsafe {
+        let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
+        let mb = core::ptr::addr_of_mut!(RCS_MAILBOX) as *mut u32;
+        mb.write_volatile(0);
+        clflush_range(mb as *const u8, 8);
+        // PIPE_CONTROL: dw0 tipo3/sub3/op2/len3; dw1 stall(20)+RTflush(12)
+        ring.add(0).write_volatile(0x7A00_0003);
+        ring.add(1).write_volatile((1u32 << 20) | (1u32 << 12));
+        ring.add(2).write_volatile(0);
+        ring.add(3).write_volatile(0);
+        // MI_FLUSH_DW: PostSync=WriteImmediate, GGTT, QWord seq=1
+        ring.add(4).write_volatile(0x1304_4002);
+        ring.add(5).write_volatile(RCS_MAILBOX_GGTT | (1u32 << 2));
+        ring.add(6).write_volatile(1);
+        ring.add(7).write_volatile(0);
+        clflush_range(ring as *const u8, 32);
+        sfence();
+        wr(RCS_TAIL, 32);
+        let t0 = rdtsc();
+        loop {
+            clflush_range(mb as *const u8, 4);
+            if mb.read_volatile() == 1 {
+                return 0;
+            }
+            if rdtsc().wrapping_sub(t0) > 300_000_000 {
+                break;
+            }
+            pause();
+        }
+        sl2(b"[KLOG] IGPU: RCS diag HEAD=\0");
+        shex(rd(RCS_HEAD));
+        sl2(b" TAIL=\0");
+        shex(rd(RCS_TAIL));
+        sl2(b" MI_MODE=\0");
+        shex(rd(RCS_MI_MODE));
+        sl2(b" FAULT=\0");
+        shex(rd(RCS_FAULT));
+        sl2(b" INSTPM=\0");
+        shex(rd(RCS_INSTPM));
+        sl2(b" mb=\0");
+        shex(mb.read_volatile());
+        sl2(b"\n\0");
+        -1
+    }
+}
+
+/// Aloca ring+mailbox+hwsp do RCS na GGTT e sobe o ring (F1a).
+/// Falha aqui nao afeta o BCS: so' loga.
+fn rcs_init() {
+    unsafe {
+        RCS_OK = 0;
+        sl2(b"[KLOG] IGPU: RCS: init (ring+self-test)\n\0");
+        ggtt_lock();
+        let at = ggtt_alloc_run(6);
+        if at < 0 {
+            ggtt_unlock();
+            sl2(b"[KLOG] IGPU: RCS: sem 6 slots GGTT livres\n\0");
+            return;
+        }
+        let slot = at as u32;
+        ggtt_unlock();
+        let ring_phys = core::ptr::addr_of_mut!(RCS_RING) as u64;
+        let mb_phys = core::ptr::addr_of_mut!(RCS_MAILBOX) as u64;
+        let hwsp_phys = core::ptr::addr_of_mut!(RCS_HWSP) as u64;
+        ggtt_lock();
+        for k in 0..4u32 {
+            ggtt_pte_write(slot + k, ring_phys + (k as u64) * 4096, PTE_UC);
+        }
+        ggtt_pte_write(slot + 4, mb_phys, PTE_WB);
+        ggtt_pte_write(slot + 5, hwsp_phys, PTE_WB);
+        ggtt_unlock();
+        RCS_RING_GGTT = slot << 12;
+        RCS_MAILBOX_GGTT = (slot + 4) << 12;
+        RCS_HWSP_GGTT = (slot + 5) << 12;
+        clflush_range(gtt_ptr().add(slot as usize) as *const u8, 6 * 4);
+        sfence();
+        ggtt_invalidate();
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(RCS_RING) as *mut u8, 0, RING_DWORDS * 4);
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(RCS_HWSP) as *mut u8, 0, 4096);
+        sl2(b"[KLOG] IGPU: RCS phys ring=\0");
+        shex((ring_phys >> 32) as u32);
+        shex(ring_phys as u32);
+        sl2(b" ggtt=\0");
+        shex(RCS_RING_GGTT);
+        sl2(b"\n\0");
+        if rcs_ring_program() != 0 {
+            sl2(b"[KLOG] IGPU: RCS: ring nao subiu (handshake)\n\0");
+            return;
+        }
+        if rcs_self_test() == 0 {
+            RCS_OK = 1;
+            sl2(b"[KLOG] IGPU: RCS ring OK (PIPE_CONTROL+flush store)\n\0");
+        } else {
+            sl2(b"[KLOG] IGPU: RCS self-test FALHOU (BCS segue)\n\0");
+        }
+    }
+}
+
 fn ready() -> i32 {
     unsafe {
         if FOUND != 0 && BLT_OK != 0 && BLT_DEAD == 0 {
@@ -1562,6 +1722,7 @@ fn drv_init(blt_test: i32) {
         cursor_init();
         if blt_test != 0 {
             bcs_init();
+            rcs_init();
         } else {
             sl2(b"[KLOG] IGPU: blitter BCS desativado (cmdline igpu_blt=0)\n\0");
         }
