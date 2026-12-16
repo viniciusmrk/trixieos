@@ -34,7 +34,7 @@ pub extern "C" fn serial_init() {
     crate::spinlock::spinlock_init(core::ptr::addr_of_mut!(SERIAL_LOCK));
     outb(COM1 + 1, 0x00);
     outb(COM1 + 3, 0x80);
-    outb(COM1 + 0, 0x03);
+    outb(COM1 + 0, 0x01); // divisor 1 = 115200 baud (era 3 = 38400)
     outb(COM1 + 1, 0x00);
     outb(COM1 + 3, 0x03);
     outb(COM1 + 2, 0xC7);
@@ -46,7 +46,10 @@ fn serial_tx_ready() -> bool {
 }
 
 pub(crate) fn write_char(c: u8) {
-    let mut spins = 200_000i32;
+    // Teto curto: sob flood, o char e' descartado na UART (o bootlog
+    // em RAM continua completo) em vez de travar quem loga — inclusive
+    // sob o SERIAL_LOCK irqsave — por dezenas de ms por linha.
+    let mut spins = 5_000i32;
     while !serial_tx_ready() && spins > 0 {
         spins -= 1;
     }

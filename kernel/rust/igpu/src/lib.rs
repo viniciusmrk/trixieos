@@ -418,11 +418,13 @@ fn ggtt_map_array(phys: *const u64, npages: u32, flags: u32) -> u32 {
         sfence();
         ggtt_lock_release(fl);
         ggtt_invalidate();
-        sl2(b"[KLOG] IGPU: GGTT map ok slot=\0");
-        sdec2(first);
-        sl2(b" n=\0");
-        sdec2(npages);
-        sl2(b"\n\0");
+        if npages >= 512 {
+            sl2(b"[KLOG] IGPU: GGTT map ok slot=\0");
+            sdec2(first);
+            sl2(b" n=\0");
+            sdec2(npages);
+            sl2(b"\n\0");
+        }
         first << 12
     }
 }

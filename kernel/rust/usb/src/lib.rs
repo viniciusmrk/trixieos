@@ -3603,7 +3603,7 @@ pub extern "C" fn usb_poll() {
                 let epstate = rs_usb_ep_state(devctx, XHCI_CTX_SIZE as u32, HID_DCI as u32);
                 let dq = rs_usb_ep_dequeue(devctx, XHCI_CTX_SIZE as u32, HID_DCI as u32);
                 let ring = HID_RING as u64;
-                let expected = ring + ((if HID_IDX > 0 { HID_IDX - 1 } else { CMD_RING_SIZE - 2 }) as u64) * 16;
+                let expected = ring + (HID_IDX as u64) * 16; // dequeue parado = proximo TRB (IDX), nao o ultimo
                 if epstate == 1 && dq != expected {
                     KBD_STALL_TICKS += 1;
                     if KBD_STALL_TICKS > 100 {
@@ -3624,7 +3624,7 @@ pub extern "C" fn usb_poll() {
                 if !devctx.is_null() {
                     let epstate = rs_usb_ep_state(devctx, XHCI_CTX_SIZE as u32, MS_DCI as u32);
                     let dq = rs_usb_ep_dequeue(devctx, XHCI_CTX_SIZE as u32, MS_DCI as u32);
-                    let expected = (MS_RING as u64) + ((if MS_IDX > 0 { MS_IDX - 1 } else { CMD_RING_SIZE - 2 }) as u64) * 16;
+                    let expected = (MS_RING as u64) + (MS_IDX as u64) * 16; // idem: proximo TRB e o dequeue esperado em idle
                     due = rs_usb_ms_watchdog_due(MS_RECOVER_DUE, nt, MS_LAST_MS_TICK, epstate, dq, expected);
                 }
             }
