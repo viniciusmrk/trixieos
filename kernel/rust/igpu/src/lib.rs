@@ -33,7 +33,16 @@ static mut READY: bool = false;
 /// `gtt_present` deve ser valido para `max_entries` leituras u32
 /// (somente a janela consultada e lida).
 #[no_mangle]
-pub unsafe extern "C" fn rs_ggtt_init(first_slot: u32, max_entries: u32, gtt_present: *const u64) {
+/// Encode de PTE GGTT Gen6/7: entrada de 32 bits (stride 4B na
+/// janela BAR0+2MB — i915: typedef u32 gen6_pte_t). phys[39:32]
+/// vai p/ bits[11:4] (GEN6_GTT_ADDR_ENCODE); |1 valido, cache em
+/// [3:1] (UC=0, WC=1<<1, WB-LLC=2<<1). Escrever u64 aqui pousava
+/// cada PTE no DOBRO do slot -> page fault silencioso da GT.
+fn ggtt_pte(phys: u64, flags: u64) -> u32 {
+    ((phys as u32) | (((phys >> 28) & 0xFF0) as u32)) | (flags as u32)
+}
+
+pub unsafe extern "C" fn rs_ggtt_init(first_slot: u32, max_entries: u32, gtt_present: *const u32) {
     let max_entries = max_entries.min(GGTT_MAX_ENTRIES);
     unsafe {
         BITMAP = [0; WORDS];
@@ -681,6 +690,9 @@ pub unsafe extern "C" fn rs_igpu_ggtt_invalidate(mmio: *mut u8) {
         return;
     }
     unsafe {
+        // i915: intel_uncore_write_fw — escrita com forcewake do
+        // dominio; sem fw o flush pode nao engajar com a GT dormindo.
+        rs_igpu_gt_forcewake(mmio);
         mwr(mmio, 0x101008, 1);
         let _ = mrd(mmio, 0x101008);
     }
@@ -1294,8 +1306,9 @@ fn cursor_init() {
             clflush_range(CUR_PG[k] as *const u8, 4096);
         }
         for k in 0..4 {
-            (gtt as *mut u64).add((slot + k as u32) as usize).write_volatile((CUR_PG[k] as u64) | 1);
+            gtt.add((slot + k as u32) as usize).write_volatile(ggtt_pte(CUR_PG[k] as u64, 1));
         }
+        clflush_range(gtt.add(slot as usize) as *const u8, 64);
         core::arch::asm!("sfence", options(nostack));
         rs_igpu_ggtt_invalidate(MMIO_BASE);
         rs_igpu_cursor_regs(MMIO_BASE, slot);
@@ -1987,16 +2000,16 @@ fn blt_init() {
         sl2(b"\n\0");
         // PRM vol.02c BCS_RING_BUFFER_START: "All ring buffer pages
         // must map to Main Memory (uncached) pages" -> PTE |1 no ring.
-        // Scratch/fence ficam WB-LLC (|0x5): o poll le o got via LLC.
-        // PTE de 64 bits: phys do modulo pode passar de 4GB.
+        // Scratch/fence ficam WB-LLC (|0x5 = VALID|2<<1): o poll le
+        // o got via LLC. PTE Gen6/7 e' u32 (ggtt_pte).
         for k in 0..4u64 {
-            (gtt as *mut u64).add((slot as u64 + k) as usize).write_volatile((ring_phys + k * 4096) | 1);
+            gtt.add((slot as u64 + k) as usize).write_volatile(ggtt_pte(ring_phys + k * 4096, 1));
         }
-        (gtt as *mut u64).add((slot + 4) as usize).write_volatile(scratch_phys | 0x5);
-        (gtt as *mut u64).add((slot + 5) as usize).write_volatile(fence_phys | 0x5);
+        gtt.add((slot + 4) as usize).write_volatile(ggtt_pte(scratch_phys, 0x5));
+        gtt.add((slot + 5) as usize).write_volatile(ggtt_pte(fence_phys, 0x5));
         // HWSP mapeada no GGTT (slot+6): a fence por copy-blt escreve
         // o seqno em hwsp+0x100 — o caminho que o poll le primeiro.
-        (gtt as *mut u64).add((slot + 6) as usize).write_volatile(hwsp_phys | 0x5);
+        gtt.add((slot + 6) as usize).write_volatile(ggtt_pte(hwsp_phys, 0x5));
         BLT_HWSP_GGTT = (slot + 6) << 12;
         // PTEs via aperture WB: empurra as linhas a HW ANTES do
         // invalidate (i915 faz posting-read pelo mesmo motivo —
@@ -2043,8 +2056,15 @@ fn blt_init() {
                 sl2(b" [\0");
                 sdec2(k);
                 sl2(b"]=\0");
-                shex((gtt as *mut u64).add((slot + k) as usize).read_volatile() as u32);
+                shex(gtt.add((slot + k) as usize).read_volatile());
             }
+            sl2(b"\n\0");
+            sl2(b"[KLOG] IGPU: blitter diag BCSfault=\0");
+            shex(rd(0x4294));
+            sl2(b" INSTPM=\0");
+            shex(rd(0x220C0));
+            sl2(b" FLSH=\0");
+            shex(rd(0x101008));
             sl2(b"\n\0");
             sl2(b"[KLOG] IGPU: blitter self-test FALHOU st=\0");
             sdec2((-st) as u32);
@@ -2168,7 +2188,7 @@ fn ggtt_alloc_init_locked(gtt: *mut u32) {
         if max_entries > GGTT_MAX_ENTRIES {
             max_entries = GGTT_MAX_ENTRIES;
         }
-        rs_ggtt_init(8192, max_entries, gtt as *const u64);
+        rs_ggtt_init(8192, max_entries, gtt as *const u32);
         GGTT_ALLOC_READY = 1;
         sl2(b"[KLOG] IGPU: GGTT alocador bitmap (Rust): \0");
         sdec2(rs_ggtt_free_count());
@@ -2201,8 +2221,9 @@ fn drv_ggtt_map_pages_attr(phys: *const u64, npages: u32, attr: u32) -> u32 {
         // coerente com o LLC (enum i915_cache_level) e le da DRAM.
         // Superficie WB-LLC escaneada = fragmentacao (#856/#872).
         for k in 0..npages {
-            (gtt as *mut u64).add((found + k) as usize).write_volatile(phys.add(k as usize).read() | (attr as u64));
+            gtt.add((found + k) as usize).write_volatile(ggtt_pte(phys.add(k as usize).read(), attr as u64));
         }
+        clflush_range(gtt.add(found as usize) as *const u8, (npages * 4) as usize);
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
         ggtt_lock_release(fl);
@@ -2218,8 +2239,9 @@ fn drv_ggtt_unmap(ggtt_off: u32, npages: u32) {
         let gtt = MMIO_BASE.add(0x200000) as *mut u32;
         let fl = ggtt_lock_acquire();
         for k in 0..npages {
-            (gtt as *mut u64).add((first + k) as usize).write_volatile(0);
+            gtt.add((first + k) as usize).write_volatile(0);
         }
+        clflush_range(gtt.add(first as usize) as *const u8, (npages * 4) as usize);
         rs_ggtt_free_run(first, npages);
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
