@@ -1077,6 +1077,10 @@ static mut RCS_HWSP: Page4096 = Page4096([0; 1024]);
 static mut RCS_RING_GGTT: u32 = 0;
 static mut RCS_MAILBOX_GGTT: u32 = 0;
 static mut RCS_HWSP_GGTT: u32 = 0;
+#[repr(align(4096))]
+struct BatchBuf([u32; 2048]);
+static mut RCS_BATCH: BatchBuf = BatchBuf([0; 2048]);
+static mut RCS_BATCH_GGTT: u32 = 0;
 static mut RCS_OK: i32 = 0;
 
 fn rcs_ring_program() -> i32 {
@@ -1121,17 +1125,26 @@ fn rcs_self_test() -> i32 {
     unsafe {
         let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
         let mb = core::ptr::addr_of_mut!(RCS_MAILBOX) as *mut u32;
+        let batch = core::ptr::addr_of_mut!(RCS_BATCH) as *mut u32;
         mb.write_volatile(0);
         clflush_range(mb as *const u8, 8);
-        // MI_FLUSH_DW direto no ring (mesmo batch que o BCS usa;
-        // PIPE_CONTROL fora p/ isolar a causa no HW #1034)
-        ring.add(0).write_volatile(0x1304_4002);
-        ring.add(1).write_volatile(RCS_MAILBOX_GGTT | (1u32 << 2));
-        ring.add(2).write_volatile(1);
-        ring.add(3).write_volatile(0);
-        clflush_range(ring as *const u8, 16);
+        // batch (secure, GGTT): PIPE_CONTROL + MI_FLUSH_DW store + END
+        batch.add(0).write_volatile(0x7A00_0003); // PIPE_CONTROL len=3
+        batch.add(1).write_volatile((1u32 << 20) | (1u32 << 12)); // CS stall + RT flush
+        batch.add(2).write_volatile(0);
+        batch.add(3).write_volatile(0);
+        batch.add(4).write_volatile(0x1304_4002); // MI_FLUSH_DW PostSync store QW
+        batch.add(5).write_volatile(RCS_MAILBOX_GGTT | (1u32 << 2));
+        batch.add(6).write_volatile(1);
+        batch.add(7).write_volatile(0);
+        batch.add(8).write_volatile(0x0500_0000); // MI_BATCH_BUFFER_END
+        clflush_range(batch as *const u8, 64);
+        // ring: MI_BATCH_BUFFER_START (secure GGTT, bit8=0)
+        ring.add(0).write_volatile(0x1880_0000);
+        ring.add(1).write_volatile(RCS_BATCH_GGTT);
+        clflush_range(ring as *const u8, 64);
         sfence();
-        wr(RCS_TAIL, 16);
+        wr(RCS_TAIL, 8);
         let t0 = rdtsc();
         loop {
             clflush_range(mb as *const u8, 4);
@@ -1167,10 +1180,10 @@ fn rcs_init() {
         RCS_OK = 0;
         sl2(b"[KLOG] IGPU: RCS: init (ring+self-test)\n\0");
         let fl = ggtt_lock_acquire();
-        let at = ggtt_alloc_run(6);
+        let at = ggtt_alloc_run(8);
         if at < 0 {
             ggtt_lock_release(fl);
-            sl2(b"[KLOG] IGPU: RCS: sem 6 slots GGTT livres\n\0");
+            sl2(b"[KLOG] IGPU: RCS: sem 8 slots GGTT livres\n\0");
             return;
         }
         let slot = at as u32;
@@ -1184,11 +1197,15 @@ fn rcs_init() {
         }
         ggtt_pte_write(slot + 4, mb_phys, PTE_WB);
         ggtt_pte_write(slot + 5, hwsp_phys, PTE_WB);
+        let batch_phys = core::ptr::addr_of_mut!(RCS_BATCH) as u64;
+        ggtt_pte_write(slot + 6, batch_phys, PTE_WB);
+        ggtt_pte_write(slot + 7, batch_phys + 4096, PTE_WB);
         ggtt_lock_release(fl);
         RCS_RING_GGTT = slot << 12;
         RCS_MAILBOX_GGTT = (slot + 4) << 12;
         RCS_HWSP_GGTT = (slot + 5) << 12;
-        clflush_range(gtt_ptr().add(slot as usize) as *const u8, 6 * 4);
+        RCS_BATCH_GGTT = (slot + 6) << 12;
+        clflush_range(gtt_ptr().add(slot as usize) as *const u8, 8 * 4);
         sfence();
         ggtt_invalidate();
         core::ptr::write_bytes(core::ptr::addr_of_mut!(RCS_RING) as *mut u8, 0, RING_DWORDS * 4);
@@ -1205,7 +1222,7 @@ fn rcs_init() {
         }
         if rcs_self_test() == 0 {
             RCS_OK = 1;
-            sl2(b"[KLOG] IGPU: RCS ring OK (flush store)\n\0");
+            sl2(b"[KLOG] IGPU: RCS batch OK (secure GGTT + flush store)\n\0");
         } else {
             sl2(b"[KLOG] IGPU: RCS self-test FALHOU (BCS segue)\n\0");
         }
