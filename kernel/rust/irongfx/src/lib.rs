@@ -2111,8 +2111,12 @@ fn present_locked() {
                     // perder o frame; o damage fica intacto p/ a copia.
                     let flip_target = FLIP_GGTT[FLIP_DRAW as usize];
                     let mut latched = igpu_plane_surf_live() == flip_target;
-                    if !latched && igpu_plane_wait_live(flip_target) == 0 {
-                        latched = true;
+                    if !latched {
+                        let tw = fx_rdtsc();
+                        if igpu_plane_wait_live(flip_target) == 0 {
+                            latched = true;
+                        }
+                        PRESENT_WAIT_CYC.fetch_add(fx_rdtsc().wrapping_sub(tw), core::sync::atomic::Ordering::Relaxed);
                     }
                     if !latched {
                         // Sem latch ainda: adia o giro p/ o proximo
@@ -2294,11 +2298,38 @@ fn present_locked() {
         rs_damage_clear();
     }
 }
+fn fx_rdtsc() -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)) };
+    ((hi as u64) << 32) | lo as u64
+}
+static PRESENT_CYC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PRESENT_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PRESENT_WAIT_CYC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PRESENT_BCS_CYC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 fn present() {
+    let t0 = fx_rdtsc();
     unsafe {
         basicgfx_lock();
         present_locked();
         basicgfx_unlock();
+    }
+    PRESENT_CYC.fetch_add(fx_rdtsc().wrapping_sub(t0), core::sync::atomic::Ordering::Relaxed);
+    let n = PRESENT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n & 0xFF == 0 {
+        let c = PRESENT_CYC.swap(0, core::sync::atomic::Ordering::Relaxed);
+        let w = PRESENT_WAIT_CYC.swap(0, core::sync::atomic::Ordering::Relaxed);
+        let b = PRESENT_BCS_CYC.swap(0, core::sync::atomic::Ordering::Relaxed);
+        sl(b"[KLOG] IRONPERF presents=\0");
+        sdec(n as u32);
+        sl(b" avgcyc=\0");
+        sdec((c / 256) as u32);
+        sl(b" waitcyc=\0");
+        sdec((w / 256) as u32);
+        sl(b" bcscyc=\0");
+        sdec((b / 256) as u32);
+        sl(b"\n\0");
     }
 }
 fn sync_from_front() {

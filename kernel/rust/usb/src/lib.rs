@@ -1096,7 +1096,7 @@ pub unsafe extern "C" fn rs_usb_xhci_next_event(
 // servico de entrada) e expoe a API publica de usb.h.
 // Transcricao 1:1 do usb.c anterior (fallback na branch #else).
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[repr(C)]
 pub struct BlockDevice {
@@ -3583,8 +3583,34 @@ fn ehci_probe(bus: u8, slot: u8, func: u8) {
     }
 }
 
+fn usb_rdtsc() -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)) };
+    ((hi as u64) << 32) | lo as u64
+}
+static USB_POLL_CYC: AtomicU64 = AtomicU64::new(0);
+static USB_POLL_N: AtomicU64 = AtomicU64::new(0);
+static USB_EVTS: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn usb_perf_report() {
+    let n = USB_POLL_N.swap(0, Ordering::Relaxed);
+    let c = USB_POLL_CYC.swap(0, Ordering::Relaxed);
+    let e = USB_EVTS.swap(0, Ordering::Relaxed);
+    if n > 0 {
+        sl(b"[KLOG] USBPERF polls=\0");
+        sdec32(n as u32);
+        sl(b" avgcyc=\0");
+        sdec32((c / n) as u32);
+        sl(b" events=\0");
+        sdec32(e as u32);
+        sl(b"\n\0");
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn usb_poll() {
+    let t0 = usb_rdtsc();
     unsafe {
         static mut LAST_POLL_TICK: u64 = 0;
         let now_tick = stim();
@@ -3617,6 +3643,9 @@ pub extern "C" fn usb_poll() {
         }
         let got_kbd = XHCI_GOT_KBD;
         let got_ms = XHCI_GOT_MS;
+        if got_ms != 0 {
+            USB_EVTS.fetch_add(1, Ordering::Relaxed);
+        }
         if HID_READY != 0 && got_kbd == 0 && !DCBAA.is_null() {
             let devctx = *DCBAA.add(HID_SLOT as usize) as *const u8;
             if !devctx.is_null() {
@@ -3754,15 +3783,26 @@ pub extern "C" fn usb_poll() {
             }
         }
     }
+        USB_POLL_CYC.fetch_add(usb_rdtsc().wrapping_sub(t0), Ordering::Relaxed);
+        USB_POLL_N.fetch_add(1, Ordering::Relaxed);
 }
 
 #[no_mangle]
 pub extern "C" fn rs_usb_drv_service_fn() {
+    let mut iters = 0u32;
     loop {
         usb_poll();
+        iters = iters.wrapping_add(1);
+        if iters & 0xFFF == 0 {
+            usb_perf_report();
+        }
         unsafe {
             if XHCI_GOT_MS == 0 {
-                (ops().sleep_ms)(10);
+                // 1ms (era 10ms): o mouse HID gera report a cada
+                // bInterval (8ms tipico) e o poll lento somava ate
+                // ~10ms de latencia por movimento — a diferenca
+                // sentida contra o PS/2 (IRQ imediata).
+                (ops().sleep_ms)(1);
             }
         }
     }
