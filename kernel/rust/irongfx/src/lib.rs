@@ -2110,11 +2110,16 @@ fn present_locked() {
                     // flip e cai p/ a copia neste mesmo present — nunca
                     // perder o frame; o damage fica intacto p/ a copia.
                     let flip_target = FLIP_GGTT[FLIP_DRAW as usize];
-                    let mut latched = igpu_plane_surf_live() == flip_target;
-                    if !latched && igpu_plane_wait_live(flip_target) == 0 {
-                        latched = true;
-                    }
+                    let latched = igpu_plane_surf_live() == flip_target;
                     if !latched {
+                        // Sem latch ainda: adia o giro p/ o proximo
+                        // present (o SURF ja esta armado e latcheia no
+                        // vblank), mas apresenta ESTE frame por copia
+                        // logo abaixo — nunca perder o frame e nunca
+                        // esperar o vblank sob o GFX_LOCK (o wait_live
+                        // do #1039 travava IRQs/thread por ate 50ms por
+                        // present: jitter e flicker de conteudo
+                        // dinamico no HW #1042).
                         FLIP_DEFER_COUNT += 1;
                         if FLIP_DEFER_COUNT >= 3 {
                             FLIP_DEFER_COUNT = 0;
@@ -2123,7 +2128,6 @@ fn present_locked() {
                             sl(b"[KLOG] IronGFX: flip sem latch (3x), copia assume\n\0");
                         } else {
                             FLIP_PENDING = 1;
-                            return;
                         }
                     }
                     if latched {
