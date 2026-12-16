@@ -1306,6 +1306,9 @@ static mut MS_LAST_RECOVER_TICK: u64 = 0;
 static mut MS_LAST_MS_TICK: u64 = 0;
 static mut MS_CC4_STREAK: u32 = 0;
 static mut MS_RECOVER_FAILS: u32 = 0;
+static mut MS_REENUM_TRIES: u32 = 0;
+static mut MS_REENUM_LAST_TICK: u64 = 0;
+static mut MS_GAVE_UP: i32 = 0;
 static mut DBG_EVT_TOTAL: u32 = 0;
 static mut DBG_EVT_UNKNOWN: u32 = 0;
 static mut DBG_MS_CC1: u32 = 0;
@@ -1659,6 +1662,18 @@ fn cmd_enable_slot(slot_out: *mut u8) -> i32 {
         r
     }
 }
+fn cmd_disable_slot(slot: u8) -> i32 {
+    unsafe {
+        let mut cc = 0u32;
+        let r = cmd_submit(0, 0, 0, rs_usb_cmd_control(10, slot as u32, 0), &mut cc, core::ptr::null_mut());
+        sl(b"[KLOG] USB: DisableSlot slot=\0");
+        sdec(slot as i32);
+        sl(b" cc=\0");
+        sdec(cc as i32);
+        sl(if r == 0 { b" ok\n\0" } else { b" fail\n\0" });
+        r
+    }
+}
 fn cmd_reset_ep(slot: u8, dci: u8) -> i32 {
     unsafe {
         let mut cc = 0u32;
@@ -1921,6 +1936,11 @@ fn recover_ep(slot: u8, dci: u8, ring: *mut u8, idx: u32, cyc: u8) -> i32 {
                 sl(b"[KLOG] USB: recover epstate invalido p/ recovery - ignorando\n\0");
                 return -1;
             }
+        }
+        if st == 0 {
+            // Endpoint Disabled: StopEP/SetTRDeq seriam recusados
+            // (cc de contexto). Quem chama decide re-enumerar.
+            return -1;
         }
         let deq = (ring as u64) + (idx as u64) * 16;
         let rr = cmd_set_tr_dequeue(slot, dci, deq, cyc);
@@ -3645,11 +3665,36 @@ pub extern "C" fn usb_poll() {
                     if MS_RECOVER_FAILS >= 2 {
                         let port = MS_PORT;
                         MS_RECOVER_FAILS = 0;
-                        sl(b"[KLOG] USB mouse: re-enumeracao apos falhas de recovery\n\0");
-                        MS_READY = 0;
-                        MS_PORT = 0;
-                        MS_RECOVER_DUE = 0;
-                        let _ = enumerate_port(port);
+                        // Janela de 10s: tentativas alem disso recomecam.
+                        if nt.wrapping_sub(MS_REENUM_LAST_TICK) > 1000 {
+                            MS_REENUM_TRIES = 0;
+                        }
+                        MS_REENUM_LAST_TICK = nt;
+                        if MS_REENUM_TRIES >= 3 {
+                            // Desiste do mouse USB: o loop de re-enumeracao
+                            // vazava slots e cascateava ate' panic (HW #1047).
+                            if MS_GAVE_UP == 0 {
+                                MS_GAVE_UP = 1;
+                                sl(b"[KLOG] USB mouse: desistindo apos 3 re-enumeracoes (use o PS/2)\n\0");
+                            }
+                            MS_READY = 0;
+                            MS_PORT = 0;
+                            MS_RECOVER_DUE = 0;
+                        } else {
+                            MS_REENUM_TRIES += 1;
+                            sl(b"[KLOG] USB mouse: re-enumeracao apos falhas de recovery\n\0");
+                            let old_slot = MS_SLOT;
+                            MS_READY = 0;
+                            MS_PORT = 0;
+                            MS_RECOVER_DUE = 0;
+                            // Desarma o slot antigo: sem isso cada
+                            // re-enumeracao vazava um slot do xHCI.
+                            if old_slot != 0 {
+                                let _ = cmd_disable_slot(old_slot);
+                                MS_SLOT = 0;
+                            }
+                            let _ = enumerate_port(port);
+                        }
                     }
                 }
             }
