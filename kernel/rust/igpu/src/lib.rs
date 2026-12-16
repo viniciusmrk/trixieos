@@ -694,10 +694,24 @@ pub unsafe extern "C" fn rs_igpu_gt_forcewake(mmio: *mut u8) {
         return;
     }
     unsafe {
+        // Protocolo i915 (gen6_gt_force_wake_mt_get + WaRsForcewakeWaitTC0):
+        // escreve FORCEWAKE_MT, posting-read no ECOBUS (mesma linha,
+        // forca a escrita a chegar), espera o ack (orcamento ~50ms),
+        // depois espera a thread GT chegar em C0 (status == 0) —
+        // writes de registrador antes disso podem se perder.
         mwr(mmio, 0xA188, 0x0001_0001);
-        let _ = mrd(mmio, 0xA188);
-        for _ in 0..1000000 {
-            if mrd(mmio, 0x130044) & 1 == 1 {
+        let _ = mrd(mmio, 0xA180); // ECOBUS posting read
+        let mut ack = 0u32;
+        for _ in 0..2_000_000 {
+            ack = mrd(mmio, 0x130044);
+            if ack & 1 == 1 {
+                break;
+            }
+            pause();
+        }
+        let _ = ack;
+        for _ in 0..500_000 {
+            if mrd(mmio, 0x13805C) & 0x7 == 0 {
                 break;
             }
             pause();
@@ -1758,6 +1772,8 @@ fn ring_start() -> i32 {
         shex(rd(0x130040));
         sl2(b" a188=\0");
         shex(rd(0xA188));
+        sl2(b" thr=\0");
+        shex(rd(0x13805C));
         sl2(b"\n\0");
         gt_wr(0x229C, 0x0200_0000);
         sl2(b"[KLOG] IGPU: blitter: GFX_MODE lido=\0");
@@ -1982,6 +1998,10 @@ fn blt_init() {
         // o seqno em hwsp+0x100 — o caminho que o poll le primeiro.
         (gtt as *mut u64).add((slot + 6) as usize).write_volatile(hwsp_phys | 0x5);
         BLT_HWSP_GGTT = (slot + 6) << 12;
+        // PTEs via aperture WB: empurra as linhas a HW ANTES do
+        // invalidate (i915 faz posting-read pelo mesmo motivo —
+        // flush antes da escrita pousar nao invalida nada util).
+        clflush_range(gtt.add(slot as usize) as *const u8, 128);
         sfence();
         rs_igpu_ggtt_invalidate(MMIO_BASE);
         BLT_RING_GGTT = slot << 12;
