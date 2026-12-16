@@ -2255,6 +2255,14 @@ fn present_locked() {
             }
             PRESENT_PENDING_FENCE = irongfx_end_fence();
             if PRESENT_PENDING_FENCE != 0 {
+                // SINCRONO: o servidor desenha de novo no BACK logo
+                // apos este present; se a BCS ainda estiver copiando
+                // BACK->FRONT, a copia pega pixels meio-desenhados
+                // (imagem some/aparece). Espera o batch completar
+                // aqui, como o present por CPU do #1031 (sincrono).
+                if irongfx_wait_fence(PRESENT_PENDING_FENCE) != 0 {
+                    PRESENT_PENDING_FENCE = 0;
+                }
                 if BLT_PRESENT_VERIFIED != 0 {
                     PRESENT_FRAMES = PRESENT_FRAMES.wrapping_add(1);
                     if PRESENT_FRAMES & 2047 == 0 {
