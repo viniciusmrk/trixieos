@@ -935,9 +935,13 @@ pub extern "C" fn _start() -> ! {
                             let fy = NET_FIELD_Y + (fi as i32) * 26;
                             if inr(mx, my, 268, fy, 170, 21) {
                                 let ni = sys_net_ip_info();
-                                let vals = [ni.ip, ni.mask, ni.gw, ni.dns, ni.dns2];
-                                EDIT_LENS[fi] = ip_to_buf(vals[fi], &mut EDIT_BUFS[fi]);
-                                EDIT_SEL = fi as i32;
+                                // em DHCP so' exibe: edicao apenas no
+                                // modo manual (botao Manual troca o modo)
+                                if ni.dhcp == 0 {
+                                    let vals = [ni.ip, ni.mask, ni.gw, ni.dns, ni.dns2];
+                                    EDIT_LENS[fi] = ip_to_buf(vals[fi], &mut EDIT_BUFS[fi]);
+                                    EDIT_SEL = fi as i32;
+                                }
                             }
                         }
                         let ay = NET_FIELD_Y + 5 * 26 + 4;
@@ -951,7 +955,7 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
-                if tab == 2 && EDIT_SEL >= 0 {
+                if tab == 2 && EDIT_SEL >= 0 && sys_net_ip_info().dhcp == 0 {
                     // digitos, ponto e backspace editam o campo selecionado
                     let fi = EDIT_SEL as usize;
                     if key == 8 || key == 127 {
@@ -1409,7 +1413,8 @@ pub extern "C" fn _start() -> ! {
                     for fi in 0..5usize {
                         let fy = y + (fi as i32) * 26;
                         trixie_irongfx::fx_text(&mut fxs, 196, fy + 2, labels[fi].as_ptr(), COL_TEXT, COL_BG);
-                        let boxc = if EDIT_SEL == fi as i32 { 0x2B5EA8 } else { COL_PANEL };
+                        let dhcp_on = sys_net_ip_info().dhcp != 0;
+                        let boxc = if EDIT_SEL == fi as i32 { 0x2B5EA8 } else if dhcp_on { COL_DIM } else { COL_PANEL };
                         trixie_irongfx::fx_fill_rounded(&mut fxs, 268, fy, 170, 21, 4, 0xFFFFFF);
                         trixie_irongfx::fx_fill(&mut fxs, 268, fy + 20, 170, 1, boxc);
                         let mut tb = [0u8; 18];
