@@ -200,7 +200,11 @@ fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
             return -1;
         }
         // WA de PCIe (ath9k hw.c: WARegVal = AR_WA | bits 14 e 17)
-        let wa = rd(AR_WA) | WA_D3_L1_DISABLE | WA_ASPM_TIMER_BASED_DISABLE;
+        let mut wa = rd(AR_WA) | WA_D3_L1_DISABLE | WA_ASPM_TIMER_BASED_DISABLE;
+        // AR9565 (SREV version2 = 0x2C0): WA bit22 (ath9k hw.c)
+        if ((rd(AR_SREV) >> 12) & 0xFFF) == 0x2C0 {
+            wa |= 1 << 22;
+        }
         wr(AR_WA, wa);
         spin_us(10);
         // power-on reset (ath9k_hw_set_reset_power_on)
@@ -273,7 +277,9 @@ fn ar9462_scan_and_f0() -> i32 {
                 continue;
             }
             let dev = (pci_rd(0, slot, func, 0) >> 16) as u16;
-            if ven == 0x168C && (dev == 0x0034 || dev == 0x0032 || dev == 0x0033) {
+            if ven == 0x168C
+                && (dev == 0x0034 || dev == 0x0032 || dev == 0x0033 || dev == 0x0036)
+            {
                 found += 1;
                 sl(b"[KLOG] AR9462: PCI \0".as_ptr());
                 sdec(slot as i32);
