@@ -91,6 +91,16 @@ origem na textura, `w/h` = tamanho, `color` ignorado.
   (`mb=0`, `FAULT=0`) — store RCS segue não pousando, mas o
   batch executa e o submit DRAW_QUAD conclui por HEAD==TAIL.
   Validação final: `RCS quad OK` + `rcs12=ok` no próximo boot.
+- **Correção F1b (estado stale + flush)**: HW #1078/#1080
+  seguiu sem desenhar (`sub=ok`, destino intocado) com todos
+  os valores de packet conferidos contra os headers do igt
+  (pitch/MOCS/URB/PS/SF/formats/blend). O igt se apoia no
+  null render state que o i915 emite na criação do contexto;
+  nós partimos do estado que o GOP/BIOS deixou. Dois gaps
+  fechados: (a) `DEPTH_STENCIL_STATE_POINTERS` (0x7825) para
+  um DS zerado (depth/stencil OFF, PRM vol.02d) — depth-test
+  ligado stale descartaria tudo sem fault; (b) PIPE_CONTROL
+  no ring antes do batch (o `flush_render` do igt).
 - FF: `cmdbuf` cru de userspace continua **reservado** (F2/F3):
   1.2 valida ops nomeadas, não aceita batch arbitrário.
 

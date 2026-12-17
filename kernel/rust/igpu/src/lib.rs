@@ -1311,6 +1311,12 @@ fn rcs_quad_test() -> i32 {
         let off_ss_rt = 1472u32;
         let off_ss_tex = 1504u32;
         let off_bt = 1536u32;
+        // DS state zerado (depth/stencil OFF, PRM vol.02d): sem isto
+        // um depth-test ligado do estado stale (GOP/BIOS) descartaria
+        // todos os fragmentos sem fault. Packet 0x7825 abaixo.
+        for i in 0..3 {
+            batch.add((960 / 4) as usize + i).write_volatile(0);
+        }
         // blend: dest ZERO(0x11)@0:5 src ONE(1)@9:5 func ADD@13:11=0; clamps
         batch.add((off_blend / 4) as usize).write_volatile(0x11 | (1 << 5));
         batch.add((off_blend / 4 + 1) as usize).write_volatile(3);
@@ -1408,6 +1414,8 @@ fn rcs_quad_test() -> i32 {
         emit(batch, &mut o, off_blend);
         emit(batch, &mut o, 0x7823_0000); // VIEWPORT_STATE_POINTERS_CC
         emit(batch, &mut o, off_ccvp);
+        emit(batch, &mut o, 0x7825_0000); // DEPTH_STENCIL_STATE_POINTERS (PRM vol.02b)
+        emit(batch, &mut o, 960); // DS zerado: depth/stencil OFF
         emit(batch, &mut o, 0x782F_0000); // SAMPLER_STATE_POINTERS_PS
         emit(batch, &mut o, off_sampler);
         emit(batch, &mut o, 0x781F_000C); // SBE len 14-2
@@ -1451,13 +1459,19 @@ fn rcs_quad_test() -> i32 {
         sfence();
 
         // ---- dispara pelo ring (append apos o self-test) ----
+        // PIPE_CONTROL antes do batch (flush_render do igt: stall +
+        // flush limpa estado stale do pipeline antes do 3D).
         let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
-        let roff = rcs_ring_reserve(8);
-        ring.add((roff / 4) as usize).write_volatile(0x1880_0000);
-        ring.add((roff / 4 + 1) as usize).write_volatile(bbase);
+        let roff = rcs_ring_reserve(24);
+        ring.add((roff / 4) as usize).write_volatile(0x7A00_0003);
+        ring.add((roff / 4 + 1) as usize).write_volatile((1u32 << 20) | (1u32 << 12));
+        ring.add((roff / 4 + 2) as usize).write_volatile(0);
+        ring.add((roff / 4 + 3) as usize).write_volatile(0);
+        ring.add((roff / 4 + 4) as usize).write_volatile(0x1880_0000);
+        ring.add((roff / 4 + 5) as usize).write_volatile(bbase);
         clflush_range(ring as *const u8, 64);
         sfence();
-        wr(RCS_TAIL, roff + 8);
+        wr(RCS_TAIL, roff + 24);
         // conclusao: pixel do RT (BR do quad = amarelo)
         let center = rt.add((32 * 128 + 32) as usize);
         let t0 = rdtsc();
@@ -1521,6 +1535,10 @@ fn rcs_draw_quad_impl(
         let off_ss_rt = 1472u32;
         let off_ss_tex = 1504u32;
         let off_bt = 1536u32;
+        // DS state zerado (depth/stencil OFF) — idem self-test.
+        for i in 0..3 {
+            batch.add((960 / 4) as usize + i).write_volatile(0);
+        }
         batch.add((off_blend / 4) as usize).write_volatile(0x11 | (1 << 5));
         batch.add((off_blend / 4 + 1) as usize).write_volatile(3);
         batch.add((off_ccvp / 4) as usize).write_volatile((-1e35f32).to_bits());
@@ -1614,6 +1632,8 @@ fn rcs_draw_quad_impl(
         emit(batch, &mut o, off_blend);
         emit(batch, &mut o, 0x7823_0000);
         emit(batch, &mut o, off_ccvp);
+        emit(batch, &mut o, 0x7825_0000); // DEPTH_STENCIL_STATE_POINTERS
+        emit(batch, &mut o, 960); // DS zerado: depth/stencil OFF
         emit(batch, &mut o, 0x782F_0000);
         emit(batch, &mut o, off_sampler);
         emit(batch, &mut o, 0x781F_000C);
@@ -1655,22 +1675,27 @@ fn rcs_draw_quad_impl(
         emit(batch, &mut o, 0x0500_0000);
         clflush_range(batch as *const u8, 8192);
         sfence();
-        // ring: BATCH_START + PIPE_CONTROL (stall ate o flush do batch),
+        // ring: PIPE_CONTROL (flush pre-batch, como o igt) +
+        // BATCH_START + PIPE_CONTROL (stall ate o flush do batch),
         // em append no offset corrente do HEAD.
         let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
-        let roff = rcs_ring_reserve(24);
-        ring.add((roff / 4) as usize).write_volatile(0x1880_0000);
-        ring.add((roff / 4 + 1) as usize).write_volatile(bbase);
-        ring.add((roff / 4 + 2) as usize).write_volatile(0x7A00_0003);
-        ring.add((roff / 4 + 3) as usize).write_volatile((1u32 << 20) | (1u32 << 12));
-        ring.add((roff / 4 + 4) as usize).write_volatile(0);
-        ring.add((roff / 4 + 5) as usize).write_volatile(0);
+        let roff = rcs_ring_reserve(40);
+        ring.add((roff / 4) as usize).write_volatile(0x7A00_0003);
+        ring.add((roff / 4 + 1) as usize).write_volatile((1u32 << 20) | (1u32 << 12));
+        ring.add((roff / 4 + 2) as usize).write_volatile(0);
+        ring.add((roff / 4 + 3) as usize).write_volatile(0);
+        ring.add((roff / 4 + 4) as usize).write_volatile(0x1880_0000);
+        ring.add((roff / 4 + 5) as usize).write_volatile(bbase);
+        ring.add((roff / 4 + 6) as usize).write_volatile(0x7A00_0003);
+        ring.add((roff / 4 + 7) as usize).write_volatile((1u32 << 20) | (1u32 << 12));
+        ring.add((roff / 4 + 8) as usize).write_volatile(0);
+        ring.add((roff / 4 + 9) as usize).write_volatile(0);
         clflush_range(ring as *const u8, 64);
         sfence();
-        wr(RCS_TAIL, roff + 24);
+        wr(RCS_TAIL, roff + 40);
         let t0 = rdtsc();
         loop {
-            if rd(RCS_HEAD) & 0x3FFF == (roff + 24) & 0x3FFF {
+            if rd(RCS_HEAD) & 0x3FFF == (roff + 40) & 0x3FFF {
                 return 0;
             }
             if rdtsc().wrapping_sub(t0) > 600_000_000 {
