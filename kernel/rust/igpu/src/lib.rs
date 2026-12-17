@@ -1300,8 +1300,8 @@ fn rcs_quad_test() -> i32 {
         // surface states + binding table
         rcs_surf_state(batch, (off_ss_rt / 4) as usize, rt_ggtt, 128, 128, 512, 0x0C0);
         rcs_surf_state(batch, (off_ss_tex / 4) as usize, tex_ggtt, 64, 64, 256, 0x0C0);
-        batch.add((off_bt / 4) as usize).write_volatile(bbase + off_ss_rt);
-        batch.add((off_bt / 4 + 1) as usize).write_volatile(bbase + off_ss_tex);
+        batch.add((off_bt / 4) as usize).write_volatile(off_ss_rt);
+        batch.add((off_bt / 4 + 1) as usize).write_volatile(off_ss_tex);
 
         // ---- codigo do batch ----
         let mut o = 0usize;
@@ -1313,10 +1313,10 @@ fn rcs_quad_test() -> i32 {
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 0x6101_0008); // STATE_BASE_ADDRESS len=8
         emit(batch, &mut o, 0);
-        emit(batch, &mut o, 1); // instr base lo |MOD (base=0)
+        emit(batch, &mut o, bbase | 1); // instr base lo |MOD
         emit(batch, &mut o, 0);
-        emit(batch, &mut o, (bbase + 8192) & !0xFFF); // surface max addr
-        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, bbase | 1); // dynamic base lo |MOD
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 1);
         emit(batch, &mut o, 0);
@@ -1373,16 +1373,16 @@ fn rcs_quad_test() -> i32 {
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 0x7824_0000); // BLEND_STATE_POINTERS
-        emit(batch, &mut o, bbase + off_blend);
+        emit(batch, &mut o, off_blend);
         emit(batch, &mut o, 0x7823_0000); // VIEWPORT_STATE_POINTERS_CC
-        emit(batch, &mut o, bbase + off_ccvp);
+        emit(batch, &mut o, off_ccvp);
         emit(batch, &mut o, 0x782F_0000); // SAMPLER_STATE_POINTERS_PS
-        emit(batch, &mut o, bbase + off_sampler);
+        emit(batch, &mut o, off_sampler);
         emit(batch, &mut o, 0x781F_000C); // SBE len 14-2
         emit(batch, &mut o, (1u32 << 22) | (1u32 << 11) | (1u32 << 4));
         for _ in 0..12 { emit(batch, &mut o, 0); }
         emit(batch, &mut o, 0x7820_0006); // PS len 8-2
-        emit(batch, &mut o, bbase + off_psk);
+        emit(batch, &mut o, off_psk);
         emit(batch, &mut o, (1u32 << 27) | (2u32 << 18)); // 1 sampler, 2 bindings
         emit(batch, &mut o, 0); // scratch
         emit(batch, &mut o, (40u32 << 23) | (1u32 << 12) | (1u32 << 10) | (1u32 << 1));
@@ -1402,7 +1402,7 @@ fn rcs_quad_test() -> i32 {
         emit(batch, &mut o, 0xFFFF_FFFF);
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 0x782A_0000); // BINDING_TABLE_POINTERS_PS
-        emit(batch, &mut o, bbase + off_bt);
+        emit(batch, &mut o, off_bt);
         emit(batch, &mut o, 0x7901_0002); // DRAWING_RECTANGLE
         emit(batch, &mut o, 0);
         emit(batch, &mut o, (127u32 << 16) | 127);
