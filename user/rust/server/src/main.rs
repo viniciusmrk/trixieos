@@ -498,6 +498,36 @@ fn draw_net_icon(desk: &mut FxSurface, w_scr: i32) {
     unsafe { sc(120, &mut ni as *mut NetInfo as i64, 0, 0, 0, 0, 0) };
     let x = w_scr - 62 - 30;
     fill_rounded(desk, x, 3, 26, TOPBAR_H - 6, 6, 0x1A1E26);
+    // IP textual a esquerda do icone (sempre que houver)
+    if ni.ip != 0 {
+        let mut ipt = [0u8; 20];
+        let mut n = 0usize;
+        for (k, shift) in [24u32, 16, 8, 0].iter().enumerate() {
+            let mut v = (ni.ip >> shift) & 0xFF;
+            let mut digs = [0u8; 3];
+            let mut dn = 0usize;
+            if v == 0 {
+                digs[0] = b'0';
+                dn = 1;
+            }
+            while v > 0 {
+                digs[dn] = b'0' + (v % 10) as u8;
+                dn += 1;
+                v /= 10;
+            }
+            while dn > 0 {
+                dn -= 1;
+                ipt[n] = digs[dn];
+                n += 1;
+            }
+            if k < 3 {
+                ipt[n] = b'.';
+                n += 1;
+            }
+        }
+        ipt[n] = 0;
+        put_str(desk, x - 8 * n as i32 - 6, 4, ipt.as_ptr(), 0xB8C2CE, 0x101216);
+    }
     let (cx, cy) = (x + 13, 3 + (TOPBAR_H - 6) / 2 + 5); // centro do ponto wifi
     let online = ni.drv != 0 && ni.link != 0 && ni.ip != 0;
     let connecting = ni.drv != 0 && ni.link != 0 && ni.ip == 0;
@@ -1452,7 +1482,7 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                     if sec_changed && ndmg < 20 {
-                        dmg_rects[ndmg] = [w_scr - 96, 0, 96, TOPBAR_H + 2];
+                        dmg_rects[ndmg] = [w_scr - 96 - 8 * 16 - 6, 0, 96 + 8 * 16 + 6, TOPBAR_H + 2];
                         ndmg += 1;
                     }
                     if hov_changed {
