@@ -1392,87 +1392,194 @@ unsafe fn relayout(b: &Browser, w: i32) {
     }
 }
 
-unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32) {
+unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i32) {
     unsafe {
-        // fundo geral
-        trixie_irongfx::fx_fill(desk, 0, 0, w, h, 0xF4F6F8);
-        // toolbar
-        trixie_irongfx::fx_fill(desk, 0, 0, w, TOOLBAR_H, 0x2A3140);
-        trixie_irongfx::fx_fill_rounded(desk, 6, 4, 58, 20, 5, 0x3B4352);
-        trixie_irongfx::fx_text(desk, 12, 6, b"Voltar\0".as_ptr(), 0xE8EDF3, 0x3B4352);
-        trixie_irongfx::fx_fill_rounded(desk, 68, 4, 64, 20, 5, 0x3B4352);
-        trixie_irongfx::fx_text(desk, 74, 6, b"Reload\0".as_ptr(), 0xE8EDF3, 0x3B4352);
+        // fundo geral (area da pagina)
+        trixie_irongfx::fx_fill(desk, 0, 0, w, h, 0xE8EBEF);
+        // ---- toolbar ----
+        trixie_irongfx::fx_fill(desk, 0, 0, w, TOOLBAR_H, 0x303847);
+        trixie_irongfx::fx_fill(desk, 0, TOOLBAR_H - 1, w, 1, 0x1F2530);
+        // botoes-icone: voltar, avancar, reload, inicio
+        let mut bx = 6;
+        for ic in 0..5 {
+            let hov = mx >= bx && mx < bx + 26 && my >= 2 && my < 26;
+            let bg = if hov { 0x46506636 } else { 0x3B4352 };
+            trixie_irongfx::fx_fill_rounded(desk, bx, 3, 26, 20, 5, bg & 0xFFFFFF);
+            let fg = if ic == 1 && b.hist_pos + 1 >= b.hist_n as i32 { 0x6B7280 } else { 0xE8EDF3 };
+            match ic {
+                0 => {
+                    // chevron esquerda
+                    for k in 0..8i32 {
+                        trixie_irongfx::fx_fill(desk, bx + 13 - k, 7 + k, 2, 2, fg);
+                        trixie_irongfx::fx_fill(desk, bx + 13 - k, 15 - k, 2, 2, fg);
+                    }
+                }
+                1 => {
+                    for k in 0..8i32 {
+                        trixie_irongfx::fx_fill(desk, bx + 11 + k, 7 + k, 2, 2, fg);
+                        trixie_irongfx::fx_fill(desk, bx + 11 + k, 15 - k, 2, 2, fg);
+                    }
+                }
+                2 => {
+                    // seta circular simplificada: anel + ponta
+                    for a in 0..24 {
+                        let (dx, dy): (i32, i32) = match a {
+                            0..=5 => (6 + a % 6, 6),
+                            6..=11 => (12, 6 + (a - 6) % 6),
+                            12..=17 => (12 - (a - 12) % 6, 12),
+                            _ => (6, 12 - (a - 18) % 6),
+                        };
+                        trixie_irongfx::fx_fill(desk, bx + dx, 3 + dy, 2, 2, fg);
+                    }
+                    trixie_irongfx::fx_fill(desk, bx + 11, 5, 4, 2, fg);
+                }
+                3 => {
+                    // casa
+                    trixie_irongfx::fx_fill(desk, bx + 8, 12, 10, 8, fg);
+                    for k in 0..7i32 {
+                        trixie_irongfx::fx_fill(desk, bx + 12 - k, 6 + k, 2, 2, fg);
+                        trixie_irongfx::fx_fill(desk, bx + 12 + k, 6 + k, 2, 2, fg);
+                    }
+                    trixie_irongfx::fx_fill(desk, bx + 12, 17, 3, 3, bg & 0xFFFFFF);
+                }
+                _ => {
+                    // download: seta para baixo sobre uma linha
+                    trixie_irongfx::fx_fill(desk, bx + 12, 6, 2, 10, fg);
+                    for k in 0..5i32 {
+                        trixie_irongfx::fx_fill(desk, bx + 12 - k, 13 + k, 2, 2, fg);
+                        trixie_irongfx::fx_fill(desk, bx + 12 + k, 13 + k, 2, 2, fg);
+                    }
+                    trixie_irongfx::fx_fill(desk, bx + 7, 20, 12, 2, fg);
+                }
+            }
+            bx += 30;
+        }
         // barra de enderecos
-        let ax = 140;
+        let ax = 160;
         let aw = (w - ax - 8).max(40);
         trixie_irongfx::fx_fill_rounded(desk, ax, 4, aw, 20, 5, 0xFFFFFF);
         if b.addr_focus {
-            // moldura verde do foco
             trixie_irongfx::fx_fill(desk, ax, 4, aw, 1, 0x34C759);
             trixie_irongfx::fx_fill(desk, ax, 23, aw, 1, 0x34C759);
             trixie_irongfx::fx_fill(desk, ax, 4, 1, 20, 0x34C759);
             trixie_irongfx::fx_fill(desk, ax + aw - 1, 4, 1, 20, 0x34C759);
+        } else {
+            trixie_irongfx::fx_fill(desk, ax, 23, aw, 1, 0xCDD3DB);
         }
+        // cadeado https (dentro da barra, a esquerda do texto)
+        let mut tx = ax + 6;
         if b.secure {
-            // cadeado (https): corpo + arco
-            let lx = ax - 18;
-            trixie_irongfx::fx_fill(desk, lx + 2, 10, 12, 8, 0x34C759);
-            trixie_irongfx::fx_fill(desk, lx + 4, 7, 8, 3, 0x34C759);
-            trixie_irongfx::fx_fill(desk, lx + 5, 5, 2, 3, 0x34C759);
-            trixie_irongfx::fx_fill(desk, lx + 9, 5, 2, 3, 0x34C759);
-            trixie_irongfx::fx_fill(desk, lx + 2, 17, 12, 1, 0x34C759);
-            trixie_irongfx::fx_fill(desk, lx + 7, 13, 2, 3, 0x1A1E26);
+            let lx = ax + 5;
+            trixie_irongfx::fx_fill(desk, lx + 2, 11, 10, 7, 0x34C759);
+            trixie_irongfx::fx_fill(desk, lx + 4, 8, 6, 3, 0x34C759);
+            trixie_irongfx::fx_fill(desk, lx + 5, 6, 1, 3, 0x34C759);
+            trixie_irongfx::fx_fill(desk, lx + 8, 6, 1, 3, 0x34C759);
+            trixie_irongfx::fx_fill(desk, lx + 6, 13, 2, 3, 0xFFFFFF);
+            tx += 16;
         }
         {
             let mut txt = [0u8; 257];
             let n = b.addr_len.min(255);
             txt[..n].copy_from_slice(&b.addr[..n]);
-            trixie_irongfx::fx_text(desk, ax + 6, 6, txt.as_ptr(), 0x111111, 0xFFFFFF);
-            if b.addr_focus && n * 8 + 6 < (aw as usize) - 4 {
-                trixie_irongfx::fx_fill(desk, ax + 6 + (n as i32) * 8, 6, 1, 16, 0x111111);
+            trixie_irongfx::fx_text(desk, tx, 6, txt.as_ptr(), 0x111111, 0xFFFFFF);
+            if b.addr_focus && tx + (n as i32) * 8 < ax + aw - 4 {
+                trixie_irongfx::fx_fill(desk, tx + (n as i32) * 8, 6, 1, 16, 0x111111);
             }
         }
-        // conteudo
-        let content_y0 = TOOLBAR_H + 6;
-        let view_lines = (((h - STATUS_H - content_y0) / 16).max(0)) as usize;
+        // ---- conteudo: cartao branco com margens ----
+        let card_x = 8;
+        let card_y = TOOLBAR_H + 6;
+        let card_w = w - 16;
+        let card_h = h - card_y - STATUS_H - 6;
+        trixie_irongfx::fx_fill_rounded(desk, card_x, card_y, card_w, card_h, 6, 0xFFFFFF);
+        let text_x = card_x + 12;
+        let text_y0 = card_y + 10;
+        let view_lines = (((card_h - 16) / 16).max(0)) as usize;
         let scroll = (b.scroll.max(0) as usize).min(N_LINES);
+        let show_err = b.status_len >= 5 && &b.status[..4] == b"Erro";
+        if N_LINES == 0 {
+            // estado vazio: mensagem centrada
+            let (msg, _col): (&[u8], u32) = if show_err {
+                (b"Falha ao carregar a pagina.\0", 0xB42318)
+            } else {
+                (b"Digite um endereco e pressione Enter.\0", 0x6B7280)
+            };
+            let mw = (msg.len() - 1) as i32 * 8;
+            trixie_irongfx::fx_text(desk, card_x + (card_w - mw) / 2, card_y + 40, msg.as_ptr(), 0x6B7280, 0xFFFFFF);
+        }
         for vi in 0..view_lines {
             let li = scroll + vi;
             if li >= N_LINES {
                 break;
             }
             let line = LINES[li];
-            let y = content_y0 + (vi as i32) * 16;
+            let y = text_y0 + (vi as i32) * 16;
             if line.len == 0 {
                 continue;
             }
+            // fundo de link sob o cursor
+            let mut hov_link = -1i32;
+            for si in 0..N_SEGS {
+                let seg = SEGS[si];
+                if seg.line as usize == li
+                    && mx >= text_x + seg.x0
+                    && mx < text_x + seg.x1
+                    && my >= y - 2
+                    && my < y + 14
+                {
+                    hov_link = si as i32;
+                }
+            }
+            if hov_link >= 0 {
+                let seg = SEGS[hov_link as usize];
+                trixie_irongfx::fx_fill(desk, text_x + seg.x0, y - 2, seg.x1 - seg.x0, 14, 0xE3EDFB);
+            }
             let mut txt = [0u8; 257];
             txt[..line.len as usize].copy_from_slice(&line.text[..line.len as usize]);
-            let fg = if line.kind == 1 { 0x1A3A8A } else { 0x111111 };
-            trixie_irongfx::fx_text(desk, 8, y, txt.as_ptr(), fg, 0xF4F6F8);
-            // links da linha em azul
+            let fg = if line.kind == 1 { 0x14356E } else { 0x111111 };
+            trixie_irongfx::fx_text(desk, text_x, y, txt.as_ptr(), fg, 0xFFFFFF);
+            if line.kind == 1 {
+                trixie_irongfx::fx_fill(desk, text_x, y + 13, (line.len as i32) * 8, 1, 0x14356E);
+            }
+            // links: azul + sublinhado
             for si in 0..N_SEGS {
                 let seg = SEGS[si];
                 if seg.line as usize != li {
                     continue;
                 }
-                let (s0, e0) = (seg.x0 / 8, seg.x1 / 8);
-                if e0 <= s0 || (s0 as usize) >= line.len as usize {
+                let s0 = (seg.x0 / 8) as usize;
+                let e0 = ((seg.x1 + 7) / 8) as usize;
+                if e0 <= s0 || s0 >= line.len as usize {
                     continue;
                 }
-                let e0 = (e0 as usize).min(line.len as usize);
+                let e0 = e0.min(line.len as usize);
                 let mut sub = [0u8; 257];
-                let sn = e0 - s0 as usize;
-                sub[..sn].copy_from_slice(&line.text[s0 as usize..e0]);
-                trixie_irongfx::fx_text(desk, 8 + seg.x0, y, sub.as_ptr(), 0x2266DD, 0xF4F6F8);
+                let sn = e0 - s0;
+                sub[..sn].copy_from_slice(&line.text[s0..e0]);
+                let blue = if hov_link == si as i32 { 0x1148A8 } else { 0x2266DD };
+                trixie_irongfx::fx_text(desk, text_x + (s0 as i32) * 8, y, sub.as_ptr(), blue, 0xFFFFFF);
+                trixie_irongfx::fx_fill(desk, text_x + (s0 as i32) * 8, y + 13, (sn as i32) * 8, 1, blue);
             }
         }
-        // barra de status
-        trixie_irongfx::fx_fill(desk, 0, h - STATUS_H, w, STATUS_H, 0x2A3140);
+        // scrollbar
+        if N_LINES > view_lines && view_lines > 0 {
+            let sx = card_x + card_w - 8;
+            let sy = text_y0;
+            let sh = (view_lines as i32) * 16;
+            trixie_irongfx::fx_fill(desk, sx, sy, 4, sh, 0xEDF0F3);
+            let frac = (sh * view_lines as i32) / N_LINES as i32;
+            let thumb_h = if frac < 20 { 20 } else { frac };
+            let max_scroll = (N_LINES - view_lines) as i32;
+            let pos = if max_scroll > 0 { (scroll as i32) * (sh - thumb_h) / max_scroll } else { 0 };
+            trixie_irongfx::fx_fill(desk, sx, sy + pos, 4, thumb_h, 0x9AA4B2);
+        }
+        // ---- barra de status ----
+        trixie_irongfx::fx_fill(desk, 0, h - STATUS_H, w, STATUS_H, 0x303847);
         {
             let mut txt = [0u8; 161];
             txt[..b.status_len].copy_from_slice(&b.status[..b.status_len]);
-            trixie_irongfx::fx_text(desk, 8, h - STATUS_H + 1, txt.as_ptr(), 0xC9D1D9, 0x2A3140);
+            let col = if show_err { 0xFF8A80 } else { 0xC9D1D9 };
+            trixie_irongfx::fx_text(desk, 8, h - STATUS_H + 1, txt.as_ptr(), col, 0x303847);
         }
     }
 }
@@ -1553,6 +1660,9 @@ pub extern "C" fn _start() -> ! {
                         K_UP => b.scroll -= 1,
                         K_PGDN => b.scroll += 24,
                         K_PGUP => b.scroll -= 24,
+                        0x84 => b.scroll = 0,          // Home
+                        0x85 => b.scroll = 0x7FFF_FFF, // End (clampa abaixo)
+                        32 => b.scroll += 24,         // Espaco = pagina
                         27 => sys_exit(),
                         _ => {}
                     }
@@ -1562,7 +1672,7 @@ pub extern "C" fn _start() -> ! {
                 }
             }
             if click {
-                let ax = 140;
+                let ax = 160;
                 if my >= 4 && my < 24 && mx >= ax && mx < w - 8 {
                     if !b.addr_focus {
                         // edicao do link comeca pronta em www.google.com
@@ -1570,7 +1680,7 @@ pub extern "C" fn _start() -> ! {
                         b.set_addr(b"www.google.com");
                     }
                     b.addr_focus = true;
-                } else if mx >= 6 && mx < 64 && my >= 4 && my < 24 {
+                } else if mx >= 6 && mx < 32 && my >= 4 && my < 24 {
                     // Voltar
                     if b.hist_pos > 0 {
                         b.hist_pos -= 1;
@@ -1580,7 +1690,17 @@ pub extern "C" fn _start() -> ! {
                         navigate(&mut b, &u[..ul], true);
                         need_layout = true;
                     }
-                } else if mx >= 68 && mx < 132 && my >= 4 && my < 24 {
+                } else if mx >= 36 && mx < 62 && my >= 4 && my < 24 {
+                    // Avancar
+                    if b.hist_pos + 1 < b.hist_n as i32 {
+                        b.hist_pos += 1;
+                        let hp = b.hist_pos as usize;
+                        let u: [u8; 256] = b.hist[hp];
+                        let ul = b.hist_len[hp];
+                        navigate(&mut b, &u[..ul], true);
+                        need_layout = true;
+                    }
+                } else if mx >= 66 && mx < 92 && my >= 4 && my < 24 {
                     // Reload
                     if b.cur_len > 0 {
                         let u: [u8; 256] = b.cur_url;
@@ -1614,7 +1734,7 @@ pub extern "C" fn _start() -> ! {
                 need_layout = false;
             }
             if w > 0 && h > 0 {
-                draw(&b, &mut desk, w, h);
+                draw(&b, &mut desk, w, h, mx, my);
                 trixie_irongfx::fx_present(&mut desk);
             }
             slp(30);

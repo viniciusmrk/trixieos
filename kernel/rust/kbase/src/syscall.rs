@@ -3252,6 +3252,17 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 crate::net::net_info(o);
                 0
             }
+            122 => {
+                // net_config(mode, ip, mask, gw, dns)
+                let r = crate::net::net_set_config(
+                    (*f).rdi as u32,
+                    (*f).rsi as u32,
+                    (*f).rdx as u32,
+                    (*f).r10 as u32,
+                    (*f).r8 as u32,
+                );
+                if r != 0 { (-1i64) as u64 } else { 0 }
+            }
             121 => {
                 // net_ping(ip, timeout_ms) -> rtt_ms ou -1
                 let r = crate::net::net_ping((*f).rdi as u32, (*f).rsi as u32);

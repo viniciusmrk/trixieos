@@ -154,6 +154,58 @@ struct NetDevInfo {
     irq: u8,
     pad: [u8; 2],
 }
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NetInfo {
+    ip: u32,
+    mask: u32,
+    gw: u32,
+    dns: u32,
+    mac: [u8; 6],
+    link: u8,
+    drv: u8,
+    dhcp: u8,
+    rsv: u8,
+    rx_pkts: u32,
+    tx_pkts: u32,
+    rx_bytes: u32,
+    tx_bytes: u32,
+}
+unsafe fn sys_net_ip_info() -> NetInfo {
+    let mut ni = NetInfo::default();
+    unsafe { sc(120, &mut ni as *mut NetInfo as i64, 0, 0, 0, 0, 0) };
+    ni
+}
+/// mode 0 = DHCP, 1 = manual (aplica ip/mask/gw/dns).
+unsafe fn sys_net_config(mode: i64, ip: u32, mask: u32, gw: u32, dns: u32) -> i64 {
+    unsafe { sc(122, mode, ip as i64, mask as i64, gw as i64, dns as i64, 0) }
+}
+fn ip_str(ip: u32, out: &mut [u8; 24]) -> usize {
+    let mut ln = [0u8; 24];
+    let mut nb = [0u8; 24];
+    let mut n = 0usize;
+    for (k, sh) in [24u32, 16, 8, 0].iter().enumerate() {
+        ln = [0u8; 24];
+        nb = [0u8; 24];
+        u2s((ip >> sh) & 0xFF, &mut nb);
+        scat(&mut ln, &nb);
+        for &c in &ln {
+            if c == 0 || n >= out.len() {
+                break;
+            }
+            out[n] = c;
+            n += 1;
+        }
+        if k < 3 && n < out.len() {
+            out[n] = b'.';
+            n += 1;
+        }
+    }
+    out[n] = 0;
+    n
+}
+static mut NET_BTN_Y: i32 = -1;
+
 unsafe fn sys_net_info(buf: &mut [NetDevInfo], max: i32) -> i64 {
     unsafe { sc(103, buf.as_mut_ptr() as i64, max as i64, 0, 0, 0, 0) }
 }
@@ -818,6 +870,14 @@ pub extern "C" fn _start() -> ! {
                         scr_row = 0;
                     }
                 }
+                if tab == 2 && NET_BTN_Y > 0 {
+                    if inr(mx, my, 196, NET_BTN_Y, 62, 22) {
+                        let _ = sys_net_config(0, 0, 0, 0, 0);
+                    } else if inr(mx, my, 266, NET_BTN_Y, 70, 22) {
+                        let ni = sys_net_ip_info();
+                        let _ = sys_net_config(1, ni.ip, ni.mask, ni.gw, ni.dns);
+                    }
+                }
                 if tab == 1 && mx >= 196 && mx < 214 {
                     let ri = scr_row + (my - 110) / 20;
                     if ri >= 0
@@ -1220,11 +1280,36 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 y += 8;
+                {
+                    // IP atual + modo (DHCP/manual), syscall 120
+                    let ni = sys_net_ip_info();
+                    let mut ips = [0u8; 24];
+                    let _ = ip_str(ni.ip, &mut ips);
+                    ln = [0u8; 200];
+                    scat(&mut ln, b"IP: \0");
+                    scat(&mut ln, &ips);
+                    scat(&mut ln, if ni.dhcp != 0 { b"  (DHCP)\0" } else { b"  (manual)\0" });
+                    if ni.link == 0 {
+                        scat(&mut ln, b"  link down\0");
+                    }
+                    trixie_irongfx::fx_text(&mut fxs, 196, y, ln.as_ptr(), COL_TEXT, COL_BG);
+                }
+                y += 24;
+                NET_BTN_Y = y;
+                {
+                    let m = if sys_net_ip_info().dhcp != 0 { 0x2B5EA8 } else { COL_PANEL };
+                    trixie_irongfx::fx_fill_rounded(&mut fxs, 196, y, 62, 22, 5, m);
+                    trixie_irongfx::fx_text(&mut fxs, 208, y + 3, b"DHCP\0".as_ptr(), 0xFFFFFF, m);
+                    let m2 = if sys_net_ip_info().dhcp == 0 { 0x2B5EA8 } else { COL_PANEL };
+                    trixie_irongfx::fx_fill_rounded(&mut fxs, 266, y, 70, 22, 5, m2);
+                    trixie_irongfx::fx_text(&mut fxs, 274, y + 3, b"Manual\0".as_ptr(), 0xFFFFFF, m2);
+                }
+                y += 30;
                 trixie_irongfx::fx_text(
                     &mut fxs,
                     196,
                     y,
-                    b"Driver de rede: pendente (sem stack IP ainda).\0".as_ptr(),
+                    b"Manual congela o IP atual (sem renovar por DHCP).\0".as_ptr(),
                     COL_DIM,
                     COL_BG,
                 );

@@ -1609,6 +1609,41 @@ pub fn net_close_sock(fd: i32) -> i32 {
     }
 }
 
+/// Syscall 122: mode 0 = volta ao DHCP (renegocia), 1 = manual
+/// (aplica ip/mask/gw/dns imediatamente).
+pub fn net_set_config(mode: u32, ip: u32, mask: u32, gw: u32, dns: u32) -> i32 {
+    unsafe {
+        let f = lock();
+        if mode == 0 {
+            DHCP_STATE = 0;
+            DHCP_TRIES = 0;
+            DHCP_XID = 0;
+            NET_IP = 0;
+            NET_MASK = 0;
+            NET_GW = 0;
+            NET_DNS = 0;
+        } else if mode == 1 {
+            if ip == 0 || mask == 0 {
+                unlock(f);
+                return -1;
+            }
+            NET_IP = ip;
+            NET_MASK = mask;
+            NET_GW = gw;
+            NET_DNS = dns;
+            DHCP_STATE = 4; // nao renegocia por cima do manual
+        } else {
+            unlock(f);
+            return -1;
+        }
+        unlock(f);
+        sl(b"[KLOG] NET: config alterada (mode=\0");
+        sdec(mode as i32);
+        sl(b")\n\0");
+        0
+    }
+}
+
 pub fn net_info(out: *mut NetInfo) {
     unsafe {
         if out.is_null() {
