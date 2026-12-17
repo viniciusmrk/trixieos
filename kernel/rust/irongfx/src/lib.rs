@@ -87,6 +87,7 @@ pub struct Winbuf {
     pub user_mapped: i32,
     pub owner_tid: i32,
     pub znext: *mut Winbuf,
+    pub ggtt_display: u32,
 }
 
 /// irongfx_winbuf_info_t (igpu.h).
@@ -1578,14 +1579,18 @@ fn winbuf_create(w: u32, h: u32) -> *mut Winbuf {
         }
         (*wb).gen = WINBUF_GEN_CTR;
         (*wb).ggtt_off = !0u32;
+        (*wb).ggtt_display = !0u32;
         if irongfx_ready() != 0 && BPPB == 4 {
-            let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
+            // ggtt_off mapeia o buf de DESENHO (fills/filas do app caem
+            // nele); ggtt_display mapeia o display_buf (so' o blit do
+            // compositor le daqui). Antes os dois apontavam p/ o mesmo
+            // buffer e o snapshot do present apagava os fills da GPU.
             let npages = (sz + 4095) / 4096;
             let phys = (gops().kmalloc)((npages as u64) * 8) as *mut u64;
             if !phys.is_null() {
                 let mut ok = 1;
                 for i in 0..npages {
-                    let pa = (gops().virt_to_phys)(sbuf as u64 + (i as u64) * 4096);
+                    let pa = (gops().virt_to_phys)((*wb).buf as u64 + (i as u64) * 4096);
                     phys.add(i as usize).write(pa);
                     if pa == 0 || pa >= 0x1_0000_0000 {
                         ok = 0;
@@ -1594,6 +1599,21 @@ fn winbuf_create(w: u32, h: u32) -> *mut Winbuf {
                 }
                 if ok != 0 {
                     (*wb).ggtt_off = igpu_ggtt_map_pages(phys, npages);
+                }
+                let separated = !(*wb).display_buf.is_null() && (*wb).display_buf != (*wb).buf;
+                if separated && (*wb).ggtt_off != !0u32 {
+                    let mut ok2 = 1;
+                    for i in 0..npages {
+                        let pa = (gops().virt_to_phys)((*wb).display_buf as u64 + (i as u64) * 4096);
+                        phys.add(i as usize).write(pa);
+                        if pa == 0 || pa >= 0x1_0000_0000 {
+                            ok2 = 0;
+                            break;
+                        }
+                    }
+                    if ok2 != 0 {
+                        (*wb).ggtt_display = igpu_ggtt_map_pages(phys, npages);
+                    }
                 }
                 (gops().kfree)(phys as *mut u8);
             }
@@ -1611,8 +1631,10 @@ fn winbuf_destroy_real(wb: *mut Winbuf) {
             rs_irongfx_winbuf_unbind();
         }
         if (*wb).ggtt_off != !0u32 {
-            let gp = if !(*wb).display_buf.is_null() && (*wb).display_buf != (*wb).buf && (*wb).display_pages != 0 { (*wb).display_pages } else { (*wb).pages };
-            igpu_ggtt_unmap((*wb).ggtt_off, gp);
+            igpu_ggtt_unmap((*wb).ggtt_off, (*wb).pages);
+        }
+        if (*wb).ggtt_display != !0u32 {
+            igpu_ggtt_unmap((*wb).ggtt_display, (*wb).display_pages);
         }
         if !(*wb).display_buf.is_null() && (*wb).display_buf != (*wb).buf && (*wb).display_pmm_backed == 0 {
             (gops().kfree)((*wb).display_buf);
@@ -1665,8 +1687,13 @@ fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
         if wb.is_null() || (*wb).buf.is_null() || back_ptr().is_null() {
             return 0;
         }
+        let src_ggtt = if (*wb).ggtt_display != !0u32 {
+            (*wb).ggtt_display
+        } else {
+            (*wb).ggtt_off
+        };
         if irongfx_ready() == 0
-            || (*wb).ggtt_off == !0u32
+            || src_ggtt == !0u32
             || basicgfx_back_ggtt() == !0u32
             || BPPB != 4
             || ((*wb).pitch & 15) != 0
@@ -1678,7 +1705,7 @@ fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
                 sl(b"[KLOG] BasicGfx: win_blit GPU indisponivel ready=\0");
                 sdec(if irongfx_ready() != 0 { 1 } else { 0 });
                 sl(b" wggtt=\0");
-                shex((*wb).ggtt_off);
+                shex(src_ggtt);
                 sl(b" bggtt=\0");
                 shex(basicgfx_back_ggtt());
                 sl(b" wpitch=\0");
@@ -1746,7 +1773,7 @@ fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
             gpu_win_cpu_incr();
             return 0;
         }
-        irongfx_emit_copy(basicgfx_back_ggtt(), basicgfx_back_pitch(), ix0, iy0, (*wb).ggtt_off, (*wb).pitch, sx, sy, iw, ih);
+        irongfx_emit_copy(basicgfx_back_ggtt(), basicgfx_back_pitch(), ix0, iy0, src_ggtt, (*wb).pitch, sx, sy, iw, ih);
         let wf = irongfx_end_fence();
         if wf == 0 || irongfx_wait_fence(wf) == 0 {
             gpu_win_cpu_incr();

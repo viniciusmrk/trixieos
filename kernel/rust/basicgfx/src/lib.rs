@@ -577,6 +577,7 @@ pub struct Winbuf {
     pub user_mapped: i32,
     pub owner_tid: i32,
     pub znext: *mut Winbuf,
+    pub ggtt_display: u32,
 }
 
 extern "C" {
