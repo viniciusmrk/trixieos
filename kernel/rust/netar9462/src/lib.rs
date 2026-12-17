@@ -191,12 +191,12 @@ fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
         pci_wr(bus, slot, func, 0x04, cmd | 0x06); // mem + bus master
         let bar0 = pci_rd(bus, slot, func, 0x10) & !0x1Fu32;
         if bar0 == 0 {
-            sl(b"[KLOG] AR9462: BAR0 invalido\n\0".as_ptr());
+            sl(b"[KLOG] ATH: BAR0 invalido\n\0".as_ptr());
             return -1;
         }
         MMIO = k_mmio_map(bar0 as u64, 0x20000);
         if MMIO.is_null() {
-            sl(b"[KLOG] AR9462: mmio_map falhou\n\0".as_ptr());
+            sl(b"[KLOG] ATH: mmio_map falhou\n\0".as_ptr());
             return -1;
         }
         // WA de PCIe (ath9k hw.c: WARegVal = AR_WA | bits 14 e 17)
@@ -222,7 +222,7 @@ fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
         let srev = rd(AR_SREV);
         let ver = (srev >> 4) & 0xF;
         let rev = srev & 0xF;
-        sl(b"[KLOG] AR9462 F0: rtc_up=\0".as_ptr());
+        sl(b"[KLOG] ATH F0: rtc_up=\0".as_ptr());
         sdec(if rtc_up { 1 } else { 0 });
         sl(b" rc_ok=\0".as_ptr());
         sdec(if rc_ok { 1 } else { 0 });
@@ -252,7 +252,7 @@ fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
             (w3 >> 8) as u8,
             w3 as u8,
         ];
-        sl(b"[KLOG] AR9462 F1: eep0=\0".as_ptr());
+        sl(b"[KLOG] ATH F1: eep0=\0".as_ptr());
         shex32(w0 as u32);
         sl(b" mac=\0".as_ptr());
         for i in 0..6 {
@@ -281,19 +281,31 @@ fn ar9462_scan_and_f0() -> i32 {
                 && (dev == 0x0034 || dev == 0x0032 || dev == 0x0033 || dev == 0x0036)
             {
                 found += 1;
-                sl(b"[KLOG] AR9462: PCI \0".as_ptr());
+                // declaracao do chip no log (nome pelo device id)
+                let nome: &[u8] = match dev {
+                    0x0034 => b"AR9462\0",
+                    0x0032 => b"AR9485\0",
+                    0x0033 => b"AR9580\0",
+                    _ => b"AR9565\0",
+                };
+                sl(b"[KLOG] WiFi Atheros \0".as_ptr());
+                sl(nome.as_ptr());
+                sl(b" (168C:\0".as_ptr());
+                shex32(dev as u32);
+                sl(b") pci=\0".as_ptr());
                 sdec(slot as i32);
                 sl(b":\0".as_ptr());
                 sdec(func as i32);
-                sl(b" dev=\0".as_ptr());
-                shex32(dev as u32);
+                let bar = pci_rd(0, slot, func, 0x10) & !0x1Fu32;
+                sl(b" bar0=\0".as_ptr());
+                shex32(bar);
                 sl(b"\n\0".as_ptr());
                 rc = ar9462_f0(0, slot, func);
             }
         }
     }
     if found == 0 {
-        sl(b"[KLOG] AR9462: nenhum 168C:003x no bus 0 (F0 ociosa)\n\0".as_ptr());
+        sl(b"[KLOG] ATH: nenhum 168C:003x no bus 0 (F0 ociosa)\n\0".as_ptr());
     }
     rc
 }
@@ -348,7 +360,7 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
         KAPI = api_in;
         // F0: bring-up direto no load (PCI ja' esta' pronto aqui).
         let rc = ar9462_f0_scan_entry();
-        sl(b"[KLOG] AR9462: F0 rc=\0".as_ptr());
+        sl(b"[KLOG] ATH: F0 rc=\0".as_ptr());
         sdec(rc);
         sl(b"\n\0".as_ptr());
         0
