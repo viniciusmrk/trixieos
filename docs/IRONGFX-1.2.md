@@ -75,13 +75,22 @@ origem na textura, `w/h` = tamanho, `color` ignorado.
   amostragem (8 instruções EU Gen7), binding table (RT + textura),
   VERTEX_ELEMENTS/BUFFERS, DRAWING_RECTANGLE do tamanho do RT,
   3DPRIMITIVE RECTLIST.
-- **Correção F1b**: submits no ring RCS agora fazem **append** na
-  posição corrente do HEAD (helper `rcs_ring_reserve`). Forçar
-  TAIL=8 no offset 0 depois do self-test deixava HEAD==TAIL e o
-  hardware não executava nada (RT sentinela, FAULT=0) — quad
-  nunca tinha rasterizado por esse motivo; a validação final é o
-  boot no HW (`RCS quad OK` no log do miniport + `rcs12=ok` no
-  gputest).
+- **Correção F1b (HEAD)**: submits no ring RCS agora fazem
+  **append** na posição corrente do HEAD (helper
+  `rcs_ring_reserve`). Forçar TAIL=8 no offset 0 depois do
+  self-test deixava HEAD==TAIL e o hardware não executava nada
+  (RT sentinela, FAULT=0). Com append, o HW #1077 confirmou:
+  batch executado (`HEAD=0x10`) mas sem desenhar.
+- **Correção F1b (Dynamic base)**: no `STATE_BASE_ADDRESS`, o
+  DW3 (Dynamic State Base, PRM vol.02b) estava zerado/sem MODIFY.
+  Sampler, blend, CC viewport e SF_CL são offsets relativos a
+  essa base — eram lidos de endereço errado (lixo), então nada
+  rasterizava. DW2/DW3/DW5 apontam para o batch (Surface/
+  Dynamic/Instruction), como no igt; DW1 zerado como no igt.
+  HW #1077 também mostrou o mailbox do self-test zerado
+  (`mb=0`, `FAULT=0`) — store RCS segue não pousando, mas o
+  batch executa e o submit DRAW_QUAD conclui por HEAD==TAIL.
+  Validação final: `RCS quad OK` + `rcs12=ok` no próximo boot.
 - FF: `cmdbuf` cru de userspace continua **reservado** (F2/F3):
   1.2 valida ops nomeadas, não aceita batch arbitrário.
 

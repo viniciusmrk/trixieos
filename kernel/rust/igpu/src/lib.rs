@@ -1344,11 +1344,11 @@ fn rcs_quad_test() -> i32 {
         emit(batch, &mut o, 0x6904_0000); // PIPELINE_SELECT 3D
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 0x6101_0008); // STATE_BASE_ADDRESS len=8
-        emit(batch, &mut o, 0);
-        emit(batch, &mut o, bbase | 1); // instr base lo |MOD
-        emit(batch, &mut o, 0);
-        emit(batch, &mut o, 0);
-        emit(batch, &mut o, bbase | 1); // dynamic base lo |MOD
+        emit(batch, &mut o, 0); // DW1 General (sem modify, como o igt)
+        emit(batch, &mut o, bbase | 1); // DW2 Surface |MOD
+        emit(batch, &mut o, bbase | 1); // DW3 Dynamic |MOD (sampler/blend/CC/SF_CL)
+        emit(batch, &mut o, 0); // DW4 Indirect
+        emit(batch, &mut o, bbase | 1); // DW5 Instruction |MOD
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 1);
         emit(batch, &mut o, 0);
@@ -1552,7 +1552,7 @@ fn rcs_draw_quad_impl(
         emit(batch, &mut o, 0x6101_0008);
         emit(batch, &mut o, 0);
         emit(batch, &mut o, bbase | 1);
-        emit(batch, &mut o, 0);
+        emit(batch, &mut o, bbase | 1); // Dynamic base (sampler/blend/CC/SF_CL: PRM vol.02b DW3)
         emit(batch, &mut o, 0);
         emit(batch, &mut o, bbase | 1);
         emit(batch, &mut o, 0);

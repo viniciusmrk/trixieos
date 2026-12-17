@@ -879,6 +879,10 @@ pub extern "C" fn _start() -> ! {
                     && caps.reserved[0] & trixie_irongfx::FX_CAPS_FLAG_DRAW_QUAD != 0;
                 let mut ok = false;
                 let mut ran = false;
+                let mut dbg_rc = 0i32;
+                let mut dbg_help = 0i32;
+                let mut dbg_tl = 0u32;
+                let mut dbg_br = 0u32;
                 if rcs_up {
                     let mut tex: FxSurface = core::mem::zeroed();
                     let mut dst: FxSurface = core::mem::zeroed();
@@ -899,6 +903,7 @@ pub extern "C" fn _start() -> ! {
                                 src_tid: tex.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
                             };
                             let ok_submit = qsubmit_wait(&mut q, &op) == 0;
+                            dbg_rc = if ok_submit { 0 } else { -1 };
                             // Poll de readback (coerencia de cache do
                             // mapeamento CPU pode atrasar a vista).
                             let mut ok_quad = false;
@@ -916,7 +921,10 @@ pub extern "C" fn _start() -> ! {
                             // Helper: sub-retangulo tex(32,32,32,32)
                             // (amarelo) sobre o TL do dst — confere o
                             // enderecamento sx/sy do caminho da lib.
-                            let ok_help = trixie_irongfx::fx_draw_quad(&mut dst, 0, 0, &mut tex, 32, 32, 32, 32) == 0
+                            dbg_tl = px(&dst, 4, 4);
+                            dbg_br = px(&dst, 60, 60);
+                            dbg_help = trixie_irongfx::fx_draw_quad(&mut dst, 0, 0, &mut tex, 32, 32, 32, 32);
+                            let ok_help = dbg_help == 0
                                 && px(&dst, 4, 4) == 0xFFFF00
                                 && px(&dst, 60, 60) == 0xFFFF00;
                             ok = ok_submit && ok_quad && ok_help;
@@ -942,6 +950,17 @@ pub extern "C" fn _start() -> ! {
                     let mut d = Line::new();
                     d.s(b"[KLOG] GPUTEST rcs12-dbg ran=");
                     d.s(if ran { b"1" } else { b"0" });
+                    d.s(b" sub=");
+                    d.s(if dbg_rc == 0 { b"ok" } else { b"FAIL" });
+                    d.s(b" help=");
+                    if dbg_help < 0 {
+                        d.s(b"-");
+                    }
+                    d.dec(dbg_help.unsigned_abs() as u64);
+                    d.s(b" TL=");
+                    d.hex6(dbg_tl);
+                    d.s(b" BR=");
+                    d.hex6(dbg_br);
                     d.emit();
                 }
             }
