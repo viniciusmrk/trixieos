@@ -1,0 +1,16 @@
+[package]
+name = "navegador"
+version = "0.1.0"
+edition = "2021"
+description = "Navegador TrixieOS: HTTP sobre o servico TCP/IP (syscalls 110-121), render HTML proprio"
+
+[dependencies]
+trixie-irongfx = { path = "../irongfx" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+debug = false
