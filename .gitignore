@@ -50,3 +50,4 @@ kernel/rust/igpu/target-pic/
 /BOOTX64.EFI
 /embed.cfg
 /grub.cfg
+kernel/rust/nete1000/target-mod/

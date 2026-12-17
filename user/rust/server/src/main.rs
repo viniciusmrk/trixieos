@@ -508,38 +508,55 @@ fn draw_net_icon(desk: &mut FxSurface, w_scr: i32) {
     } else {
         0x6B7280
     };
-    // Cabo ethernet + plug RJ45 (icone "com fio"): cabo a esquerda,
-    // corpo do plug com 2 pinos de contato, LED de link embaixo.
-    // Online: verde; DHCP: ambar; offline: cinza + risco vermelho.
+    // Cabo ethernet + plug RJ45 (icone "com fio"), desenho caprichado:
+    // cabo com alivio de tensao -> conector com aba (clip) -> face com
+    // 3 pinos dourados -> LED de link com brilho. Cores por estado.
     let _ = (cx, cy);
-    let ix = x + 3;
+    let ix = x + 2;
     let iy = 3;
+    let body: u32 = 0x4A5361;
+    let body_hi: u32 = 0x5D6879;
+    let body_lo: u32 = 0x343B47;
     let led: u32 = if online {
         0x34C759
     } else if connecting {
         0xF5A623
     } else {
-        0x3A3F4A
+        0x5B6472
     };
     unsafe {
-        // cabo
-        trixie_irongfx::fx_fill(desk, ix, iy + 8, 7, 3, col);
-        // alivio de tensao
-        trixie_irongfx::fx_fill(desk, ix + 7, iy + 7, 3, 5, col);
-        // pinos metalicos
-        trixie_irongfx::fx_fill(desk, ix + 12, iy + 3, 2, 3, 0xC0C8D0);
-        trixie_irongfx::fx_fill(desk, ix + 15, iy + 3, 2, 3, 0xC0C8D0);
-        // corpo do plug
-        trixie_irongfx::fx_fill(desk, ix + 10, iy + 6, 8, 7, col);
-        trixie_irongfx::fx_fill(desk, ix + 11, iy + 5, 6, 1, col);
-        // corpo: sombra inferior
-        trixie_irongfx::fx_fill(desk, ix + 10, iy + 12, 8, 1, led);
-        // LED de link
-        trixie_irongfx::fx_fill(desk, ix + 12, iy + 14, 3, 3, led);
+        // cabo (com leve curva: 2 fileiras)
+        trixie_irongfx::fx_fill(desk, ix, iy + 10, 6, 2, 0x2F3540);
+        trixie_irongfx::fx_fill(desk, ix + 5, iy + 9, 2, 2, 0x2F3540);
+        // alivio de tensao (manga cinza)
+        trixie_irongfx::fx_fill(desk, ix + 6, iy + 7, 4, 6, 0x8B95A5);
+        trixie_irongfx::fx_fill(desk, ix + 6, iy + 7, 4, 1, 0xA7B1C1);
+        // corpo do conector (chanfrado): topo/base em degraus
+        trixie_irongfx::fx_fill(desk, ix + 10, iy + 6, 9, 8, body);
+        trixie_irongfx::fx_fill(desk, ix + 11, iy + 5, 7, 1, body_hi);
+        trixie_irongfx::fx_fill(desk, ix + 10, iy + 14, 9, 1, body_lo);
+        // aba/clip em cima
+        trixie_irongfx::fx_fill(desk, ix + 12, iy + 3, 5, 2, body_hi);
+        // face frontal (onde encaixa) + pinos dourados
+        trixie_irongfx::fx_fill(desk, ix + 19, iy + 7, 2, 6, body_lo);
+        trixie_irongfx::fx_fill(desk, ix + 19, iy + 8, 1, 1, 0xE8C35A);
+        trixie_irongfx::fx_fill(desk, ix + 19, iy + 10, 1, 1, 0xE8C35A);
+        trixie_irongfx::fx_fill(desk, ix + 19, iy + 12, 1, 1, 0xE8C35A);
+        // brilho no corpo (aresta superior interna)
+        trixie_irongfx::fx_fill(desk, ix + 11, iy + 6, 6, 1, body_hi);
+        // LED de link com halo
+        trixie_irongfx::fx_fill(desk, ix + 12, iy + 15, 5, 1, 0x1A1E26);
+        if online || connecting {
+            trixie_irongfx::fx_fill(desk, ix + 11, iy + 16, 5, 3, if online { 0x1F5E33 } else { 0x5E4410 });
+            trixie_irongfx::fx_fill(desk, ix + 12, iy + 17, 3, 1, led);
+        } else {
+            trixie_irongfx::fx_fill(desk, ix + 12, iy + 16, 3, 2, led);
+        }
         if !online && !connecting {
+            // sem link: risco vermelho sobre o conector
             let mut k = 0;
-            while k < 12 {
-                trixie_irongfx::fx_fill(desk, ix + 7 + k, iy + 15 - k, 2, 2, 0xE5484D);
+            while k < 13 {
+                trixie_irongfx::fx_fill(desk, ix + 7 + k, iy + 16 - k, 2, 2, 0xE5484D);
                 k += 1;
             }
         }

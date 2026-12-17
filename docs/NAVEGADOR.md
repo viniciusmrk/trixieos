@@ -22,12 +22,16 @@ serviço TCP/IP do kernel (syscalls 110–121).
 ## HTTPS (TLS 1.2, `navegador/src/tls.rs`)
 
 Implementação própria (no_std) de TLS 1.2 com
-`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`:
+`ECDHE-RSA` e `ECDHE-ECDSA` + `AES_128_GCM_SHA256` (o ServerHello
+decide; certificado/chave do servidor RSA ou EC P-256):
 
 - primitivas: SHA-256 (constantes derivadas em runtime), HMAC/PRF,
-  AES-128, GCM, X25519 (RFC 7748) e RSA PKCS#1 v1.5;
-- handshake: ClientHello → ServerHello/Certificate/ServerKeyExchange
-  (assinatura verificada com a chave do cert) /ServerHelloDone →
+  AES-128, GCM, X25519 (RFC 7748), RSA PKCS#1 v1.5 e ECDSA P-256
+  (FIPS 186-4, verificação);
+- handshake: ClientHello (cifras C02B/C02F; grupos x25519 +
+  secp256r1 só p/ compatibilidade de cert) →
+  ServerHello/Certificate/ServerKeyExchange (assinatura RSA ou
+  ECDSA verificada com a chave do cert) /ServerHelloDone →
   CKE → CCS → Finished (ambos os lados verificados);
 - records: nonce implícito (salt) + explícito, AAD com o comprimento
   do plaintext, sequência por estado de cifra (recomeça no CCS).
@@ -46,7 +50,9 @@ Sem TLS 1.3, OCSP/CRL, ou renegociação.
   `[KLOG] BROWSER nav <url>` e `[KLOG] BROWSER ok status=<n> bytes=<m>`
   (ou `BROWSER erro ...`) — visível no boot.log.
 - Sem JavaScript, CSS, imagens, download, abas, cookie jar.
-- Home embutida: `http://example.com/`.
+- Home embutida: `http://www.google.com/` (o redirect p/ https e'
+  seguido); clicar na barra de endereco pre-preenche
+  `www.google.com` para edicao.
 
 ## Testes
 

@@ -1496,7 +1496,7 @@ pub extern "C" fn _start() -> ! {
         b.set_status(b"Iniciando...");
         blog(b"[KLOG] BROWSER iniciado\n");
         // pagina inicial
-        let home = b"http://example.com/\0";
+        let home = b"http://www.google.com/\0";
         let home = &home[..home.len() - 1];
         b.set_addr(home);
         let mut last_mb = 0i32;
@@ -1564,6 +1564,11 @@ pub extern "C" fn _start() -> ! {
             if click {
                 let ax = 140;
                 if my >= 4 && my < 24 && mx >= ax && mx < w - 8 {
+                    if !b.addr_focus {
+                        // edicao do link comeca pronta em www.google.com
+                        // (pedido do usuario); cliques seguintes so focam
+                        b.set_addr(b"www.google.com");
+                    }
                     b.addr_focus = true;
                 } else if mx >= 6 && mx < 64 && my >= 4 && my < 24 {
                     // Voltar

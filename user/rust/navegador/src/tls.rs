@@ -782,7 +782,7 @@ fn mulmod(a: &[u64; 64], b: &[u64; 64], m: &[u64; 64]) -> [u64; 64] {
         }
         let bit = (prod[idx / 64] >> (idx % 64)) & 1;
         rem[0] |= bit;
-        if big_cmp(&rem, m) != core::cmp::Ordering::Less {
+        if carry != 0 || big_cmp(&rem, m) != core::cmp::Ordering::Less {
             rem = big_sub_nocheck(&rem, m);
         }
     }
@@ -922,6 +922,10 @@ pub struct CertInfo {
     pub san_dns_len: [usize; 4],
     pub san_ip: [[u8; 4]; 2],
     pub san_ip_n: usize,
+    /// 0 = RSA (modulus/exponent), 1 = EC P-256 (ec_x/ec_y)
+    pub key_kind: u8,
+    pub ec_x: [u8; 32],
+    pub ec_y: [u8; 32],
 }
 impl CertInfo {
     fn new() -> Self {
@@ -941,6 +945,9 @@ impl CertInfo {
             san_dns_len: [0; 4],
             san_ip: [[0; 4]; 2],
             san_ip_n: 0,
+            key_kind: 0,
+            ec_x: [0; 32],
+            ec_y: [0; 32],
         }
     }
 }
@@ -1040,14 +1047,38 @@ pub fn parse_cert(der: &[u8]) -> Option<CertInfo> {
     }
     {
         let mut sp = 0usize;
-        if der_read(spki, &mut sp)?.0 != 0x30 {
+        let (atag, alg, _as2, _an2) = der_read(spki, &mut sp)?;
+        if atag != 0x30 {
             return None; // alg
         }
+        let mut ap = 0usize;
+        let (otag, koid, _os3, _on3) = der_read(alg, &mut ap)?;
+        if otag != 0x06 {
+            return None;
+        }
+        // id-ecPublicKey = 1.2.840.10045.2.1
+        let is_ec = oid_bytes_eq(koid, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]);
         let (btag, bits, _bs, _bn) = der_read(spki, &mut sp)?;
         if btag != 0x03 || bits.is_empty() {
             return None;
         }
         let pubkey = &bits[1..];
+        if is_ec {
+            // curva: 2o OID do alg deve ser prime256v1 (1.2.840.10045.3.1.7)
+            let (ct, cuid, _cs, _cn) = der_read(alg, &mut ap)?;
+            if ct != 0x06 || !oid_bytes_eq(cuid, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]) {
+                return None;
+            }
+            // BIT STRING: 04 || X(32) || Y(32)
+            if pubkey.len() != 65 || pubkey[0] != 0x04 {
+                return None;
+            }
+            ci.ec_x.copy_from_slice(&pubkey[1..33]);
+            ci.ec_y.copy_from_slice(&pubkey[33..65]);
+            ci.key_kind = 1;
+            parse_extensions(tbs, &mut tp, &mut ci);
+            return Some(ci);
+        }
         let mut pp = 0usize;
         let (ktag, rsakey, _ks, _kn) = der_read(pubkey, &mut pp)?;
         if ktag != 0x30 {
@@ -1250,6 +1281,7 @@ fn eq_ci_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 const OID_SHA256_RSA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+const OID_ECDSA_SHA256: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
 
 /// Verifica cadeia: cada cert assinado pela chave do proximo;
 /// o ultimo e' ancorado como confianca (v1: sem raiz publica).
@@ -1268,16 +1300,28 @@ pub fn verify_chain(certs: &[&[u8]], host: &[u8], host_ip: Option<u32>) -> Optio
     for i in 0..certs.len() - 1 {
         let cert = parsed[i].as_ref()?;
         let issuer = parsed[i + 1].as_ref()?;
-        if !oid_bytes_eq(&cert.sig_alg_oid[..cert.sig_alg_len], &OID_SHA256_RSA) {
-            return None;
-        }
         let digest = sha256(&cert.tbs[..cert.tbs_len]);
-        let ok = rsa_verify_exp_mod(
-            &issuer.modulus[..issuer.modulus_len],
-            issuer.exponent,
-            &cert.sig[..cert.sig_len],
-            &digest,
-        );
+        let sigalg = &cert.sig_alg_oid[..cert.sig_alg_len];
+        let ok = if oid_bytes_eq(sigalg, &OID_SHA256_RSA) {
+            issuer.key_kind == 0
+                && rsa_verify_exp_mod(
+                    &issuer.modulus[..issuer.modulus_len],
+                    issuer.exponent,
+                    &cert.sig[..cert.sig_len],
+                    &digest,
+                )
+        } else if oid_bytes_eq(sigalg, &OID_ECDSA_SHA256) {
+            if issuer.key_kind != 1 {
+                false
+            } else {
+                match parse_ecdsa_sig(&cert.sig[..cert.sig_len]) {
+                    Some((r, sg)) => ecdsa_p256_verify(&issuer.ec_x, &issuer.ec_y, &r, &sg, &digest),
+                    None => false,
+                }
+            }
+        } else {
+            false
+        };
         if !ok {
             return None;
         }
@@ -1287,6 +1331,380 @@ pub fn verify_chain(certs: &[&[u8]], host: &[u8], host_ip: Option<u32>) -> Optio
         return None;
     }
     Some(certs.len())
+}
+
+
+// ================= P-256 / ECDSA verify =================
+// Usado p/ certificados/chaves EC (ex.: www.google.com: leaf com
+// chave P-256; a cadeia dele assina em RSA). Curva NIST P-256
+// (SP 800-186): y^2 = x^3 - 3x + b mod p.
+type U256 = [u64; 4]; // little-endian
+
+const P256_P: U256 = [0xFFFF_FFFF_FFFF_FFFF, 0x0000_0000_FFFF_FFFF, 0x0000_0000_0000_0000, 0xFFFF_FFFF_0000_0001];
+const P256_N: U256 = [0xF3B9_CAC2_FC63_2551, 0xBCE6_FAAD_A717_9E84, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_0000_0000];
+const P256_GX: U256 = [0xF4A1_3945_D898_C296, 0x7703_7D81_2DEB_33A0, 0xF8BC_E6E5_63A4_40F2, 0x6B17_D1F2_E12C_4247];
+const P256_GY: U256 = [0xCBB6_4068_37BF_51F5, 0x2BCE_3357_6B31_5ECE, 0x8EE7_EB4A_7C0F_9E16, 0x4FE3_42E2_FE1A_7F9B];
+const P256_B: U256 = [0x3BCE_3C3E_27D2_604B, 0x651D_06B0_CC53_B0F6, 0xB3EB_BD55_7698_86BC, 0x5AC6_35D8_AA3A_93E7];
+
+fn u256_from_be(bytes: &[u8]) -> U256 {
+    // ate' 32 bytes big-endian -> 4 limbs LE
+    let mut r = [0u64; 4];
+    let n = bytes.len().min(32);
+    let b = &bytes[bytes.len() - n..];
+    for i in 0..n {
+        let bitpos = (n - 1 - i) * 8;
+        r[bitpos / 64] |= (b[i] as u64) << (bitpos % 64);
+    }
+    r
+}
+fn u256_to_be(a: &U256, out: &mut [u8]) {
+    for i in 0..32.min(out.len()) {
+        let bitpos = (31 - i) * 8;
+        out[i] = (a[bitpos / 64] >> (bitpos % 64)) as u8;
+    }
+}
+fn u256_is_zero(a: &U256) -> bool {
+    a.iter().all(|&x| x == 0)
+}
+fn u256_cmp(a: &U256, b: &U256) -> core::cmp::Ordering {
+    for i in (0..4).rev() {
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i]);
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+fn u256_sub(a: &U256, b: &U256) -> U256 {
+    let mut r = [0u64; 4];
+    let mut borrow: i128 = 0;
+    for i in 0..4 {
+        let t = a[i] as i128 - b[i] as i128 - borrow;
+        if t < 0 {
+            r[i] = (t + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            r[i] = t as u64;
+            borrow = 0;
+        }
+    }
+    r
+}
+fn u256_add_carry(a: &U256, b: &U256) -> (U256, u64) {
+    let mut r = [0u64; 4];
+    let mut carry: u128 = 0;
+    for i in 0..4 {
+        let t = a[i] as u128 + b[i] as u128 + carry;
+        r[i] = t as u64;
+        carry = t >> 64;
+    }
+    (r, carry as u64)
+}
+/// a*b mod m (256 bits). Produto escolar + reducao bit a bit.
+fn mod_mul256(a: &U256, b: &U256, m: &U256) -> U256 {
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry: u128 = 0;
+        for j in 0..4 {
+            let v = prod[i + j] as u128 + a[i] as u128 * b[j] as u128 + carry;
+            prod[i + j] = v as u64;
+            carry = v >> 64;
+        }
+        let mut k = i + 4;
+        let mut c = carry;
+        while c > 0 && k < 8 {
+            let v = prod[k] as u128 + c;
+            prod[k] = v as u64;
+            c = v >> 64;
+            k += 1;
+        }
+    }
+    let mut rem = [0u64; 4];
+    for idx in (0..512).rev() {
+        let mut carry = 0u64;
+        for i in 0..4 {
+            let nc = rem[i] >> 63;
+            rem[i] = (rem[i] << 1) | carry;
+            carry = nc;
+        }
+        rem[0] |= (prod[idx / 64] >> (idx % 64)) & 1;
+        // valor = carry*2^256 + rem; se carry ou rem >= m subtrai m
+        // (mod 2^256 e' exato: valor - m < m < 2^256)
+        if carry != 0 || u256_cmp(&rem, m) != core::cmp::Ordering::Less {
+            rem = u256_sub(&rem, m);
+        }
+    }
+    rem
+}
+fn mod_inv256(a: &U256, m: &U256) -> U256 {
+    // m primo: a^(m-2)
+    let e = u256_sub(m, &[2, 0, 0, 0]);
+    let mut result = [1u64, 0, 0, 0];
+    let mut started = false;
+    for i in (0..256).rev() {
+        if started {
+            result = mod_mul256(&result, &result, m);
+        }
+        if (e[i / 64] >> (i % 64)) & 1 == 1 {
+            if started {
+                result = mod_mul256(&result, a, m);
+            } else {
+                result = *a;
+                started = true;
+            }
+        }
+    }
+    result
+}
+/// Helpers de campo P-256 (mod p) com reducao correta.
+fn fadd(a: &U256, b: &U256) -> U256 {
+    // soma em 5 limbs e subtrai p (garante < p)
+    let mut t = [0u64; 5];
+    let mut carry: u128 = 0;
+    for i in 0..4 {
+        let v = a[i] as u128 + b[i] as u128 + carry;
+        t[i] = v as u64;
+        carry = v >> 64;
+    }
+    t[4] = carry as u64;
+    let p_ = P256_P;
+    let orig = [t[0], t[1], t[2], t[3]];
+    let mut borrow: i128 = 0;
+    for i in 0..5 {
+        let pi = if i < 4 { p_[i] as i128 } else { 0 };
+        let d = t[i] as i128 - pi - borrow;
+        if d < 0 {
+            t[i] = (d + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            t[i] = d as u64;
+            borrow = 0;
+        }
+    }
+    // a+b < p: a subtracao pegou emprestado -> a soma original e' a resposta
+    if borrow != 0 {
+        return orig;
+    }
+    [t[0], t[1], t[2], t[3]]
+}
+fn fsub(a: &U256, b: &U256) -> U256 {
+    // a + p - b
+    let mut t = [0u64; 5];
+    let mut carry: u128 = 0;
+    for i in 0..4 {
+        let v = a[i] as u128 + P256_P[i] as u128 + carry;
+        t[i] = v as u64;
+        carry = v >> 64;
+    }
+    t[4] = carry as u64;
+    let mut borrow: i128 = 0;
+    for i in 0..5 {
+        let bi = if i < 4 { b[i] as i128 } else { 0 };
+        let d = t[i] as i128 - bi - borrow;
+        if d < 0 {
+            t[i] = (d + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            t[i] = d as u64;
+            borrow = 0;
+        }
+    }
+    // t < 2p: se o topo estourou ou t >= p, subtrai p de novo
+    let mut r = [t[0], t[1], t[2], t[3]];
+    if t[4] != 0 || u256_cmp(&r, &P256_P) != core::cmp::Ordering::Less {
+        r = u256_sub(&r, &P256_P);
+    }
+    r
+}
+fn fmul(a: &U256, b: &U256) -> U256 {
+    mod_mul256(a, b, &P256_P)
+}
+fn fadd3(a: &U256, b: &U256, c: &U256) -> U256 {
+    fadd(&fadd(a, b), c)
+}
+fn fsum(a: &U256, b: &U256) -> U256 {
+    fadd(a, b)
+}
+#[derive(Clone, Copy)]
+struct Jac {
+    x: U256,
+    y: U256,
+    z: U256,
+}
+const JAC_INF: Jac = Jac {
+    x: [0; 4],
+    y: [0; 4],
+    z: [0; 4],
+};
+fn jac_is_inf(p: &Jac) -> bool {
+    u256_is_zero(&p.z)
+}
+fn jac_double(q: &Jac) -> Jac {
+    if jac_is_inf(q) {
+        return JAC_INF;
+    }
+    let delta = fmul(&q.z, &q.z);
+    let gamma = fmul(&q.y, &q.y);
+    let beta = fmul(&q.x, &gamma);
+    let t1 = fsub(&q.x, &delta);
+    let t2 = fadd(&q.x, &delta);
+    let m = fmul(&t1, &t2);
+    let alpha = fadd3(&m, &m, &m);
+    // X3 = alpha^2 - 8*beta
+    let b2 = fadd(&beta, &beta);
+    let b4 = fadd(&b2, &b2);
+    let b8 = fadd(&b4, &b4);
+    let x3 = fsub(&fmul(&alpha, &alpha), &b8);
+    // Z3 = (Y+Z)^2 - gamma - delta
+    let yz = fadd(&q.y, &q.z);
+    let z3 = fsub(&fsub(&fmul(&yz, &yz), &gamma), &delta);
+    // Y3 = alpha*(4*beta - X3) - 8*gamma^2
+    let t = fsub(&b4, &x3);
+    // 8*gamma^2: g2 = gamma^2 e mais 3 dobragens (2,4,8)
+    let g2 = fmul(&gamma, &gamma);
+    let g4 = fadd(&g2, &g2);
+    let g8 = fadd(&g4, &g4);
+    let g16 = fadd(&g8, &g8);
+    let y3 = fsub(&fmul(&alpha, &t), &g16);
+    Jac { x: x3, y: y3, z: z3 }
+}
+fn jac_add(q: &Jac, r: &Jac) -> Jac {
+    if jac_is_inf(q) {
+        return *r;
+    }
+    if jac_is_inf(r) {
+        return *q;
+    }
+    let z1z1 = fmul(&q.z, &q.z);
+    let z2z2 = fmul(&r.z, &r.z);
+    let u1 = fmul(&q.x, &z2z2);
+    let u2 = fmul(&r.x, &z1z1);
+    let s1 = fmul(&fmul(&q.y, &r.z), &z2z2);
+    let s2 = fmul(&fmul(&r.y, &q.z), &z1z1);
+    let h = fsub(&u2, &u1);
+    let rr = fsub(&s2, &s1);
+    if u256_is_zero(&h) {
+        return if u256_is_zero(&rr) { jac_double(q) } else { JAC_INF };
+    }
+    let hh = fmul(&h, &h);
+    let hhh = fmul(&hh, &h);
+    let v = fmul(&u1, &hh);
+    // X3 = r^2 - HHH - 2V
+    let v2 = fadd(&v, &v);
+    let x3 = fsub(&fsub(&fmul(&rr, &rr), &hhh), &v2);
+    // Y3 = r*(V - X3) - S1*HHH
+    let y3 = fsub(&fmul(&rr, &fsub(&v, &x3)), &fmul(&s1, &hhh));
+    // Z3 = Z1*Z2*H
+    let z3 = fmul(&fmul(&q.z, &r.z), &h);
+    Jac { x: x3, y: y3, z: z3 }
+}
+fn p256_scalar_mul(point: &(U256, U256), k: &U256) -> Option<(U256, U256)> {
+    let base = Jac {
+        x: point.0,
+        y: point.1,
+        z: [1, 0, 0, 0],
+    };
+    let mut acc = JAC_INF;
+    for i in (0..256).rev() {
+        acc = jac_double(&acc);
+        if (k[i / 64] >> (i % 64)) & 1 == 1 {
+            acc = jac_add(&acc, &base);
+        }
+    }
+    if jac_is_inf(&acc) {
+        return None;
+    }
+    let zi = mod_inv256(&acc.z, &P256_P);
+    let zi2 = mod_mul256(&zi, &zi, &P256_P);
+    let zi3 = mod_mul256(&zi2, &zi, &P256_P);
+    Some((
+        mod_mul256(&acc.x, &zi2, &P256_P),
+        mod_mul256(&acc.y, &zi3, &P256_P),
+    ))
+}
+fn p256_on_curve(x: &U256, y: &U256) -> bool {
+    // y^2 == x^3 - 3x + b (mod p)
+    let y2 = fmul(y, y);
+    let x3 = fmul(&fmul(x, x), x);
+    let x2 = fadd(x, x);
+    let x3m = fadd(&x2, x);
+    let t = fsub(&x3, &x3m);
+    let rhs = fadd(&t, &P256_B);
+    y2 == rhs
+}
+
+/// ECDSA P-256 verify: Q=(qx,qy) BE 32 bytes; r,s BE; z = digest.
+pub fn ecdsa_p256_verify(qx: &[u8], qy: &[u8], r_be: &[u8], s_be: &[u8], z_be: &[u8; 32]) -> bool {
+    let qx = u256_from_be(qx);
+    let qy = u256_from_be(qy);
+    let r = u256_from_be(r_be);
+    let s = u256_from_be(s_be);
+    let n = P256_N;
+    if u256_is_zero(&r) || u256_is_zero(&s) {
+        return false;
+    }
+    if u256_cmp(&r, &n) != core::cmp::Ordering::Less || u256_cmp(&s, &n) != core::cmp::Ordering::Less {
+        return false;
+    }
+    if !p256_on_curve(&qx, &qy) {
+        return false;
+    }
+    let z_raw = u256_from_be(z_be);
+    let z = if u256_cmp(&z_raw, &n) != core::cmp::Ordering::Less { u256_sub(&z_raw, &n) } else { z_raw };
+    let w = mod_inv256(&s, &n);
+    let u1 = mod_mul256(&z, &w, &n);
+    let u2 = mod_mul256(&r, &w, &n);
+    let p1 = p256_scalar_mul(&(P256_GX, P256_GY), &u1);
+    let p2 = p256_scalar_mul(&(qx, qy), &u2);
+    let sum = match (p1, p2) {
+        (Some(a), Some(b)) => {
+            let ja = Jac { x: a.0, y: a.1, z: [1, 0, 0, 0] };
+            let jb = Jac { x: b.0, y: b.1, z: [1, 0, 0, 0] };
+            let s = jac_add(&ja, &jb);
+            if jac_is_inf(&s) {
+                return false;
+            }
+            let zi = mod_inv256(&s.z, &P256_P);
+            let zi2 = mod_mul256(&zi, &zi, &P256_P);
+            Some(mod_mul256(&s.x, &zi2, &P256_P))
+        }
+        (Some(a), None) => Some(a.0),
+        (None, Some(b)) => Some(b.0),
+        (None, None) => None,
+    };
+    match sum {
+        Some(x) => {
+            let xmod = if u256_cmp(&x, &n) != core::cmp::Ordering::Less { u256_sub(&x, &n) } else { x };
+            // x pode ser >= 2n em teoria; subtrai de novo
+            let xmod = if u256_cmp(&xmod, &n) != core::cmp::Ordering::Less { u256_sub(&xmod, &n) } else { xmod };
+            xmod == r
+        }
+        None => false,
+    }
+}
+
+/// Assinatura ECDSA em DER (SEQUENCE{INTEGER r, INTEGER s}).
+pub fn parse_ecdsa_sig(der: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+    let mut pos = 0usize;
+    let (tag, seq, _s, _n) = der_read(der, &mut pos)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut sp = 0usize;
+    let (t1, rv, _rs, _rn) = der_read(seq, &mut sp)?;
+    let (t2, sv, _ss, _sn) = der_read(seq, &mut sp)?;
+    if t1 != 0x02 || t2 != 0x02 {
+        return None;
+    }
+    let mut r = [0u8; 32];
+    let mut s = [0u8; 32];
+    let rv = rv.strip_prefix(&[0]).unwrap_or(rv);
+    let sv = sv.strip_prefix(&[0]).unwrap_or(sv);
+    if rv.len() > 32 || sv.len() > 32 {
+        return None;
+    }
+    r[32 - rv.len()..].copy_from_slice(rv);
+    s[32 - sv.len()..].copy_from_slice(sv);
+    Some((r, s))
 }
 
 // ================= TLS 1.2 =================
@@ -1303,6 +1721,7 @@ pub struct Tls {
     cseq: u64,
     sseq: u64,
     pub cipher_name: &'static str,
+    cipher: u16,
     pub chain_len: usize,
     pub cert_host: [u8; 64],
     pub cert_host_len: usize,
@@ -1478,7 +1897,9 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
     o += 32;
     ch[o] = 0; // session id vazio
     o += 1;
-    put16b(&mut ch, o, 2);
+    put16b(&mut ch, o, 4); // 2 suites: ECDHE_ECDSA e ECDHE_RSA (AES128-GCM-SHA256)
+    o += 2;
+    put16b(&mut ch, o, 0xC02B);
     o += 2;
     put16b(&mut ch, o, 0xC02F);
     o += 2;
@@ -1507,15 +1928,19 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
         ext[eo..eo + sname_len].copy_from_slice(host);
         eo += sname_len;
     }
-    // supported_groups: x25519 (29)
+    // supported_groups: x25519 (29) p/ o ECDHE + secp256r1 (23) p/
+    // compatibilidade com certificados EC P-256 (a selecao de cert do
+    // servidor exige a curva do cert na lista; o ECDHE usa a 1a).
     {
         put16b(&mut ext, eo, 10);
         eo += 2;
+        put16b(&mut ext, eo, 6);
+        eo += 2;
         put16b(&mut ext, eo, 4);
         eo += 2;
-        put16b(&mut ext, eo, 2);
-        eo += 2;
         put16b(&mut ext, eo, 29);
+        eo += 2;
+        put16b(&mut ext, eo, 23);
         eo += 2;
     }
     // ec_point_formats: uncompressed
@@ -1529,21 +1954,22 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
         ext[eo] = 0;
         eo += 1;
     }
-    // signature_algorithms: rsa_pkcs1_sha256 (0401), sha384 (0501)
+    // signature_algorithms: ecdsa/rsa x sha256/384
     {
         put16b(&mut ext, eo, 13);
         eo += 2;
-        put16b(&mut ext, eo, 6);
+        put16b(&mut ext, eo, 10);
         eo += 2;
-        put16b(&mut ext, eo, 4);
+        put16b(&mut ext, eo, 8);
         eo += 2;
-        put16b(&mut ext, eo, 0x0401);
-        eo += 2;
-        put16b(&mut ext, eo, 0x0501);
-        eo += 2;
+        for alg in [0x0401u16, 0x0403, 0x0501, 0x0503] {
+            put16b(&mut ext, eo, alg);
+            eo += 2;
+        }
     }
-    // layout do body: versao2|random32|sid1|cipherlen2|cipher2|comp2|extlen2|ext
-    let ext_off = body_start + 2 + 32 + 1 + 2 + 2 + 2 + 2;
+    // extensoes comecam logo apos o placeholder de 2 bytes (posicao
+    // corrente de o), independente do numero de cipher suites.
+    let ext_off = o + 2;
     put16b(&mut ch, ext_off - 2, eo as u16);
     ch[ext_off..ext_off + eo].copy_from_slice(&ext[..eo]);
     o = ext_off + eo;
@@ -1566,7 +1992,8 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
         siv: [0; 4],
         cseq: 0,
         sseq: 0,
-        cipher_name: "ECDHE-RSA-AES128GCM-SHA256",
+        cipher_name: "ECDHE-RSA/ECDSA-AES128GCM-SHA256",
+        cipher: 0xC02F,
         chain_len: 0,
         cert_host: [0; 64],
         cert_host_len: 0,
@@ -1642,9 +2069,10 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
                         return Err("ServerHello curto");
                     }
                     let cipher = ((body[35 + sid_len] as u16) << 8) | body[36 + sid_len] as u16;
-                    if cipher != 0xC02F {
+                    if cipher != 0xC02F && cipher != 0xC02B {
                         return Err("cipher nao suportado");
                     }
+                    conn.cipher = cipher;
                     conn.server_random.copy_from_slice(&body[2..34]);
                     got_sh = true;
                 }
@@ -1690,8 +2118,8 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
                     let sig_alg = ((body[4 + klen] as u16) << 8) | body[5 + klen] as u16;
                     let sig_len = ((body[6 + klen] as usize) << 8) | body[7 + klen] as usize;
                     let sig = &body[8 + klen..];
-                    if sig_alg != 0x0401 || sig.len() < sig_len {
-                        return Err("sig alg (so' rsa-sha256 v1)");
+                    if (sig_alg != 0x0401 && sig_alg != 0x0403) || sig.len() < sig_len {
+                        return Err("sig alg SKE nao suportado");
                     }
                     // verifica com a chave do leaf (certs[0])
                     let leaf = match parse_cert(&certs_der[0][..cert_lens[0]]) {
@@ -1703,12 +2131,24 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
                     signed[32..64].copy_from_slice(&conn.server_random);
                     signed[64..64 + 4 + klen].copy_from_slice(&body[..4 + klen]);
                     let digest = sha256(&signed[..64 + 4 + klen]);
-                    let ok = rsa_verify_exp_mod(
-                        &leaf.modulus[..leaf.modulus_len],
-                        leaf.exponent,
-                        &sig[..sig_len],
-                        &digest,
-                    );
+                    let ok = if sig_alg == 0x0401 {
+                        leaf.key_kind == 0
+                            && rsa_verify_exp_mod(
+                                &leaf.modulus[..leaf.modulus_len],
+                                leaf.exponent,
+                                &sig[..sig_len],
+                                &digest,
+                            )
+                    } else {
+                        if leaf.key_kind != 1 {
+                            false
+                        } else {
+                            match parse_ecdsa_sig(&sig[..sig_len]) {
+                                Some((r, sg)) => ecdsa_p256_verify(&leaf.ec_x, &leaf.ec_y, &r, &sg, &digest),
+                                None => false,
+                            }
+                        }
+                    };
                     if !ok {
                         return Err("assinatura SKE invalida");
                     }
