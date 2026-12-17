@@ -618,7 +618,7 @@ fn is_render_cpu(cpu: i32) -> bool {
     n > 1 && cpu == n - 1
 }
 
-const KSTACK_PAGES: u32 = 4;
+const KSTACK_PAGES: u32 = 16; // 64KB: cadeias profundas (present/recover/self-test) + IRQ aninhada
 
 fn alloc_kstack(pages_out: *mut u32) -> *mut u8 {
     let base = pmm::alloc_pages_rust(KSTACK_PAGES);
