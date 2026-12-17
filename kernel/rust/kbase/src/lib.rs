@@ -34,6 +34,8 @@ mod kstring;
 mod lapic;
 mod logapp;
 mod module;
+mod net;
+mod net_shim;
 mod pci;
 mod pic;
 mod pmm;

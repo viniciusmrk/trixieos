@@ -1,0 +1,13 @@
+[package]
+name = "nettest"
+version = "0.1.0"
+edition = "2021"
+description = "nettest TrixieOS: bateria do servico TCP/IP (syscalls 110-121), veredito no boot.log"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+debug = false

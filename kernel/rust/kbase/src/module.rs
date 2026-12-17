@@ -74,6 +74,7 @@ struct KernelApi {
     mmio_unmap: usize,
     igpu_register: usize,
     igpu_report_blt: usize,
+    net_register: usize,
 }
 
 static mut G_API: KernelApi = KernelApi {
@@ -92,11 +93,13 @@ static mut G_API: KernelApi = KernelApi {
     mmio_unmap: 0,
     igpu_register: 0,
     igpu_report_blt: 0,
+    net_register: 0,
 };
 
 extern "C" {
     fn igpu_module_register(t: *const u8);
     fn igpu_module_report_blt(ok: i32);
+    fn net_module_register(t: *const u8);
     fn vfs_is_mounted() -> i32;
     fn vfs_stat(path: *const u8, st: *mut VfsStat) -> i32;
     fn vfs_read(path: *const u8, buf: *mut u8, max: usize) -> i32;
@@ -163,6 +166,9 @@ extern "C" fn api_igpu_register(t: *const u8) {
 extern "C" fn api_igpu_report_blt(ok: i32) {
     unsafe { igpu_module_report_blt(ok) }
 }
+extern "C" fn api_net_register(t: *const u8) {
+    unsafe { net_module_register(t) }
+}
 
 fn kernel_api_init() {
     unsafe {
@@ -181,6 +187,7 @@ fn kernel_api_init() {
         G_API.mmio_unmap = api_mmio_unmap as usize;
         G_API.igpu_register = api_igpu_register as usize;
         G_API.igpu_report_blt = api_igpu_report_blt as usize;
+        G_API.net_register = api_net_register as usize;
     }
 }
 

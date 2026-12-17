@@ -943,8 +943,53 @@ pub extern "C" fn _start() -> ! {
                     };
                     scat(&mut ln, fmts);
                     ln2(&mut fxs, 348, &ln, 0x8892A0);
+                    // --- Rede (servico TCP/IP, syscall 120) ---
+                    {
+                        #[repr(C)]
+                        #[derive(Clone, Copy, Default)]
+                        struct NetInfo {
+                            ip: u32, mask: u32, gw: u32, dns: u32,
+                            mac: [u8; 6], link: u8, drv: u8, dhcp: u8, rsv: u8,
+                            rx_pkts: u32, tx_pkts: u32, rx_bytes: u32, tx_bytes: u32,
+                        }
+                        let mut ni = NetInfo::default();
+                        let _ = sc(120, &mut ni as *mut NetInfo as i64, 0, 0, 0, 0, 0);
+                        ln = [0u8; 160];
+                        if ni.drv == 0 {
+                            scat(&mut ln, b"Rede: sem NIC (e1000 .drv)\0");
+                            ln2(&mut fxs, 366, &ln, 0x8892A0);
+                        } else if ni.ip == 0 {
+                            scat(&mut ln, b"Rede: link \0");
+                            scat(&mut ln, if ni.link != 0 { b"up, aguardando DHCP...\0" } else { b"down\0" });
+                            ln2(&mut fxs, 366, &ln, 0x8892A0);
+                        } else {
+                            scat(&mut ln, b"Rede: \0");
+                            let oct = |ln: &mut [u8; 160], v: u32| {
+                                let mut nb2 = [0u8; 24];
+                                u2s(v, &mut nb2);
+                                scat(ln, &nb2);
+                            };
+                            oct(&mut ln, (ni.ip >> 24) & 0xFF);
+                            scat(&mut ln, b".\0");
+                            oct(&mut ln, (ni.ip >> 16) & 0xFF);
+                            scat(&mut ln, b".\0");
+                            oct(&mut ln, (ni.ip >> 8) & 0xFF);
+                            scat(&mut ln, b".\0");
+                            oct(&mut ln, ni.ip & 0xFF);
+                            scat(&mut ln, if ni.dhcp != 0 { b" (DHCP) \0" } else { b" (estatico) \0" });
+                            scat(&mut ln, b"RX \0");
+                            let mut nb2 = [0u8; 24];
+                            u2s(ni.rx_pkts, &mut nb2);
+                            scat(&mut ln, &nb2);
+                            scat(&mut ln, b" TX \0");
+                            let mut nb3 = [0u8; 24];
+                            u2s(ni.tx_pkts, &mut nb3);
+                            scat(&mut ln, &nb3);
+                            ln2(&mut fxs, 366, &ln, 0x34C759);
+                        }
+                    }
                 }
-                y = 366;
+                y = 384;
             }
 
             if tab == 1 {

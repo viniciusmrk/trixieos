@@ -473,6 +473,79 @@ fn drive_scan() {
     }
 }
 
+/// Icone de rede na topbar (ao lado do relogio): cabo RJ45 verde =
+/// online, ambar = DHCP em curso, cinza+risco = offline (sem NIC
+/// ou link down). Fonte: syscall 120 (net_info).
+fn draw_net_icon(desk: &mut FxSurface, w_scr: i32) {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct NetInfo {
+        ip: u32,
+        mask: u32,
+        gw: u32,
+        dns: u32,
+        mac: [u8; 6],
+        link: u8,
+        drv: u8,
+        dhcp: u8,
+        rsv: u8,
+        rx_pkts: u32,
+        tx_pkts: u32,
+        rx_bytes: u32,
+        tx_bytes: u32,
+    }
+    let mut ni = NetInfo::default();
+    unsafe { sc(120, &mut ni as *mut NetInfo as i64, 0, 0, 0, 0, 0) };
+    let x = w_scr - 62 - 30;
+    fill_rounded(desk, x, 3, 26, TOPBAR_H - 6, 6, 0x1A1E26);
+    let (cx, cy) = (x + 13, 3 + (TOPBAR_H - 6) / 2 + 5); // centro do ponto wifi
+    let online = ni.drv != 0 && ni.link != 0 && ni.ip != 0;
+    let connecting = ni.drv != 0 && ni.link != 0 && ni.ip == 0;
+    let col: u32 = if online {
+        0x34C759
+    } else if connecting {
+        0xF5A623
+    } else {
+        0x6B7280
+    };
+    // Cabo ethernet + plug RJ45 (icone "com fio"): cabo a esquerda,
+    // corpo do plug com 2 pinos de contato, LED de link embaixo.
+    // Online: verde; DHCP: ambar; offline: cinza + risco vermelho.
+    let _ = (cx, cy);
+    let ix = x + 3;
+    let iy = 3;
+    let led: u32 = if online {
+        0x34C759
+    } else if connecting {
+        0xF5A623
+    } else {
+        0x3A3F4A
+    };
+    unsafe {
+        // cabo
+        trixie_irongfx::fx_fill(desk, ix, iy + 8, 7, 3, col);
+        // alivio de tensao
+        trixie_irongfx::fx_fill(desk, ix + 7, iy + 7, 3, 5, col);
+        // pinos metalicos
+        trixie_irongfx::fx_fill(desk, ix + 12, iy + 3, 2, 3, 0xC0C8D0);
+        trixie_irongfx::fx_fill(desk, ix + 15, iy + 3, 2, 3, 0xC0C8D0);
+        // corpo do plug
+        trixie_irongfx::fx_fill(desk, ix + 10, iy + 6, 8, 7, col);
+        trixie_irongfx::fx_fill(desk, ix + 11, iy + 5, 6, 1, col);
+        // corpo: sombra inferior
+        trixie_irongfx::fx_fill(desk, ix + 10, iy + 12, 8, 1, led);
+        // LED de link
+        trixie_irongfx::fx_fill(desk, ix + 12, iy + 14, 3, 3, led);
+        if !online && !connecting {
+            let mut k = 0;
+            while k < 12 {
+                trixie_irongfx::fx_fill(desk, ix + 7 + k, iy + 15 - k, 2, 2, 0xE5484D);
+                k += 1;
+            }
+        }
+    }
+}
+
 fn draw_drive_icon(desk: &mut FxSurface, i: i32, w_scr: i32) {
     let x = w_scr - 84;
     let y = TOPBAR_H + 18 + i * 90;
@@ -1362,7 +1435,7 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                     if sec_changed && ndmg < 20 {
-                        dmg_rects[ndmg] = [w_scr - 62, 0, 62, TOPBAR_H + 2];
+                        dmg_rects[ndmg] = [w_scr - 96, 0, 96, TOPBAR_H + 2];
                         ndmg += 1;
                     }
                     if hov_changed {
@@ -1489,6 +1562,7 @@ pub extern "C" fn _start() -> ! {
                 }
                 fill_rounded(&mut desk, w_scr - 62, 3, 54, TOPBAR_H - 6, 6, 0x1A1E26);
                 put_str(&mut desk, w_scr - 52, 4, clk.as_ptr(), 0xECECEC, 0x1A1E26);
+                draw_net_icon(&mut desk, w_scr);
                 }
 
                 for di in 0..NDRV {

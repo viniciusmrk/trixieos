@@ -82,7 +82,7 @@ $(KERNEL_FLAT): $(KERNEL_STAGE1)
 $(KERNEL_BIN): $(KERNEL_FLAT) scripts/gen_initramfs.py | dirs
 	@mkdir -p $(RAMDISK_ROOT)
 	cp $(KERNEL_FLAT) $(RAMDISK_ROOT)/kernel.bin
-	@printf 'sata/ahci\nusb/xhci-ehci\ndriver/gpu/intel-HSW-GPU.drv\nvideo/basicgfx\ninput/keyboard\ninput/ps2mouse\n' > $(RAMDISK_ROOT)/drivers.txt
+	@printf 'sata/ahci\nusb/xhci-ehci\ndriver/gpu/intel-HSW-GPU.drv\nnet/e1000.drv\nvideo/basicgfx\ninput/keyboard\ninput/ps2mouse\n' > $(RAMDISK_ROOT)/drivers.txt
 	python3 scripts/gen_initramfs.py $(RAMDISK_ROOT) $@
 	@echo "Kernel BIN (ramdisk): $(KERNEL_BIN)"
 
@@ -173,6 +173,18 @@ $(BUILD)/intel-HSW-GPU.elf: $(RS_IGPU_MOD_LIB)
 
 $(BUILD)/intel-HSW-GPU.drv: $(BUILD)/intel-HSW-GPU.elf scripts/mk_drv.py | dirs
 	python3 scripts/mk_drv.py $(BUILD)/intel-HSW-GPU.elf $@ intel-HSW-GPU
+
+# Miniport de rede e1000 (82540EM/QEMU): mesmo contrato attic do igpu.
+RS_E1000_DIR := kernel/rust/nete1000
+RS_E1000_MOD_LIB := $(RS_E1000_DIR)/target-mod/x86_64-unknown-none/release/libtrixie_e1000.a
+$(RS_E1000_MOD_LIB): $(RS_E1000_DIR)/src/lib.rs $(RS_E1000_DIR)/Cargo.toml
+	cd $(RS_E1000_DIR) && CARGO_TARGET_DIR="$(CURDIR)/$(RS_E1000_DIR)/target-mod" RUSTFLAGS="-C code-model=small -C lto=off" $(CARGO_BIN) build --release --target x86_64-unknown-none
+
+$(BUILD)/e1000.elf: $(RS_E1000_MOD_LIB)
+	ld --emit-relocs -z noexecstack -Ttext=0x0 -e module_entry --undefined=module_entry -o $@ $(RS_E1000_MOD_LIB)
+
+$(BUILD)/e1000.drv: $(BUILD)/e1000.elf scripts/mk_drv.py | dirs
+	python3 scripts/mk_drv.py $(BUILD)/e1000.elf $@ e1000-net
 
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) $(RS_LIBS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) --start-group $(RS_LIBS) --end-group -o $@

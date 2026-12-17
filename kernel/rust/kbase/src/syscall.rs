@@ -153,6 +153,16 @@ struct FxCaps2 {
     reserved: [u32; 2],
 }
 
+/// Endereco de rede dos syscalls 111/112/115/116/118:
+/// ip como (a<<24)|(b<<16)|(c<<8)|d; porta em ordem do host.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NetSockAddr {
+    ip: u32,
+    port: u16,
+    _pad: u16,
+}
+
 const FX_OP_COPY: u32 = 1;
 const FX_OP_FILL: u32 = 2;
 const FX_OP_PRESENT: u32 = 3;
@@ -3072,6 +3082,180 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 irongfx_present_pending();
                 0
+            }
+            // ---- rede (servico TCP/IP do kernel, docs/REDE.md) ----
+            // fd de rede e' namespace proprio (0..7), separado dos fds de arquivo.
+            110 => {
+                // socket(kind: 1=stream, 2=dgram)
+                let kind = (*f).rdi as u8;
+                let r = crate::net::net_socket_create(kind);
+                if r < 0 { (-1i64) as u64 } else { r as u64 }
+            }
+            111 => {
+                // bind(fd, sockaddr*)
+                let fd = (*f).rdi as i32;
+                let a = (*f).rsi as *const NetSockAddr;
+                if a.is_null() {
+                    return (-1i64) as u64;
+                }
+                touch_user_range(a as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                let sa = unsafe { *a };
+                let r = crate::net::net_bind(fd, sa.ip, sa.port);
+                if r != 0 { (-1i64) as u64 } else { 0 }
+            }
+            112 => {
+                // connect(fd, sockaddr*, timeout_ms)
+                let fd = (*f).rdi as i32;
+                let a = (*f).rsi as *const NetSockAddr;
+                if a.is_null() {
+                    return (-1i64) as u64;
+                }
+                touch_user_range(a as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                let sa = unsafe { *a };
+                let r = crate::net::net_connect(fd, sa.ip, sa.port, (*f).rdx as u32);
+                if r != 0 { (-1i64) as u64 } else { 0 }
+            }
+            113 => {
+                // send(fd, buf, len)
+                let fd = (*f).rdi as i32;
+                let buf = (*f).rsi as *const u8;
+                let len = (*f).rdx as usize;
+                if buf.is_null() || len == 0 || len > 65536 {
+                    return (-1i64) as u64;
+                }
+                touch_user_range(buf as u64, len as u64);
+                let kb = heap::kmalloc(len) as *mut u8;
+                if kb.is_null() {
+                    return (-1i64) as u64;
+                }
+                unsafe { core::ptr::copy_nonoverlapping(buf, kb, len) };
+                let r = crate::net::net_send(fd, kb, len);
+                heap::kfree(kb);
+                if r < 0 { (-1i64) as u64 } else { r as u64 }
+            }
+            114 => {
+                // recv(fd, buf, len, timeout_ms) -> n (0 = EOF)
+                let fd = (*f).rdi as i32;
+                let buf = (*f).rsi as *mut u8;
+                let len = (*f).rdx as usize;
+                let timeout_ms = (*f).r10 as u32;
+                if buf.is_null() || len == 0 || len > 65536 {
+                    return (-1i64) as u64;
+                }
+                touch_user_range(buf as u64, len as u64);
+                let kb = heap::kmalloc(len) as *mut u8;
+                if kb.is_null() {
+                    return (-1i64) as u64;
+                }
+                let r = crate::net::net_recv(fd, kb, len, timeout_ms);
+                if r > 0 {
+                    unsafe { core::ptr::copy_nonoverlapping(kb, buf, r as usize) };
+                }
+                heap::kfree(kb);
+                if r < 0 { (-1i64) as u64 } else { r as u64 }
+            }
+            115 => {
+                // sendto(fd, buf, len, sockaddr*)
+                let fd = (*f).rdi as i32;
+                let buf = (*f).rsi as *const u8;
+                let len = (*f).rdx as usize;
+                let a = (*f).r10 as *const NetSockAddr;
+                if buf.is_null() || a.is_null() || len > 65536 {
+                    return (-1i64) as u64;
+                }
+                touch_user_range(buf as u64, len as u64);
+                touch_user_range(a as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                let sa = unsafe { *a };
+                let kb = heap::kmalloc(if len == 0 { 1 } else { len }) as *mut u8;
+                if kb.is_null() {
+                    return (-1i64) as u64;
+                }
+                if len > 0 {
+                    unsafe { core::ptr::copy_nonoverlapping(buf, kb, len) };
+                }
+                let r = crate::net::net_sendto(fd, kb, len, sa.ip, sa.port);
+                heap::kfree(kb);
+                if r != 0 { (-1i64) as u64 } else { len as u64 }
+            }
+            116 => {
+                // recvfrom(fd, buf, len, sockaddr_out*, timeout_ms) -> n
+                let fd = (*f).rdi as i32;
+                let buf = (*f).rsi as *mut u8;
+                let len = (*f).rdx as usize;
+                let aout = (*f).r10 as *mut NetSockAddr;
+                let timeout_ms = (*f).r8 as u32;
+                if buf.is_null() || len == 0 || len > 65536 {
+                    return (-1i64) as u64;
+                }
+                touch_user_range(buf as u64, len as u64);
+                if !aout.is_null() {
+                    touch_user_range(aout as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                }
+                let kb = heap::kmalloc(len) as *mut u8;
+                if kb.is_null() {
+                    return (-1i64) as u64;
+                }
+                let (mut fip, mut fport) = (0u32, 0u16);
+                let r = crate::net::net_recvfrom(fd, kb, len, &mut fip, &mut fport, timeout_ms);
+                if r > 0 {
+                    unsafe { core::ptr::copy_nonoverlapping(kb, buf, r as usize) };
+                    if !aout.is_null() {
+                        unsafe {
+                            (*aout).ip = fip;
+                            (*aout).port = fport;
+                            (*aout)._pad = 0;
+                        }
+                    }
+                }
+                heap::kfree(kb);
+                if r < 0 { (-1i64) as u64 } else { r as u64 }
+            }
+            117 => {
+                // listen(fd)
+                let r = crate::net::net_listen((*f).rdi as i32);
+                if r != 0 { (-1i64) as u64 } else { 0 }
+            }
+            118 => {
+                // accept(fd, sockaddr_out*, timeout_ms) -> novo fd
+                let fd = (*f).rdi as i32;
+                let aout = (*f).rsi as *mut NetSockAddr;
+                let timeout_ms = (*f).rdx as u32;
+                if !aout.is_null() {
+                    touch_user_range(aout as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                }
+                let (mut fip, mut fport) = (0u32, 0u16);
+                let r = crate::net::net_accept(fd, &mut fip, &mut fport, timeout_ms);
+                if r < 0 {
+                    return (-1i64) as u64;
+                }
+                if !aout.is_null() {
+                    unsafe {
+                        (*aout).ip = fip;
+                        (*aout).port = fport;
+                        (*aout)._pad = 0;
+                    }
+                }
+                r as u64
+            }
+            119 => {
+                // net_close(fd)
+                let r = crate::net::net_close_sock((*f).rdi as i32);
+                if r != 0 { (-1i64) as u64 } else { 0 }
+            }
+            120 => {
+                // net_info(out NetInfo*)
+                let o = (*f).rdi as *mut crate::net::NetInfo;
+                if o.is_null() {
+                    return (-1i64) as u64;
+                }
+                touch_user_range(o as u64, core::mem::size_of::<crate::net::NetInfo>() as u64);
+                crate::net::net_info(o);
+                0
+            }
+            121 => {
+                // net_ping(ip, timeout_ms) -> rtt_ms ou -1
+                let r = crate::net::net_ping((*f).rdi as u32, (*f).rsi as u32);
+                if r < 0 { (-1i64) as u64 } else { r as u64 }
             }
             _ => {
                 serial::swrite(b"[KLOG] unknown syscall\n\0".as_ptr());

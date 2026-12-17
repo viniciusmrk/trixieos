@@ -26,6 +26,9 @@ make -j4
 make build/intel-HSW-GPU.drv
 mkdir -p "$STAGE/system/driver/gpu"
 cp build/intel-HSW-GPU.drv "$STAGE/system/driver/gpu/intel-HSW-GPU.drv"
+make build/e1000.drv
+mkdir -p "$STAGE/system/driver/net"
+cp build/e1000.drv "$STAGE/system/driver/net/e1000.drv"
 objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 
@@ -57,6 +60,10 @@ cp user/rust/logsvc/target/x86_64-unknown-none/release/logsvc "$STAGE/system/ser
 (cd user/rust/gputest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/gputest falhou" >&2; exit 1; }
 cp user/rust/gputest/target/x86_64-unknown-none/release/gputest "$STAGE/system/servidor-grafico/bin/gputest"
+# nettest: bateria do servico TCP/IP (roda 1x/boot, veredito no boot.log).
+(cd user/rust/nettest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
+  || { echo "ERRO: cargo build de user/rust/nettest falhou" >&2; exit 1; }
+cp user/rust/nettest/target/x86_64-unknown-none/release/nettest "$STAGE/system/servidor-grafico/bin/nettest"
 
 mkdir -p "$STAGE/system/kernel"
 cp build/kernel.stripped.elf "$STAGE/system/kernel/kernel.elf"

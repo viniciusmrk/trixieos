@@ -90,6 +90,9 @@ extern "C" {
     fn usb_poll();
     fn usb_auto_detect();
     fn usb_service_start();
+    fn net_service_start();
+    fn net_init();
+    fn net_load_module(path: *const u8) -> i32;
     fn usb_xhci_present() -> i32;
     fn usb_ehci_present() -> i32;
     fn usb_xhci_ports() -> i32;
@@ -512,6 +515,17 @@ extern "C" fn gputest_launcher() {
     ) == 0
     {
         serial::swrite(b"[KLOG] gputest iniciado (disco)\n\0".as_ptr());
+    }
+}
+
+extern "C" fn nettest_launcher() {
+    sched::sched_sleep_ms(14000);
+    if syscall::proc_exec(
+        b"/system/servidor-grafico/bin/nettest\0".as_ptr(),
+        core::ptr::null(),
+    ) == 0
+    {
+        serial::swrite(b"[KLOG] nettest iniciado (disco)\n\0".as_ptr());
     }
 }
 
@@ -982,6 +996,7 @@ pub extern "C" fn kmain(magic: u32, info_addr: u32) {
             smp::smp_init();
             boot_step(b"SMP: OK\0".as_ptr(), 0x007C_FC00);
             usb_service_start();
+            net_service_start();
         }
         {
             let mut n = [0u8; 8];
@@ -1018,8 +1033,10 @@ pub extern "C" fn kmain(magic: u32, info_addr: u32) {
             serial::swrite(b"\n\0".as_ptr());
         }
         module::module_register_loader(driver::SUB_GPU, Some(igpu_load_module));
+        module::module_register_loader(driver::SUB_NET, Some(net_load_module));
         module::module_load_scan(b"/system/driver\0".as_ptr());
         igpu_init(if cmdline_has_token(find_cmdline(info_addr as *const u8), b"igpu_blt=0\0".as_ptr()) { 0 } else { 1 });
+        net_init();
         boot_step(b"iGPU probe: OK\0".as_ptr(), 0x007C_FC00);
         console::console_init(
             G_FB.addr,
@@ -1076,6 +1093,7 @@ pub extern "C" fn kmain(magic: u32, info_addr: u32) {
             }
             sched::sched_spawn(Some(logsvc_launcher), b"logsvc-launch\0".as_ptr());
             sched::sched_spawn(Some(gputest_launcher), b"gputest-launch\0".as_ptr());
+            sched::sched_spawn(Some(nettest_launcher), b"nettest-launch\0".as_ptr());
         }
         if desktop_up {
             serial::swrite(b"[KLOG] desktop no ar; kernel-main estacionado (shell de debug desligado)\n\0".as_ptr());
