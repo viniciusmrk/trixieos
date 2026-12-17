@@ -498,36 +498,6 @@ fn draw_net_icon(desk: &mut FxSurface, w_scr: i32) {
     unsafe { sc(120, &mut ni as *mut NetInfo as i64, 0, 0, 0, 0, 0) };
     let x = w_scr - 62 - 30;
     fill_rounded(desk, x, 3, 26, TOPBAR_H - 6, 6, 0x1A1E26);
-    // IP textual a esquerda do icone (sempre que houver)
-    if ni.ip != 0 {
-        let mut ipt = [0u8; 20];
-        let mut n = 0usize;
-        for (k, shift) in [24u32, 16, 8, 0].iter().enumerate() {
-            let mut v = (ni.ip >> shift) & 0xFF;
-            let mut digs = [0u8; 3];
-            let mut dn = 0usize;
-            if v == 0 {
-                digs[0] = b'0';
-                dn = 1;
-            }
-            while v > 0 {
-                digs[dn] = b'0' + (v % 10) as u8;
-                dn += 1;
-                v /= 10;
-            }
-            while dn > 0 {
-                dn -= 1;
-                ipt[n] = digs[dn];
-                n += 1;
-            }
-            if k < 3 {
-                ipt[n] = b'.';
-                n += 1;
-            }
-        }
-        ipt[n] = 0;
-        put_str(desk, x - 8 * n as i32 - 6, 4, ipt.as_ptr(), 0xB8C2CE, 0x101216);
-    }
     let (cx, cy) = (x + 13, 3 + (TOPBAR_H - 6) / 2 + 5); // centro do ponto wifi
     let online = ni.drv != 0 && ni.link != 0 && ni.ip != 0;
     let connecting = ni.drv != 0 && ni.link != 0 && ni.ip == 0;
@@ -538,55 +508,38 @@ fn draw_net_icon(desk: &mut FxSurface, w_scr: i32) {
     } else {
         0x6B7280
     };
-    // Cabo ethernet + plug RJ45 (icone "com fio"), desenho caprichado:
-    // cabo com alivio de tensao -> conector com aba (clip) -> face com
-    // 3 pinos dourados -> LED de link com brilho. Cores por estado.
+    // Icone estilo Windows 11 (wired): monitor com o cabo/plugue a
+    // direita. Online: branco com plugue verde; conectando: ambar;
+    // offline: cinza com risco vermelho. Monocromatico e fino.
     let _ = (cx, cy);
-    let ix = x + 2;
-    let iy = 3;
-    let body: u32 = 0x4A5361;
-    let body_hi: u32 = 0x5D6879;
-    let body_lo: u32 = 0x343B47;
-    let led: u32 = if online {
+    let ix = x + 3;
+    let iy = 6;
+    let fg: u32 = if online || connecting { 0xD6DCE4 } else { 0x6B7280 };
+    let acc: u32 = if online {
         0x34C759
     } else if connecting {
         0xF5A623
     } else {
-        0x5B6472
+        0x4A5361
     };
     unsafe {
-        // cabo (com leve curva: 2 fileiras)
-        trixie_irongfx::fx_fill(desk, ix, iy + 10, 6, 2, 0x2F3540);
-        trixie_irongfx::fx_fill(desk, ix + 5, iy + 9, 2, 2, 0x2F3540);
-        // alivio de tensao (manga cinza)
-        trixie_irongfx::fx_fill(desk, ix + 6, iy + 7, 4, 6, 0x8B95A5);
-        trixie_irongfx::fx_fill(desk, ix + 6, iy + 7, 4, 1, 0xA7B1C1);
-        // corpo do conector (chanfrado): topo/base em degraus
-        trixie_irongfx::fx_fill(desk, ix + 10, iy + 6, 9, 8, body);
-        trixie_irongfx::fx_fill(desk, ix + 11, iy + 5, 7, 1, body_hi);
-        trixie_irongfx::fx_fill(desk, ix + 10, iy + 14, 9, 1, body_lo);
-        // aba/clip em cima
-        trixie_irongfx::fx_fill(desk, ix + 12, iy + 3, 5, 2, body_hi);
-        // face frontal (onde encaixa) + pinos dourados
-        trixie_irongfx::fx_fill(desk, ix + 19, iy + 7, 2, 6, body_lo);
-        trixie_irongfx::fx_fill(desk, ix + 19, iy + 8, 1, 1, 0xE8C35A);
-        trixie_irongfx::fx_fill(desk, ix + 19, iy + 10, 1, 1, 0xE8C35A);
-        trixie_irongfx::fx_fill(desk, ix + 19, iy + 12, 1, 1, 0xE8C35A);
-        // brilho no corpo (aresta superior interna)
-        trixie_irongfx::fx_fill(desk, ix + 11, iy + 6, 6, 1, body_hi);
-        // LED de link com halo
-        trixie_irongfx::fx_fill(desk, ix + 12, iy + 15, 5, 1, 0x1A1E26);
-        if online || connecting {
-            trixie_irongfx::fx_fill(desk, ix + 11, iy + 16, 5, 3, if online { 0x1F5E33 } else { 0x5E4410 });
-            trixie_irongfx::fx_fill(desk, ix + 12, iy + 17, 3, 1, led);
-        } else {
-            trixie_irongfx::fx_fill(desk, ix + 12, iy + 16, 3, 2, led);
-        }
+        // monitor: moldura rounded 11x8
+        fill_rounded(desk, ix, iy, 11, 8, 2, fg);
+        trixie_irongfx::fx_fill(desk, ix + 2, iy + 2, 7, 4, 0x101216);
+        // pe do monitor
+        trixie_irongfx::fx_fill(desk, ix + 3, iy + 8, 5, 1, fg);
+        trixie_irongfx::fx_fill(desk, ix + 2, iy + 9, 7, 1, fg);
+        // cabo saindo da direita
+        trixie_irongfx::fx_fill(desk, ix + 11, iy + 3, 3, 2, fg);
+        // plugue (RJ45 pequeno)
+        trixie_irongfx::fx_fill(desk, ix + 14, iy + 2, 2, 4, fg);
+        // pino/led de estado no plugue
+        trixie_irongfx::fx_fill(desk, ix + 15, iy + 3, 1, 2, acc);
         if !online && !connecting {
-            // sem link: risco vermelho sobre o conector
+            // sem internet: risco sobre o monitor
             let mut k = 0;
-            while k < 13 {
-                trixie_irongfx::fx_fill(desk, ix + 7 + k, iy + 16 - k, 2, 2, 0xE5484D);
+            while k < 10 {
+                trixie_irongfx::fx_fill(desk, ix + 1 + k, iy + 8 - k, 2, 2, 0xE5484D);
                 k += 1;
             }
         }
@@ -1482,7 +1435,7 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                     if sec_changed && ndmg < 20 {
-                        dmg_rects[ndmg] = [w_scr - 96 - 8 * 16 - 6, 0, 96 + 8 * 16 + 6, TOPBAR_H + 2];
+                        dmg_rects[ndmg] = [w_scr - 96, 0, 96, TOPBAR_H + 2];
                         ndmg += 1;
                     }
                     if hov_changed {
