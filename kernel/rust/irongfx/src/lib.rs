@@ -1784,10 +1784,14 @@ fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
         }
         irongfx_emit_copy(basicgfx_back_ggtt(), basicgfx_back_pitch(), ix0, iy0, src_ggtt, (*wb).pitch, sx, sy, iw, ih);
         let wf = irongfx_end_fence();
-        if wf == 0 || irongfx_wait_fence(wf) == 0 {
+        if wf == 0 {
             gpu_win_cpu_incr();
             return 0;
         }
+        // Sem wait por blit: o anel BCS e' FIFO e o present (sincrono)
+        // espera a fence dele no topo — blits anteriores ja' completaram
+        // por construcao. Esperar aqui serializava a composicao inteira
+        // (arrastar janela lento, HW #1069).
         gpu_win_blits_incr();
         if LOGGED_OK == 0 {
             LOGGED_OK = 1;
