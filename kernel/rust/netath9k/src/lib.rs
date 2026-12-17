@@ -204,7 +204,9 @@ fn ath9k_f0(bus: u8, slot: u8, func: u8) -> i32 {
         // WA de PCIe (ath9k hw.c: WARegVal = AR_WA | bits 14 e 17)
         let mut wa = rd(AR_WA) | WA_D3_L1_DISABLE | WA_ASPM_TIMER_BASED_DISABLE;
         // AR9565 (SREV version2 = 0x2C0): WA bit22 (ath9k hw.c)
-        if ((rd(AR_SREV) >> 12) & 0xFFF) == 0x2C0 {
+        // AR9565: version2 observado no HW (09:00.0) = 0x2CC
+        // (ath9k: AR_SREV_9565 -> AR_WA_BIT22)
+        if ((rd(AR_SREV) >> 12) & 0xFFF) == 0x2CC {
             wa |= 1 << 22;
         }
         wr(AR_WA, wa);
@@ -300,6 +302,8 @@ fn ath9k_scan_and_f0() -> i32 {
                 sl(b" (168C:\0".as_ptr());
                 shex32(dev as u32);
                 sl(b") pci=\0".as_ptr());
+                sdec(bus as i32);
+                sl(b":\0".as_ptr());
                 sdec(slot as i32);
                 sl(b":\0".as_ptr());
                 sdec(func as i32);
