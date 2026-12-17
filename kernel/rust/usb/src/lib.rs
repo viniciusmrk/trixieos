@@ -48,6 +48,33 @@ fn zero(out: *mut u8, n: usize) {
 static mut MS_FX: i32 = 0;
 static mut MS_FY: i32 = 0;
 
+/// Ganho+resto fracionario compartilhado (boot e generico):
+/// tiers por magnitude (|d|<=3: 1.0x, <=8: 1.5x, senao 2.25x).
+fn ms_apply_gain(dx0: i32, dy0: i32) -> (i32, i32) {
+    unsafe {
+        let mag = dx0.checked_abs().unwrap_or(0) + dy0.checked_abs().unwrap_or(0);
+        let gain = if mag <= 3 {
+            100
+        } else if mag <= 8 {
+            150
+        } else {
+            225
+        };
+        let sx = dx0.wrapping_mul(gain).wrapping_add(MS_FX);
+        let sy = dy0.wrapping_mul(gain).wrapping_add(MS_FY);
+        let adx = sx / 100;
+        let ady = sy / 100;
+        MS_FX = sx - adx * 100;
+        MS_FY = sy - ady * 100;
+        (adx, ady)
+    }
+}
+
+fn ms_pack(btn: u64, adx: i32, ady: i32) -> i64 {
+    // mascara via u16: sinal nao pode vazar p/ os campos vizinhos
+    (((adx as i16 as u16) as u64) << 8 | ((ady as i16 as u16) as u64) << 32 | (btn & 7)) as i64
+}
+
 /// Decodifica um report de mouse HID de >=3 bytes.
 /// Retorna pacote: btn nos bits 0..2, dx (i16) em 8..24,
 /// dy (i16) em 32..48 — ja com o ganho do C aplicado.
@@ -63,22 +90,8 @@ pub unsafe extern "C" fn rs_usb_ms_decode(r: *const u8) -> i64 {
         let btn = r.read() & 7;
         let dx0 = r.add(1).read() as i8 as i32;
         let dy0 = r.add(2).read() as i8 as i32;
-        let mag = dx0.abs() + dy0.abs();
-        let gain = if mag <= 3 {
-            100
-        } else if mag <= 8 {
-            150
-        } else {
-            225
-        };
-        let sx = dx0.wrapping_mul(gain).wrapping_add(MS_FX);
-        let sy = dy0.wrapping_mul(gain).wrapping_add(MS_FY);
-        let adx = sx / 100;
-        let ady = sy / 100;
-        MS_FX = sx - adx * 100;
-        MS_FY = sy - ady * 100;
-        // mascara via u16: sinal nao pode vazar p/ os campos vizinhos
-        (((adx as i16 as u16) as u64) << 8 | ((ady as i16 as u16) as u64) << 32 | btn as u64) as i64
+        let (adx, ady) = ms_apply_gain(dx0, dy0);
+        ms_pack(btn as u64, adx, ady)
     }
 }
 
@@ -289,6 +302,302 @@ pub extern "C" fn rs_usb_speed_mps(speed: u32) -> u32 {
         64
     } else {
         8
+    }
+}
+
+/// Intervalo do EP context xHCI (spec xHCI 4.8.4 / Table 6-12):
+/// o campo e' expoente — servico a cada 2^Interval * 125us.
+/// HS/SS interrupt/isoc: clamp(bInterval,1,16)-1.
+/// FS/LS interrupt: bInterval em frames (ms) -> expoente de
+/// (bInterval*8) microframes, clamp [3,10]. Bulk/control = 0.
+/// (Passar bInterval cru, como antes, servia um mouse FS de 8ms
+/// a cada 32ms.)
+#[no_mangle]
+pub extern "C" fn rs_usb_xhci_ep_interval(speed: u32, b_interval: u32, is_interrupt: i32) -> u32 {
+    if is_interrupt == 0 || b_interval == 0 {
+        return 0;
+    }
+    if speed == 3 || speed >= 4 {
+        // HS(3)/SS(4+) interrupt: expoente direto
+        let b = b_interval.clamp(1, 16);
+        b - 1
+    } else {
+        // FS(1)/LS(2) e desconhecido: frames -> microframes
+        let v = b_interval.saturating_mul(8);
+        let mut e = 0u32;
+        while (1u32 << (e + 1)) <= v && e < 30 {
+            e += 1;
+        }
+        e.clamp(3, 10)
+    }
+}
+
+// ---------------- HID: report descriptor generico (mouse) ----------------
+// Layout (16 bytes): [0]=1 valido | [1]=report_id (0 se nenhum)
+// [2]=x_off [3]=x_bits [4]=x_signed | [5]=y_off [6]=y_bits
+// [7]=y_signed | [8]=btn_off [9]=btn_bits | resto 0.
+
+fn hid_get_bits(r: *const u8, len: u16, off: u32, bits: u32) -> u32 {
+    unsafe {
+        if bits == 0 || bits > 32 || r.is_null() {
+            return 0;
+        }
+        let byte_off = (off / 8) as usize;
+        let bit_off = off % 8;
+        let need = (bit_off + bits + 7) / 8;
+        if byte_off + (need as usize) > len as usize {
+            return 0;
+        }
+        let mut v: u64 = 0;
+        let mut i = 0u32;
+        while i < need {
+            v |= (r.add(byte_off + i as usize).read() as u64) << (8 * i);
+            i += 1;
+        }
+        ((v >> bit_off) & ((1u64 << bits) - 1)) as u32
+    }
+}
+
+fn hid_sign_extend(v: u32, bits: u32) -> i32 {
+    if bits == 0 || bits >= 32 {
+        return v as i32;
+    }
+    let sh = 32 - bits;
+    ((v << sh) as i32) >> sh
+}
+
+/// Parseia um HID report descriptor (short items) e extrai o layout
+/// do primeiro report com X+Y relativos (GenericDesktop 0x30/0x31),
+/// botoes (page 9) e report-id. 1 = ok (out preenchido), 0 = nao.
+/// Para em prefixo 0 (padding de fim de buffer zerado).
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_hid_parse_mouse_desc(desc: *const u8, len: u16, out: *mut u8) -> i32 {
+    if desc.is_null() || out.is_null() || len == 0 {
+        return 0;
+    }
+    unsafe {
+        zero(out, 16);
+        // estado global/local do parser
+        let mut usage_page: u32 = 0;
+        let mut logical_min: i64 = 0;
+        let mut report_size: u32 = 0;
+        let mut report_count: u32 = 0;
+        let mut report_id: u32 = 0;
+        // usos locais acumulados (cap 32 por item Input)
+        let mut usages = [0u32; 32];
+        let mut n_usages = 0usize;
+        let mut usage_min: i32 = -1;
+        let mut usage_max: i32 = -1;
+        // offsets por report-id (cap 4 ids; chave = id, 0 = sem id)
+        let mut ids = [0u32; 4];
+        let mut offs = [0u32; 4];
+        let mut cur_id: u32 = 0;
+        let mut n_ids = 1usize; // ids[0]=0 (sem report-id)
+        // layout encontrado (primeiro report completo vence)
+        let (mut fx, mut fy, mut fbtn, mut fbtn_bits, mut f_id) = (
+            (0u32, 0u32, 0i32), // (off, bits, signed)
+            (0u32, 0u32, 0i32),
+            0u32,
+            0u32,
+            0u32,
+        );
+        let (mut have_x, mut have_y) = (false, false);
+        let sx = |v: u32, sz: u32| -> i64 {
+            // valor de item com sinal conforme o tamanho em bytes
+            let v = v as u32;
+            match sz {
+                1 => (v as i8) as i64,
+                2 => (v as i16) as i64,
+                4 => (v as i32) as i64,
+                _ => v as i64,
+            }
+        };
+        let mut i = 0usize;
+        let mut end = len as usize;
+        while i < end {
+            let pfx = desc.add(i).read();
+            if pfx == 0 {
+                break; // padding/fim
+            }
+            let sz_code = (pfx & 3) as usize;
+            let sz = [0usize, 1, 2, 4][sz_code];
+            let typ = (pfx >> 2) & 3;
+            let tag = (pfx >> 4) & 0xF;
+            if i + 1 + sz > end {
+                break;
+            }
+            let mut val: u32 = 0;
+            let mut k = 0;
+            while k < sz {
+                val |= (desc.add(i + 1 + k).read() as u32) << (8 * k);
+                k += 1;
+            }
+            i += 1 + sz;
+            if typ == 1 {
+                // global
+                match tag {
+                    0x1 => usage_page = val,
+                    0x2 => logical_min = sx(val, sz as u32),
+                    0x7 => report_size = val,
+                    0x8 => report_count = val,
+                    0x9 => {
+                        report_id = val;
+                        cur_id = val;
+                        // garante slot p/ este id
+                        let mut found = false;
+                        let mut j = 0;
+                        while j < n_ids {
+                            if ids[j] == cur_id {
+                                found = true;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if !found && n_ids < 4 {
+                            ids[n_ids] = cur_id;
+                            offs[n_ids] = 0;
+                            n_ids += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if typ == 2 {
+                // local
+                match tag {
+                    0x0 => {
+                        if n_usages < 32 {
+                            usages[n_usages] = val;
+                            n_usages += 1;
+                        }
+                    }
+                    0x1 => usage_min = val as i32,
+                    0x2 => usage_max = val as i32,
+                    _ => {}
+                }
+            } else if typ == 0 && tag == 0x8 {
+                // Input: expande usos min..max se nao vieram explicitos
+                if n_usages == 0 && usage_min >= 0 && usage_max >= usage_min {
+                    let mut u = usage_min;
+                    while u <= usage_max && (n_usages as i32) < 32 {
+                        usages[n_usages] = u as u32;
+                        n_usages += 1;
+                        u += 1;
+                    }
+                }
+                let flags = val;
+                let is_variable = flags & 1 == 0;
+                let is_constant = flags & 1 != 0;
+                // offset corrente do report-id atual
+                let mut slot = 0usize;
+                {
+                    let mut j = 0;
+                    while j < n_ids {
+                        if ids[j] == cur_id {
+                            slot = j;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                let mut off = offs[slot];
+                let signed: i32 = if logical_min < 0 { 1 } else { 0 };
+                let mut f = 0u32;
+                while f < report_count {
+                    let usage = if (f as usize) < n_usages {
+                        usages[f as usize]
+                    } else {
+                        0
+                    };
+                    if is_variable && !is_constant && report_size > 0 && report_size <= 32 {
+                        if !(have_x && have_y) || cur_id == f_id {
+                            if usage_page == 1 && usage == 0x30 && !have_x {
+                                fx = (off, report_size, signed);
+                                have_x = true;
+                                f_id = cur_id;
+                            } else if usage_page == 1 && usage == 0x31 && !have_y {
+                                fy = (off, report_size, signed);
+                                have_y = true;
+                                f_id = cur_id;
+                            }
+                        }
+                        if usage_page == 9 && fbtn_bits == 0 {
+                            fbtn = off;
+                            fbtn_bits = report_size * report_count;
+                        }
+                    }
+                    off += report_size;
+                    f += 1;
+                }
+                offs[slot] = off;
+                n_usages = 0;
+                usage_min = -1;
+                usage_max = -1;
+            } else if typ == 0 {
+                // outros main (Output/Feature/Collection/End): limpa usos
+                n_usages = 0;
+                usage_min = -1;
+                usage_max = -1;
+            }
+        }
+        if !have_x || !have_y {
+            return 0;
+        }
+        out.add(0).write(1);
+        out.add(1).write(f_id as u8);
+        out.add(2).write(fx.0 as u8);
+        out.add(3).write(fx.1 as u8);
+        out.add(4).write(fx.2 as u8);
+        out.add(5).write(fy.0 as u8);
+        out.add(6).write(fy.1 as u8);
+        out.add(7).write(fy.2 as u8);
+        out.add(8).write(fbtn as u8);
+        out.add(9).write(fbtn_bits.min(255) as u8);
+        1
+    }
+}
+
+/// Decode generico de report de mouse pelo layout parseado.
+/// Layout invalido (byte0=0) cai no boot (3 bytes int8).
+/// Report-id presente e divergente -> -1 (ignorar o report).
+/// Senao, mesmo pacote de rs_usb_ms_decode (ganho aplicado).
+#[no_mangle]
+pub unsafe extern "C" fn rs_usb_ms_decode2(r: *const u8, len: u16, layout: *const u8) -> i64 {
+    if r.is_null() {
+        return -1;
+    }
+    unsafe {
+        if layout.is_null() || layout.read() == 0 {
+            if len < 3 {
+                return -1;
+            }
+            let btn = r.read() & 7;
+            let dx0 = r.add(1).read() as i8 as i32;
+            let dy0 = r.add(2).read() as i8 as i32;
+            let (adx, ady) = ms_apply_gain(dx0, dy0);
+            return ms_pack(btn as u64, adx, ady);
+        }
+        let rid = layout.add(1).read() as u32;
+        if rid != 0 && (r.read() as u32) != rid {
+            return -1;
+        }
+        let xoff = layout.add(2).read() as u32;
+        let xbits = layout.add(3).read() as u32;
+        let xs = layout.add(4).read() != 0;
+        let yoff = layout.add(5).read() as u32;
+        let ybits = layout.add(6).read() as u32;
+        let ys = layout.add(7).read() != 0;
+        let boff = layout.add(8).read() as u32;
+        let bbits = layout.add(9).read() as u32;
+        let xv = hid_get_bits(r, len, xoff, xbits);
+        let yv = hid_get_bits(r, len, yoff, ybits);
+        let dx0 = if xs { hid_sign_extend(xv, xbits) } else { xv as i32 };
+        let dy0 = if ys { hid_sign_extend(yv, ybits) } else { yv as i32 };
+        let mut btn = hid_get_bits(r, len, boff, bbits.min(8));
+        if bbits == 0 {
+            btn = (r.read() & 7) as u32;
+        }
+        let (adx, ady) = ms_apply_gain(dx0, dy0);
+        ms_pack(btn as u64, adx, ady)
     }
 }
 
@@ -560,7 +869,10 @@ pub unsafe extern "C" fn rs_usb_xhci_port_command(
             w |= (1u32 << 9) | (1u32 << 4);
             w |= (1u32 << 17) | (1u32 << 18) | (1u32 << 20) | (1u32 << 21) | (1u32 << 22) | (1u32 << 23);
             wr32(op, off, w);
-            for _ in 0..500000 {
+            // PRC (reset complete): reset USB2 dura >=50ms — margem
+            // folgada de pauses (antes 500k podia expirar em CPU
+            // rapida e prosseguir com reset ainda ativo).
+            for _ in 0..20000000 {
                 sc = rd32(op, off);
                 if sc & (1u32 << 21) != 0 {
                     break;
@@ -1280,6 +1592,16 @@ static mut MS_RING: *mut u8 = core::ptr::null_mut();
 static mut MS_BUF: *mut u8 = core::ptr::null_mut();
 static mut MS_IDX: u32 = 0;
 static mut MS_CYCLE: u8 = 1;
+/// Layout generico do mouse (report descriptor parseado; 0 = boot).
+static mut MS_LAYOUT: [u8; 16] = [0; 16];
+static mut MS_MPS: u16 = 0;
+static mut HID_MPS: u16 = 0;
+/// EP0 por slot (32): ring/idx/ciclo proprios por dispositivo.
+/// Antes um unico EP0_RING global do ultimo endereçado quebrava
+/// ep0_control de outro slot apos nova enumeracao.
+static mut EP0_RING_BY_SLOT: [*mut u8; 32] = [core::ptr::null_mut(); 32];
+static mut EP0_IDX_BY_SLOT: [u32; 32] = [0; 32];
+static mut EP0_CYC_BY_SLOT: [u8; 32] = [1; 32];
 static mut MS_X: i32 = 400;
 static mut MS_Y: i32 = 300;
 static mut MS_BTN: i32 = 0;
@@ -1348,6 +1670,18 @@ static mut EHCI_MS_POLLING: i32 = 0;
 static mut EHCI_ASYNC_HEAD: *mut u8 = core::ptr::null_mut();
 static mut EHCI_TOG_OUT: u8 = 0;
 static mut EHCI_TOG_IN: u8 = 0;
+/// Proximo endereco EHCI (antes fixo em 5: um segundo dispositivo
+/// colidia). Portas ja' enumeradas ficam em EHCI_PORT_DONE.
+static mut EHCI_NEXT_ADDR: u8 = 5;
+static mut EHCI_PORT_DONE: u16 = 0;
+
+fn ehci_alloc_addr() -> u8 {
+    unsafe {
+        let a = EHCI_NEXT_ADDR;
+        EHCI_NEXT_ADDR = if a >= 120 { 5 } else { a + 1 };
+        a
+    }
+}
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -1790,19 +2124,35 @@ fn ep0_ring_push(ring: *mut u8, idx: *mut u32, cyc: *mut u8, lo: u32, hi: u32, s
 
 fn ep0_control(slot: u8, bm_req: u8, b_req: u8, w_val: u16, w_idx: u16, w_len: u16, buf: *mut u8) -> i32 {
     unsafe {
-        if EP0_RING.is_null() || EVT_RING.is_null() {
+        // Ring EP0 do slot (fallback: global do ultimo endereçado).
+        let (ring, idxp, cycp): (*mut u8, *mut u32, *mut u8) = if (slot as usize) < 32
+            && !EP0_RING_BY_SLOT[slot as usize].is_null()
+        {
+            (
+                EP0_RING_BY_SLOT[slot as usize],
+                &mut *(&raw mut EP0_IDX_BY_SLOT[slot as usize]),
+                &mut *(&raw mut EP0_CYC_BY_SLOT[slot as usize]),
+            )
+        } else {
+            (
+                EP0_RING,
+                &mut *(&raw mut EP0_IDX),
+                &mut *(&raw mut EP0_CYCLE),
+            )
+        };
+        if ring.is_null() || EVT_RING.is_null() {
             return -1;
         }
         let buf_phys = buf as u64;
         let setup = bm_req as u32 | ((b_req as u32) << 8) | ((w_val as u32) << 16);
         let setup2 = w_idx as u32 | ((w_len as u32) << 16);
         let trt = if w_len > 0 { 3u32 << 16 } else { 0 };
-        ep0_ring_push(EP0_RING, &mut *(&raw mut EP0_IDX), &mut *(&raw mut EP0_CYCLE), setup, setup2, 8, trb_type(2) | (1 << 6) | trt);
+        ep0_ring_push(ring, idxp, cycp, setup, setup2, 8, trb_type(2) | (1 << 6) | trt);
         if w_len > 0 {
-            ep0_ring_push(EP0_RING, &mut *(&raw mut EP0_IDX), &mut *(&raw mut EP0_CYCLE), buf_phys as u32, (buf_phys >> 32) as u32, w_len as u32, trb_type(3) | (1 << 2) | (1 << 16));
+            ep0_ring_push(ring, idxp, cycp, buf_phys as u32, (buf_phys >> 32) as u32, w_len as u32, trb_type(3) | (1 << 2) | (1 << 16));
         }
         let dir = if w_len > 0 { 0 } else { 1 << 16 };
-        ep0_ring_push(EP0_RING, &mut *(&raw mut EP0_IDX), &mut *(&raw mut EP0_CYCLE), 0, 0, 0, trb_type(4) | (1 << 5) | dir);
+        ep0_ring_push(ring, idxp, cycp, 0, 0, 0, trb_type(4) | (1 << 5) | dir);
         doorbell(slot, 1);
         let xseq0 = XFER_DONE;
         for _ in 0..5000000 {
@@ -1893,6 +2243,11 @@ fn address_device(port1: u8, slot: u8) -> i32 {
             EP0_RING = ep0;
             EP0_IDX = 0;
             EP0_CYCLE = 1;
+            if (slot as usize) < 32 {
+                EP0_RING_BY_SLOT[slot as usize] = ep0;
+                EP0_IDX_BY_SLOT[slot as usize] = 0;
+                EP0_CYC_BY_SLOT[slot as usize] = 1;
+            }
             wait_ticks(2);
         }
         r
@@ -1976,10 +2331,10 @@ fn hid_rearm() {
         if HID_READY == 0 || HID_RING.is_null() || HID_BUF.is_null() {
             return;
         }
-        memset0(HID_BUF, 8);
+        memset0(HID_BUF, 16);
         let i = HID_IDX;
         HID_IDX += 1;
-        rs_usb_trb_encode(HID_RING.add(i as usize * 16), HID_BUF as u32, (HID_BUF as u64 >> 32) as u32, 8, trb_type(1) | (1 << 5) | HID_CYCLE as u32);
+        rs_usb_trb_encode(HID_RING.add(i as usize * 16), HID_BUF as u32, (HID_BUF as u64 >> 32) as u32, if HID_MPS == 0 { 8 } else { HID_MPS as u32 }, trb_type(1) | (1 << 5) | HID_CYCLE as u32);
         if HID_IDX >= CMD_RING_SIZE - 1 {
             let a = HID_RING as u64;
             rs_usb_trb_encode(HID_RING.add(31 * 16), a as u32, (a >> 32) as u32, 0, trb_type(6) | (1 << 1) | HID_CYCLE as u32);
@@ -1989,12 +2344,15 @@ fn hid_rearm() {
         doorbell(HID_SLOT, HID_DCI);
     }
 }
-fn ms_handle_report(r: *const u8) {
+fn ms_handle_report(r: *const u8, len: u16) {
     unsafe {
         if r.is_null() {
             return;
         }
-        let pk = rs_usb_ms_decode(r);
+        let pk = rs_usb_ms_decode2(r, len, MS_LAYOUT.as_ptr());
+        if pk < 0 {
+            return; // report-id divergente ou curto demais p/ o layout
+        }
         USB_MOUSE_REPORTS = USB_MOUSE_REPORTS.wrapping_add(1);
         let obtn = MS_BTN;
         MS_BTN = (pk & 7) as i32;
@@ -2043,10 +2401,10 @@ fn ms_rearm() {
         if MS_READY == 0 || MS_RING.is_null() || MS_BUF.is_null() {
             return;
         }
-        memset0(MS_BUF, 8);
+        memset0(MS_BUF, 64);
         let i = MS_IDX;
         MS_IDX += 1;
-        rs_usb_trb_encode(MS_RING.add(i as usize * 16), MS_BUF as u32, (MS_BUF as u64 >> 32) as u32, 4, trb_type(1) | (1 << 5) | MS_CYCLE as u32);
+        rs_usb_trb_encode(MS_RING.add(i as usize * 16), MS_BUF as u32, (MS_BUF as u64 >> 32) as u32, if MS_MPS == 0 { 4 } else { MS_MPS as u32 }, trb_type(1) | (1 << 5) | MS_CYCLE as u32);
         if MS_IDX >= CMD_RING_SIZE - 1 {
             let a = MS_RING as u64;
             rs_usb_trb_encode(MS_RING.add(31 * 16), a as u32, (a >> 32) as u32, 0, trb_type(6) | (1 << 1) | MS_CYCLE as u32);
@@ -2086,7 +2444,7 @@ fn handle_transfer(slot: u32, epid: u32, cc: u32, from_submit: i32) {
                 _ => DBG_MS_CCOTHER = DBG_MS_CCOTHER.wrapping_add(1),
             }
             if act == 0 {
-                ms_handle_report(MS_BUF);
+                ms_handle_report(MS_BUF, if MS_MPS == 0 { 4 } else { MS_MPS });
                 MS_RECOVER_DUE = 0;
             } else if act == 1 || act == 2 {
                 MS_RECOVER_DUE = 1;
@@ -2123,6 +2481,23 @@ fn be32(p: *const u8) -> u32 {
         ((p.read() as u32) << 24) | ((p.add(1).read() as u32) << 16) | ((p.add(2).read() as u32) << 8) | p.add(3).read() as u32
     }
 }
+/// Recuperacao BOT apos stall/falha: ClearFeature(ENDPOINT_HALT)
+/// nos dois EPs bulk (via EP0 do slot) + ResetEP xHCI. Sem isso o
+/// endpoint fica haltado e toda tentativa seguinte morre igual.
+fn msc_bot_recover() {
+    unsafe {
+        for &dci in &[MSC_DCI_IN, MSC_DCI_OUT] {
+            if dci == 0 {
+                continue;
+            }
+            let ep_addr = (((dci >> 1) & 0xF) as u16) | (((dci & 1) as u16) << 7);
+            let _ = ep0_control(MSC_SLOT, 0x02, 0x01, 0, ep_addr, 0, core::ptr::null_mut());
+            let _ = cmd_reset_ep(MSC_SLOT, dci);
+        }
+        sl(b"[KLOG] USB MSC: recover BOT (clear halt + ResetEP)\n\0");
+    }
+}
+
 fn msc_bot_exec(cb: *const u8, cb_len: u8, data: *mut u8, len: u32, dir_in: i32) -> i32 {
     unsafe {
         if MSC_READY == 0 || MSC_RING_IN.is_null() || MSC_RING_OUT.is_null() {
@@ -2146,6 +2521,7 @@ fn msc_bot_exec(cb: *const u8, cb_len: u8, data: *mut u8, len: u32, dir_in: i32)
                     bulk_xfer(MSC_SLOT, MSC_DCI_OUT, MSC_RING_OUT, &mut *(&raw mut MSC_IDX_OUT), &mut *(&raw mut MSC_CYC_OUT), p, chunk, 0)
                 };
                 if r != 0 {
+                    msc_bot_recover();
                     return -1;
                 }
                 p = p.add(chunk as usize);
@@ -2154,6 +2530,10 @@ fn msc_bot_exec(cb: *const u8, cb_len: u8, data: *mut u8, len: u32, dir_in: i32)
         }
         memset0(CSW_BUF.as_mut_ptr(), 13);
         if bulk_xfer(MSC_SLOT, MSC_DCI_IN, MSC_RING_IN, &mut *(&raw mut MSC_IDX_IN), &mut *(&raw mut MSC_CYC_IN), CSW_BUF.as_mut_ptr(), 13, 1) != 0 {
+            // CSW falhou (stall sem CSW etc): Reset Recovery da spec
+            // BOT e' o class request FF — o caminho curto equivalente
+            // aqui e' clear-halt + ResetEP nos bulk.
+            msc_bot_recover();
             return -1;
         }
         let sig = u32::from_le_bytes([CSW_BUF[0], CSW_BUF[1], CSW_BUF[2], CSW_BUF[3]]);
@@ -2413,7 +2793,45 @@ fn enumerate_port_raw(p: u8) -> i32 {
         }
         let mut e = 0;
         while e < hep_n {
-            let _ = ep0_control(slot, 0x21, 0x0B, 0, heps[e as usize].4 as u16, 0, core::ptr::null_mut());
+            let (_ea, _et, _ei, eprot2, eiface2, emps2) = heps[e as usize];
+            if eprot2 == 2 {
+                // Mouse HID: busca o report descriptor. Layout igual
+                // ao boot (X@8/Y@16 8 bits, botoes@0) -> SET_PROTOCOL
+                // boot provado. Layout diferente (16 bits, report-id,
+                // offsets) -> mantem report protocol e decodifica
+                // generico. Sem descriptor -> boot, como antes.
+                if emps2 != 0 {
+                    MS_MPS = emps2;
+                }
+                memset0(MS_LAYOUT.as_mut_ptr(), 16);
+                memset0(buf, 256);
+                let mut use_report_proto = false;
+                if ep0_control(slot, 0x81, 6, 0x2200, eiface2 as u16, 256, buf) == 0 {
+                    let mut lay = [0u8; 16];
+                    if rs_usb_hid_parse_mouse_desc(buf, 256, lay.as_mut_ptr()) == 1 {
+                        let boot_compat = lay[3] == 8
+                            && lay[6] == 8
+                            && lay[2] == 8
+                            && lay[5] == 16
+                            && lay[8] == 0
+                            && lay[1] == 0;
+                        if !boot_compat {
+                            MS_LAYOUT.copy_from_slice(&lay);
+                            use_report_proto = true;
+                            sl(b"[KLOG] USB: HID mouse report protocol (layout generico)\n\0");
+                        }
+                    }
+                }
+                if !use_report_proto {
+                    MS_LAYOUT = [0; 16];
+                    let _ = ep0_control(slot, 0x21, 0x0B, 0, eiface2 as u16, 0, core::ptr::null_mut());
+                }
+            } else {
+                if eprot2 == 1 && emps2 != 0 {
+                    HID_MPS = emps2;
+                }
+                let _ = ep0_control(slot, 0x21, 0x0B, 0, eiface2 as u16, 0, core::ptr::null_mut());
+            }
             e += 1;
         }
         let input = (ops().alloc_page)();
@@ -2435,6 +2853,11 @@ fn enumerate_port_raw(p: u8) -> i32 {
                 k += 1;
             }
         }
+        // Velocidade do slot (slotctx DW0 bits 23:20, copiado acima):
+        // necessria p/ converter o bInterval no expoente xHCI.
+        let dev_speed = unsafe {
+            ((input.add(cs as usize) as *const u32).read_volatile() >> 20) & 0xF
+        };
         let (mut new_kbd, mut new_ms) = (0i32, 0i32);
         let mut e = 0;
         while e < hep_n {
@@ -2453,7 +2876,12 @@ fn enumerate_port_raw(p: u8) -> i32 {
             memset0(ep_ring, 4096);
             let epctx = input.add(cs as usize * (dci as usize + 1));
             let etype = if eattr & 3 == 3 { if ep_in != 0 { 7 } else { 3 } } else if ep_in != 0 { 6 } else { 2 };
-            rs_usb_xhci_build_ep_ctx(epctx, 3, etype as u32, emps as u32, if eattr & 3 == 3 { einterval as u32 } else { 0 }, ep_ring as u64, ep_ring);
+            let ep_interval = if eattr & 3 == 3 {
+                rs_usb_xhci_ep_interval(dev_speed, einterval as u32, 1)
+            } else {
+                0
+            };
+            rs_usb_xhci_build_ep_ctx(epctx, 3, etype as u32, emps as u32, ep_interval, ep_ring as u64, ep_ring);
             if eprot == 1 && HID_READY == 0 {
                 HID_SLOT = slot;
                 HID_DCI = dci as u8;
@@ -2552,7 +2980,7 @@ fn enumerate_port_raw(p: u8) -> i32 {
                     HID_CYCLE = 1;
                     let ii = HID_IDX;
                     HID_IDX += 1;
-                    rs_usb_trb_encode(HID_RING.add(ii as usize * 16), HID_BUF as u32, (HID_BUF as u64 >> 32) as u32, 8, trb_type(1) | (1 << 5) | HID_CYCLE as u32);
+                    rs_usb_trb_encode(HID_RING.add(ii as usize * 16), HID_BUF as u32, (HID_BUF as u64 >> 32) as u32, if HID_MPS == 0 { 8 } else { HID_MPS as u32 }, trb_type(1) | (1 << 5) | HID_CYCLE as u32);
                     if HID_IDX >= CMD_RING_SIZE - 1 {
                         let a = HID_RING as u64;
                         rs_usb_trb_encode(HID_RING.add(31 * 16), a as u32, (a >> 32) as u32, 0, trb_type(6) | (1 << 1) | HID_CYCLE as u32);
@@ -2572,7 +3000,7 @@ fn enumerate_port_raw(p: u8) -> i32 {
                 memset0(MS_BUF, 4096);
                 let ii = MS_IDX;
                 MS_IDX += 1;
-                rs_usb_trb_encode(MS_RING.add(ii as usize * 16), MS_BUF as u32, (MS_BUF as u64 >> 32) as u32, 4, trb_type(1) | (1 << 5) | MS_CYCLE as u32);
+                rs_usb_trb_encode(MS_RING.add(ii as usize * 16), MS_BUF as u32, (MS_BUF as u64 >> 32) as u32, if MS_MPS == 0 { 4 } else { MS_MPS as u32 }, trb_type(1) | (1 << 5) | MS_CYCLE as u32);
                 if MS_IDX >= CMD_RING_SIZE - 1 {
                     let a = MS_RING as u64;
                     rs_usb_trb_encode(MS_RING.add(31 * 16), a as u32, (a >> 32) as u32, 0, trb_type(6) | (1 << 1) | MS_CYCLE as u32);
@@ -2899,7 +3327,11 @@ unsafe fn qh_r(q: *mut u8, off: usize) -> u32 {
 }
 fn ehci_wait_qtd(qtd: *mut u8, loops: i32) -> i32 {
     unsafe {
-        for _ in 0..loops {
+        // Prazo em ticks (~10ms/tick -> ~200ms), nao contagem de
+        // pauses: 2M pauses variava de ~5ms a ~200ms conforme CPU.
+        let _ = loops;
+        let t0 = stim();
+        loop {
             let tok = qtd_r(qtd, 8);
             if tok & (1 << 7) == 0 {
                 if tok & 0x7C != 0 {
@@ -2910,10 +3342,12 @@ fn ehci_wait_qtd(qtd: *mut u8, loops: i32) -> i32 {
                 }
                 return 0;
             }
+            if stim().wrapping_sub(t0) > 20 {
+                sl(b"[KLOG] EHCI qtd timeout\n\0");
+                return -1;
+            }
             pause();
         }
-        sl(b"[KLOG] EHCI qtd timeout\n\0");
-        -1
     }
 }
 fn ehci_qtd_fill(q: *mut u8, next: u32, pid: u8, len: u16, toggle: u8, buf: *mut u8) {
@@ -3333,7 +3767,39 @@ fn ehci_enumerate_hid_mouse(addr: u8) -> i32 {
             sl(b"[KLOG] USB: EHCI HID SET_CONFIG falhou\n\0");
             return -1;
         }
-        let _ = ehci_control_xfer(addr, mps0, 0x21, 0x0B, 0, iface as u16, 0, core::ptr::null_mut());
+        // Report descriptor (mesma regra do xHCI): layout == boot
+        // -> SET_PROTOCOL(0); layout diferente -> report protocol
+        // com decode generico (MS_LAYOUT).
+        MS_LAYOUT = [0; 16];
+        if mps != 0 {
+            MS_MPS = mps;
+        }
+        let dbuf = (ops().alloc_page)();
+        let mut report_proto = false;
+        if !dbuf.is_null() {
+            memset0(dbuf, 256);
+            if ehci_control_xfer(addr, mps0, 0x81, 6, 0x2200, iface as u16, 256, dbuf) == 0 {
+                let mut lay = [0u8; 16];
+                if rs_usb_hid_parse_mouse_desc(dbuf, 256, lay.as_mut_ptr()) == 1 {
+                    let boot_compat = lay[3] == 8
+                        && lay[6] == 8
+                        && lay[2] == 8
+                        && lay[5] == 16
+                        && lay[8] == 0
+                        && lay[1] == 0;
+                    if !boot_compat {
+                        MS_LAYOUT.copy_from_slice(&lay);
+                        report_proto = true;
+                        sl(b"[KLOG] USB: EHCI HID mouse report protocol (layout generico)\n\0");
+                    }
+                }
+            }
+            (ops().free_page)(dbuf);
+        }
+        if !report_proto {
+            MS_LAYOUT = [0; 16];
+            let _ = ehci_control_xfer(addr, mps0, 0x21, 0x0B, 0, iface as u16, 0, core::ptr::null_mut());
+        }
         EHCI_MS_ADDR = addr;
         EHCI_MS_EP = ep;
         EHCI_MS_MPS = if mps != 0 { mps } else { 8 };
@@ -3394,9 +3860,10 @@ fn ehci_ms_poll() {
         }
         EHCI_MS_TOG ^= 1;
         let rem = (qtd_r(qtd, 8) >> 16) & 0x7FFF;
-        if 8i32.wrapping_sub(rem as i32) >= 3 {
+        let actual = 8i32.wrapping_sub(rem as i32);
+        if actual >= 3 {
             let b = EHCI_MS_BUF.as_ptr();
-            ms_handle_report(b);
+            ms_handle_report(b, actual as u16);
         }
     }
 }
@@ -3405,6 +3872,10 @@ fn ehci_reset_port(p: u8) -> i32 {
         let r = rs_usb_ehci_port_command(EHCI_OPB, p, 1);
         if r == 2 {
             sl(b"[KLOG] USB: EHCI port nao habilitado (companheiro?)\n\0");
+        } else if r == 0 {
+            sl(b"[KLOG] USB: EHCI port reset sem CCS porta=\0");
+            sdec(p as i32 + 1);
+            sl(b"\n\0");
         }
         if r == 1 { 1 } else { 0 }
     }
@@ -3463,7 +3934,7 @@ fn ehci_hotplug_scan() {
                 p += 1;
                 continue;
             }
-            let addr = if EHCI_MSC_READY != 0 { 6 } else { 5 };
+            let addr = ehci_alloc_addr();
             if ehci_control_xfer(0, 64, 0x00, 5, addr as u16, 0, 0, core::ptr::null_mut()) != 0 {
                 p += 1;
                 continue;
@@ -3472,11 +3943,13 @@ fn ehci_hotplug_scan() {
                 pause();
             }
             if EHCI_MSC_READY == 0 && ehci_enumerate_msc(addr) == 0 {
+                EHCI_PORT_DONE |= 1u16 << p;
                 sl(b"[KLOG] USB: EHCI MSC pronto (hotplug)\n\0");
                 p += 1;
                 continue;
             }
             if EHCI_MS_READY == 0 && ehci_enumerate_hid_mouse(addr) == 0 {
+                EHCI_PORT_DONE |= 1u16 << p;
                 EHCI_MS_PORT = p + 1;
                 sl(b"[KLOG] USB: EHCI HID mouse pronto (hotplug)\n\0");
             }
@@ -3554,8 +4027,10 @@ fn ehci_probe(bus: u8, slot: u8, func: u8) {
         sl(b"[KLOG] USB: EHCI pronto ports=\0");
         sdec(EHCI_PORTS as i32);
         sl(b"\n\0");
+        // Varre TODAS as portas conectadas (nao para no 1o device):
+        // endereco alocado por dispositivo, porta marcada como feita.
         let mut p = 0u8;
-        while p < EHCI_PORTS && EHCI_MSC_READY == 0 && EHCI_MS_READY == 0 {
+        while p < EHCI_PORTS {
             let ps = ehci_rd(0x44 + (p as u32) * 4);
             if ps & 1 == 0 {
                 p += 1;
@@ -3565,18 +4040,22 @@ fn ehci_probe(bus: u8, slot: u8, func: u8) {
                 p += 1;
                 continue;
             }
-            if ehci_control_xfer(0, 64, 0x00, 5, 5, 0, 0, core::ptr::null_mut()) == 0 {
+            let addr = ehci_alloc_addr();
+            if ehci_control_xfer(0, 64, 0x00, 5, addr as u16, 0, 0, core::ptr::null_mut()) == 0 {
                 for _ in 0..500000 {
                     pause();
                 }
-                if ehci_enumerate_msc(5) == 0 {
+                if ehci_enumerate_msc(addr) == 0 {
                     sl(b"[KLOG] USB: EHCI MSC pronto\n\0");
-                    break;
-                }
-                if ehci_enumerate_hid_mouse(5) == 0 {
+                    EHCI_PORT_DONE |= 1u16 << p;
+                } else if ehci_enumerate_hid_mouse(addr) == 0 {
                     EHCI_MS_PORT = p + 1;
+                    EHCI_PORT_DONE |= 1u16 << p;
                     sl(b"[KLOG] USB: EHCI HID mouse pronto\n\0");
-                    break;
+                } else {
+                    sl(b"[KLOG] USB: EHCI porta \0");
+                    sdec(p as i32 + 1);
+                    sl(b" sem driver (MSC/HID nao casaram)\n\0");
                 }
             } else {
                 sl(b"[KLOG] USB: EHCI SET_ADDRESS falhou\n\0");
