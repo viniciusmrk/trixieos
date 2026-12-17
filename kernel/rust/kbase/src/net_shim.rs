@@ -32,6 +32,7 @@ struct NetExports {
     mac: usize,
     vendor: usize,
     device: usize,
+    version: usize,
 }
 impl NetExports {
     const ZERO: Self = NetExports {
@@ -42,10 +43,11 @@ impl NetExports {
         mac: 0,
         vendor: 0,
         device: 0,
+        version: 0,
     };
 }
 
-const NET_DRV_MAX: usize = 4;
+const NET_DRV_MAX: usize = 8;
 #[derive(Clone, Copy)]
 struct NetSlot {
     exp: NetExports,
@@ -80,6 +82,12 @@ pub extern "C" fn net_module_register(t: *const NetExports) {
         }
         let e = *t;
         if e.init == 0 || e.send == 0 || e.recv_poll == 0 {
+            return;
+        }
+        // negociacao de versao (modelo Windows/NDIS): tabela de outra
+        // versao e' recusada em vez de interpretada errado
+        if e.version != 1 {
+            crate::serial::swrite(b"[KLOG] NET: exports com versao nao suportada\n\0".as_ptr());
             return;
         }
         // re-registro do mesmo vendor/device reusa o slot
@@ -163,19 +171,29 @@ static mut NET_DRV0: DriverT = NET_DRV_TEMPLATE;
 static mut NET_DRV1: DriverT = NET_DRV_TEMPLATE;
 static mut NET_DRV2: DriverT = NET_DRV_TEMPLATE;
 static mut NET_DRV3: DriverT = NET_DRV_TEMPLATE;
+static mut NET_DRV4: DriverT = NET_DRV_TEMPLATE;
+static mut NET_DRV5: DriverT = NET_DRV_TEMPLATE;
+static mut NET_DRV6: DriverT = NET_DRV_TEMPLATE;
+static mut NET_DRV7: DriverT = NET_DRV_TEMPLATE;
 
 #[no_mangle]
 pub extern "C" fn net_init() {
     // registra as entradas dos slots ja carregados (.drv scan do boot
     // roda antes); vendor/device vem da tabela do modulo.
     unsafe {
-        let entries: [*mut DriverT; NET_DRV_MAX] =
-            [&raw mut NET_DRV0, &raw mut NET_DRV1, &raw mut NET_DRV2, &raw mut NET_DRV3];
+        let entries: [*mut DriverT; NET_DRV_MAX] = [
+            &raw mut NET_DRV0, &raw mut NET_DRV1, &raw mut NET_DRV2, &raw mut NET_DRV3,
+            &raw mut NET_DRV4, &raw mut NET_DRV5, &raw mut NET_DRV6, &raw mut NET_DRV7,
+        ];
         let names: [*const u8; NET_DRV_MAX] = [
             b"net0.drv\0".as_ptr(),
             b"net1.drv\0".as_ptr(),
             b"net2.drv\0".as_ptr(),
             b"net3.drv\0".as_ptr(),
+            b"net4.drv\0".as_ptr(),
+            b"net5.drv\0".as_ptr(),
+            b"net6.drv\0".as_ptr(),
+            b"net7.drv\0".as_ptr(),
         ];
         for i in 0..NET_DRV_MAX {
             let s = &*(&raw const NET_SLOTS[i]);

@@ -75,6 +75,7 @@ struct KernelApi {
     igpu_register: usize,
     igpu_report_blt: usize,
     net_register: usize,
+    abi_version: usize,
 }
 
 static mut G_API: KernelApi = KernelApi {
@@ -94,6 +95,7 @@ static mut G_API: KernelApi = KernelApi {
     igpu_register: 0,
     igpu_report_blt: 0,
     net_register: 0,
+    abi_version: 0,
 };
 
 extern "C" {
@@ -188,6 +190,7 @@ fn kernel_api_init() {
         G_API.igpu_register = api_igpu_register as usize;
         G_API.igpu_report_blt = api_igpu_report_blt as usize;
         G_API.net_register = api_net_register as usize;
+        G_API.abi_version = 2;
     }
 }
 

@@ -56,7 +56,10 @@ pub extern "C" fn module_entry(api: *const KernelApi) -> i32 { ... 0 }
 
 `KernelApi` (`kernel_api_t`) é uma tabela de ponteiros de função, em
 ordem fixa. **Evolução: só se adiciona campo no fim**; um módulo antigo
-continua funcionando com kernel novo.
+continua funcionando com kernel novo, e um módulo pode declarar apenas
+um **prefixo** da tabela (lê só o que conhece). O último campo é a
+versão (`abi_version`): trate como advisory e prefira sondar o que
+existe.
 
 | # | Campo | Assinatura |
 |---|---|---|
@@ -76,6 +79,7 @@ continua funcionando com kernel novo.
 | 13 | igpu_register | `fn(*const IgpuExports)` |
 | 14 | igpu_report_blt | `fn(ok i32)` |
 | 15 | net_register | `fn(*const NetExports)` |
+| 16 | abi_version | `usize` (valor; 2 = tabela atual) |
 
 ## 5. Registro por subsistema
 
@@ -94,6 +98,7 @@ typedef struct {
     void (*mac)(uint8_t out[6]);
     uint64_t vendor;   // ID PCI (0 = curinga)
     uint64_t device;
+    uint64_t version;  // 1 = versao atual; o shim recusa != 1
 } net_exports_t;
 ```
 
@@ -115,7 +120,20 @@ implementa, zeros no resto).
   `kernel_api_t`.
 - Sem depender de fonte do kernel: o driver é só o arquivo `.drv`.
 
-## 7. SDK
+## 7. Modelo Windows (WDM/NDIS)
+
+O desenho segue o modelo do Windows: o kernel é o núcleo de I/O (driver
+objects, registro por match de hardware) e cada classe tem uma
+interface de miniport estável e versionada:
+- rede  -> NDIS-like (`net_exports_t`)
+- vídeo -> display miniport (`igpu_exports_t`), com a API pública
+  (IronGFX) do lado userspace, como dxgkrnl/UMD.
+
+Um driver de terceiro escreve contra essas interfaces, não contra
+símbolos internos do kernel; a versão da tabela é negociada e tabelas
+de versões desconhecidas são recusadas em vez de interpretadas errado.
+
+## 8. SDK
 
 `sdk/drv-example/` tem um driver de terceiro mínimo (Rust, no_std)
 com `build.sh` que compila, linka base-0 e empacota com `mk_drv.py`.

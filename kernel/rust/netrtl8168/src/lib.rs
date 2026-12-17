@@ -44,6 +44,8 @@ pub struct KernelApi {
     pub igpu_register: usize,
     pub igpu_report_blt: usize,
     pub net_register: usize,
+    /// versao da ABI (append-only; 2 = atual)
+    pub abi_version: usize,
 }
 static mut KAPI: *const KernelApi = core::ptr::null();
 
@@ -436,6 +438,7 @@ pub struct NetExports {
     pub mac: usize,
     pub vendor: usize,
     pub device: usize,
+    version: usize,
 }
 
 #[no_mangle]
@@ -453,6 +456,7 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
             mac: 0,
             vendor: 0,
             device: 0,
+            version: 0,
         };
         let e = &mut *(&raw mut EXPORTS);
         e.init = rs_rtl_init as usize;
@@ -462,6 +466,7 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
         e.mac = rs_rtl_mac as usize;
         e.vendor = 0x10EC;
         e.device = 0x8168;
+        e.version = 1;
         let reg: unsafe extern "C" fn(*const NetExports) =
             core::mem::transmute((*api_in).net_register);
         reg(&raw const EXPORTS);

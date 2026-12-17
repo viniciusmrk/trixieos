@@ -42,6 +42,8 @@ pub struct KernelApi {
     pub igpu_register: usize,
     pub igpu_report_blt: usize,
     pub net_register: usize,
+    /// versao da ABI (append-only; 2 = atual)
+    pub abi_version: usize,
 }
 static mut KAPI: *const KernelApi = core::ptr::null();
 
