@@ -1,0 +1,14 @@
+[package]
+name = "trixie-rtl8168"
+version = "0.1.0"
+edition = "2021"
+description = "Miniport Realtek RTL8168/8111 do TrixieOS em Rust, modulo .drv"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

@@ -186,6 +186,18 @@ $(BUILD)/e1000.elf: $(RS_E1000_MOD_LIB)
 $(BUILD)/e1000.drv: $(BUILD)/e1000.elf scripts/mk_drv.py | dirs
 	python3 scripts/mk_drv.py $(BUILD)/e1000.elf $@ e1000-net
 
+# Miniport de rede Realtek RTL8168/8111 (10EC:8168): mesmo contrato.
+RS_RTL_DIR := kernel/rust/netrtl8168
+RS_RTL_MOD_LIB := $(RS_RTL_DIR)/target-mod/x86_64-unknown-none/release/libtrixie_rtl8168.a
+$(RS_RTL_MOD_LIB): $(RS_RTL_DIR)/src/lib.rs $(RS_RTL_DIR)/Cargo.toml
+	cd $(RS_RTL_DIR) && CARGO_TARGET_DIR="$(CURDIR)/$(RS_RTL_DIR)/target-mod" RUSTFLAGS="-C code-model=small -C lto=off" $(CARGO_BIN) build --release --target x86_64-unknown-none
+
+$(BUILD)/rtl8168.elf: $(RS_RTL_MOD_LIB)
+	ld --emit-relocs -z noexecstack -Ttext=0x0 -e module_entry --undefined=module_entry -o $@ $(RS_RTL_MOD_LIB)
+
+$(BUILD)/rtl8168.drv: $(BUILD)/rtl8168.elf scripts/mk_drv.py | dirs
+	python3 scripts/mk_drv.py $(BUILD)/rtl8168.elf $@ rtl8168-net
+
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) $(RS_LIBS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) --start-group $(RS_LIBS) --end-group -o $@
 	@echo "Kernel ELF: $(KERNEL)"

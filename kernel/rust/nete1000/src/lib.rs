@@ -415,6 +415,9 @@ pub struct NetExports {
     pub recv_poll: usize,
     pub link: usize,
     pub mac: usize,
+    // contrato versionado: IDs PCI no fim (0 = curinga)
+    pub vendor: usize,
+    pub device: usize,
 }
 
 #[no_mangle]
@@ -430,6 +433,8 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
             recv_poll: 0,
             link: 0,
             mac: 0,
+            vendor: 0,
+            device: 0,
         };
         let e = &mut *(&raw mut EXPORTS);
         e.init = rs_e1000_init as usize;
@@ -437,6 +442,8 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
         e.recv_poll = rs_e1000_recv_poll as usize;
         e.link = rs_e1000_link as usize;
         e.mac = rs_e1000_mac as usize;
+        e.vendor = 0x8086;
+        e.device = 0x100E;
         let reg: unsafe extern "C" fn(*const NetExports) =
             core::mem::transmute((*api_in).net_register);
         reg(&raw const EXPORTS);

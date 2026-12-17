@@ -1,8 +1,14 @@
-//! Shim do driver de rede carregavel (.drv): a implementacao de
+//! Shim dos drivers de rede carregaveis (.drv): a implementacao de
 //! hardware vive em modulos /system/driver/net/*.drv (contrato
 //! attic, como o igpu); o loader chama module_entry(kernel_api_t*),
-//! que devolve esta tabela via api->net_register. Aqui so'
-//! dispatch — sem .drv, defaults seguros de "sem NIC".
+//! que devolve a tabela via api->net_register. Aqui so' dispatch —
+//! sem .drv, defaults seguros de "sem NIC".
+//!
+//! Multiplos NICs: cada modulo registra a sua tabela com os IDs
+//! PCI no FIM da struct (contrato versionado: campos antigos
+//! permanecem na mesma ordem). O shim guarda ate' 4 drivers, cada
+//! um com o seu DriverT, e o primeiro que casar no probe vira o
+//! driver ativo (as funcoes da pilha TCP/IP falam com ele).
 //!
 //! Contrato de exports (ordem fixa):
 //!   init(bus, slot, func) -> 0 ok/-1
@@ -10,6 +16,7 @@
 //!   recv_poll(dst_va, maxlen) -> len ou -1 (sem frame)
 //!   link() -> 1 se link up
 //!   mac(out: *mut u8[6])
+//!   vendor, device (IDs PCI do hardware; 0 = qualquer)
 
 use crate::driver::{DriverT, SUB_NET};
 use crate::module;
@@ -23,6 +30,8 @@ struct NetExports {
     recv_poll: usize,
     link: usize,
     mac: usize,
+    vendor: usize,
+    device: usize,
 }
 impl NetExports {
     const ZERO: Self = NetExports {
@@ -31,111 +40,191 @@ impl NetExports {
         recv_poll: 0,
         link: 0,
         mac: 0,
+        vendor: 0,
+        device: 0,
     };
 }
 
-static mut G_EXP: NetExports = NetExports::ZERO;
-static mut G_DRV_OK: bool = false;
-static mut G_BOUND: bool = false;
+const NET_DRV_MAX: usize = 4;
+#[derive(Clone, Copy)]
+struct NetSlot {
+    exp: NetExports,
+    bound: bool,
+    registered: bool,
+}
+const SLOT_ZERO: NetSlot = NetSlot {
+    exp: NetExports::ZERO,
+    bound: false,
+    registered: false,
+};
+static mut NET_SLOTS: [NetSlot; NET_DRV_MAX] = [SLOT_ZERO; NET_DRV_MAX];
+/// driver ativo (-1 = nenhum)
+static mut NET_BOUND: i32 = -1;
+
+fn active() -> Option<&'static NetExports> {
+    unsafe {
+        let b = NET_BOUND;
+        if b >= 0 && (b as usize) < NET_DRV_MAX && NET_SLOTS[b as usize].bound {
+            Some(&*(&raw const NET_SLOTS[b as usize].exp))
+        } else {
+            None
+        }
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn net_module_register(t: *const NetExports) {
     unsafe {
         if t.is_null() {
-            G_DRV_OK = false;
             return;
         }
-        G_EXP = *t;
-        G_DRV_OK = (*t).init != 0 && (*t).send != 0 && (*t).recv_poll != 0;
+        let e = *t;
+        if e.init == 0 || e.send == 0 || e.recv_poll == 0 {
+            return;
+        }
+        // re-registro do mesmo vendor/device reusa o slot
+        let mut slot: i32 = -1;
+        for i in 0..NET_DRV_MAX {
+            if NET_SLOTS[i].registered
+                && NET_SLOTS[i].exp.vendor == e.vendor
+                && NET_SLOTS[i].exp.device == e.device
+            {
+                slot = i as i32;
+                break;
+            }
+        }
+        if slot < 0 {
+            for i in 0..NET_DRV_MAX {
+                if !NET_SLOTS[i].registered {
+                    slot = i as i32;
+                    break;
+                }
+            }
+        }
+        if slot < 0 {
+            return;
+        }
+        let s = &mut *(&raw mut NET_SLOTS[slot as usize]);
+        s.exp = e;
+        s.registered = true;
     }
 }
 
 #[no_mangle]
 pub extern "C" fn net_load_module(path: *const u8) -> i32 {
-    unsafe {
-        G_EXP = NetExports::ZERO;
-        G_DRV_OK = false;
-        G_BOUND = false;
-    }
     module::module_load_path(path)
 }
 
-extern "C" fn net_probe(dev: *const PciDevice) -> i32 {
+extern "C" fn net_probe_slot(dev: *const PciDevice) -> i32 {
     unsafe {
-        if !G_DRV_OK || G_EXP.init == 0 || dev.is_null() || G_BOUND {
+        if dev.is_null() {
             return -1;
         }
-        let init: extern "C" fn(u8, u8, u8) -> i32 = core::mem::transmute(G_EXP.init);
-        let rc = init((*dev).bus, (*dev).slot, (*dev).func);
-        if rc == 0 {
-            G_BOUND = true;
+        // acha o slot cujo vendor/device casa (0 = curinga)
+        for i in 0..NET_DRV_MAX {
+            let s = &mut *(&raw mut NET_SLOTS[i]);
+            if !s.registered || s.bound || s.exp.init == 0 {
+                continue;
+            }
+            let vmatch = s.exp.vendor == 0 || s.exp.vendor == (*dev).vendor as usize;
+            let dmatch = s.exp.device == 0 || s.exp.device == (*dev).device as usize;
+            if !(vmatch && dmatch) {
+                continue;
+            }
+            let init: extern "C" fn(u8, u8, u8) -> i32 = core::mem::transmute(s.exp.init);
+            let rc = init((*dev).bus, (*dev).slot, (*dev).func);
+            if rc == 0 {
+                s.bound = true;
+                NET_BOUND = i as i32;
+                return 0;
+            }
         }
-        rc
+        -1
     }
 }
 
-static mut NET_DRV: DriverT = DriverT {
-    name: b"e1000-net\0".as_ptr(),
-    vendor: 0x8086,
-    device: 0x100E,
+// 4 entradas de DriverT (uma por slot). O probe e' comum: o match
+// PCI ja' filtrou pela entrada certa, entao ele acha o slot cujo
+// vendor/device casa com o dispositivo.
+const NET_DRV_TEMPLATE: DriverT = DriverT {
+    name: b"net.drv\0".as_ptr(),
+    vendor: 0xFFFF,
+    device: 0xFFFF,
     class_id: 0x02,
     subclass: 0xFF,
     progif: -1,
     subsystem: SUB_NET,
-    probe: Some(net_probe),
+    probe: Some(net_probe_slot),
     remove: None,
     bound: 0,
     dev: core::ptr::null(),
 };
+static mut NET_DRV0: DriverT = NET_DRV_TEMPLATE;
+static mut NET_DRV1: DriverT = NET_DRV_TEMPLATE;
+static mut NET_DRV2: DriverT = NET_DRV_TEMPLATE;
+static mut NET_DRV3: DriverT = NET_DRV_TEMPLATE;
 
 #[no_mangle]
 pub extern "C" fn net_init() {
-    if crate::driver::driver_register(core::ptr::addr_of_mut!(NET_DRV)) == 0 {
-        crate::driver::pci_probe_all();
+    // registra as entradas dos slots ja carregados (.drv scan do boot
+    // roda antes); vendor/device vem da tabela do modulo.
+    unsafe {
+        let entries: [*mut DriverT; NET_DRV_MAX] =
+            [&raw mut NET_DRV0, &raw mut NET_DRV1, &raw mut NET_DRV2, &raw mut NET_DRV3];
+        for i in 0..NET_DRV_MAX {
+            let s = &*(&raw const NET_SLOTS[i]);
+            if !s.registered {
+                continue;
+            }
+            let d = &mut *entries[i];
+            d.vendor = if s.exp.vendor != 0 { s.exp.vendor as u16 } else { 0xFFFF };
+            d.device = if s.exp.device != 0 { s.exp.device as u16 } else { 0xFFFF };
+            if crate::driver::driver_register(d) == 0 {
+                crate::driver::pci_probe_all();
+            }
+        }
     }
 }
 
 #[no_mangle]
 pub extern "C" fn net_drv_ready() -> i32 {
-    unsafe {
-        if G_DRV_OK && G_BOUND {
-            1
-        } else {
-            0
-        }
+    if active().is_some() {
+        1
+    } else {
+        0
     }
 }
 
 #[no_mangle]
 pub extern "C" fn net_drv_send(buf: *const u8, len: u32) -> i32 {
-    unsafe {
-        if G_DRV_OK && G_BOUND && G_EXP.send != 0 {
-            let f: extern "C" fn(*const u8, u32) -> i32 = core::mem::transmute(G_EXP.send);
-            return f(buf, len);
+    match active() {
+        Some(e) => {
+            let f: extern "C" fn(*const u8, u32) -> i32 = unsafe { core::mem::transmute(e.send) };
+            f(buf, len)
         }
-        -1
+        None => -1,
     }
 }
 
 #[no_mangle]
 pub extern "C" fn net_drv_recv_poll(dst: *mut u8, maxlen: u32) -> i32 {
-    unsafe {
-        if G_DRV_OK && G_BOUND && G_EXP.recv_poll != 0 {
-            let f: extern "C" fn(*mut u8, u32) -> i32 = core::mem::transmute(G_EXP.recv_poll);
-            return f(dst, maxlen);
+    match active() {
+        Some(e) => {
+            let f: extern "C" fn(*mut u8, u32) -> i32 = unsafe { core::mem::transmute(e.recv_poll) };
+            f(dst, maxlen)
         }
-        -1
+        None => -1,
     }
 }
 
 #[no_mangle]
 pub extern "C" fn net_drv_link() -> i32 {
-    unsafe {
-        if G_DRV_OK && G_BOUND && G_EXP.link != 0 {
-            let f: extern "C" fn() -> i32 = core::mem::transmute(G_EXP.link);
-            return f();
+    match active() {
+        Some(e) => {
+            let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(e.link) };
+            f()
         }
-        0
+        None => 0,
     }
 }
 
@@ -145,12 +234,15 @@ pub extern "C" fn net_drv_mac(out: *mut u8) {
         if out.is_null() {
             return;
         }
-        if G_DRV_OK && G_BOUND && G_EXP.mac != 0 {
-            let f: extern "C" fn(*mut u8) = core::mem::transmute(G_EXP.mac);
-            f(out);
-        } else {
-            for i in 0..6 {
-                out.add(i).write(0);
+        match active() {
+            Some(e) => {
+                let f: extern "C" fn(*mut u8) = core::mem::transmute(e.mac);
+                f(out);
+            }
+            None => {
+                for i in 0..6 {
+                    out.add(i).write(0);
+                }
             }
         }
     }

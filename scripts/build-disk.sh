@@ -29,6 +29,8 @@ cp build/intel-HSW-GPU.drv "$STAGE/system/driver/gpu/intel-HSW-GPU.drv"
 make build/e1000.drv
 mkdir -p "$STAGE/system/driver/net"
 cp build/e1000.drv "$STAGE/system/driver/net/e1000.drv"
+make build/rtl8168.drv
+cp build/rtl8168.drv "$STAGE/system/driver/net/rtl8168.drv"
 objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 
