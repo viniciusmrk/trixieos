@@ -80,6 +80,7 @@ static mut NET_IP: u32 = 0;
 static mut NET_MASK: u32 = 0;
 static mut NET_GW: u32 = 0;
 static mut NET_DNS: u32 = 0;
+static mut NET_DNS2: u32 = 0;
 static mut NET_MAC: [u8; 6] = [0; 6];
 static mut MAC_LOADED: bool = false;
 static mut RX_PKTS: u64 = 0;
@@ -209,6 +210,8 @@ pub struct NetInfo {
     pub tx_pkts: u32,
     pub rx_bytes: u32,
     pub tx_bytes: u32,
+    /// DNS secundario (append-only no layout)
+    pub dns2: u32,
 }
 
 fn ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
@@ -392,7 +395,9 @@ fn arp_resolve(next_ip: u32) -> i32 {
             if crate::net_shim::net_drv_ready() == 0 || NET_IP == 0 {
                 // sem IP ainda: espera curta e desiste se estourar
             }
-            if n_req >= 5 || nt.wrapping_sub(t0) > 300 {
+            // teto so' de ENVIOS: a janela de espera da resposta
+            // continua (bail imediato apos o 5o envio perdia o reply)
+            if nt.wrapping_sub(t0) > 300 {
                 return -1;
             }
             crate::sched::sched_sleep_ms(20);
@@ -804,6 +809,7 @@ unsafe fn dhcp_on_packet(pkt: *const u8, len: usize) {
         let mut mask = 0u32;
         let mut gw = 0u32;
         let mut dns = 0u32;
+        let mut dns2 = 0u32;
         let mut i = 240usize;
         while i + 1 < len {
             let code = pkt.add(i).read();
@@ -819,7 +825,12 @@ unsafe fn dhcp_on_packet(pkt: *const u8, len: usize) {
                 54 if olen >= 4 => server = get32(pkt, i + 2),
                 1 if olen >= 4 => mask = get32(pkt, i + 2),
                 3 if olen >= 4 => gw = get32(pkt, i + 2),
-                6 if olen >= 4 => dns = get32(pkt, i + 2),
+                6 if olen >= 4 => {
+                    dns = get32(pkt, i + 2);
+                    if olen >= 8 {
+                        dns2 = get32(pkt, i + 6);
+                    }
+                }
                 _ => {}
             }
             i += 2 + olen;
@@ -850,6 +861,9 @@ unsafe fn dhcp_on_packet(pkt: *const u8, len: usize) {
             }
             if dns != 0 {
                 NET_DNS = dns;
+            }
+            if dns2 != 0 {
+                NET_DNS2 = dns2;
             }
             DHCP_STATE = 3;
             sl(b"[KLOG] NET: DHCP ip=\0");
@@ -1611,7 +1625,7 @@ pub fn net_close_sock(fd: i32) -> i32 {
 
 /// Syscall 122: mode 0 = volta ao DHCP (renegocia), 1 = manual
 /// (aplica ip/mask/gw/dns imediatamente).
-pub fn net_set_config(mode: u32, ip: u32, mask: u32, gw: u32, dns: u32) -> i32 {
+pub fn net_set_config(mode: u32, ip: u32, mask: u32, gw: u32, dns: u32, dns2: u32) -> i32 {
     unsafe {
         let f = lock();
         if mode == 0 {
@@ -1622,6 +1636,7 @@ pub fn net_set_config(mode: u32, ip: u32, mask: u32, gw: u32, dns: u32) -> i32 {
             NET_MASK = 0;
             NET_GW = 0;
             NET_DNS = 0;
+            NET_DNS2 = 0;
         } else if mode == 1 {
             if ip == 0 || mask == 0 {
                 unlock(f);
@@ -1631,6 +1646,7 @@ pub fn net_set_config(mode: u32, ip: u32, mask: u32, gw: u32, dns: u32) -> i32 {
             NET_MASK = mask;
             NET_GW = gw;
             NET_DNS = dns;
+            NET_DNS2 = dns2;
             DHCP_STATE = 4; // nao renegocia por cima do manual
         } else {
             unlock(f);
@@ -1661,6 +1677,7 @@ pub fn net_info(out: *mut NetInfo) {
         ni.tx_pkts = TX_PKTS as u32;
         ni.rx_bytes = RX_BYTES as u32;
         ni.tx_bytes = TX_BYTES as u32;
+        ni.dns2 = NET_DNS2;
         unlock(f);
         ni.link = crate::net_shim::net_drv_link() as u8;
         ni.drv = crate::net_shim::net_drv_ready() as u8;

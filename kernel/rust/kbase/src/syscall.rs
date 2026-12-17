@@ -3260,6 +3260,7 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     (*f).rdx as u32,
                     (*f).r10 as u32,
                     (*f).r8 as u32,
+                    (*f).r9 as u32,
                 );
                 if r != 0 { (-1i64) as u64 } else { 0 }
             }

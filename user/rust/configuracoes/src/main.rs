@@ -170,6 +170,7 @@ struct NetInfo {
     tx_pkts: u32,
     rx_bytes: u32,
     tx_bytes: u32,
+    dns2: u32,
 }
 unsafe fn sys_net_ip_info() -> NetInfo {
     let mut ni = NetInfo::default();
@@ -177,8 +178,8 @@ unsafe fn sys_net_ip_info() -> NetInfo {
     ni
 }
 /// mode 0 = DHCP, 1 = manual (aplica ip/mask/gw/dns).
-unsafe fn sys_net_config(mode: i64, ip: u32, mask: u32, gw: u32, dns: u32) -> i64 {
-    unsafe { sc(122, mode, ip as i64, mask as i64, gw as i64, dns as i64, 0) }
+unsafe fn sys_net_config(mode: i64, ip: u32, mask: u32, gw: u32, dns: u32, dns2: u32) -> i64 {
+    unsafe { sc(122, mode, ip as i64, mask as i64, gw as i64, dns as i64, dns2 as i64) }
 }
 fn ip_str(ip: u32, out: &mut [u8; 24]) -> usize {
     let mut ln = [0u8; 24];
@@ -205,6 +206,54 @@ fn ip_str(ip: u32, out: &mut [u8; 24]) -> usize {
     n
 }
 static mut NET_BTN_Y: i32 = -1;
+static mut NET_FIELD_Y: i32 = -1;
+static mut EDIT_SEL: i32 = -1;
+static mut EDIT_BUFS: [[u8; 18]; 5] = [[0; 18]; 5];
+static mut EDIT_LENS: [usize; 5] = [0; 5];
+
+fn parse_ip_str(b: &[u8; 18], n: usize) -> u32 {
+    let mut ip: u32 = 0;
+    let mut part: u32 = 0;
+    let mut shift = 24i32;
+    for i in 0..n {
+        let c = b[i];
+        if c == b'.' {
+            ip |= part << shift;
+            shift -= 8;
+            part = 0;
+        } else if c.is_ascii_digit() {
+            part = part * 10 + (c - b'0') as u32;
+        }
+    }
+    ip | (part << shift.max(0))
+}
+fn ip_to_buf(ip: u32, out: &mut [u8; 18]) -> usize {
+    let mut n = 0usize;
+    for (k, sh) in [24u32, 16, 8, 0].iter().enumerate() {
+        let mut v = (ip >> sh) & 0xFF;
+        let mut digs = [0u8; 3];
+        let mut dn = 0usize;
+        if v == 0 {
+            digs[0] = b'0';
+            dn = 1;
+        }
+        while v > 0 {
+            digs[dn] = b'0' + (v % 10) as u8;
+            dn += 1;
+            v /= 10;
+        }
+        while dn > 0 {
+            dn -= 1;
+            out[n] = digs[dn];
+            n += 1;
+        }
+        if k < 3 {
+            out[n] = b'.';
+            n += 1;
+        }
+    }
+    n
+}
 
 unsafe fn sys_net_info(buf: &mut [NetDevInfo], max: i32) -> i64 {
     unsafe { sc(103, buf.as_mut_ptr() as i64, max as i64, 0, 0, 0, 0) }
@@ -872,10 +921,48 @@ pub extern "C" fn _start() -> ! {
                 }
                 if tab == 2 && NET_BTN_Y > 0 {
                     if inr(mx, my, 196, NET_BTN_Y, 62, 22) {
-                        let _ = sys_net_config(0, 0, 0, 0, 0);
+                        EDIT_SEL = -1;
+                        let _ = sys_net_config(0, 0, 0, 0, 0, 0);
                     } else if inr(mx, my, 266, NET_BTN_Y, 70, 22) {
                         let ni = sys_net_ip_info();
-                        let _ = sys_net_config(1, ni.ip, ni.mask, ni.gw, ni.dns);
+                        let vals = [ni.ip, ni.mask, ni.gw, ni.dns, ni.dns2];
+                        for fi in 0..5usize {
+                            EDIT_LENS[fi] = ip_to_buf(vals[fi], &mut EDIT_BUFS[fi]);
+                        }
+                        EDIT_SEL = 0;
+                    } else if NET_FIELD_Y > 0 {
+                        for fi in 0..5usize {
+                            let fy = NET_FIELD_Y + (fi as i32) * 26;
+                            if inr(mx, my, 268, fy, 170, 21) {
+                                let ni = sys_net_ip_info();
+                                let vals = [ni.ip, ni.mask, ni.gw, ni.dns, ni.dns2];
+                                EDIT_LENS[fi] = ip_to_buf(vals[fi], &mut EDIT_BUFS[fi]);
+                                EDIT_SEL = fi as i32;
+                            }
+                        }
+                        let ay = NET_FIELD_Y + 5 * 26 + 4;
+                        if inr(mx, my, 196, ay, 76, 22) && EDIT_SEL >= 0 {
+                            let ip = parse_ip_str(&EDIT_BUFS[0], EDIT_LENS[0]);
+                            let mask = parse_ip_str(&EDIT_BUFS[1], EDIT_LENS[1]);
+                            let gw = parse_ip_str(&EDIT_BUFS[2], EDIT_LENS[2]);
+                            let dns = parse_ip_str(&EDIT_BUFS[3], EDIT_LENS[3]);
+                            let dns2 = parse_ip_str(&EDIT_BUFS[4], EDIT_LENS[4]);
+                            let _ = sys_net_config(1, ip, mask, gw, dns, dns2);
+                        }
+                    }
+                }
+                if tab == 2 && EDIT_SEL >= 0 {
+                    // digitos, ponto e backspace editam o campo selecionado
+                    let fi = EDIT_SEL as usize;
+                    if key == 8 || key == 127 {
+                        if EDIT_LENS[fi] > 0 {
+                            EDIT_LENS[fi] -= 1;
+                        }
+                    } else if (key >= 48 && key <= 57) || key == 46 {
+                        if EDIT_LENS[fi] < 15 {
+                            EDIT_BUFS[fi][EDIT_LENS[fi]] = key as u8;
+                            EDIT_LENS[fi] += 1;
+                        }
                     }
                 }
                 if tab == 1 && mx >= 196 && mx < 214 {
@@ -1309,10 +1396,42 @@ pub extern "C" fn _start() -> ! {
                     &mut fxs,
                     196,
                     y,
-                    b"Manual congela o IP atual (sem renovar por DHCP).\0".as_ptr(),
+                    b"Mascara, gateway e DNS abaixo; clique num campo p/ editar.\0".as_ptr(),
                     COL_DIM,
                     COL_BG,
                 );
+                {
+                    let ni = sys_net_ip_info();
+                    let vals = [ni.ip, ni.mask, ni.gw, ni.dns, ni.dns2];
+                    let labels: [&[u8]; 5] = [b"IP: \0", b"Mascara: \0", b"Gateway: \0", b"DNS 1: \0", b"DNS 2: \0"];
+                    y += 26;
+                    NET_FIELD_Y = y;
+                    for fi in 0..5usize {
+                        let fy = y + (fi as i32) * 26;
+                        trixie_irongfx::fx_text(&mut fxs, 196, fy + 2, labels[fi].as_ptr(), COL_TEXT, COL_BG);
+                        let boxc = if EDIT_SEL == fi as i32 { 0x2B5EA8 } else { COL_PANEL };
+                        trixie_irongfx::fx_fill_rounded(&mut fxs, 268, fy, 170, 21, 4, 0xFFFFFF);
+                        trixie_irongfx::fx_fill(&mut fxs, 268, fy + 20, 170, 1, boxc);
+                        let mut tb = [0u8; 18];
+                        let tn = if EDIT_SEL == fi as i32 {
+                            for k in 0..EDIT_LENS[fi] {
+                                tb[k] = EDIT_BUFS[fi][k];
+                            }
+                            EDIT_LENS[fi]
+                        } else {
+                            ip_to_buf(vals[fi], &mut tb)
+                        };
+                        tb[tn] = 0;
+                        trixie_irongfx::fx_text(&mut fxs, 274, fy + 2, tb.as_ptr(), 0x111111, 0xFFFFFF);
+                        if EDIT_SEL == fi as i32 {
+                            trixie_irongfx::fx_fill(&mut fxs, 274 + (tn as i32) * 8, fy + 2, 1, 16, 0x111111);
+                        }
+                    }
+                    y = NET_FIELD_Y + 5 * 26 + 4;
+                    trixie_irongfx::fx_fill_rounded(&mut fxs, 196, y, 76, 22, 5, 0x2E7D32);
+                    trixie_irongfx::fx_text(&mut fxs, 208, y + 3, b"Aplicar\0".as_ptr(), 0xFFFFFF, 0x2E7D32);
+                }
+                y += 30;
             } else {
                 y -= scr_row * 20;
                 trixie_irongfx::fx_text(&mut fxs, 192, y, b"Sobre\0".as_ptr(), COL_ACCENT, COL_BG);
