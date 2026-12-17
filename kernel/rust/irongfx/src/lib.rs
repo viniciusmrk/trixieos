@@ -2093,15 +2093,23 @@ fn present_locked() {
                 GPU_BATCHES += 1;
                 if PRESENT_PENDING_VERIFIED != 0 {
                     BLT_PRESENT_VERIFIED = 1;
-                    // Flip DESLIGADO por decisao: o present por copia BCS
-                    // do damage e' o caminho provado (GPUTEST PASS) e o
-                    // flip so' rendeu instabilidade (piscar, travar,
-                    // frame perdido) pelo ganho marginal de evitar a
-                    // copia. Ver docs/PLANO-PRM-WINDOWS.md.
-                    static mut FLIP_OFF_LOGGED: i32 = 0;
-                    if FLIP_OFF_LOGGED == 0 {
-                        FLIP_OFF_LOGGED = 1;
-                        sl(b"[KLOG] IronGFX: present BCS verificado ok (flip desligado: copia BCS)\n\0");
+                    if FLIP_READY != 0 && FLIP_ENABLED == 0 {
+                        // Triple buffer: so' liga o flip (rotacao dos 3
+                        // buffers DISP/DRAW/FREE) com o latch PROVADO -
+                        // arma o SURF do DRAW e espera o SURFLIVE. Sem
+                        // prova, a copia BCS segue (caminho provado).
+                        let probe = FLIP_GGTT[FLIP_DRAW as usize];
+                        if igpu_plane_set_surf(probe) == 0 && igpu_plane_wait_live(probe) == 0 {
+                            FLIP_ENABLED = 1;
+                            sl(b"[KLOG] IronGFX: present BCS verificado ok\n\0");
+                            sl(b"[KLOG] IronGFX: triple-buffer ativo (latch provado)\n\0");
+                        } else {
+                            static mut FLIP_OFF_LOGGED: i32 = 0;
+                            if FLIP_OFF_LOGGED == 0 {
+                                FLIP_OFF_LOGGED = 1;
+                                sl(b"[KLOG] IronGFX: flip nao latcheia, copia BCS fica\n\0");
+                            }
+                        }
                     }
                 }
             } else {
@@ -2171,7 +2179,10 @@ fn present_locked() {
                     // flip e cai p/ a copia neste mesmo present — nunca
                     // perder o frame; o damage fica intacto p/ a copia.
                     let flip_target = FLIP_GGTT[FLIP_DRAW as usize];
-                    let latched = igpu_plane_surf_live() == flip_target;
+                    let mut latched = igpu_plane_surf_live() == flip_target;
+                    if !latched && igpu_plane_wait_live(flip_target) == 0 {
+                        latched = true;
+                    }
                     if !latched {
                         // Sem latch: o SURF armado trocaria no proximo
                         // vblank e o conteudo copiado abaixo sumiria
