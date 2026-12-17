@@ -354,7 +354,7 @@ pub extern "C" fn rs_rtl_send(src: *const u8, len: u32) -> i32 {
             if d.add(0).read_volatile() & DESC_OWN == 0 {
                 return 0;
             }
-            if pit_ticks().wrapping_sub(t0) > 200 {
+            if pit_ticks().wrapping_sub(t0) > 20 {
                 sl(b"[KLOG] RTL: tx timeout\n\0".as_ptr());
                 return -1;
             }

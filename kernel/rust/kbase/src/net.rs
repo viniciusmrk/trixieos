@@ -369,10 +369,14 @@ fn arp_resolve(next_ip: u32) -> i32 {
         let bcast = [0xFFu8; 6];
         let t0 = now_tick();
         let mut last_req = 0u64;
+        let mut n_req = 0u32;
         loop {
             let nt = now_tick();
-            if nt.wrapping_sub(last_req) >= 100 {
+            // sem link, cada envio pode custar o timeout de TX: limita
+            // a 5 tentativas em vez de insistir por 300 ticks.
+            if n_req < 5 && nt.wrapping_sub(last_req) >= 100 {
                 last_req = nt;
+                n_req += 1;
                 let f = lock();
                 if NET_IP != 0 {
                     arp_send_locked(1, next_ip, bcast);
@@ -388,7 +392,7 @@ fn arp_resolve(next_ip: u32) -> i32 {
             if crate::net_shim::net_drv_ready() == 0 || NET_IP == 0 {
                 // sem IP ainda: espera curta e desiste se estourar
             }
-            if nt.wrapping_sub(t0) > 300 {
+            if n_req >= 5 || nt.wrapping_sub(t0) > 300 {
                 return -1;
             }
             crate::sched::sched_sleep_ms(20);
