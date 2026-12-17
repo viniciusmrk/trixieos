@@ -1611,11 +1611,19 @@ fn rps_request(mhz: u32) -> u32 {
         if FOUND == 0 || MMIO_BASE.is_null() || id_supported(DEV_ID) == 0 {
             return 0;
         }
-        let mhz = mhz.clamp(200, 950);
+        let mhz = mhz.clamp(200, 1200);
         let ratio = mhz / 50;
         gt_forcewake();
         wr(0xA008, ratio << 24); // GEN6_RPNSWREQ
         let _ = rd(0xA008);
+        // Espera a transicao (RPSTAT1 busy bit14) ate ~20ms.
+        let t0 = rdtsc();
+        while rd(0xA01C) & (1u32 << 14) != 0 {
+            if rdtsc().wrapping_sub(t0) > 60_000_000 {
+                break;
+            }
+            pause();
+        }
         let cagf = (rd(0xA01C) >> 7) & 0x3F; // GEN6_RPSTAT1
         RPS_CUR_MHZ = cagf * 50;
         RPS_CUR_MHZ
@@ -1868,7 +1876,10 @@ fn drv_init(blt_test: i32) {
         if blt_test != 0 {
             let _ = vblank_irq_init();
         }
-        let _ = rps_request(200);
+        let gt_mhz = rps_request(1150);
+        sl2(b"[KLOG] IGPU: GT freq pedida=1150 atual=\0");
+        sdec2(gt_mhz);
+        sl2(b"MHz\n\0");
         sl2(b"[KLOG] IGPU: probe concluido (driver PRM)\n\0");
     }
 }
