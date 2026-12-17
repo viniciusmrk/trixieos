@@ -31,8 +31,8 @@ mkdir -p "$STAGE/system/driver/net"
 cp build/e1000.drv "$STAGE/system/driver/net/e1000.drv"
 make build/rtl8168.drv
 cp build/rtl8168.drv "$STAGE/system/driver/net/rtl8168.drv"
-make build/ar9462.drv
-cp build/ar9462.drv "$STAGE/system/driver/net/ar9462.drv"
+make build/ath9k.drv
+cp build/ath9k.drv "$STAGE/system/driver/net/ath9k.drv"
 # SDK de driver de terceiro (exemplo do contrato .drv): valida o
 # caminho externo a cada boot; removivel sem efeito.
 (cd sdk/drv-example && ./build.sh >/dev/null 2>&1) \

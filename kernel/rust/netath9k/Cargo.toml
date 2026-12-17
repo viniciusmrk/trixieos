@@ -1,8 +1,8 @@
 [package]
-name = "trixie-ar9462"
+name = "trixie-ath9k"
 version = "0.1.0"
 edition = "2021"
-description = "Miniport WiFi Atheros AR9462 do TrixieOS em Rust, modulo .drv (F0)"
+description = "Miniport WiFi Atheros ath9k (AR9462/AR9565...) do TrixieOS em Rust, modulo .drv"
 
 [lib]
 crate-type = ["staticlib"]

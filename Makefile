@@ -198,17 +198,17 @@ $(BUILD)/rtl8168.elf: $(RS_RTL_MOD_LIB)
 $(BUILD)/rtl8168.drv: $(BUILD)/rtl8168.elf scripts/mk_drv.py | dirs
 	python3 scripts/mk_drv.py $(BUILD)/rtl8168.elf $@ rtl8168-net
 
-# Miniport WiFi Atheros AR9462 (168C:0034) - F0 (probe/reset/revisao).
-RS_AR9462_DIR := kernel/rust/netar9462
-RS_AR9462_MOD_LIB := $(RS_AR9462_DIR)/target-mod/x86_64-unknown-none/release/libtrixie_ar9462.a
-$(RS_AR9462_MOD_LIB): $(RS_AR9462_DIR)/src/lib.rs $(RS_AR9462_DIR)/Cargo.toml
-	cd $(RS_AR9462_DIR) && CARGO_TARGET_DIR="$(CURDIR)/$(RS_AR9462_DIR)/target-mod" RUSTFLAGS="-C code-model=small -C lto=off" $(CARGO_BIN) build --release --target x86_64-unknown-none
+# Miniport WiFi Atheros ath9k (AR9462/AR9565...) - F0 (probe/reset/revisao).
+RS_ATH9K_DIR := kernel/rust/netath9k
+RS_ATH9K_MOD_LIB := $(RS_ATH9K_DIR)/target-mod/x86_64-unknown-none/release/libtrixie_ath9k.a
+$(RS_ATH9K_MOD_LIB): $(RS_ATH9K_DIR)/src/lib.rs $(RS_ATH9K_DIR)/Cargo.toml
+	cd $(RS_ATH9K_DIR) && CARGO_TARGET_DIR="$(CURDIR)/$(RS_ATH9K_DIR)/target-mod" RUSTFLAGS="-C code-model=small -C lto=off" $(CARGO_BIN) build --release --target x86_64-unknown-none
 
-$(BUILD)/ar9462.elf: $(RS_AR9462_MOD_LIB)
-	ld --emit-relocs -z noexecstack -Ttext=0x0 -e module_entry --undefined=module_entry -o $@ $(RS_AR9462_MOD_LIB)
+$(BUILD)/ath9k.elf: $(RS_ATH9K_MOD_LIB)
+	ld --emit-relocs -z noexecstack -Ttext=0x0 -e module_entry --undefined=module_entry -o $@ $(RS_ATH9K_MOD_LIB)
 
-$(BUILD)/ar9462.drv: $(BUILD)/ar9462.elf scripts/mk_drv.py | dirs
-	python3 scripts/mk_drv.py $(BUILD)/ar9462.elf $@ ar9462-net
+$(BUILD)/ath9k.drv: $(BUILD)/ath9k.elf scripts/mk_drv.py | dirs
+	python3 scripts/mk_drv.py $(BUILD)/ath9k.elf $@ ath9k-net
 
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) $(RS_LIBS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) --start-group $(RS_LIBS) --end-group -o $@

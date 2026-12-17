@@ -1,4 +1,4 @@
-//! Miniport WiFi Atheros AR9462 (168C:0034) como modulo .drv do
+//! Miniport WiFi Atheros ath9k (AR9462/AR9565/...) como modulo .drv do
 //! TrixieOS — **F0**: probe PCI, mapeia BAR0, aplica o WA de PCIe,
 //! reseta o MAC (RTC) e loga a revisao do silicio.
 //!
@@ -187,7 +187,7 @@ fn eeprom_read_word(off: u32) -> Option<u16> {
 }
 
 /// F0+F1a: bring-up do AR9462 no endereco PCI dado. 0 ok, -1 erro.
-fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
+fn ath9k_f0(bus: u8, slot: u8, func: u8) -> i32 {
     unsafe {
         let cmd = pci_rd(bus, slot, func, 0x04);
         pci_wr(bus, slot, func, 0x04, cmd | 0x06); // mem + bus master
@@ -266,7 +266,7 @@ fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
 }
 
 /// Varre o bus PCI (bus 0) atras do AR9462 (168C:0034) e roda a F0.
-fn ar9462_scan_and_f0() -> i32 {
+fn ath9k_scan_and_f0() -> i32 {
     let mut found = 0i32;
     let mut rc = -1;
     for bus in 0..=255u8 {
@@ -283,7 +283,7 @@ fn ar9462_scan_and_f0() -> i32 {
             if func == 0 && (pci_rd(bus, slot, 0, 0x0C) >> 16) & 0x80 == 0 {
                 // processa func 0 e pula as demais
             }
-            let dev = (pci_rd(0, slot, func, 0) >> 16) as u16;
+            let dev = (pci_rd(bus, slot, func, 0) >> 16) as u16;
             if ven == 0x168C
                 && (dev == 0x0034 || dev == 0x0032 || dev == 0x0033 || dev == 0x0036)
             {
@@ -303,11 +303,11 @@ fn ar9462_scan_and_f0() -> i32 {
                 sdec(slot as i32);
                 sl(b":\0".as_ptr());
                 sdec(func as i32);
-                let bar = pci_rd(0, slot, func, 0x10) & !0x1Fu32;
+                let bar = pci_rd(bus, slot, func, 0x10) & !0x1Fu32;
                 sl(b" bar0=\0".as_ptr());
                 shex32(bar);
                 sl(b"\n\0".as_ptr());
-                rc = ar9462_f0(bus, slot, func);
+                rc = ath9k_f0(bus, slot, func);
             }
         }
         }
@@ -332,23 +332,23 @@ pub struct NetExports {
 /// F0 ainda nao reivindica o NIC na pilha TCP/IP: init roda o bring-up
 /// (chamado aqui no load, com PCI pronto) e send/recv devolvem -1.
 #[no_mangle]
-pub extern "C" fn rs_ar9462_init(_bus: u8, _slot: u8, _func: u8) -> i32 {
-    ar9462_scan_and_f0()
+pub extern "C" fn rs_ath9k_init(_bus: u8, _slot: u8, _func: u8) -> i32 {
+    ath9k_scan_and_f0()
 }
 #[no_mangle]
-pub extern "C" fn rs_ar9462_send(_src: *const u8, _len: u32) -> i32 {
+pub extern "C" fn rs_ath9k_send(_src: *const u8, _len: u32) -> i32 {
     -1
 }
 #[no_mangle]
-pub extern "C" fn rs_ar9462_recv_poll(_dst: *mut u8, _maxlen: u32) -> i32 {
+pub extern "C" fn rs_ath9k_recv_poll(_dst: *mut u8, _maxlen: u32) -> i32 {
     -1
 }
 #[no_mangle]
-pub extern "C" fn rs_ar9462_link() -> i32 {
+pub extern "C" fn rs_ath9k_link() -> i32 {
     0
 }
 #[no_mangle]
-pub extern "C" fn rs_ar9462_mac(out: *mut u8) {
+pub extern "C" fn rs_ath9k_mac(out: *mut u8) {
     unsafe {
         if out.is_null() {
             return;
@@ -367,13 +367,13 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
         }
         KAPI = api_in;
         // F0: bring-up direto no load (PCI ja' esta' pronto aqui).
-        let rc = ar9462_f0_scan_entry();
+        let rc = ath9k_f0_scan_entry();
         sl(b"[KLOG] ATH: F0 rc=\0".as_ptr());
         sdec(rc);
         sl(b"\n\0".as_ptr());
         0
     }
 }
-fn ar9462_f0_scan_entry() -> i32 {
-    ar9462_scan_and_f0()
+fn ath9k_f0_scan_entry() -> i32 {
+    ath9k_scan_and_f0()
 }
