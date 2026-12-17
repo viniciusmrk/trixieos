@@ -136,6 +136,11 @@ const AR_RTC_RESET: usize = 0x7040;
 const AR_RTC_STATUS: usize = 0x7044;
 const AR_RTC_FORCE_WAKE: usize = 0x704C;
 const AR_SREV: usize = 0x4020;
+// EEPROM via interface AR5416 (ath9k eeprom.h/reg.h):
+// escreve 0x2000 + (palavra<<2) e le o dado em AR_EEPROM_STATUS_DATA.
+const AR5416_EEPROM_OFFSET: usize = 0x2000;
+const AR_EEPROM_STATUS_DATA: usize = 0x4084;
+const EE_BUSY: u32 = 0x0001_0000 | 0x0004_0000;
 const RTC_RC_MAC_WARM: u32 = 0x1;
 const RTC_RC_MAC_COLD: u32 = 0x2;
 const RTC_STATUS_M: u32 = 0xF;
@@ -163,7 +168,23 @@ fn wait_mask(off: usize, mask: u32, want: u32, timeout_ticks: u64) -> bool {
     }
 }
 
-/// F0: bring-up do AR9462 no endereco PCI dado. 0 ok, -1 erro.
+/// Le uma palavra (16 bits) da EEPROM. None = timeout.
+fn eeprom_read_word(off: u32) -> Option<u16> {
+    wr(AR5416_EEPROM_OFFSET + (off as usize) * 4, 0);
+    let t0 = pit_ticks();
+    loop {
+        let st = rd(AR_EEPROM_STATUS_DATA);
+        if st & EE_BUSY == 0 {
+            return Some((st & 0xFFFF) as u16);
+        }
+        if pit_ticks().wrapping_sub(t0) > 50 {
+            return None;
+        }
+        pause();
+    }
+}
+
+/// F0+F1a: bring-up do AR9462 no endereco PCI dado. 0 ok, -1 erro.
 fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
     unsafe {
         let cmd = pci_rd(bus, slot, func, 0x04);
@@ -212,6 +233,27 @@ fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
         shex32(wa);
         sl(b" rtcsts=\0".as_ptr());
         shex32(rd(AR_RTC_STATUS));
+        sl(b"\n\0".as_ptr());
+        // F1a: EEPROM/MAC (struct ar9300_eeprom: macAddr em 2..7;
+        // palavra N = bytes 2N,2N+1 em big-endian)
+        let w0 = eeprom_read_word(0).unwrap_or(0xFFFF);
+        let w1 = eeprom_read_word(1).unwrap_or(0xFFFF);
+        let w2 = eeprom_read_word(2).unwrap_or(0xFFFF);
+        let w3 = eeprom_read_word(3).unwrap_or(0xFFFF);
+        let mac = [
+            (w1 >> 8) as u8,
+            w1 as u8,
+            (w2 >> 8) as u8,
+            w2 as u8,
+            (w3 >> 8) as u8,
+            w3 as u8,
+        ];
+        sl(b"[KLOG] AR9462 F1: eep0=\0".as_ptr());
+        shex32(w0 as u32);
+        sl(b" mac=\0".as_ptr());
+        for i in 0..6 {
+            shex32(mac[i] as u32 & 0xFF);
+        }
         sl(b"\n\0".as_ptr());
         if rtc_up && rc_ok { 0 } else { -1 }
     }
