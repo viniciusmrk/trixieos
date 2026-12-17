@@ -52,6 +52,8 @@ struct IgpuExports {
     vblank_irq_handler: usize,
     rps_request: usize,
     rps_freq: usize,
+    rcs_ready: usize,
+    rcs_draw_quad: usize,
 }
 impl IgpuExports {
     const ZERO: Self = IgpuExports {
@@ -96,6 +98,8 @@ impl IgpuExports {
         vblank_irq_handler: 0,
         rps_request: 0,
         rps_freq: 0,
+        rcs_ready: 0,
+        rcs_draw_quad: 0,
     };
 }
 
@@ -210,6 +214,10 @@ disp!(irongfx_fence_done, fence_done, i32, 0, s: u32);
 disp!(irongfx_gpu_busy_cycles, busy_cycles, u64, 0,);
 disp!(igpu_rps_request, rps_request, u32, 0, mhz: u32);
 disp!(igpu_rps_freq, rps_freq, u32, 0,);
+/// IronGFX 1.2: engine RCS (miniport). 0 sem .drv/ring RCS; draw_quad
+/// sincrono (espera HEAD==TAIL no miniport), -1 sem backend.
+disp!(igpu_rcs_ready, rcs_ready, i32, 0,);
+disp!(igpu_rcs_draw_quad, rcs_draw_quad, i32, -1, dst_ggtt: u32, dst_pitch: u32, dst_w: u32, dst_h: u32, tex_ggtt: u32, tex_pitch: u32, tex_w: u32, tex_h: u32, dx: i32, dy: i32, sx: i32, sy: i32, w: i32, h: i32);
 disp!(irongfx_copy_rect, copy_rect, i32, -1, d: u32, dp: u32, dx: i32, dy: i32, s: u32, sp: u32, sx: i32, sy: i32, w: i32, h: i32);
 
 #[no_mangle]

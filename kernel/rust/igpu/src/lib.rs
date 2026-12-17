@@ -1084,6 +1084,36 @@ struct BatchBuf([u32; 2048]);
 static mut RCS_BATCH: BatchBuf = BatchBuf([0; 2048]);
 static mut RCS_BATCH_GGTT: u32 = 0;
 static mut RCS_OK: i32 = 0;
+static mut RCS_RING_UP: i32 = 0;
+/// Proximo offset livre (bytes) no ring RCS. Submits FAZEM APPEND:
+/// reescrever o offset 0 com HEAD==TAIL nao executa nada no HW —
+/// era o bug do quad F1b (HEAD=8 do self-test == TAIL=8 forcado,
+/// RT intacto com FAULT=0).
+static mut RCS_TAIL_OFF: u32 = 0;
+
+/// Reserva `nbytes` (mult. de 8) no ring RCS e devolve o offset.
+/// Perto do fim: drena, reprograme o ring (sequencia provada do
+/// init) e recomeca do 0. So' chamar com o ring drenado/inativo
+/// entre submits (self-test/quad/impl sao sincronos).
+fn rcs_ring_reserve(nbytes: u32) -> u32 {
+    unsafe {
+        let limit = (RING_PAGES << 12) - 8;
+        if RCS_TAIL_OFF + nbytes > limit {
+            let t0 = rdtsc();
+            while (rd(RCS_HEAD) & 0x3FFF) != (RCS_TAIL_OFF & 0x3FFF) {
+                if rdtsc().wrapping_sub(t0) > 300_000_000 {
+                    break;
+                }
+                pause();
+            }
+            let _ = rcs_ring_program();
+            RCS_TAIL_OFF = 0;
+        }
+        let off = RCS_TAIL_OFF;
+        RCS_TAIL_OFF += nbytes;
+        off
+    }
+}
 
 fn rcs_ring_program() -> i32 {
     unsafe {
@@ -1117,6 +1147,7 @@ fn rcs_ring_program() -> i32 {
         }
         wr(RCS_HWS_PGA, RCS_HWSP_GGTT);
         let _ = rd(RCS_HWS_PGA);
+        RCS_TAIL_OFF = 0;
         0
     }
 }
@@ -1141,12 +1172,13 @@ fn rcs_self_test() -> i32 {
         batch.add(7).write_volatile(0);
         batch.add(8).write_volatile(0x0500_0000); // MI_BATCH_BUFFER_END
         clflush_range(batch as *const u8, 64);
-        // ring: MI_BATCH_BUFFER_START (secure GGTT, bit8=0)
-        ring.add(0).write_volatile(0x1880_0000);
-        ring.add(1).write_volatile(RCS_BATCH_GGTT);
+        // ring: MI_BATCH_BUFFER_START (secure GGTT, bit8=0) em append
+        let roff = rcs_ring_reserve(8);
+        ring.add((roff / 4) as usize).write_volatile(0x1880_0000);
+        ring.add((roff / 4 + 1) as usize).write_volatile(RCS_BATCH_GGTT);
         clflush_range(ring as *const u8, 64);
         sfence();
-        wr(RCS_TAIL, 8);
+        wr(RCS_TAIL, roff + 8);
         let t0 = rdtsc();
         loop {
             clflush_range(mb as *const u8, 4);
@@ -1418,13 +1450,14 @@ fn rcs_quad_test() -> i32 {
         clflush_range(batch as *const u8, 8192);
         sfence();
 
-        // ---- dispara pelo ring ----
+        // ---- dispara pelo ring (append apos o self-test) ----
         let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
-        ring.add(0).write_volatile(0x1880_0000);
-        ring.add(1).write_volatile(bbase);
+        let roff = rcs_ring_reserve(8);
+        ring.add((roff / 4) as usize).write_volatile(0x1880_0000);
+        ring.add((roff / 4 + 1) as usize).write_volatile(bbase);
         clflush_range(ring as *const u8, 64);
         sfence();
-        wr(RCS_TAIL, 8);
+        wr(RCS_TAIL, roff + 8);
         // conclusao: pixel do RT (BR do quad = amarelo)
         let center = rt.add((32 * 128 + 32) as usize);
         let t0 = rdtsc();
@@ -1453,6 +1486,198 @@ fn rcs_quad_test() -> i32 {
         shex(center.read_volatile());
         sl2(b"\\n\\0");
         -1
+    }
+}
+
+
+/// Desenha (dx,dy,w,h) da textura em dst via RCS (batch secure
+/// GGTT, mesmo builder do self-test). Conclusao: PIPE_CONTROL no
+/// ring apos o batch (stall ate o flush) — HEAD==TAIL(24) prova
+/// execucao completa. 0 ok, -1 erro.
+fn rcs_draw_quad_impl(
+    dst_ggtt: u32, dst_pitch: u32, dst_w: u32, dst_h: u32,
+    tex_ggtt: u32, tex_pitch: u32, tex_w: u32, tex_h: u32,
+    dx: i32, dy: i32, sx: i32, sy: i32, w: i32, h: i32,
+) -> i32 {
+    unsafe {
+        if RCS_RING_UP == 0 || dst_ggtt == !0u32 || tex_ggtt == !0u32 || w <= 0 || h <= 0 {
+            return -1;
+        }
+        if dst_w == 0 || dst_h == 0 || tex_w == 0 || tex_h == 0
+            || dst_pitch == 0 || tex_pitch == 0
+            || dx < 0 || dy < 0 || sx < 0 || sy < 0
+            || (dx + w) as u32 > dst_w || (dy + h) as u32 > dst_h
+            || (sx + w) as u32 > tex_w || (sy + h) as u32 > tex_h
+        {
+            return -1;
+        }
+        let batch = core::ptr::addr_of_mut!(RCS_BATCH) as *mut u32;
+        let bbase = RCS_BATCH_GGTT;
+        let off_blend = 1024u32;
+        let off_ccvp = 1088u32;
+        let off_sampler = 1152u32;
+        let off_psk = 1216u32;
+        let off_vb = 1408u32;
+        let off_ss_rt = 1472u32;
+        let off_ss_tex = 1504u32;
+        let off_bt = 1536u32;
+        batch.add((off_blend / 4) as usize).write_volatile(0x11 | (1 << 5));
+        batch.add((off_blend / 4 + 1) as usize).write_volatile(3);
+        batch.add((off_ccvp / 4) as usize).write_volatile((-1e35f32).to_bits());
+        batch.add((off_ccvp / 4 + 1) as usize).write_volatile((1e35f32).to_bits());
+        batch.add((off_sampler / 4 + 3) as usize).write_volatile(2 | (2 << 3) | (2 << 6) | (1 << 10));
+        for i in 0..32 {
+            batch.add((off_psk / 4) as usize + i).write_volatile(RCS_PS_KERNEL[i]);
+        }
+        let vb = batch.add((off_vb / 4) as usize) as *mut u16;
+        let vdata: [u16; 12] = [
+            (dx + w) as u16, (dy + h) as u16, (sx + w) as u16, (sy + h) as u16,
+            dx as u16, (dy + h) as u16, sx as u16, (sy + h) as u16,
+            dx as u16, dy as u16, sx as u16, sy as u16,
+        ];
+        for i in 0..12 {
+            vb.add(i).write_volatile(vdata[i]);
+        }
+        rcs_surf_state(batch, (off_ss_rt / 4) as usize, dst_ggtt, dst_w, dst_h, dst_pitch, 0x0C0);
+        rcs_surf_state(batch, (off_ss_tex / 4) as usize, tex_ggtt, tex_w, tex_h, tex_pitch, 0x0C0);
+        batch.add((off_bt / 4) as usize).write_volatile(off_ss_rt);
+        batch.add((off_bt / 4 + 1) as usize).write_volatile(off_ss_tex);
+        let mut o = 0usize;
+        let mut emit = |batch: *mut u32, o: &mut usize, v: u32| {
+            unsafe { batch.add(*o).write_volatile(v) };
+            *o += 1;
+        };
+        emit(batch, &mut o, 0x6904_0000);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x6101_0008);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, bbase | 1);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, bbase | 1);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0x790D_0002);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7818_0000);
+        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0x7916_0000);
+        emit(batch, &mut o, 8);
+        emit(batch, &mut o, 0x7830_0000);
+        emit(batch, &mut o, (1u32 << 25) | (1 << 16) | 64);
+        emit(batch, &mut o, 0x7831_0000);
+        emit(batch, &mut o, 2 << 25);
+        emit(batch, &mut o, 0x7832_0000);
+        emit(batch, &mut o, 2 << 25);
+        emit(batch, &mut o, 0x7833_0000);
+        emit(batch, &mut o, 1 << 25);
+        emit(batch, &mut o, 0x7810_0004);
+        for _ in 0..5 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x781B_0005);
+        for _ in 0..6 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x781C_0002);
+        for _ in 0..3 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x781D_0004);
+        for _ in 0..5 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x7811_0005);
+        for _ in 0..6 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x7812_0002);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7821_0000);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7813_0005);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 1 << 29);
+        emit(batch, &mut o, 2 << 25);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7814_0001);
+        emit(batch, &mut o, (1u32 << 29) | (1u32 << 11));
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x781E_0001);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7805_0005);
+        emit(batch, &mut o, (7u32 << 29) | (1u32 << 18));
+        for _ in 0..5 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x7804_0001);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7824_0000);
+        emit(batch, &mut o, off_blend);
+        emit(batch, &mut o, 0x7823_0000);
+        emit(batch, &mut o, off_ccvp);
+        emit(batch, &mut o, 0x782F_0000);
+        emit(batch, &mut o, off_sampler);
+        emit(batch, &mut o, 0x781F_000C);
+        emit(batch, &mut o, (1u32 << 22) | (1u32 << 11) | (1u32 << 4));
+        for _ in 0..12 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x7820_0006);
+        emit(batch, &mut o, off_psk);
+        emit(batch, &mut o, (1u32 << 27) | (2u32 << 18));
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, (40u32 << 23) | (1u32 << 12) | (1u32 << 10) | (1u32 << 1));
+        emit(batch, &mut o, 6u32 << 16);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7809_0005);
+        emit(batch, &mut o, 1u32 << 25);
+        emit(batch, &mut o, (2u32 << 28) | (2 << 24) | (2 << 20) | (2 << 16));
+        emit(batch, &mut o, (1u32 << 25) | (0x0F6 << 16));
+        emit(batch, &mut o, (1u32 << 28) | (1 << 24) | (2 << 20) | (3 << 16));
+        emit(batch, &mut o, (1u32 << 25) | (0x0F6 << 16) | 4);
+        emit(batch, &mut o, (1u32 << 28) | (1 << 24) | (2 << 20) | (3 << 16));
+        emit(batch, &mut o, 0x7808_0003);
+        emit(batch, &mut o, (1u32 << 14) | 8);
+        emit(batch, &mut o, bbase + off_vb);
+        emit(batch, &mut o, 0xFFFF_FFFF);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x782A_0000);
+        emit(batch, &mut o, off_bt);
+        emit(batch, &mut o, 0x7901_0002);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, ((dst_h - 1) << 16) | (dst_w - 1));
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7B00_0005);
+        emit(batch, &mut o, 0x0F << 10);
+        emit(batch, &mut o, 3);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x0500_0000);
+        clflush_range(batch as *const u8, 8192);
+        sfence();
+        // ring: BATCH_START + PIPE_CONTROL (stall ate o flush do batch),
+        // em append no offset corrente do HEAD.
+        let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
+        let roff = rcs_ring_reserve(24);
+        ring.add((roff / 4) as usize).write_volatile(0x1880_0000);
+        ring.add((roff / 4 + 1) as usize).write_volatile(bbase);
+        ring.add((roff / 4 + 2) as usize).write_volatile(0x7A00_0003);
+        ring.add((roff / 4 + 3) as usize).write_volatile((1u32 << 20) | (1u32 << 12));
+        ring.add((roff / 4 + 4) as usize).write_volatile(0);
+        ring.add((roff / 4 + 5) as usize).write_volatile(0);
+        clflush_range(ring as *const u8, 64);
+        sfence();
+        wr(RCS_TAIL, roff + 24);
+        let t0 = rdtsc();
+        loop {
+            if rd(RCS_HEAD) & 0x3FFF == (roff + 24) & 0x3FFF {
+                return 0;
+            }
+            if rdtsc().wrapping_sub(t0) > 600_000_000 {
+                return -1;
+            }
+            pause();
+        }
     }
 }
 
@@ -1501,6 +1726,7 @@ fn rcs_init() {
             sl2(b"[KLOG] IGPU: RCS: ring nao subiu (handshake)\n\0");
             return;
         }
+        RCS_RING_UP = 1;
         if rcs_self_test() == 0 {
             RCS_OK = 1;
             sl2(b"[KLOG] IGPU: RCS batch OK (secure GGTT + flush store)\n\0");
@@ -2531,6 +2757,8 @@ pub struct IgpuExports {
     pub vblank_irq_handler: usize,
     pub rps_request: usize,
     pub rps_freq: usize,
+    pub rcs_ready: usize,
+    pub rcs_draw_quad: usize,
 }
 
 static mut EXPORTS: IgpuExports = IgpuExports {
@@ -2575,7 +2803,22 @@ static mut EXPORTS: IgpuExports = IgpuExports {
     vblank_irq_handler: 0,
     rps_request: 0,
     rps_freq: 0,
+    rcs_ready: 0,
+    rcs_draw_quad: 0,
 };
+
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_rcs_ready() -> i32 {
+    unsafe { RCS_RING_UP }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_rcs_draw_quad(
+    dst_ggtt: u32, dst_pitch: u32, dst_w: u32, dst_h: u32,
+    tex_ggtt: u32, tex_pitch: u32, tex_w: u32, tex_h: u32,
+    dx: i32, dy: i32, sx: i32, sy: i32, w: i32, h: i32,
+) -> i32 {
+    rcs_draw_quad_impl(dst_ggtt, dst_pitch, dst_w, dst_h, tex_ggtt, tex_pitch, tex_w, tex_h, dx, dy, sx, sy, w, h)
+}
 
 #[no_mangle]
 pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
@@ -2624,6 +2867,8 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
         e.fence_done = rs_igpu_drv_fence_done as usize;
         e.busy_cycles = rs_igpu_drv_busy_cycles as usize;
         e.vblank_irq_handler = rs_igpu_drv_vblank_irq_handler as usize;
+        e.rcs_ready = rs_igpu_drv_rcs_ready as usize;
+        e.rcs_draw_quad = rs_igpu_drv_rcs_draw_quad as usize;
         e.rps_request = rs_igpu_drv_rps_request as usize;
         e.rps_freq = rs_igpu_drv_rps_freq as usize;
         let reg: unsafe extern "C" fn(*const IgpuExports) =

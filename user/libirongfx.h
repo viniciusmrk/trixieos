@@ -52,10 +52,11 @@ typedef struct {
     int max_surf_w, max_surf_h;
     int surfaces;       /* superficies arbitrarias suportadas */
     uint32_t formats;   /* bit0=RGB888(3bpp) bit1=ARGB8888(4bpp) */
-    /* 1.1: versao da ABI + fila de submissao por engine */
-    uint32_t abi_major, abi_minor; /* 1.1 nesta build */
-    uint32_t engines;     /* bit0=BCS, bit1=RCS (backend 3D futuro) */
+    /* 1.1: versao da ABI + fila de submissao por engine; 1.2: RCS */
+    uint32_t abi_major, abi_minor; /* 1.2 nesta build */
+    uint32_t engines;     /* mascara: bit0=BCS, bit1=RCS (3D) */
     uint32_t max_queues;
+    /* 1.2: flags — bit0 RCS pronto, bit1 op DRAW_QUAD disponivel */
     uint32_t reserved[1];
 } fx_caps_t;
 
@@ -112,16 +113,26 @@ void fx_commit_window(int tid);
 /* ---- IronGFX 1.1: fila de submissao + fence + formato ----
  * Doc: docs/IRONGFX-1.1.md. Aditivo sobre a 1.0 (present/copy
  * sincronos continuam). A fila e o objeto logico de submit por
- * engine (modelo Vulkan queue/EGL context): hoje engine BCS;
- * o backend 3D (RCS) nascera como engine=1 na MESMA fila, com
- * cmdbuf cru reservado em fx_submit_t. */
+ * engine (modelo Vulkan queue/EGL context).
+ * ---- IronGFX 1.2: engine RCS + op DRAW_QUAD ----
+ * Doc: docs/IRONGFX-1.2.md. Mesma fila, engine=1 (RCS): o miniport
+ * monta o batch 3D (PRM vol.07) a partir da op validada. Submit
+ * RCS e' SINCRONO (fence_out=0 = concluido no retorno). */
 #define FX_ENGINE_BCS 0
-#define FX_ENGINE_RCS 1 /* reservado: caps.engines anuncia quando existir */
+#define FX_ENGINE_RCS 1 /* 1.2: existe quando caps.engines bit1 setado */
+#define FX_ENGINES_BCS 1u /* mascara caps.engines */
+#define FX_ENGINES_RCS 2u
+#define FX_CAPS_FLAG_RCS 1u /* caps.reserved[0] */
+#define FX_CAPS_FLAG_DRAW_QUAD 2u /* caps.reserved[0] */
 #define FX_FMT_ARGB8888 1u
 #define FX_FMT_RGB888   2u
 #define FX_FMT_DEPTH24  3u /* reservado p/ 3D: storage+GGTT, uso futuro */
 #define FX_OP_COPY 1u
 #define FX_OP_FILL 2u
+#define FX_OP_PRESENT 3u
+/* 1.2: quad texturizado (fila RCS, superficies ARGB8888). Submit
+ * sincrono: retorna com o desenho concluido (fence_out=0). */
+#define FX_OP_DRAW_QUAD 4u
 typedef struct { uint32_t handle; int engine; } fx_queue_t;
 /* Cria fila (engine BCS/RCS). 0 ok; -1 + fx_last_error. */
 int fx_queue_create(fx_queue_t *q, int engine);
@@ -135,6 +146,12 @@ int fx_queue_submit(fx_queue_t *q, const fx_op_t *ops, int nops, uint32_t *fence
 int fx_fence_wait(fx_queue_t *q, uint32_t fence, uint32_t timeout_ms);
 /* Superficie arbitrária com formato explicito (1.1). */
 int fx_surface_create2(fx_surface_t *s, int w, int h, uint32_t format);
+
+/* 1.2: desenha (sx,sy,w,h) de tex em dst@(dx,dy) via engine RCS
+ * (batch 3D do miniport; dst/tex ARGB8888). Sincrono. 0 ok.
+ * Nao marca damage no dst: apresente/damage explicito e' do chamador. */
+int fx_draw_quad(fx_surface_t *dst, int dx, int dy, fx_surface_t *tex,
+                 int sx, int sy, int w, int h);
 
 /* Pre-aquece o cache kernel de um BMP (decode+escala fora do lock);
  * chamar no startup p/ a 1a janela nao pagar IO+bilinear no frame. */

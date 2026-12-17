@@ -48,6 +48,11 @@ do miniport lógico, nunca API.
   escritos à mão em ISA Gen7.5 (textured quad + alfa blend),
   fence por `MI_FLUSH_DW`. Sem compilador de shader nesta fase.
   Aceite: quad texturizado com blend na tela via RCS + self-test.
+  Estado: batch do PRM montado e ring com **append** (submits no
+  offset 0 com HEAD==TAIL não executavam — causa-raiz do F1b
+  sentinela); exposto como **IronGFX 1.2** (`FX_OP_DRAW_QUAD`,
+  engine RCS, submit síncrono — ver `IRONGFX-1.2.md`). Validação
+  final no HW pendente (boot com `RCS quad OK` + `rcs12=ok`).
 - **F2 — PPGTT mínimo + multi-engine**: page walker do vol.05,
   submission BCS+RCS no miniport com fences por engine.
   Aceite: batch de userspace (seguro) executa via PPGTT.

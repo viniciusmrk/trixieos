@@ -156,9 +156,18 @@ struct FxCaps2 {
 const FX_OP_COPY: u32 = 1;
 const FX_OP_FILL: u32 = 2;
 const FX_OP_PRESENT: u32 = 3;
+/// IronGFX 1.2: quad texturizado via engine RCS (miniport monta o
+/// batch 3D do PRM; submit e' sincrono, fence_out=0).
+const FX_OP_DRAW_QUAD: u32 = 4;
 const FX_SUBMIT_MAX_OPS: u32 = 64;
 const FX_ENGINE_BCS: i32 = 0;
 const FX_ENGINE_RCS: i32 = 1;
+/// Mascara `engines` dos caps (syscall 94): bit0=BCS, bit1=RCS.
+const FX_ENGINES_BCS: u32 = 1;
+const FX_ENGINES_RCS: u32 = 2;
+/// Flags caps `reserved[0]` (1.2): bit0 RCS pronto, bit1 DRAW_QUAD.
+const FX_CAPS_FLAG_RCS: u32 = 1;
+const FX_CAPS_FLAG_DRAW_QUAD: u32 = 2;
 const FX_QUEUE_MAX: u32 = 8;
 const FX_ARENA_VA: u64 = 0x1000_0000;
 const FX_ARENA_PAGES: u32 = 16384;
@@ -259,6 +268,8 @@ extern "C" {
     fn irongfx_winbuf_copy_contents(dst: *mut u8, src: *mut u8, w: u32, h: u32);
     fn irongfx_winbuf_flush_rect(wb: *mut u8, x: i32, y: i32, w: i32, h: i32);
     fn irongfx_ready() -> i32;
+    fn igpu_rcs_ready() -> i32;
+    fn igpu_rcs_draw_quad(dst_ggtt: u32, dst_pitch: u32, dst_w: u32, dst_h: u32, tex_ggtt: u32, tex_pitch: u32, tex_w: u32, tex_h: u32, dx: i32, dy: i32, sx: i32, sy: i32, w: i32, h: i32) -> i32;
     fn irongfx_copy_rect(dggtt: u32, dpitch: u32, dx: i32, dy: i32, sggtt: u32, spitch: u32, sx: i32, sy: i32, w: i32, h: i32) -> i32;
     fn irongfx_begin() -> i32;
     fn irongfx_emit_copy(dggtt: u32, dpitch: u32, dx: i32, dy: i32, sggtt: u32, spitch: u32, sx: i32, sy: i32, w: i32, h: i32);
@@ -2637,15 +2648,26 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     return (-1i64) as u64;
                 }
                 touch_user_range(o as u64, core::mem::size_of::<FxCaps2>() as u64);
+                // 1.2: engines vira mascara (bit0 BCS, bit1 RCS quando o
+                // ring do miniport subiu); flags em reserved[0].
+                let mut engines = 0u32;
+                let mut caps_flags = 0u32;
+                if irongfx_ready() != 0 {
+                    engines |= FX_ENGINES_BCS;
+                }
+                if igpu_rcs_ready() != 0 {
+                    engines |= FX_ENGINES_RCS;
+                    caps_flags |= FX_CAPS_FLAG_RCS | FX_CAPS_FLAG_DRAW_QUAD;
+                }
                 let c = FxCaps2 {
                     abi_major: 1,
-                    abi_minor: 1,
-                    engines: if irongfx_ready() != 0 { 1 } else { 0 },
+                    abi_minor: 2,
+                    engines,
                     max_queues: FX_QUEUE_MAX,
                     max_surf_w: 8192,
                     max_surf_h: 8192,
                     formats: 7,
-                    reserved: [0, 0],
+                    reserved: [caps_flags, 0],
                 };
                 *o = c;
                 0
@@ -2659,7 +2681,8 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if engine != FX_ENGINE_BCS && engine != FX_ENGINE_RCS {
                     return (-1i64) as u64;
                 }
-                if engine == FX_ENGINE_RCS {
+                if engine == FX_ENGINE_RCS && igpu_rcs_ready() == 0 {
+                    // 1.2: fila RCS so' existe com o ring do miniport up
                     return (-5i64) as u64;
                 }
                 if irongfx_ready() == 0 {
@@ -2695,9 +2718,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if s.version != 1 {
                     return (-1i64) as u64;
                 }
-                if qeng != FX_ENGINE_BCS {
-                    return (-5i64) as u64;
-                }
+                // Engine da fila decide o caminho: BCS (copy/fill/
+                // present assincronos c/ fence) ou RCS 1.2 (DRAW_QUAD
+                // sincrono no miniport). Ops cruzadas sao rejeitadas
+                // na validacao por-op abaixo.
                 if s.cmdlen != 0 {
                     return (-5i64) as u64;
                 }
@@ -2737,6 +2761,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     }
                     let op = &mut *ops.add(i);
                     skip.add(i).write(0);
+                    if (qeng == FX_ENGINE_RCS && op.op != FX_OP_DRAW_QUAD)
+                        || (qeng == FX_ENGINE_BCS && op.op == FX_OP_DRAW_QUAD)
+                    {
+                        bad = true;
+                        break;
+                    }
                     if op.op == FX_OP_COPY {
                         if fx_resolve_surf(op.dst_tid, rd.add(i)) != 0
                             || fx_resolve_surf(op.src_tid, rs.add(i)) != 0
@@ -2843,6 +2873,44 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                         if op.w <= 0 || op.h <= 0 {
                             skip.add(i).write(1);
                         }
+                    } else if op.op == FX_OP_DRAW_QUAD {
+                        // 1.2/RCS: textura -> destino ARGB8888 (4B/px).
+                        // pitch >= 4*w e mult. de 4 nas duas superficies
+                        // (RGB888/DEPTH24 ficam fora ate haver formato
+                        // explicito no resolve).
+                        if fx_resolve_surf(op.dst_tid, rd.add(i)) != 0
+                            || fx_resolve_surf(op.src_tid, rs.add(i)) != 0
+                        {
+                            bad = true;
+                            break;
+                        }
+                        if ((*rd.add(i)).pitch & 3) != 0
+                            || ((*rs.add(i)).pitch & 3) != 0
+                            || (*rd.add(i)).pitch < ((*rd.add(i)).w as u32) * 4
+                            || (*rs.add(i)).pitch < ((*rs.add(i)).w as u32) * 4
+                        {
+                            bad = true;
+                            break;
+                        }
+                        if op.dx < 0 || op.dy < 0 || op.sx < 0 || op.sy < 0 {
+                            bad = true;
+                            break;
+                        }
+                        if op.w > (*rd.add(i)).w - op.dx {
+                            op.w = (*rd.add(i)).w - op.dx;
+                        }
+                        if op.h > (*rd.add(i)).h - op.dy {
+                            op.h = (*rd.add(i)).h - op.dy;
+                        }
+                        if op.w > (*rs.add(i)).w - op.sx {
+                            op.w = (*rs.add(i)).w - op.sx;
+                        }
+                        if op.h > (*rs.add(i)).h - op.sy {
+                            op.h = (*rs.add(i)).h - op.sy;
+                        }
+                        if op.w <= 0 || op.h <= 0 {
+                            skip.add(i).write(1);
+                        }
                     } else {
                         bad = true;
                     }
@@ -2857,7 +2925,7 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 irongfx_lock();
                 for i in 0..s.nops as usize {
                     let op = &*ops.add(i);
-                    if (op.op == FX_OP_COPY || op.op == FX_OP_PRESENT) && skip.add(i).read() == 0 {
+                    if (op.op == FX_OP_COPY || op.op == FX_OP_PRESENT || op.op == FX_OP_DRAW_QUAD) && skip.add(i).read() == 0 {
                         if !(*rs.add(i)).wb.is_null() {
                             irongfx_winbuf_flush_rect((*rs.add(i)).wb, op.sx, op.sy, op.w, op.h);
                         } else if (*rs.add(i)).va != 0 {
@@ -2872,7 +2940,11 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                         }
                     }
                 }
-                if irongfx_begin() != 0 {
+                // BCS monta batch no ring do blitter; RCS 1.2 submete
+                // sincrono no miniport (batch 3D proprio, espera o
+                // HEAD no proprio submit) — sem begin/end_fence BCS.
+                let is_rcs = qeng == FX_ENGINE_RCS;
+                if !is_rcs && irongfx_begin() != 0 {
                     irongfx_unlock();
                     heap::kfree(ops as *mut u8);
                     heap::kfree(rd as *mut u8);
@@ -2881,12 +2953,41 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     return (-3i64) as u64;
                 }
                 let mut dmg_any = false;
+                let mut exec_fail = false;
                 for i in 0..s.nops as usize {
                     if skip.add(i).read() != 0 {
                         continue;
                     }
                     let op = &*ops.add(i);
-                    if op.op == FX_OP_COPY || op.op == FX_OP_PRESENT {
+                    if op.op == FX_OP_DRAW_QUAD {
+                        // Sincrono: so' retorna com HEAD==TAIL no ring
+                        // RCS (ou timeout -> exec_fail -> FX_ERR_GPU).
+                        if igpu_rcs_draw_quad(
+                            (*rd.add(i)).ggtt,
+                            (*rd.add(i)).pitch,
+                            (*rd.add(i)).w as u32,
+                            (*rd.add(i)).h as u32,
+                            (*rs.add(i)).ggtt,
+                            (*rs.add(i)).pitch,
+                            (*rs.add(i)).w as u32,
+                            (*rs.add(i)).h as u32,
+                            op.dx,
+                            op.dy,
+                            op.sx,
+                            op.sy,
+                            op.w,
+                            op.h,
+                        ) != 0
+                        {
+                            exec_fail = true;
+                        }
+                        if !(*rd.add(i)).wb.is_null() {
+                            irongfx_winbuf_mark_dirty((*rd.add(i)).wb);
+                            dmg_any = true;
+                        } else {
+                            irongfx_mark_desktop_dirty(op.dx as u32, op.dy as u32, op.w as u32, op.h as u32);
+                        }
+                    } else if op.op == FX_OP_COPY || op.op == FX_OP_PRESENT {
                         irongfx_emit_copy(
                             (*rd.add(i)).ggtt,
                             (*rd.add(i)).pitch,
@@ -2923,7 +3024,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                         }
                     }
                 }
-                let fence_out = irongfx_end_fence();
+                // RCS: fence_out=0 significa "completo no retorno"
+                // (o submit ja' esperou o ring); BCS: seq do batch.
+                let fence_out = if is_rcs { 0 } else { irongfx_end_fence() };
                 irongfx_unlock();
                 if dmg_any {
                     gfx_damage_bump();
@@ -2932,7 +3035,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 heap::kfree(rd as *mut u8);
                 heap::kfree(rs as *mut u8);
                 heap::kfree(skip);
-                if fence_out == 0 {
+                if exec_fail {
+                    return (-3i64) as u64;
+                }
+                if !is_rcs && fence_out == 0 {
                     return (-3i64) as u64;
                 }
                 s.fence_out = fence_out;

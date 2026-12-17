@@ -9,7 +9,7 @@
 //! assim da' para comparar a evolucao do driver boot a boot.
 //!
 //! Formato (uma linha por item + resumo):
-//!   [KLOG] GPUTEST abi=1.1 engines=1 queues=8 fmt=7
+//!   [KLOG] GPUTEST abi=1.2 engines=3 queues=8 fmt=7
 //!   [KLOG] GPUTEST surf=ok/ok fill=ok sum=xxxxxxxx
 //!   [KLOG] GPUTEST blit=ok fence=seq present=ok
 //!   [KLOG] GPUTEST quad=ok arbpresent=ok off=ok deskrt=ok fencebogus=ok inval=ok slots=ok
@@ -868,6 +868,82 @@ pub extern "C" fn _start() -> ! {
                 ln.s(b" n=");
                 ln.dec(n as u64);
                 ln.emit();
+            }
+
+            // 6c8) 1.2/RCS: caps bit1 + fila RCS + DRAW_QUAD
+            // texturizado (submit direto e helper fx_draw_quad).
+            // Sem bit RCS (QEMU/Bochs, ou ring nao subiu): skip
+            // honesto, nao reprova. Com bit: desenhou errado = fail.
+            {
+                let rcs_up = caps.engines & 2 != 0
+                    && caps.reserved[0] & trixie_irongfx::FX_CAPS_FLAG_DRAW_QUAD != 0;
+                let mut ok = false;
+                let mut ran = false;
+                if rcs_up {
+                    let mut tex: FxSurface = core::mem::zeroed();
+                    let mut dst: FxSurface = core::mem::zeroed();
+                    if trixie_irongfx::fx_surface_create2(&mut tex, 64, 64, FX_FMT_ARGB8888) == 0
+                        && trixie_irongfx::fx_surface_create2(&mut dst, 64, 64, FX_FMT_ARGB8888) == 0
+                    {
+                        trixie_irongfx::fx_fill(&mut tex, 0, 0, 32, 32, 0xFF0000);
+                        trixie_irongfx::fx_fill(&mut tex, 32, 0, 32, 32, 0x00FF00);
+                        trixie_irongfx::fx_fill(&mut tex, 0, 32, 32, 32, 0x0000FF);
+                        trixie_irongfx::fx_fill(&mut tex, 32, 32, 32, 32, 0xFFFF00);
+                        trixie_irongfx::fx_fill(&mut dst, 0, 0, 64, 64, 0x111111);
+                        let mut q: FxQueue = core::mem::zeroed();
+                        if trixie_irongfx::fx_queue_create(&mut q, trixie_irongfx::FX_ENGINE_RCS) == 0 {
+                            ran = true;
+                            let op = FxOp {
+                                op: trixie_irongfx::FX_OP_DRAW_QUAD,
+                                dst_tid: dst.handle as i32, dx: 0, dy: 0,
+                                src_tid: tex.handle as i32, sx: 0, sy: 0, w: 64, h: 64, color: 0,
+                            };
+                            let ok_submit = qsubmit_wait(&mut q, &op) == 0;
+                            // Poll de readback (coerencia de cache do
+                            // mapeamento CPU pode atrasar a vista).
+                            let mut ok_quad = false;
+                            let mut tries = 0;
+                            while tries < 20 && !ok_quad {
+                                ok_quad = px(&dst, 4, 4) == 0xFF0000
+                                    && px(&dst, 60, 4) == 0x00FF00
+                                    && px(&dst, 4, 60) == 0x0000FF
+                                    && px(&dst, 60, 60) == 0xFFFF00;
+                                if !ok_quad {
+                                    slp(100);
+                                }
+                                tries += 1;
+                            }
+                            // Helper: sub-retangulo tex(32,32,32,32)
+                            // (amarelo) sobre o TL do dst — confere o
+                            // enderecamento sx/sy do caminho da lib.
+                            let ok_help = trixie_irongfx::fx_draw_quad(&mut dst, 0, 0, &mut tex, 32, 32, 32, 32) == 0
+                                && px(&dst, 4, 4) == 0xFFFF00
+                                && px(&dst, 60, 60) == 0xFFFF00;
+                            ok = ok_submit && ok_quad && ok_help;
+                            let _ = trixie_irongfx::fx_queue_destroy(&mut q);
+                        }
+                        let _ = trixie_irongfx::fx_surface_destroy(&mut tex);
+                        let _ = trixie_irongfx::fx_surface_destroy(&mut dst);
+                    }
+                }
+                let mut ln = Line::new();
+                ln.s(b"[KLOG] GPUTEST rcs12=");
+                if !rcs_up {
+                    ln.s(b"skip");
+                } else if ok {
+                    ln.s(b"ok");
+                } else {
+                    ln.s(b"fail");
+                    fail = true;
+                }
+                ln.emit();
+                if rcs_up && !ok {
+                    let _ = ran;
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] GPUTEST rcs12-dbg ran=");
+                    d.s(if ran { b"1" } else { b"0" });
+                    d.emit();
+                }
             }
 
             // 6d) ida-e-volta pelo backbuffer do desktop: A -> desktop

@@ -31,7 +31,17 @@ pub const FX_OK: i32 = 0;
 pub const FX_ERR_INVAL: i32 = -1;
 pub const FX_ERR_NOMEM: i32 = -2;
 pub const FX_ERR_STATE: i32 = -4;
+pub const FX_ERR_NOTSUP: i32 = -5;
+pub const FX_ERR_TIMEOUT: i32 = -6;
 pub const FX_ENGINE_BCS: i32 = 0;
+/// Engine 3D (RCS): fila existe so' com o bit1 de `caps.engines`.
+pub const FX_ENGINE_RCS: i32 = 1;
+/// Mascara `FxCaps.engines`: bit0=BCS, bit1=RCS.
+pub const FX_ENGINES_BCS: u32 = 1;
+pub const FX_ENGINES_RCS: u32 = 2;
+/// Flags `FxCaps.reserved[0]` (1.2): bit0 RCS pronto, bit1 op DRAW_QUAD.
+pub const FX_CAPS_FLAG_RCS: u32 = 1;
+pub const FX_CAPS_FLAG_DRAW_QUAD: u32 = 2;
 pub const FX_FMT_ARGB8888: u32 = 1;
 pub const FX_FMT_RGB888: u32 = 2;
 /// Profundidade 24 (storage 4B/pixel como as demais): superficie de
@@ -44,6 +54,9 @@ pub const FX_OP_FILL: u32 = 2;
 /// p/ o backbuffer do desktop na posicao da janela (o kernel traduz
 /// wx/wy). Modelo compositor: o app apresenta, o servidor so flipa.
 pub const FX_OP_PRESENT: u32 = 3;
+/// 1.2: quad texturizado via fila RCS (dst ARGB8888). Submit sincrono:
+/// retorna so' com o desenho concluido (fence_out=0).
+pub const FX_OP_DRAW_QUAD: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -758,8 +771,12 @@ pub unsafe extern "C" fn fx_caps(s: *const FxSurface) -> FxCaps {
             c.max_surf_w = q2.max_surf_w as i32;
             c.max_surf_h = q2.max_surf_h as i32;
             c.formats = q2.formats;
-            c.gpu_copy = if q2.engines != 0 { 1 } else { 0 };
-            c.async_submit = if q2.engines != 0 { 1 } else { 0 };
+            // 1.2: engines e' mascara. gpu_copy/async_submit seguem o
+            // bit BCS (submit assincrono c/ fence); RCS e' sincrono e
+            // se anuncia por engines bit1 + reserved[0] flags.
+            c.gpu_copy = if q2.engines & FX_ENGINES_BCS != 0 { 1 } else { 0 };
+            c.async_submit = if q2.engines & FX_ENGINES_BCS != 0 { 1 } else { 0 };
+            c.reserved[0] = q2.reserved[0];
         }
     }
     c
@@ -938,6 +955,82 @@ pub unsafe extern "C" fn fx_fence_wait(q: *mut FxQueue, fence: u32, timeout_ms: 
         return -1;
     }
     unsafe { map_rc(sys_fx_fence_wait((*q).handle, fence, timeout_ms)) }
+}
+
+// ---------- 1.2: quad texturizado (fila RCS, sincrono) ----------
+
+static mut RCS_Q: FxQueue = FxQueue { handle: 0, engine: 0 };
+static mut RCS_Q_TRIED: bool = false;
+
+/// Desenha o retangulo (sx,sy,w,h) da textura `tex` em `dst`@(dx,dy)
+/// via engine RCS (batch 3D montado pelo miniport). Superficies
+/// ARGB8888 (handle ou janela propria tid 0). Sincrono: quando
+/// retorna 0, o desenho concluiu no hardware (fence_out=0 do submit
+/// RCS). -1 + fx_last_error sem GPU/RCS (FX_ERR_NOTSUP sem bit1).
+#[no_mangle]
+pub unsafe extern "C" fn fx_draw_quad(
+    dst: *mut FxSurface,
+    dx: i32,
+    dy: i32,
+    tex: *mut FxSurface,
+    sx: i32,
+    sy: i32,
+    w: i32,
+    h: i32,
+) -> i32 {
+    if dst.is_null() || tex.is_null() || w <= 0 || h <= 0 {
+        set_err(FX_ERR_INVAL);
+        return -1;
+    }
+    unsafe {
+        if (*dst).mapped == 0 && (*dst).handle == 0 {
+            set_err(FX_ERR_STATE);
+            return -1;
+        }
+        if (*tex).mapped == 0 && (*tex).handle == 0 {
+            set_err(FX_ERR_STATE);
+            return -1;
+        }
+        // Fila RCS preguicosa (padrao FILL_Q): criada na 1a chamada.
+        if !RCS_Q_TRIED {
+            RCS_Q_TRIED = true;
+            if fx_queue_create(core::ptr::addr_of_mut!(RCS_Q), FX_ENGINE_RCS) != 0 {
+                return -1;
+            }
+        }
+        if RCS_Q.handle == 0 {
+            set_err(FX_ERR_NOTSUP);
+            return -1;
+        }
+        let op = FxOp {
+            op: FX_OP_DRAW_QUAD,
+            dst_tid: (*dst).handle as i32,
+            dx,
+            dy,
+            src_tid: (*tex).handle as i32,
+            sx,
+            sy,
+            w,
+            h,
+            color: 0,
+        };
+        let mut fence: u32 = 0;
+        let r = fx_queue_submit(core::ptr::addr_of_mut!(RCS_Q), &op, 1, &mut fence);
+        if r != 0 {
+            return r;
+        }
+        if fence != 0 {
+            // Futuro: RCS assincrono. Hoje fence=0 = ja' concluido.
+            let wr = fx_fence_wait(core::ptr::addr_of_mut!(RCS_Q), fence, 2000);
+            if wr != 0 {
+                return wr;
+            }
+        }
+        // dst em superficie arbitraria nao marca damage sozinho:
+        // quem chama decide present/damage (como fx_blit_async).
+        set_err(FX_OK);
+        0
+    }
 }
 
 // ---------- pixels ----------
