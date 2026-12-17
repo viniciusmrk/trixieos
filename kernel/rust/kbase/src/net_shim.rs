@@ -171,12 +171,19 @@ pub extern "C" fn net_init() {
     unsafe {
         let entries: [*mut DriverT; NET_DRV_MAX] =
             [&raw mut NET_DRV0, &raw mut NET_DRV1, &raw mut NET_DRV2, &raw mut NET_DRV3];
+        let names: [*const u8; NET_DRV_MAX] = [
+            b"net0.drv\0".as_ptr(),
+            b"net1.drv\0".as_ptr(),
+            b"net2.drv\0".as_ptr(),
+            b"net3.drv\0".as_ptr(),
+        ];
         for i in 0..NET_DRV_MAX {
             let s = &*(&raw const NET_SLOTS[i]);
             if !s.registered {
                 continue;
             }
             let d = &mut *entries[i];
+            d.name = names[i];
             d.vendor = if s.exp.vendor != 0 { s.exp.vendor as u16 } else { 0xFFFF };
             d.device = if s.exp.device != 0 { s.exp.device as u16 } else { 0xFFFF };
             if crate::driver::driver_register(d) == 0 {

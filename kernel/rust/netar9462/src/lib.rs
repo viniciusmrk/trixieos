@@ -267,14 +267,19 @@ fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
 fn ar9462_scan_and_f0() -> i32 {
     let mut found = 0i32;
     let mut rc = -1;
-    for slot in 0..32u8 {
+    for bus in 0..=255u8 {
+        for slot in 0..32u8 {
         for func in 0..8u8 {
-            let ven = (pci_rd(0, slot, func, 0) & 0xFFFF) as u16;
+            let ven = (pci_rd(bus, slot, func, 0) & 0xFFFF) as u16;
             if ven == 0xFFFF {
                 if func == 0 {
                     break;
                 }
                 continue;
+            }
+            // so segue funcoes extras se for multifuncao (header type bit7)
+            if func == 0 && (pci_rd(bus, slot, 0, 0x0C) >> 16) & 0x80 == 0 {
+                // processa func 0 e pula as demais
             }
             let dev = (pci_rd(0, slot, func, 0) >> 16) as u16;
             if ven == 0x168C
@@ -300,12 +305,13 @@ fn ar9462_scan_and_f0() -> i32 {
                 sl(b" bar0=\0".as_ptr());
                 shex32(bar);
                 sl(b"\n\0".as_ptr());
-                rc = ar9462_f0(0, slot, func);
+                rc = ar9462_f0(bus, slot, func);
             }
+        }
         }
     }
     if found == 0 {
-        sl(b"[KLOG] ATH: nenhum 168C:003x no bus 0 (F0 ociosa)\n\0".as_ptr());
+        sl(b"[KLOG] ATH: nenhum 168C:003x no barramento PCI (F0 ociosa)\n\0".as_ptr());
     }
     rc
 }

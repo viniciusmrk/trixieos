@@ -33,6 +33,11 @@ make build/rtl8168.drv
 cp build/rtl8168.drv "$STAGE/system/driver/net/rtl8168.drv"
 make build/ar9462.drv
 cp build/ar9462.drv "$STAGE/system/driver/net/ar9462.drv"
+# SDK de driver de terceiro (exemplo do contrato .drv): valida o
+# caminho externo a cada boot; removivel sem efeito.
+(cd sdk/drv-example && ./build.sh >/dev/null 2>&1) \
+  || { echo "ERRO: build do sdk/drv-example falhou" >&2; exit 1; }
+cp sdk/drv-example/drv-example.drv "$STAGE/system/driver/net/drv-example.drv"
 objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 

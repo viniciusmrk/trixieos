@@ -1,0 +1,14 @@
+[package]
+name = "drv-example"
+version = "0.1.0"
+edition = "2021"
+description = "Driver de terceiro de exemplo do TrixieOS (.drv)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = false
+codegen-units = 1

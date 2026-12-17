@@ -53,3 +53,5 @@ kernel/rust/igpu/target-pic/
 kernel/rust/nete1000/target-mod/
 kernel/rust/netrtl8168/target-mod/
 kernel/rust/netar9462/target-mod/
+sdk/drv-example/target/
+sdk/drv-example/drv-example.drv
