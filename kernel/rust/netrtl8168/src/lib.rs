@@ -119,6 +119,10 @@ const REG_RX_CONFIG: usize = 0x44;
 const REG_CFG9346: usize = 0x50;
 const REG_PHYAR: usize = 0x60;
 const REG_PHY_STATUS: usize = 0x6C;
+// GPHY no 8168G+: acesso OCP (r8169: GPHY_OCP = 0xB8, base 0xA400)
+const REG_GPHY_OCP: usize = 0xB8;
+const OCPAR_FLAG: u32 = 0x8000_0000;
+const OCP_GPHY_BASE: u32 = 0xA400;
 const REG_RX_MAX_SIZE: usize = 0xDA;
 const REG_CPLUS_CMD: usize = 0xE0;
 const REG_INTR_MITIGATE: usize = 0xE2;
@@ -188,6 +192,37 @@ unsafe fn phy_read(reg: u32) -> u32 {
         (rd(REG_PHYAR) >> 16) & 0xFFFF
     }
 }
+/// Le um registrador do GPHY via OCP. reg = endereco OCP completo
+/// (ex.: OCP_GPHY_BASE + n). None = timeout.
+unsafe fn gphy_ocp_read(reg: u32) -> Option<u32> {
+    unsafe {
+        wr(REG_GPHY_OCP, (reg & 0xFFFF) << 15);
+        let t0 = pit_ticks();
+        loop {
+            let v = rd(REG_GPHY_OCP);
+            if v & OCPAR_FLAG != 0 {
+                return Some(v & 0xFFFF);
+            }
+            if pit_ticks().wrapping_sub(t0) > 25 {
+                return None;
+            }
+            pause();
+        }
+    }
+}
+unsafe fn gphy_ocp_write(reg: u32, data: u32) {
+    unsafe {
+        wr(REG_GPHY_OCP, OCPAR_FLAG | ((reg & 0xFFFF) << 15) | (data & 0xFFFF));
+        let t0 = pit_ticks();
+        while rd(REG_GPHY_OCP) & OCPAR_FLAG != 0 {
+            if pit_ticks().wrapping_sub(t0) > 25 {
+                return;
+            }
+            pause();
+        }
+    }
+}
+
 unsafe fn phy_write(reg: u32, val: u32) {
     unsafe {
         wr(REG_PHYAR, (1 << 31) | (reg << 8) | ((val & 0xFFFF) << 16));
@@ -290,6 +325,28 @@ pub extern "C" fn rs_rtl_init(bus: u8, slot: u8, func: u8) -> i32 {
         // PHY: auto-negociacao ligada (BMCR 0x1140 = AN enable+restart)
         let _ = phy_read(1);
         phy_write(0, 0x1140);
+        // 8168G+: o GPHY responde por OCP; le os registradores MII
+        // basicos pela janela 0xA400 e loga (diag p/ calibrar a F1b)
+        let mut ocp_bmcr = 0xFFFF_FFFFu32;
+        let mut ocp_bmsr = 0xFFFF_FFFFu32;
+        for k in 0..2u32 {
+            let r = gphy_ocp_read(OCP_GPHY_BASE + k);
+            match r {
+                Some(v) => {
+                    if k == 0 {
+                        ocp_bmcr = v;
+                    } else {
+                        ocp_bmsr = v;
+                    }
+                }
+                None => {}
+            }
+        }
+        if ocp_bmsr != 0xFFFF_FFFF && ocp_bmsr & 0x8000 != 0 {
+            // BMSR valido pelo OCP: re-liga AN por la tambem
+            let bmcr = gphy_ocp_read(OCP_GPHY_BASE).unwrap_or(0);
+            gphy_ocp_write(OCP_GPHY_BASE, (bmcr | 0x1000) & 0xFFFF);
+        }
         sleep_ticks(30); // ~300ms p/ o AN
         // habilita TX/RX
         ww8(REG_CHIP_CMD, (CHIP_CMD_TX_EN | CHIP_CMD_RX_EN) as u8);
@@ -303,6 +360,10 @@ pub extern "C" fn rs_rtl_init(bus: u8, slot: u8, func: u8) -> i32 {
         shex32(bmsr);
         sl(b" phystat=\0".as_ptr());
         shex32(rd(REG_PHY_STATUS));
+        sl(b" ocp_bmcr=\0".as_ptr());
+        shex32(ocp_bmcr);
+        sl(b" ocp_bmsr=\0".as_ptr());
+        shex32(ocp_bmsr);
         sl(b"\n\0".as_ptr());
         0
     }
@@ -404,7 +465,13 @@ pub extern "C" fn rs_rtl_link() -> i32 {
         if READY == 0 {
             return 0;
         }
-        // PHYstatus bit1 = LinkStatus; BMSR bit2 tambem indica link
+        // BMSR via OCP (8168G+): bit2 = link status
+        if let Some(v) = gphy_ocp_read(OCP_GPHY_BASE + 1) {
+            if v & 0x8000 != 0 {
+                return if v & 0x04 != 0 { 1 } else { 0 };
+            }
+        }
+        // fallback legado: PHYstatus bit1 / BMSR pelo PHYAR
         if rd(REG_PHY_STATUS) & 0x02 != 0 {
             return 1;
         }
