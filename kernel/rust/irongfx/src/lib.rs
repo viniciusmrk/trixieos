@@ -577,10 +577,19 @@ pub extern "C" fn rs_irongfx_winbuf_flush_rect(wb: *mut Winbuf, x: i32, y: i32, 
         if b.ggtt_off == !0u32 || irongfx_ready() == 0 {
             return;
         }
+        let separated = !b.display_buf.is_null() && b.display_buf != b.buf;
         let mut r = 0i32;
         while r < h {
-            let p = b.buf.add(((y + r) as usize) * b.pitch as usize + (x as usize) * 4);
-            clflush_range(p, (w as usize) * 4);
+            let off = ((y + r) as usize) * b.pitch as usize + (x as usize) * 4;
+            if separated {
+                // Snapshot do retangulo: o compositor le o display_buf;
+                // sem esta copia o fallback de present lia buffer zerado
+                // (conteudo dos apps sumia, HW #1063+).
+                core::ptr::copy_nonoverlapping(b.buf.add(off), b.display_buf.add(off), (w as usize) * 4);
+                clflush_range(b.display_buf.add(off), (w as usize) * 4);
+            } else {
+                clflush_range(b.buf.add(off), (w as usize) * 4);
+            }
             r += 1;
         }
     }
