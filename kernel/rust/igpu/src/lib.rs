@@ -1321,13 +1321,13 @@ fn rcs_quad_test() -> i32 {
         emit(batch, &mut o, 1);
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 1);
-        emit(batch, &mut o, 0x780D_0002); // MULTISAMPLE
+        emit(batch, &mut o, 0x790D_0002); // MULTISAMPLE
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 0x7818_0000); // SAMPLE_MASK
         emit(batch, &mut o, 1);
-        emit(batch, &mut o, 0x7816_0000); // PUSH_CONSTANT_ALLOC_PS
+        emit(batch, &mut o, 0x7916_0000); // PUSH_CONSTANT_ALLOC_PS
         emit(batch, &mut o, 8);
         emit(batch, &mut o, 0x7830_0000); // URB_VS
         emit(batch, &mut o, (1u32 << 25) | (1 << 16) | 64);
@@ -1403,11 +1403,11 @@ fn rcs_quad_test() -> i32 {
         emit(batch, &mut o, 0);
         emit(batch, &mut o, 0x782A_0000); // BINDING_TABLE_POINTERS_PS
         emit(batch, &mut o, bbase + off_bt);
-        emit(batch, &mut o, 0x6801_0002); // DRAWING_RECTANGLE
+        emit(batch, &mut o, 0x7901_0002); // DRAWING_RECTANGLE
         emit(batch, &mut o, 0);
         emit(batch, &mut o, (127u32 << 16) | 127);
         emit(batch, &mut o, 0);
-        emit(batch, &mut o, 0x7800_0005); // 3DPRIMITIVE
+        emit(batch, &mut o, 0x7B00_0005); // 3DPRIMITIVE
         emit(batch, &mut o, 0x0F << 10); // SEQUENTIAL | RECTLIST
         emit(batch, &mut o, 3);
         emit(batch, &mut o, 0);
@@ -1898,6 +1898,12 @@ fn rps_request(mhz: u32) -> u32 {
         let mhz = mhz.clamp(200, 1200);
         let ratio = mhz / 50;
         gt_forcewake();
+        // GEN6_RP_CONTROL: HW_NORMAL_MODE | IS_GFX | ENABLE |
+        // UP_BUSY_AVG | DOWN_IDLE_AVG (padrao gen6_rps_enable do
+        // i915). Sem RP_ENABLE o RPNSWREQ e' ignorado e a GT fica
+        // no clock da BIOS (400MHz lido no HW #1067).
+        wr(0xA024, (2u32 << 9) | (1u32 << 8) | (1u32 << 7) | (2u32 << 3) | 2);
+        let _ = rd(0xA024);
         wr(0xA008, ratio << 24); // GEN6_RPNSWREQ
         let _ = rd(0xA008);
         // Espera a transicao (RPSTAT1 busy bit14) ate ~20ms.
