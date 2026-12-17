@@ -1,0 +1,311 @@
+//! Miniport WiFi Atheros AR9462 (168C:0034) como modulo .drv do
+//! TrixieOS — **F0**: probe PCI, mapeia BAR0, aplica o WA de PCIe,
+//! reseta o MAC (RTC) e loga a revisao do silicio.
+//!
+//! Fontes: datasheet AH-AR9462 (scan, consulta pontual) e ath9k do
+//! Linux (hw.c: ath9k_hw_set_reset / set_reset_power_on; reg.h:
+//! AR_SREV/AR_WA/AR_RTC_*). F0 NAO reivindica o NIC na pilha TCP/IP
+//! (sem net_register ainda): so' valida o bring-up pelo boot.log.
+//!
+//! Fases seguintes (plano):
+//!   F1 EEPROM/OTP + MAC + initvals (ar9462_2p2_initvals) + PHY
+//!   F2 RX/TX rings (ar9003_mac) + modo monitor/scan
+//!   F3 802.11 auth/assoc + WPA2 (4-way) → frames 802.3 p/ a pilha
+//!   F4 calibracao/estabilidade (calib, ANI) + auditoria
+
+#![no_std]
+
+use core::panic::PanicInfo;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        unsafe { core::arch::asm!("hlt", options(nostack)) }
+    }
+}
+
+#[repr(C)]
+pub struct KernelApi {
+    pub serial_puts: usize,
+    pub kmalloc: usize,
+    pub kfree: usize,
+    pub pci_config_read: usize,
+    pub pci_config_write: usize,
+    pub memcpy: usize,
+    pub memset: usize,
+    pub memcmp: usize,
+    pub strlen: usize,
+    pub strcmp: usize,
+    pub pit_ticks: usize,
+    pub mmio_map: usize,
+    pub mmio_unmap: usize,
+    pub igpu_register: usize,
+    pub igpu_report_blt: usize,
+    pub net_register: usize,
+}
+static mut KAPI: *const KernelApi = core::ptr::null();
+
+fn api() -> &'static KernelApi {
+    unsafe { &*KAPI }
+}
+fn sl(s: *const u8) {
+    unsafe {
+        let f: unsafe extern "C" fn(*const u8) = core::mem::transmute(api().serial_puts);
+        f(s);
+    }
+}
+fn shex32(v: u32) {
+    let mut buf = [0u8; 9];
+    let h = b"0123456789ABCDEF";
+    for i in 0..8 {
+        buf[i] = h[((v >> (28 - i * 4)) & 0xF) as usize];
+    }
+    buf[8] = 0;
+    sl(buf.as_ptr());
+}
+fn sdec(v: i32) {
+    let mut buf = [0u8; 12];
+    let mut n = 0usize;
+    let mut u = if v < 0 { -(v as i64) } else { v as i64 } as u64;
+    let neg = v < 0;
+    if u == 0 {
+        buf[n] = b'0';
+        n += 1;
+    }
+    while u > 0 {
+        buf[n] = b'0' + (u % 10) as u8;
+        n += 1;
+        u /= 10;
+    }
+    if neg {
+        buf[n] = b'-';
+        n += 1;
+    }
+    let mut out = [0u8; 13];
+    let mut o = 0usize;
+    while n > 0 {
+        n -= 1;
+        out[o] = buf[n];
+        o += 1;
+    }
+    out[o] = 0;
+    sl(out.as_ptr());
+}
+fn pci_rd(b: u8, d: u8, f: u8, reg: u32) -> u32 {
+    unsafe {
+        let fc: unsafe extern "C" fn(u8, u8, u8, u32) -> u32 =
+            core::mem::transmute(api().pci_config_read);
+        fc(b, d, f, reg)
+    }
+}
+fn pci_wr(b: u8, d: u8, f: u8, reg: u32, v: u32) {
+    unsafe {
+        let fc: unsafe extern "C" fn(u8, u8, u8, u32, u32) =
+            core::mem::transmute(api().pci_config_write);
+        fc(b, d, f, reg, v);
+    }
+}
+fn k_mmio_map(phys: u64, size: u32) -> *mut u8 {
+    unsafe {
+        let fc: unsafe extern "C" fn(u64, u32) -> *mut u8 =
+            core::mem::transmute(api().mmio_map);
+        fc(phys, size)
+    }
+}
+fn pit_ticks() -> u64 {
+    unsafe {
+        let fc: unsafe extern "C" fn() -> u64 = core::mem::transmute(api().pit_ticks);
+        fc()
+    }
+}
+fn pause() {
+    unsafe { core::arch::asm!("pause", options(nostack)) }
+}
+fn spin_us(us: u64) {
+    let t0 = pit_ticks();
+    let want = ((us / 10000).max(1)) as u64; // ticks de ~10ms; minimo 1
+    while pit_ticks().wrapping_sub(t0) < want {
+        pause();
+    }
+}
+
+// ---------- registradores AR9462 (ath9k reg.h) ----------
+const AR_WA: usize = 0x4004;
+const AR_RTC_RC: usize = 0x7000;
+const AR_RTC_RESET: usize = 0x7040;
+const AR_RTC_STATUS: usize = 0x7044;
+const AR_RTC_FORCE_WAKE: usize = 0x704C;
+const AR_SREV: usize = 0x4020;
+const RTC_RC_MAC_WARM: u32 = 0x1;
+const RTC_RC_MAC_COLD: u32 = 0x2;
+const RTC_STATUS_M: u32 = 0xF;
+const RTC_STATUS_ON: u32 = 0x2;
+const WA_D3_L1_DISABLE: u32 = 1 << 14;
+const WA_ASPM_TIMER_BASED_DISABLE: u32 = 1 << 17;
+
+static mut MMIO: *mut u8 = core::ptr::null_mut();
+fn rd(off: usize) -> u32 {
+    unsafe { (MMIO.add(off) as *const u32).read_volatile() }
+}
+fn wr(off: usize, v: u32) {
+    unsafe { (MMIO.add(off) as *mut u32).write_volatile(v) }
+}
+fn wait_mask(off: usize, mask: u32, want: u32, timeout_ticks: u64) -> bool {
+    let t0 = pit_ticks();
+    loop {
+        if rd(off) & mask == want {
+            return true;
+        }
+        if pit_ticks().wrapping_sub(t0) > timeout_ticks {
+            return false;
+        }
+        pause();
+    }
+}
+
+/// F0: bring-up do AR9462 no endereco PCI dado. 0 ok, -1 erro.
+fn ar9462_f0(bus: u8, slot: u8, func: u8) -> i32 {
+    unsafe {
+        let cmd = pci_rd(bus, slot, func, 0x04);
+        pci_wr(bus, slot, func, 0x04, cmd | 0x06); // mem + bus master
+        let bar0 = pci_rd(bus, slot, func, 0x10) & !0x1Fu32;
+        if bar0 == 0 {
+            sl(b"[KLOG] AR9462: BAR0 invalido\n\0".as_ptr());
+            return -1;
+        }
+        MMIO = k_mmio_map(bar0 as u64, 0x20000);
+        if MMIO.is_null() {
+            sl(b"[KLOG] AR9462: mmio_map falhou\n\0".as_ptr());
+            return -1;
+        }
+        // WA de PCIe (ath9k hw.c: WARegVal = AR_WA | bits 14 e 17)
+        let wa = rd(AR_WA) | WA_D3_L1_DISABLE | WA_ASPM_TIMER_BASED_DISABLE;
+        wr(AR_WA, wa);
+        spin_us(10);
+        // power-on reset (ath9k_hw_set_reset_power_on)
+        wr(AR_RTC_FORCE_WAKE, 0x3); // EN | ON_INT
+        wr(AR_RTC_RESET, 0);
+        spin_us(5);
+        wr(AR_RTC_RESET, 1);
+        let rtc_up = wait_mask(AR_RTC_STATUS, RTC_STATUS_M, RTC_STATUS_ON, 100);
+        // reset warm do MAC (ath9k_hw_set_reset)
+        wr(AR_RTC_RC, RTC_RC_MAC_WARM);
+        spin_us(120);
+        wr(AR_RTC_RC, 0);
+        let rc_ok = wait_mask(AR_RTC_RC, 0x3, 0, 100);
+        // revisao do silicio
+        let srev = rd(AR_SREV);
+        let ver = (srev >> 4) & 0xF;
+        let rev = srev & 0xF;
+        sl(b"[KLOG] AR9462 F0: rtc_up=\0".as_ptr());
+        sdec(if rtc_up { 1 } else { 0 });
+        sl(b" rc_ok=\0".as_ptr());
+        sdec(if rc_ok { 1 } else { 0 });
+        sl(b" macver=\0".as_ptr());
+        sdec(ver as i32);
+        sl(b".".as_ptr());
+        sl(b"\0".as_ptr());
+        sdec(rev as i32);
+        sl(b" srev=\0".as_ptr());
+        shex32(srev);
+        sl(b" wa=\0".as_ptr());
+        shex32(wa);
+        sl(b" rtcsts=\0".as_ptr());
+        shex32(rd(AR_RTC_STATUS));
+        sl(b"\n\0".as_ptr());
+        if rtc_up && rc_ok { 0 } else { -1 }
+    }
+}
+
+/// Varre o bus PCI (bus 0) atras do AR9462 (168C:0034) e roda a F0.
+fn ar9462_scan_and_f0() -> i32 {
+    let mut found = 0i32;
+    let mut rc = -1;
+    for slot in 0..32u8 {
+        for func in 0..8u8 {
+            let ven = (pci_rd(0, slot, func, 0) & 0xFFFF) as u16;
+            if ven == 0xFFFF {
+                if func == 0 {
+                    break;
+                }
+                continue;
+            }
+            let dev = (pci_rd(0, slot, func, 0) >> 16) as u16;
+            if ven == 0x168C && (dev == 0x0034 || dev == 0x0032 || dev == 0x0033) {
+                found += 1;
+                sl(b"[KLOG] AR9462: PCI \0".as_ptr());
+                sdec(slot as i32);
+                sl(b":\0".as_ptr());
+                sdec(func as i32);
+                sl(b" dev=\0".as_ptr());
+                shex32(dev as u32);
+                sl(b"\n\0".as_ptr());
+                rc = ar9462_f0(0, slot, func);
+            }
+        }
+    }
+    if found == 0 {
+        sl(b"[KLOG] AR9462: nenhum 168C:003x no bus 0 (F0 ociosa)\n\0".as_ptr());
+    }
+    rc
+}
+
+#[repr(C)]
+pub struct NetExports {
+    pub init: usize,
+    pub send: usize,
+    pub recv_poll: usize,
+    pub link: usize,
+    pub mac: usize,
+    pub vendor: usize,
+    pub device: usize,
+}
+
+/// F0 ainda nao reivindica o NIC na pilha TCP/IP: init roda o bring-up
+/// (chamado aqui no load, com PCI pronto) e send/recv devolvem -1.
+#[no_mangle]
+pub extern "C" fn rs_ar9462_init(_bus: u8, _slot: u8, _func: u8) -> i32 {
+    ar9462_scan_and_f0()
+}
+#[no_mangle]
+pub extern "C" fn rs_ar9462_send(_src: *const u8, _len: u32) -> i32 {
+    -1
+}
+#[no_mangle]
+pub extern "C" fn rs_ar9462_recv_poll(_dst: *mut u8, _maxlen: u32) -> i32 {
+    -1
+}
+#[no_mangle]
+pub extern "C" fn rs_ar9462_link() -> i32 {
+    0
+}
+#[no_mangle]
+pub extern "C" fn rs_ar9462_mac(out: *mut u8) {
+    unsafe {
+        if out.is_null() {
+            return;
+        }
+        for i in 0..6 {
+            out.add(i).write(0);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
+    unsafe {
+        if api_in.is_null() {
+            return -1;
+        }
+        KAPI = api_in;
+        // F0: bring-up direto no load (PCI ja' esta' pronto aqui).
+        let rc = ar9462_f0_scan_entry();
+        sl(b"[KLOG] AR9462: F0 rc=\0".as_ptr());
+        sdec(rc);
+        sl(b"\n\0".as_ptr());
+        0
+    }
+}
+fn ar9462_f0_scan_entry() -> i32 {
+    ar9462_scan_and_f0()
+}

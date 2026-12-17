@@ -31,6 +31,8 @@ mkdir -p "$STAGE/system/driver/net"
 cp build/e1000.drv "$STAGE/system/driver/net/e1000.drv"
 make build/rtl8168.drv
 cp build/rtl8168.drv "$STAGE/system/driver/net/rtl8168.drv"
+make build/ar9462.drv
+cp build/ar9462.drv "$STAGE/system/driver/net/ar9462.drv"
 objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 

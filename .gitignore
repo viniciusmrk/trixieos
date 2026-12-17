@@ -52,3 +52,4 @@ kernel/rust/igpu/target-pic/
 /grub.cfg
 kernel/rust/nete1000/target-mod/
 kernel/rust/netrtl8168/target-mod/
+kernel/rust/netar9462/target-mod/
