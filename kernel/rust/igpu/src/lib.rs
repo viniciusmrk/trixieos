@@ -1177,6 +1177,285 @@ fn rcs_self_test() -> i32 {
 
 /// Aloca ring+mailbox+hwsp do RCS na GGTT e sobe o ring (F1a).
 /// Falha aqui nao afeta o BCS: so' loga.
+
+// ---------- F1b: textured quad no RCS (PRM vol.07/02d) ----------
+// Sequencia de pacotes do rendercopy Gen7 (igt) conferida campo a
+// campo no PRM: PIPELINE_SELECT, STATE_BASE_ADDRESS, MULTISAMPLE,
+// URB, VS/HS/TE/DS/GS pass-through, CLIP, SF, WM, STREAMOUT,
+// DEPTH_BUFFER nulo, blend/viewport/sampler pointers, SBE, PS,
+// VERTEX_ELEMENTS/BUFFERS, BINDING_TABLE_POINTERS_PS,
+// DRAWING_RECTANGLE, 3DPRIMITIVE (RECTLIST), BBE. Shader PS:
+// kernel de amostragem do rendercopy (8 instrucoes EU Gen7).
+#[repr(align(4096))]
+struct RtBuf([u32; 128 * 128]);
+static mut RCS_RT: RtBuf = RtBuf([0; 128 * 128]);
+#[repr(align(4096))]
+struct TexBuf([u32; 64 * 64]);
+static mut RCS_TEX: TexBuf = TexBuf([0; 64 * 64]);
+static mut RCS_RT_GGTT: u32 = 0;
+static mut RCS_TEX_GGTT: u32 = 0;
+static mut RCS_PHYS_TMP: [u64; 64] = [0; 64];
+
+const RCS_PS_KERNEL: [u32; 32] = [
+    0x0080005a, 0x2e2077bd, 0x000000c0, 0x008d0040,
+    0x0080005a, 0x2e6077bd, 0x000000d0, 0x008d0040,
+    0x02800031, 0x21801fa9, 0x008d0e20, 0x08840001,
+    0x00800001, 0x2e2003bd, 0x008d0180, 0x00000000,
+    0x00800001, 0x2e6003bd, 0x008d01c0, 0x00000000,
+    0x00800001, 0x2ea003bd, 0x008d0200, 0x00000000,
+    0x00800001, 0x2ee003bd, 0x008d0240, 0x00000000,
+    0x05800031, 0x20001fa8, 0x008d0e20, 0x90031000,
+];
+
+fn rcs_surf_state(batch: *mut u32, off_dw: usize, base: u32, w: u32, h: u32, pitch_b: u32, fmt: u32) {
+    unsafe {
+        // SURFACE_2D(1)<<29 | format<<18 (tiled=0, linear)
+        batch.add(off_dw).write_volatile((1u32 << 29) | (fmt << 18));
+        batch.add(off_dw + 1).write_volatile(base);
+        batch.add(off_dw + 2).write_volatile((w - 1) | ((h - 1) << 16));
+        batch.add(off_dw + 3).write_volatile(pitch_b - 1);
+        batch.add(off_dw + 4).write_volatile(0);
+        batch.add(off_dw + 5).write_volatile(1u32 << 16); // MOCS L3
+        batch.add(off_dw + 6).write_volatile(0);
+        // HSW swizzle RED,GREEN,BLUE,ALPHA
+        batch.add(off_dw + 7).write_volatile((4u32 << 25) | (5u32 << 22) | (6u32 << 19) | (7u32 << 16));
+    }
+}
+
+fn rcs_quad_test() -> i32 {
+    unsafe {
+        // ---- aloca RT (128x128) e TEX (64x64) na GGTT ----
+        let rt_ptr = core::ptr::addr_of_mut!(RCS_RT) as *mut u8;
+        let tex_ptr = core::ptr::addr_of_mut!(RCS_TEX) as *mut u8;
+        for i in 0..16u64 {
+            RCS_PHYS_TMP[i as usize] = rt_ptr as u64 + i * 4096;
+        }
+        let rt_ggtt = ggtt_map_array(RCS_PHYS_TMP.as_ptr(), 16, PTE_WB);
+        if rt_ggtt == !0u32 {
+            sl2(b"[KLOG] IGPU: RCS quad: sem GGTT p/ RT\n\0");
+            return -1;
+        }
+        for i in 0..4u64 {
+            RCS_PHYS_TMP[i as usize] = tex_ptr as u64 + i * 4096;
+        }
+        let tex_ggtt = ggtt_map_array(RCS_PHYS_TMP.as_ptr(), 4, PTE_WB);
+        if tex_ggtt == !0u32 {
+            sl2(b"[KLOG] IGPU: RCS quad: sem GGTT p/ TEX\n\0");
+            return -1;
+        }
+        RCS_RT_GGTT = rt_ggtt;
+        RCS_TEX_GGTT = tex_ggtt;
+        // textura: quadrantes vermelho/verde/azul/amarelo (B8G8R8A8)
+        let tex = tex_ptr as *mut u32;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let c = match (x >= 32, y >= 32) {
+                    (false, false) => 0xFFFF0000u32,
+                    (true, false) => 0xFF00FF00,
+                    (false, true) => 0xFF0000FF,
+                    (true, true) => 0xFFFFFF00,
+                };
+                tex.add((y * 64 + x) as usize).write_volatile(c);
+            }
+        }
+        clflush_range(tex_ptr, 16384);
+        // RT sentinela
+        let rt = rt_ptr as *mut u32;
+        for i in 0..128 * 128u32 {
+            rt.add(i as usize).write_volatile(0xDEADBEEF);
+        }
+        clflush_range(rt_ptr, 65536);
+        sfence();
+
+        // ---- layout dos estados no batch (offsets em bytes) ----
+        let batch = core::ptr::addr_of_mut!(RCS_BATCH) as *mut u32;
+        let bbase = RCS_BATCH_GGTT;
+        // estados apos o codigo (~512B reservados): alinhar em 64B
+        let off_blend = 1024u32;
+        let off_ccvp = 1088u32;
+        let off_sampler = 1152u32;
+        let off_psk = 1216u32;
+        let off_vb = 1408u32;
+        let off_ss_rt = 1472u32;
+        let off_ss_tex = 1504u32;
+        let off_bt = 1536u32;
+        // blend: dest ZERO(0x11)@0:5 src ONE(1)@9:5 func ADD@13:11=0; clamps
+        batch.add((off_blend / 4) as usize).write_volatile(0x11 | (1 << 5));
+        batch.add((off_blend / 4 + 1) as usize).write_volatile(3);
+        // cc viewport: min/max depth float
+        batch.add((off_ccvp / 4) as usize).write_volatile((-1e35f32).to_bits());
+        batch.add((off_ccvp / 4 + 1) as usize).write_volatile((1e35f32).to_bits());
+        // sampler: ss0=0 (NEAREST), ss3=CLAMP x3 + nao-normalizado
+        batch.add((off_sampler / 4 + 3) as usize).write_volatile(2 | (2 << 3) | (2 << 6) | (1 << 10));
+        // kernel PS
+        for i in 0..32 {
+            batch.add((off_psk / 4) as usize + i).write_volatile(RCS_PS_KERNEL[i]);
+        }
+        // vertex buffer: 3 verts (x,y,s,t) i16 — rectlist 64x64
+        let vb = batch.add((off_vb / 4) as usize) as *mut u16;
+        let vdata: [u16; 12] = [64, 64, 64, 64, 0, 64, 0, 64, 0, 0, 0, 0];
+        for i in 0..12 {
+            vb.add(i).write_volatile(vdata[i]);
+        }
+        // surface states + binding table
+        rcs_surf_state(batch, (off_ss_rt / 4) as usize, rt_ggtt, 128, 128, 512, 0x0C0);
+        rcs_surf_state(batch, (off_ss_tex / 4) as usize, tex_ggtt, 64, 64, 256, 0x0C0);
+        batch.add((off_bt / 4) as usize).write_volatile(bbase + off_ss_rt);
+        batch.add((off_bt / 4 + 1) as usize).write_volatile(bbase + off_ss_tex);
+
+        // ---- codigo do batch ----
+        let mut o = 0usize;
+        let mut emit = |batch: *mut u32, o: &mut usize, v: u32| {
+            unsafe { batch.add(*o).write_volatile(v) };
+            *o += 1;
+        };
+        emit(batch, &mut o, 0x6904_0000); // PIPELINE_SELECT 3D
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x6101_0008); // STATE_BASE_ADDRESS len=8
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 1); // instr base lo |MOD (base=0)
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, (bbase + 8192) & !0xFFF); // surface max addr
+        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0x780D_0002); // MULTISAMPLE
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7818_0000); // SAMPLE_MASK
+        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0x7816_0000); // PUSH_CONSTANT_ALLOC_PS
+        emit(batch, &mut o, 8);
+        emit(batch, &mut o, 0x7830_0000); // URB_VS
+        emit(batch, &mut o, (1u32 << 25) | (1 << 16) | 64);
+        emit(batch, &mut o, 0x7831_0000); // URB_HS
+        emit(batch, &mut o, 2 << 25);
+        emit(batch, &mut o, 0x7832_0000); // URB_DS
+        emit(batch, &mut o, 2 << 25);
+        emit(batch, &mut o, 0x7833_0000); // URB_GS
+        emit(batch, &mut o, 1 << 25);
+        emit(batch, &mut o, 0x7810_0004); // VS pass-through
+        for _ in 0..5 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x781B_0005); // HS pass-through
+        for _ in 0..6 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x781C_0002); // TE
+        for _ in 0..3 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x781D_0004); // DS pass-through
+        for _ in 0..5 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x7811_0005); // GS pass-through
+        for _ in 0..6 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x7812_0002); // CLIP pass-through
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7821_0000); // VIEWPORT_SF_CL ptr=0
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7813_0005); // SF
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 1 << 29); // CULL_NONE
+        emit(batch, &mut o, 2 << 25);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7814_0001); // WM
+        emit(batch, &mut o, (1u32 << 29) | (1u32 << 11)); // dispatch + barycentric
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x781E_0001); // STREAMOUT
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7805_0005); // DEPTH_BUFFER null
+        emit(batch, &mut o, (7u32 << 29) | (1u32 << 18));
+        for _ in 0..5 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x7804_0001); // CLEAR_PARAMS
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7824_0000); // BLEND_STATE_POINTERS
+        emit(batch, &mut o, bbase + off_blend);
+        emit(batch, &mut o, 0x7823_0000); // VIEWPORT_STATE_POINTERS_CC
+        emit(batch, &mut o, bbase + off_ccvp);
+        emit(batch, &mut o, 0x782F_0000); // SAMPLER_STATE_POINTERS_PS
+        emit(batch, &mut o, bbase + off_sampler);
+        emit(batch, &mut o, 0x781F_000C); // SBE len 14-2
+        emit(batch, &mut o, (1u32 << 22) | (1u32 << 11) | (1u32 << 4));
+        for _ in 0..12 { emit(batch, &mut o, 0); }
+        emit(batch, &mut o, 0x7820_0006); // PS len 8-2
+        emit(batch, &mut o, bbase + off_psk);
+        emit(batch, &mut o, (1u32 << 27) | (2u32 << 18)); // 1 sampler, 2 bindings
+        emit(batch, &mut o, 0); // scratch
+        emit(batch, &mut o, (40u32 << 23) | (1u32 << 12) | (1u32 << 10) | (1u32 << 1));
+        emit(batch, &mut o, 6u32 << 16);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7809_0005); // VERTEX_ELEMENTS
+        emit(batch, &mut o, (1u32 << 25) | (0x000 << 16)); // pos float dummy
+        emit(batch, &mut o, (2u32 << 28) | (2 << 24) | (2 << 20) | (2 << 16));
+        emit(batch, &mut o, (1u32 << 25) | (0x0F6 << 16)); // x,y sscaled off0
+        emit(batch, &mut o, (1u32 << 28) | (1 << 24) | (2 << 20) | (3 << 16));
+        emit(batch, &mut o, (1u32 << 25) | (0x0F6 << 16) | 4); // s,t off4
+        emit(batch, &mut o, (1u32 << 28) | (1 << 24) | (2 << 20) | (3 << 16));
+        emit(batch, &mut o, 0x7808_0003); // VERTEX_BUFFERS
+        emit(batch, &mut o, (1u32 << 14) | 8); // modify + pitch 8
+        emit(batch, &mut o, bbase + off_vb);
+        emit(batch, &mut o, 0xFFFF_FFFF);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x782A_0000); // BINDING_TABLE_POINTERS_PS
+        emit(batch, &mut o, bbase + off_bt);
+        emit(batch, &mut o, 0x6801_0002); // DRAWING_RECTANGLE
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, (127u32 << 16) | 127);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x7800_0005); // 3DPRIMITIVE
+        emit(batch, &mut o, 0x0F << 10); // SEQUENTIAL | RECTLIST
+        emit(batch, &mut o, 3);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 1);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0);
+        emit(batch, &mut o, 0x0500_0000); // MI_BATCH_BUFFER_END
+        clflush_range(batch as *const u8, 8192);
+        sfence();
+
+        // ---- dispara pelo ring ----
+        let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
+        ring.add(0).write_volatile(0x1880_0000);
+        ring.add(1).write_volatile(bbase);
+        clflush_range(ring as *const u8, 64);
+        sfence();
+        wr(RCS_TAIL, 8);
+        // conclusao: pixel do RT (BR do quad = amarelo)
+        let center = rt.add((32 * 128 + 32) as usize);
+        let t0 = rdtsc();
+        loop {
+            clflush_range(center as *const u8, 4);
+            if center.read_volatile() & 0x00FF_FFFF == 0x00FF_FF00 {
+                return 0;
+            }
+            if rdtsc().wrapping_sub(t0) > 600_000_000 {
+                break;
+            }
+            pause();
+        }
+        clflush_range(center as *const u8, 4);
+        sl2(b"[KLOG] IGPU: RCS quad diag HEAD=\\0");
+        shex(rd(RCS_HEAD));
+        sl2(b" TAIL=\\0");
+        shex(rd(RCS_TAIL));
+        sl2(b" FAULT=\\0");
+        shex(rd(RCS_FAULT));
+        sl2(b" INSTPM=\\0");
+        shex(rd(RCS_INSTPM));
+        sl2(b" RTtl=\\0");
+        shex(rt.read_volatile());
+        sl2(b" RTbr=\\0");
+        shex(center.read_volatile());
+        sl2(b"\\n\\0");
+        -1
+    }
+}
+
 fn rcs_init() {
     unsafe {
         RCS_OK = 0;
@@ -1227,6 +1506,11 @@ fn rcs_init() {
             sl2(b"[KLOG] IGPU: RCS batch OK (secure GGTT + flush store)\n\0");
         } else {
             sl2(b"[KLOG] IGPU: RCS self-test FALHOU (BCS segue)\n\0");
+        }
+        if rcs_quad_test() == 0 {
+            sl2(b"[KLOG] IGPU: RCS quad OK (textured 64x64)\n\0");
+        } else {
+            sl2(b"[KLOG] IGPU: RCS quad FALHOU\n\0");
         }
     }
 }
