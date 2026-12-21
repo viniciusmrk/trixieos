@@ -138,6 +138,14 @@ const AR_RTC_RESET: usize = 0x7040;
 const AR_RTC_STATUS: usize = 0x7044;
 const AR_RTC_FORCE_WAKE: usize = 0x704C;
 const AR_SREV: usize = 0x4020;
+// PLL (ath9k hw.c: ath9k_hw_init_pll)
+const AR_RTC_PLL_CONTROL: usize = 0x7014;
+const AR_RTC_SLEEP_CLK: usize = 0x7024;
+const AR_PHY_PLL_MODE: usize = 0x16180;
+const RTC_PLL_SETTLE_DELAY: u64 = 100; // ~1ms em ticks de 10ms? min 1
+const AR_RTC_FORCE_WAKE_EN: u32 = 1 << 0;
+const AR_RTC_FORCE_WAKE_ON_INT: u32 = 1 << 1;
+const AR_RTC_SLEEP_CLK_FORCE_DERIVED: u32 = 0x2;
 // EEPROM via interface AR5416 (ath9k eeprom.h/reg.h):
 // escreve 0x2000 + (palavra<<2) e le o dado em AR_EEPROM_STATUS_DATA.
 const AR5416_EEPROM_OFFSET: usize = 0x2000;
@@ -211,13 +219,27 @@ fn ath9k_f0(bus: u8, slot: u8, func: u8) -> i32 {
         }
         wr(AR_WA, wa);
         spin_us(10);
-        // power-on reset (ath9k_hw_set_reset_power_on)
-        wr(AR_RTC_FORCE_WAKE, 0x3); // EN | ON_INT
+        // power-on reset completo (ath9k_hw_set_reset_power_on)
+        // 1) force wake
+        wr(AR_RTC_FORCE_WAKE, AR_RTC_FORCE_WAKE_EN | AR_RTC_FORCE_WAKE_ON_INT);
+        // 2) reset power-on
         wr(AR_RTC_RESET, 0);
         spin_us(5);
         wr(AR_RTC_RESET, 1);
         let rtc_up = wait_mask(AR_RTC_STATUS, RTC_STATUS_M, RTC_STATUS_ON, 100);
-        // reset warm do MAC (ath9k_hw_set_reset)
+        // 3) PLL init (ath9k_hw_init_pll) — necessario p/ EEPROM
+        //    AR9565: pll |= 0x40000 (bit 18)
+        let mut pll = rd(AR_RTC_PLL_CONTROL);
+        pll |= 0x40000;
+        // AR_PHY_PLL_MODE: limpa bit 16 (0xfffeffff) para AR9565
+        let pll_mode = rd(AR_PHY_PLL_MODE) & 0xfffeffff;
+        wr(AR_PHY_PLL_MODE, pll_mode);
+        spin_us(1000);
+        wr(AR_RTC_PLL_CONTROL, pll);
+        spin_us(1000);
+        wr(AR_RTC_SLEEP_CLK, AR_RTC_SLEEP_CLK_FORCE_DERIVED);
+        spin_us(100); // RTC_PLL_SETTLE_DELAY
+        // 4) warm reset do MAC
         wr(AR_RTC_RC, RTC_RC_MAC_WARM);
         spin_us(120);
         wr(AR_RTC_RC, 0);
@@ -242,26 +264,39 @@ fn ath9k_f0(bus: u8, slot: u8, func: u8) -> i32 {
         sl(b" rtcsts=\0".as_ptr());
         shex32(rd(AR_RTC_STATUS));
         sl(b"\n\0".as_ptr());
-        // F1a: EEPROM/MAC (struct ar9300_eeprom: macAddr em 2..7;
-        // palavra N = bytes 2N,2N+1 em big-endian)
-        let w0 = eeprom_read_word(0).unwrap_or(0xFFFF);
-        let w1 = eeprom_read_word(1).unwrap_or(0xFFFF);
-        let w2 = eeprom_read_word(2).unwrap_or(0xFFFF);
-        let w3 = eeprom_read_word(3).unwrap_or(0xFFFF);
+        // F1b: le EEPROM apos power-on reset + PLL.
+        // Tenta varias palavras da EEPROM para achar o MAC.
+        // ath9k: EEP_MAC_LSW/MID/MSW estao em offsets especificos
+        // da EEPROM. Na AR9300, macAddr comeca no offset 0x02
+        // (palavra 1, bytes 2,3) em big-endian.
+        // Tenta ler palavras 0..8 e loga todas para diagnostico.
+        sl(b"[KLOG] ATH F1b: eep words 0..7: \0".as_ptr());
+        let mut words = [0u16; 8];
+        for i in 0..8u32 {
+            words[i as usize] = eeprom_read_word(i).unwrap_or(0xFFFF);
+            shex32(words[i as usize] as u32);
+            sl(b" \0".as_ptr());
+        }
+        sl(b"\n\0".as_ptr());
+        // MAC: palavras 1,2,3 (bytes 2..7) em big-endian
         let mac = [
-            (w1 >> 8) as u8,
-            w1 as u8,
-            (w2 >> 8) as u8,
-            w2 as u8,
-            (w3 >> 8) as u8,
-            w3 as u8,
+            (words[1] >> 8) as u8,
+            words[1] as u8,
+            (words[2] >> 8) as u8,
+            words[2] as u8,
+            (words[3] >> 8) as u8,
+            words[3] as u8,
         ];
-        sl(b"[KLOG] ATH F1: eep0=\0".as_ptr());
-        shex32(w0 as u32);
-        sl(b" mac=\0".as_ptr());
+        sl(b"[KLOG] ATH F1b: mac=\0".as_ptr());
         for i in 0..6 {
             shex32(mac[i] as u32 & 0xFF);
         }
+        sl(b"\n\0".as_ptr());
+        // valida contra o MAC conhecido do chip
+        let expected = [0x5c, 0xc9, 0xd3, 0xe9, 0xca, 0x1f];
+        let ok_mac = mac == expected;
+        sl(b"[KLOG] ATH F1b: mac_ok=\0".as_ptr());
+        sdec(if ok_mac { 1 } else { 0 });
         sl(b"\n\0".as_ptr());
         if rtc_up && rc_ok { 0 } else { -1 }
     }
@@ -331,6 +366,7 @@ pub struct NetExports {
     pub mac: usize,
     pub vendor: usize,
     pub device: usize,
+    pub version: usize,
 }
 
 /// F0 ainda nao reivindica o NIC na pilha TCP/IP: init roda o bring-up
@@ -375,6 +411,10 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
         sl(b"[KLOG] ATH: F0 rc=\0".as_ptr());
         sdec(rc);
         sl(b"\n\0".as_ptr());
+        // NAO registra na pilha de rede ate' o F2 (RX/TX/link reais):
+        // um NIC sem link nao pode ser eleito nem configurado (DHCP,
+        // MAC, painel). rs_ath9k_* ficam como referencia do contrato.
+        sl(b"[KLOG] ATH: F2 pendente, fora da pilha de rede (sem link)\n\0".as_ptr());
         0
     }
 }

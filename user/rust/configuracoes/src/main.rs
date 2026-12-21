@@ -800,7 +800,7 @@ pub extern "C" fn _start() -> ! {
             if key == 27 {
                 sys_exit();
             }
-            if ('1' as i32..='4' as i32).contains(&key) {
+            if ('1' as i32..='4' as i32).contains(&key) && !(tab == 2 && EDIT_SEL >= 0) {
                 tab = key - '1' as i32;
                 scr_row = 0;
             }
@@ -925,6 +925,10 @@ pub extern "C" fn _start() -> ! {
                         let _ = sys_net_config(0, 0, 0, 0, 0, 0);
                     } else if inr(mx, my, 266, NET_BTN_Y, 70, 22) {
                         let ni = sys_net_ip_info();
+                        // troca o modo NO KERNEL ja': sem isto o gate
+                        // do teclado (dhcp==0) nunca abre e digitar
+                        // nao faz nada. Com ip/mask atuais (ou 0.0.0.0).
+                        let _ = sys_net_config(1, ni.ip, ni.mask, ni.gw, ni.dns, ni.dns2);
                         let vals = [ni.ip, ni.mask, ni.gw, ni.dns, ni.dns2];
                         for fi in 0..5usize {
                             EDIT_LENS[fi] = ip_to_buf(vals[fi], &mut EDIT_BUFS[fi]);
@@ -952,20 +956,6 @@ pub extern "C" fn _start() -> ! {
                             let dns = parse_ip_str(&EDIT_BUFS[3], EDIT_LENS[3]);
                             let dns2 = parse_ip_str(&EDIT_BUFS[4], EDIT_LENS[4]);
                             let _ = sys_net_config(1, ip, mask, gw, dns, dns2);
-                        }
-                    }
-                }
-                if tab == 2 && EDIT_SEL >= 0 && sys_net_ip_info().dhcp == 0 {
-                    // digitos, ponto e backspace editam o campo selecionado
-                    let fi = EDIT_SEL as usize;
-                    if key == 8 || key == 127 {
-                        if EDIT_LENS[fi] > 0 {
-                            EDIT_LENS[fi] -= 1;
-                        }
-                    } else if (key >= 48 && key <= 57) || key == 46 {
-                        if EDIT_LENS[fi] < 15 {
-                            EDIT_BUFS[fi][EDIT_LENS[fi]] = key as u8;
-                            EDIT_LENS[fi] += 1;
                         }
                     }
                 }
@@ -997,6 +987,22 @@ pub extern "C" fn _start() -> ! {
                 }
             }
             prev_mb = mb;
+            // Teclado da edicao de rede FORA do bloco de clique:
+            // dentro de `lclick` as teclas so' eram processadas no
+            // frame do clique do mouse (digitar nao funcionava).
+            if tab == 2 && EDIT_SEL >= 0 && sys_net_ip_info().dhcp == 0 {
+                let fi = EDIT_SEL as usize;
+                if key == 8 || key == 127 {
+                    if EDIT_LENS[fi] > 0 {
+                        EDIT_LENS[fi] -= 1;
+                    }
+                } else if (key >= 48 && key <= 57) || key == 46 {
+                    if EDIT_LENS[fi] < 15 {
+                        EDIT_BUFS[fi][EDIT_LENS[fi]] = key as u8;
+                        EDIT_LENS[fi] += 1;
+                    }
+                }
+            }
 
             let mut hov = -1i32;
             for i in 0..4 {
@@ -1076,6 +1082,20 @@ pub extern "C" fn _start() -> ! {
             hh = hash_mix(hh, ram_free_mb);
             hh = hash_mix(hh, ggtt_free_s as u32);
             hh = hash_mix(hh, scr_row as u32);
+            // rede: redesenha quando o IP/link mudam ou ao digitar
+            if tab == 2 {
+                let ni_h = sys_net_ip_info();
+                hh = hash_mix(hh, ni_h.ip);
+                hh = hash_mix(hh, ni_h.dhcp as u32);
+                hh = hash_mix(hh, ni_h.link as u32);
+                hh = hash_mix(hh, EDIT_SEL as u32);
+                for fi in 0..5usize {
+                    hh = hash_mix(hh, EDIT_LENS[fi] as u32);
+                    for k in 0..EDIT_LENS[fi] {
+                        hh = hash_mix(hh, EDIT_BUFS[fi][k] as u32);
+                    }
+                }
+            }
             if have_hash && hh == last_hash {
                 sys_sleep(33);
                 continue;
@@ -1085,7 +1105,8 @@ pub extern "C" fn _start() -> ! {
 
             trixie_irongfx::fx_fill(&mut fxs, 0, 0, w, h, COL_BG);
             trixie_irongfx::fx_fill(&mut fxs, 0, 0, 176, h, COL_PANEL);
-            trixie_irongfx::fx_text(&mut fxs, 14, 16, b"Configuracoes\0".as_ptr(), COL_TEXT, COL_PANEL);
+            trixie_irongfx::fx_text_scaled(&mut fxs, 14, 4, b"Config\0".as_ptr(), 0x7FB3FF, COL_PANEL, 2);
+            trixie_irongfx::fx_fill(&mut fxs, 14, 42, 148, 2, COL_ACCENT);
             for i in 0..4 {
                 let ny = 56 + i * 44;
                 let mut bgc = if tab == i as i32 { 0x2B5EA8 } else { COL_PANEL };
@@ -1139,7 +1160,7 @@ pub extern "C" fn _start() -> ! {
             let mut nb = [0u8; 24];
 
             if tab == 0 {
-                trixie_irongfx::fx_text(&mut fxs, 192, y, b"Tela\0".as_ptr(), COL_ACCENT, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Tela\0".as_ptr(), COL_ACCENT, COL_BG, 2);
                 y += 26;
                 ln = [0u8; 200];
                 scat(&mut ln, b"Resolucao: \0");
@@ -1258,7 +1279,7 @@ pub extern "C" fn _start() -> ! {
                 );
             } else if tab == 1 {
                 y -= scr_row * 20;
-                trixie_irongfx::fx_text(&mut fxs, 192, y, b"Aplicativos no Dock\0".as_ptr(), COL_ACCENT, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Dock\0".as_ptr(), COL_ACCENT, COL_BG, 2);
                 ln = [0u8; 200];
                 scat(&mut ln, b"  \0");
                 u2s(dock_n as u32, &mut nb);
@@ -1324,7 +1345,7 @@ pub extern "C" fn _start() -> ! {
                     COL_BG,
                 );
             } else if tab == 2 {
-                trixie_irongfx::fx_text(&mut fxs, 192, y, b"Rede\0".as_ptr(), COL_ACCENT, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Rede\0".as_ptr(), COL_ACCENT, COL_BG, 2);
                 y += 26;
                 if n_nets == 0 {
                     trixie_irongfx::fx_text(
@@ -1418,7 +1439,7 @@ pub extern "C" fn _start() -> ! {
                         trixie_irongfx::fx_fill_rounded(&mut fxs, 268, fy, 170, 21, 4, 0xFFFFFF);
                         trixie_irongfx::fx_fill(&mut fxs, 268, fy + 20, 170, 1, boxc);
                         let mut tb = [0u8; 18];
-                        let tn = if EDIT_SEL == fi as i32 {
+                        let tn = if EDIT_SEL == fi as i32 || !dhcp_on {
                             for k in 0..EDIT_LENS[fi] {
                                 tb[k] = EDIT_BUFS[fi][k];
                             }
@@ -1439,7 +1460,7 @@ pub extern "C" fn _start() -> ! {
                 y += 30;
             } else {
                 y -= scr_row * 20;
-                trixie_irongfx::fx_text(&mut fxs, 192, y, b"Sobre\0".as_ptr(), COL_ACCENT, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Sobre\0".as_ptr(), COL_ACCENT, COL_BG, 2);
                 y += 26;
                 trixie_irongfx::fx_text(&mut fxs, 196, y, b"Sistema\0".as_ptr(), COL_DIM, COL_BG);
                 y += 20;

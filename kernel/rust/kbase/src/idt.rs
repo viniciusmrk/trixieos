@@ -8,6 +8,7 @@ use crate::pic;
 use crate::smp;
 use crate::serial;
 use crate::timer;
+use crate::console;
 use core::arch::asm;
 
 #[repr(C, packed)]
@@ -113,6 +114,20 @@ fn read_cr2() -> u64 {
     v
 }
 
+fn console_hex64(v: u64) {
+    let hx = b"0123456789ABCDEF";
+    let mut buf = [0u8; 19];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut i = 15i32;
+    while i >= 0 {
+        buf[(2 + (15 - i)) as usize] = hx[((v >> (i as u32 * 4)) & 0xF) as usize];
+        i -= 1;
+    }
+    buf[18] = 0;
+    console::write_cstr(buf.as_ptr());
+}
+
 #[no_mangle]
 pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
     let frame_addr = f as u64;
@@ -143,8 +158,21 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
             return frame_addr;
         }
         let name = EXCEPTION_NAMES[int_no as usize];
+        // &str nao tem NUL: copia p/ um buffer terminado em NUL (antes o
+        // write_cstr imprimia a tabela inteira de nomes concatenados).
+        let mut nmbuf = [0u8; 41];
+        {
+            let nb = name.as_bytes();
+            let mut i = 0usize;
+            while i < nb.len() && i < 40 {
+                nmbuf[i] = nb[i];
+                i += 1;
+            }
+            nmbuf[i] = 0;
+        }
+        let namep = nmbuf.as_ptr();
         serial::write_nolock_cstr(b"[PANIC] Excecao: \0".as_ptr());
-        serial::write_nolock_cstr(name.as_ptr());
+        serial::write_nolock_cstr(namep);
         serial::write_nolock_cstr(b" int=\0".as_ptr());
         serial_hex64(int_no);
         serial::write_nolock_cstr(b" err=\0".as_ptr());
@@ -162,7 +190,24 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
             serial_hex64(read_cr2());
         }
         serial::write_nolock_cstr(b"\n\0".as_ptr());
-        kpanic::panic(name.as_ptr());
+        // Mesma info na tela: em hardware sem serial o panic so' era
+        // visivel pelo nome da excecao.
+        console::write_cstr(b"[PANIC] regs int=\0".as_ptr());
+        console_hex64(int_no);
+        console::write_cstr(b" err=\0".as_ptr());
+        console_hex64(unsafe { (*f).err_code });
+        console::write_cstr(b" rip=\0".as_ptr());
+        console_hex64(unsafe { (*f).rip });
+        console::write_cstr(b" cs=\0".as_ptr());
+        console_hex64(unsafe { (*f).cs });
+        console::write_cstr(b" rsp=\0".as_ptr());
+        console_hex64(unsafe { (*f).rsp });
+        if int_no == 14 {
+            console::write_cstr(b" cr2=\0".as_ptr());
+            console_hex64(read_cr2());
+        }
+        console::write_cstr(b"\n\0".as_ptr());
+        kpanic::panic(namep);
     }
     if (32..48).contains(&int_no) {
         if unsafe { lapic::g_lapic_tick_source } == 0 {

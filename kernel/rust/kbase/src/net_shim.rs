@@ -53,15 +53,67 @@ struct NetSlot {
     exp: NetExports,
     bound: bool,
     registered: bool,
+    /// subclass PCI do dispositivo ligado (0x00 = Ethernet, 0x80 = resto
+    /// sem fio); usada para eleger o NIC ativo (ver refresh_active).
+    subclass: u8,
 }
 const SLOT_ZERO: NetSlot = NetSlot {
     exp: NetExports::ZERO,
     bound: false,
     registered: false,
+    subclass: 0xFF,
 };
 static mut NET_SLOTS: [NetSlot; NET_DRV_MAX] = [SLOT_ZERO; NET_DRV_MAX];
 /// driver ativo (-1 = nenhum)
 static mut NET_BOUND: i32 = -1;
+/// geracao do NIC ativo: incrementa a cada troca de NET_BOUND (a pilha
+/// usa p/ recarregar MAC e renegociar DHCP quando o probe tardio troca
+/// o ativo no meio do boot).
+static mut NET_GENERATION: u32 = 0;
+
+/// Re-elege o NIC ativo entre os slots ligados: Ethernet (PCI class
+/// 02, subclass 00) tem prioridade sobre qualquer outro (WiFi etc.);
+/// sem Ethernet, vale o primeiro ligado. Antes, o ULTIMO probe vencia:
+/// no HW o ath9k (init F0 ok mas TX/RX ainda stub) ligava depois do
+/// RTL8168 e roubava o ativo — MAC zero, link 0, DHCP nunca saia pela
+/// placa certa. Com esta regra a troca so' acontece na subida de um
+/// Ethernet melhor que o ativo atual.
+fn refresh_active() {
+    unsafe {
+        let mut chosen: i32 = -1;
+        for i in 0..NET_DRV_MAX {
+            let s = &NET_SLOTS[i];
+            if s.bound && s.subclass == 0x00 {
+                chosen = i as i32;
+                break;
+            }
+        }
+        if chosen < 0 {
+            for i in 0..NET_DRV_MAX {
+                if NET_SLOTS[i].bound {
+                    chosen = i as i32;
+                    break;
+                }
+            }
+        }
+        if chosen != NET_BOUND {
+            NET_BOUND = chosen;
+            NET_GENERATION = NET_GENERATION.wrapping_add(1);
+        }
+    }
+}
+
+/// Slot do NIC ativo (-1 = nenhum). A pilha compara com o visto na
+/// ultima rodada p/ detectar troca tardia de NIC (probe do boot).
+#[no_mangle]
+pub extern "C" fn net_drv_active_id() -> i32 {
+    unsafe { NET_BOUND }
+}
+
+#[no_mangle]
+pub extern "C" fn net_drv_generation() -> u32 {
+    unsafe { NET_GENERATION }
+}
 
 fn active() -> Option<&'static NetExports> {
     unsafe {
@@ -140,10 +192,15 @@ extern "C" fn net_probe_slot(dev: *const PciDevice) -> i32 {
                 continue;
             }
             let init: extern "C" fn(u8, u8, u8) -> i32 = core::mem::transmute(s.exp.init);
+            // registra a subclass ANTES do init: mesmo se este slot
+            // nao virar o ativo, a eleicao (refresh_active) precisa
+            // saber que tipo de dispositivo ele ligou.
+            let s2 = &mut *(&raw mut NET_SLOTS[i]);
+            s2.subclass = (*dev).subclass;
             let rc = init((*dev).bus, (*dev).slot, (*dev).func);
             if rc == 0 {
                 s.bound = true;
-                NET_BOUND = i as i32;
+                refresh_active();
                 return 0;
             }
         }

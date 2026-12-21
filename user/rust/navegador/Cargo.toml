@@ -6,6 +6,7 @@ description = "Navegador TrixieOS: HTTP sobre o servico TCP/IP (syscalls 110-121
 
 [dependencies]
 trixie-irongfx = { path = "../irongfx" }
+kataan = { version = "0.0.11", default-features = false, features = ["alloc", "regex"] }
 
 [profile.release]
 panic = "abort"

@@ -179,6 +179,444 @@ unsafe fn sys_backlight_set(pct: i32) -> i64 {
 unsafe fn sys_backlight_get() -> i64 {
     unsafe { sc(102, 0, 0, 0, 0, 0, 0) }
 }
+// ---------- rede (ping/DNS, syscalls 110-121) ----------
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NetInfo {
+    ip: u32,
+    mask: u32,
+    gw: u32,
+    dns: u32,
+    mac: [u8; 6],
+    link: u8,
+    drv: u8,
+    dhcp: u8,
+    rsv: u8,
+    rx_pkts: u32,
+    tx_pkts: u32,
+    rx_bytes: u32,
+    tx_bytes: u32,
+    dns2: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockAddr {
+    ip: u32,
+    port: u16,
+    pad: u16,
+}
+unsafe fn sys_net_info() -> NetInfo {
+    let mut ni = NetInfo::default();
+    unsafe { sc(120, &mut ni as *mut NetInfo as i64, 0, 0, 0, 0, 0) };
+    ni
+}
+unsafe fn sys_ping(ip: u32, timeout_ms: i64) -> i64 {
+    unsafe { sc(121, ip as i64, timeout_ms, 0, 0, 0, 0) }
+}
+fn ping_ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | d as u32
+}
+fn ping_parse_ipv4(s: &[u8]) -> Option<u32> {
+    let mut ip: u32 = 0;
+    let mut part: u32 = 0;
+    let mut ndots = 0;
+    let mut any = false;
+    for &c in s {
+        if c == 0 {
+            break;
+        }
+        if c == b'.' {
+            if !any || part > 255 {
+                return None;
+            }
+            ip = (ip << 8) | part;
+            part = 0;
+            any = false;
+            ndots += 1;
+        } else if c.is_ascii_digit() {
+            part = part * 10 + (c - b'0') as u32;
+            any = true;
+        } else {
+            return None;
+        }
+    }
+    if ndots != 3 || !any || part > 255 {
+        return None;
+    }
+    Some((ip << 8) | part)
+}
+fn ping_get16(b: &[u8], o: usize) -> u16 {
+    ((b[o] as u16) << 8) | b[o + 1] as u16
+}
+fn ping_get32(b: &[u8], o: usize) -> u32 {
+    ((b[o] as u32) << 24) | ((b[o + 1] as u32) << 16) | ((b[o + 2] as u32) << 8) | b[o + 3] as u32
+}
+fn ping_dec(v: u32) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    let mut tmp = [0u8; 10];
+    let mut n = 0usize;
+    let mut x = v;
+    loop {
+        tmp[n] = b'0' + (x % 10) as u8;
+        n += 1;
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    for i in 0..n {
+        out[i] = tmp[n - 1 - i];
+    }
+    out
+}
+fn ping_ip_str(ip: u32, out: &mut [u8; 24]) {
+    let mut n = 0usize;
+    for (k, sh) in [24u32, 16, 8, 0].iter().enumerate() {
+        let mut v = (ip >> sh) & 0xFF;
+        let mut digs = [0u8; 3];
+        let mut dn = 0usize;
+        if v == 0 {
+            digs[0] = b'0';
+            dn = 1;
+        }
+        while v > 0 {
+            digs[dn] = b'0' + (v % 10) as u8;
+            dn += 1;
+            v /= 10;
+        }
+        while dn > 0 {
+            dn -= 1;
+            out[n] = digs[dn];
+            n += 1;
+        }
+        if k < 3 {
+            out[n] = b'.';
+            n += 1;
+        }
+    }
+    out[n] = 0;
+}
+/// Segundos decimais estilo Linux ("1", "1.5", "0.2") -> ms, -1 invalido.
+fn ping_parse_sec(tok: &[u8]) -> i64 {
+    let mut ip: i64 = 0;
+    let mut frac: i64 = 0;
+    let mut fdig = 0i32;
+    let mut seen_dot = false;
+    let mut any = false;
+    for &c in tok {
+        if c == b'.' {
+            if seen_dot {
+                return -1;
+            }
+            seen_dot = true;
+        } else if c.is_ascii_digit() {
+            any = true;
+            if seen_dot {
+                if fdig < 3 {
+                    frac = frac * 10 + (c - b'0') as i64;
+                    fdig += 1;
+                }
+            } else {
+                ip = ip * 10 + (c - b'0') as i64;
+                if ip > 100000 {
+                    return -1;
+                }
+            }
+        } else {
+            return -1;
+        }
+    }
+    if !any {
+        return -1;
+    }
+    while fdig < 3 {
+        frac *= 10;
+        fdig += 1;
+    }
+    ip * 1000 + frac
+}
+/// Anexa ms em decimos no formato iputils: "10.0" (tenths = ms*10).
+fn ping_scat_ms1(ln: &mut [u8; 160], tenths: i64) {
+    let mut nb = [0u8; 24];
+    i2s((tenths / 10) as i32, &mut nb);
+    scat(ln, &nb);
+    scat(ln, b".\0");
+    nb = [0u8; 24];
+    i2s((tenths % 10) as i32, &mut nb);
+    scat(ln, &nb);
+}
+fn ping_isqrt(v: i64) -> i64 {
+    if v <= 0 {
+        return 0;
+    }
+    let mut r = v;
+    let mut x = v / 2 + 1;
+    loop {
+        let y = (x + r / x) / 2;
+        if y >= x {
+            return x;
+        }
+        x = y;
+        r = v / x;
+    }
+}
+static mut DNS_LAST_RCODE: u8 = 0;
+static mut DNS_LAST_AN: u16 = 0;
+static mut DNS_LAST_TC: bool = false;
+/// cache positivo de respostas A (por processo): TTL do registro, com
+/// teto de 1 dia (RFC 1035 3.2.1); expira por tempo em segundos.
+const DNS_CACHE_N: usize = 16;
+static mut DNS_CACHE_NAME: [[u8; 64]; DNS_CACHE_N] = [[0; 64]; DNS_CACHE_N];
+static mut DNS_CACHE_LEN: [usize; DNS_CACHE_N] = [0; DNS_CACHE_N];
+static mut DNS_CACHE_IP: [u32; DNS_CACHE_N] = [0; DNS_CACHE_N];
+static mut DNS_CACHE_EXP: [u64; DNS_CACHE_N] = [0; DNS_CACHE_N];
+static mut DNS_CACHE_RR: usize = 0;
+
+unsafe fn dns_cache_get(name: &[u8]) -> Option<u32> {
+    unsafe {
+        let now = sys_ticks() as u64 / 100;
+        for e in 0..DNS_CACHE_N {
+            let l = DNS_CACHE_LEN[e];
+            if l > 0 && l == name.len() && DNS_CACHE_NAME[e][..l] == name[..l] && DNS_CACHE_EXP[e] > now {
+                return Some(DNS_CACHE_IP[e]);
+            }
+        }
+        None
+    }
+}
+
+unsafe fn dns_cache_put(name: &[u8], ip: u32, ttl: u32) {
+    unsafe {
+        if ttl == 0 || name.len() == 0 || name.len() > 63 {
+            return;
+        }
+        let i = DNS_CACHE_RR;
+        DNS_CACHE_RR = (DNS_CACHE_RR + 1) % DNS_CACHE_N;
+        let t = ttl.min(86400) as u64;
+        DNS_CACHE_NAME[i] = [0; 64];
+        DNS_CACHE_NAME[i][..name.len()].copy_from_slice(name);
+        DNS_CACHE_LEN[i] = name.len();
+        DNS_CACHE_IP[i] = ip;
+        DNS_CACHE_EXP[i] = sys_ticks() as u64 / 100 + t;
+    }
+}
+
+/// Decodifica um nome DNS (RFC 1035 4.1.4, com ponteiros de compressao)
+/// para `out` em minusculas separado por '.'. Devolve (offset apos o
+/// nome na posicao original, tamanho do nome em `out`).
+fn dns_read_name(resp: &[u8], start: usize, out: &mut [u8; 256]) -> Option<(usize, usize)> {
+    let mut p = start;
+    let mut after = usize::MAX;
+    let mut n = 0usize;
+    let mut jumps = 0u32;
+    loop {
+        if p >= resp.len() {
+            return None;
+        }
+        let l = resp[p] as usize;
+        if l & 0xC0 == 0xC0 {
+            if p + 1 >= resp.len() {
+                return None;
+            }
+            if after == usize::MAX {
+                after = p + 2;
+            }
+            jumps += 1;
+            if jumps > 16 {
+                return None;
+            }
+            p = ((l & 0x3F) << 8) | resp[p + 1] as usize;
+            continue;
+        }
+        if l & 0xC0 != 0 {
+            return None;
+        }
+        p += 1;
+        if l == 0 {
+            break;
+        }
+        if p + l > resp.len() || n + l + 1 > out.len() {
+            return None;
+        }
+        if n > 0 {
+            out[n] = b'.';
+            n += 1;
+        }
+        for k in 0..l {
+            out[n] = resp[p + k].to_ascii_lowercase();
+            n += 1;
+        }
+        p += l;
+    }
+    if after == usize::MAX {
+        after = p;
+    }
+    Some((after, n))
+}
+
+/// Resolve `host` (A) via DNS/UDP 53 com DNS1 e depois DNS2. Valida a
+/// resposta como um resolvedor de verdade: ID, QR, pergunta ecoada,
+/// origem (IP/porta 53) e cadeia CNAME ate o registro A do nome.
+unsafe fn ping_dns_resolve(host: &[u8]) -> u32 {
+    unsafe {
+        if let Some(ip) = ping_parse_ipv4(host) {
+            return ip;
+        }
+        DNS_LAST_RCODE = 0;
+        DNS_LAST_AN = 0;
+        DNS_LAST_TC = false;
+        let hl = host.len().min(255);
+        let mut lname = [0u8; 256];
+        for k in 0..hl {
+            lname[k] = host[k].to_ascii_lowercase();
+        }
+        if hl <= 63 {
+            if let Some(ip) = dns_cache_get(&lname[..hl]) {
+                return ip;
+            }
+        }
+        let ni = sys_net_info();
+        let mut servers = [0u32; 2];
+        let mut ns = 0usize;
+        if ni.dns != 0 {
+            servers[ns] = ni.dns;
+            ns += 1;
+        }
+        if ni.dns2 != 0 && ni.dns2 != ni.dns {
+            servers[ns] = ni.dns2;
+            ns += 1;
+        }
+        if ns == 0 {
+            servers[0] = ping_ip4(10, 0, 2, 3);
+            ns = 1;
+        }
+        let fd = sc(110, 2, 0, 0, 0, 0, 0);
+        if fd < 0 {
+            return 0;
+        }
+        let mut result = 0u32;
+        let mut found_ttl = 0u32;
+        'servers: for si in 0..ns {
+            let server = servers[si];
+            let dns_addr = SockAddr { ip: server, port: 53, pad: 0 };
+            for _try in 0..2 {
+                let mut q = [0u8; 512];
+                let qid = ((sys_ticks() as u16) ^ 0xBEEF) as u64;
+                q[0] = (qid >> 8) as u8;
+                q[1] = qid as u8;
+                q[2] = 1; // RD=1 (recursao desejada)
+                q[5] = 1;
+                let mut o = 12usize;
+                let mut ok = true;
+                for label in host.split(|&c| c == b'.') {
+                    if label.is_empty() || label.len() > 63 || o + 1 + label.len() > q.len() {
+                        ok = false;
+                        break;
+                    }
+                    q[o] = label.len() as u8;
+                    o += 1;
+                    for &c in label {
+                        q[o] = c;
+                        o += 1;
+                    }
+                }
+                if !ok {
+                    break 'servers;
+                }
+                q[o] = 0;
+                o += 1;
+                q[o + 1] = 1; // QTYPE A
+                q[o + 3] = 1; // QCLASS IN
+                let qlen = o + 4;
+                if sc(115, fd, q.as_ptr() as i64, qlen as i64, &dns_addr as *const SockAddr as i64, 0, 0) < 0 {
+                    continue;
+                }
+                let mut buf = [0u8; 512];
+                let mut from = SockAddr { ip: 0, port: 0, pad: 0 };
+                let n = sc(116, fd, buf.as_mut_ptr() as i64, buf.len() as i64, &mut from as *mut SockAddr as i64, 3000, 0);
+                if n < 12 {
+                    continue;
+                }
+                let resp = &buf[..n as usize];
+                if ping_get16(resp, 0) != qid as u16 || resp[2] & 0x80 == 0 {
+                    continue;
+                }
+                if from.ip != server || from.port != 53 {
+                    continue;
+                }
+                DNS_LAST_RCODE = resp[3] & 0x0F;
+                DNS_LAST_AN = ping_get16(resp, 6);
+                DNS_LAST_TC = resp[2] & 0x02 != 0;
+                let qd = ping_get16(resp, 4) as usize;
+                let an = ping_get16(resp, 6) as usize;
+                let mut p = 12usize;
+                let mut qok = true;
+                for _ in 0..qd {
+                    let mut qn = [0u8; 256];
+                    match dns_read_name(resp, p, &mut qn) {
+                        Some((after, nl)) => {
+                            if qn[..nl] != lname[..hl] {
+                                qok = false;
+                            }
+                            p = after + 4;
+                        }
+                        None => {
+                            qok = false;
+                            break;
+                        }
+                    }
+                }
+                if !qok {
+                    continue;
+                }
+                let mut cur = lname;
+                let mut cur_len = hl;
+                let mut found = 0u32;
+                for _ in 0..an {
+                    let mut on = [0u8; 256];
+                    let (after, onl) = match dns_read_name(resp, p, &mut on) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    p = after;
+                    if p + 10 > resp.len() {
+                        break;
+                    }
+                    let typ = ping_get16(resp, p);
+                    let rdlen = ping_get16(resp, p + 8) as usize;
+                    let ttl = ping_get32(resp, p + 4);
+                    p += 10;
+                    if p + rdlen > resp.len() {
+                        break;
+                    }
+                    if on[..onl] == cur[..cur_len] {
+                        if typ == 5 {
+                            let mut tn = [0u8; 256];
+                            if let Some((_, tl)) = dns_read_name(resp, p, &mut tn) {
+                                cur = tn;
+                                cur_len = tl;
+                            }
+                        } else if typ == 1 && rdlen == 4 {
+                            found = ping_get32(resp, p);
+                            found_ttl = ttl;
+                            break;
+                        }
+                    }
+                    p += rdlen;
+                }
+                if found != 0 {
+                    result = found;
+                    if hl <= 63 {
+                        dns_cache_put(&lname[..hl], found, found_ttl);
+                    }
+                    break 'servers;
+                }
+            }
+        }
+        let _ = sc(119, fd, 0, 0, 0, 0, 0);
+        result
+    }
+}
 const SCHED_FLAG_KERNEL: u32 = 1;
 const SCHED_FLAG_IDLE: u32 = 2;
 
@@ -312,6 +750,26 @@ struct Term {
     envv: [[u8; 96]; ENVN],
     envc: i32,
     prev_cwd: [u8; 128],
+    // ping em andamento (maquina de estados no loop principal:
+    // 1 passo por vez, Ctrl-C/Esc interrompe com estatisticas)
+    ping_on: bool,
+    ping_ip: u32,
+    ping_host: [u8; 64],
+    ping_seq: i32,
+    ping_tx: i32,
+    ping_rx: i32,
+    ping_left: i32,
+    ping_timeout_ms: i64,
+    ping_interval_ticks: i64,
+    ping_next: i64,
+    ping_start: i64,
+    ping_min: i64,
+    ping_max: i64,
+    ping_sum: i64,
+    ping_sumsq: i64,
+    ping_verbose: bool,
+    ping_vsocksent: bool,
+    ping_deadline: i64,
 }
 impl Term {
     fn new() -> Self {
@@ -328,6 +786,24 @@ impl Term {
             envv: [[0; 96]; ENVN],
             envc: 0,
             prev_cwd: [0; 128],
+            ping_on: false,
+            ping_ip: 0,
+            ping_host: [0; 64],
+            ping_seq: 0,
+            ping_tx: 0,
+            ping_rx: 0,
+            ping_left: -1,
+            ping_timeout_ms: 1000,
+            ping_interval_ticks: 100,
+            ping_next: 0,
+            ping_start: 0,
+            ping_min: 0,
+            ping_max: 0,
+            ping_sum: 0,
+            ping_sumsq: 0,
+            ping_verbose: false,
+            ping_vsocksent: false,
+            ping_deadline: 0,
         }
     }
     fn pushc(&mut self, s: &[u8], fg: u32) {
@@ -641,6 +1117,329 @@ fn trim_spaces(s: &[u8]) -> usize {
     i
 }
 
+fn ping_usage(term: &mut Term) {
+    term.pusherr(b"Uso: ping [-c N] [-W timeout_s] [-i intervalo_s] [-w deadline_s] [-v] <host/IP>\0");
+    term.push(b"  Ex.: ping 192.168.1.1 | ping -c 4 -v example.com\0");
+    term.push(b"  Ctrl-C ou Esc interrompe e mostra as estatisticas.\0");
+}
+fn ping_parse_num(tok: &[u8]) -> i64 {
+    let mut v: i64 = 0;
+    let mut any = false;
+    for &c in tok {
+        if !c.is_ascii_digit() {
+            return -1;
+        }
+        v = v * 10 + (c - b'0') as i64;
+        any = true;
+        if v > 1_000_000 {
+            return -1;
+        }
+    }
+    if any {
+        v
+    } else {
+        -1
+    }
+}
+/// Analisa "ping ..." e arma a maquina de estados (execucao no loop).
+fn cmd_ping(term: &mut Term, cmd: &[u8]) {
+    unsafe {
+        // cmd = "ping" + args; tokens separados por espaco
+        let mut idx = 4usize;
+        let mut count: i64 = -1;
+        let mut timeout_ms: i64 = 1000;
+        let mut interval_ms: i64 = 1000;
+        let mut deadline_ms: i64 = 0;
+        let mut verbose = false;
+        let mut host: [u8; 64] = [0; 64];
+        let mut host_len = 0usize;
+        let usage = |term: &mut Term| ping_usage(term);
+        loop {
+            while idx < cmd.len() && cmd[idx] == b' ' {
+                idx += 1;
+            }
+            if idx >= cmd.len() || cmd[idx] == 0 {
+                break;
+            }
+            let s = idx;
+            while idx < cmd.len() && cmd[idx] != b' ' && cmd[idx] != 0 {
+                idx += 1;
+            }
+            let tok = &cmd[s..idx];
+            if tok == b"-v" {
+                verbose = true;
+            } else if tok == b"-h" || tok == b"--help" {
+                usage(term);
+                return;
+            } else if tok == b"-V" {
+                term.push(b"ping from TrixieOS 1.0 (compativel com iputils)\0");
+                return;
+            } else if tok == b"-c" || tok == b"-W" || tok == b"-w" || tok == b"-i" {
+                while idx < cmd.len() && cmd[idx] == b' ' {
+                    idx += 1;
+                }
+                let vs = idx;
+                while idx < cmd.len() && cmd[idx] != b' ' && cmd[idx] != 0 {
+                    idx += 1;
+                }
+                // Linux: -c contagem; -W timeout s; -i intervalo s; -w deadline s
+                let v = if tok == b"-c" {
+                    ping_parse_num(&cmd[vs..idx])
+                } else {
+                    ping_parse_sec(&cmd[vs..idx])
+                };
+                if v < 0 {
+                    term.pusherr(b"ping: numero invalido apos a opcao\0");
+                    usage(term);
+                    return;
+                }
+                if tok == b"-c" {
+                    count = v;
+                } else if tok == b"-W" {
+                    timeout_ms = v;
+                } else if tok == b"-w" {
+                    deadline_ms = v;
+                } else {
+                    interval_ms = v;
+                }
+            } else if tok.len() > 0 && tok[0] == b'-' {
+                term.pusherr(b"ping: opcao desconhecida\0");
+                usage(term);
+                return;
+            } else if host_len == 0 {
+                let n = tok.len().min(63);
+                host[..n].copy_from_slice(&tok[..n]);
+                host[n] = 0;
+                host_len = n;
+            } else {
+                term.pusherr(b"ping: destino duplicado\0");
+                usage(term);
+                return;
+            }
+        }
+        if host_len == 0 {
+            usage(term);
+            return;
+        }
+        if count == 0 || count < -1 {
+            term.pusherr(b"ping: -c invalido\0");
+            return;
+        }
+        if timeout_ms < 100 {
+            timeout_ms = 100;
+        }
+        if timeout_ms > 60000 {
+            timeout_ms = 60000;
+        }
+        if interval_ms > 60000 {
+            interval_ms = 60000;
+        }
+        if deadline_ms > 3600000 {
+            deadline_ms = 3600000;
+        }
+        let ni = sys_net_info();
+        if ni.drv == 0 {
+            term.pusherr(b"ping: nenhuma interface de rede (driver nao carregado)\0");
+            return;
+        }
+        if ni.ip == 0 {
+            term.pusherr(b"ping: sem endereco IP - ajuste em Configuracoes > Rede (DHCP/manual)\0");
+            return;
+        }
+        let ip = ping_dns_resolve(&host[..host_len]);
+        if ip == 0 {
+            let mut m = [0u8; 160];
+            scat(&mut m, b"ping: nao foi possivel resolver \0");
+            scat(&mut m, &host);
+            term.pusherr(&m);
+            let mut d = [0u8; 160];
+            scat(&mut d, b"DNS: ultima resposta rcode=\0");
+            scat(&mut d, &ping_dec(DNS_LAST_RCODE as u32));
+            scat(&mut d, b" respostas=\0");
+            scat(&mut d, &ping_dec(DNS_LAST_AN as u32));
+            scat(&mut d, if DNS_LAST_TC { b" (truncada: TCP nao suportado)\0" } else { b"\0" });
+            term.pusherr(&d);
+            return;
+        }
+        let mut ips = [0u8; 24];
+        ping_ip_str(ip, &mut ips);
+        let mut ln = [0u8; 160];
+        if verbose {
+            // formato iputils -v: info do gai antes do PING
+            scat(&mut ln, b"ping: ai->ai_family: AF_INET, ai->ai_canonname: '\0");
+            scat(&mut ln, &host);
+            scat(&mut ln, b"'\0");
+            term.push(&ln);
+            ln = [0u8; 160];
+        }
+        scat(&mut ln, b"PING \0");
+        scat(&mut ln, &host);
+        scat(&mut ln, b" (\0");
+        scat(&mut ln, &ips);
+        scat(&mut ln, b") 56(84) bytes of data.\0");
+        term.pushc(&ln, 0x7DCFFF);
+        term.ping_host = host;
+        term.ping_ip = ip;
+        term.ping_seq = 0;
+        term.ping_tx = 0;
+        term.ping_rx = 0;
+        term.ping_left = count as i32;
+        term.ping_timeout_ms = timeout_ms;
+        term.ping_interval_ticks = interval_ms / 10;
+        term.ping_min = 0;
+        term.ping_max = 0;
+        term.ping_sum = 0;
+        term.ping_sumsq = 0;
+        term.ping_verbose = verbose;
+        term.ping_vsocksent = false;
+        term.ping_start = sys_ticks();
+        term.ping_deadline = if deadline_ms > 0 {
+            term.ping_start + deadline_ms / 10
+        } else {
+            0
+        };
+        term.ping_next = term.ping_start;
+        term.ping_on = true;
+    }
+}
+/// Estatisticas finais estilo iputils e libera o prompt.
+fn ping_finalize(term: &mut Term) {
+    unsafe {
+        if !term.ping_on {
+            return;
+        }
+        term.ping_on = false;
+        term.push(b"\0");
+        let mut ln = [0u8; 160];
+        let mut nb = [0u8; 24];
+        scat(&mut ln, b"--- \0");
+        scat(&mut ln, &term.ping_host);
+        scat(&mut ln, b" ping statistics ---\0");
+        term.pushc(&ln, 0x7DCFFF);
+        ln = [0u8; 160];
+        i2s(term.ping_tx, &mut nb);
+        scat(&mut ln, &nb);
+        scat(&mut ln, b" packets transmitted, \0");
+        i2s(term.ping_rx, &mut nb);
+        scat(&mut ln, &nb);
+        let loss = if term.ping_tx > 0 {
+            (term.ping_tx - term.ping_rx) * 100 / term.ping_tx
+        } else {
+            0
+        };
+        scat(&mut ln, b" received, \0");
+        i2s(loss, &mut nb);
+        scat(&mut ln, &nb);
+        scat(&mut ln, b"% packet loss, time \0");
+        let el = ((sys_ticks() - term.ping_start) * 10) as i32;
+        i2s(el, &mut nb);
+        scat(&mut ln, &nb);
+        scat(&mut ln, b"ms\0");
+        term.push(&ln);
+        if term.ping_rx > 0 {
+            // iputils: rtt min/avg/max/mdev (desvio padrao populacional)
+            let n = term.ping_rx as i64;
+            let num = n * term.ping_sumsq - term.ping_sum * term.ping_sum;
+            let mdev_tenths = if num > 0 && n > 0 {
+                ping_isqrt(num * 100) / n
+            } else {
+                0
+            };
+            ln = [0u8; 160];
+            scat(&mut ln, b"rtt min/avg/max/mdev = \0");
+            ping_scat_ms1(&mut ln, term.ping_min * 10);
+            scat(&mut ln, b"/\0");
+            ping_scat_ms1(&mut ln, term.ping_sum * 10 / n);
+            scat(&mut ln, b"/\0");
+            ping_scat_ms1(&mut ln, term.ping_max * 10);
+            scat(&mut ln, b"/\0");
+            ping_scat_ms1(&mut ln, mdev_tenths);
+            scat(&mut ln, b" ms\0");
+            term.push(&ln);
+        }
+    }
+}
+/// Um passo do ping (chamado pelo loop quando ping_on e vencido).
+fn ping_step(term: &mut Term) {
+    unsafe {
+        if !term.ping_on {
+            return;
+        }
+        let now = sys_ticks();
+        if term.ping_deadline != 0 && now >= term.ping_deadline {
+            ping_finalize(term);
+            return;
+        }
+        if now < term.ping_next {
+            return;
+        }
+        term.ping_next = now + term.ping_interval_ticks;
+        let rtt = sys_ping(term.ping_ip, term.ping_timeout_ms);
+        term.ping_seq += 1;
+        term.ping_tx += 1;
+        let mut ips = [0u8; 24];
+        ping_ip_str(term.ping_ip, &mut ips);
+        let mut nb = [0u8; 24];
+        if rtt >= 0 {
+            term.ping_rx += 1;
+            if term.ping_rx == 1 || rtt < term.ping_min {
+                term.ping_min = rtt;
+            }
+            if rtt > term.ping_max {
+                term.ping_max = rtt;
+            }
+            term.ping_sum += rtt;
+            term.ping_sumsq += rtt * rtt;
+            let ttl = sys_net_info().rsv;
+            let mut ln = [0u8; 160];
+            scat(&mut ln, b"64 bytes from \0");
+            if !seqs(&term.ping_host, &ips) {
+                scat(&mut ln, &term.ping_host);
+                scat(&mut ln, b" (\0");
+                scat(&mut ln, &ips);
+                scat(&mut ln, b")\0");
+            } else {
+                scat(&mut ln, &ips);
+            }
+            scat(&mut ln, b": icmp_seq=\0");
+            i2s(term.ping_seq, &mut nb);
+            scat(&mut ln, &nb);
+            if ttl != 0 {
+                scat(&mut ln, b" ttl=\0");
+                i2s(ttl as i32, &mut nb);
+                scat(&mut ln, &nb);
+            }
+            scat(&mut ln, b" time=\0");
+            ping_scat_ms1(&mut ln, rtt * 10);
+            scat(&mut ln, b" ms\0");
+            term.pushok(&ln);
+            if term.ping_verbose && !term.ping_vsocksent {
+                // formato iputils -v: detalhe do socket apos o 1o reply
+                term.ping_vsocksent = true;
+                let mut sl2 = [0u8; 160];
+                scat(&mut sl2, b"ping: socktype: SOCK_DGRAM, timeout=\0");
+                i2s(term.ping_timeout_ms as i32, &mut nb);
+                scat(&mut sl2, &nb);
+                scat(&mut sl2, b"ms, ai_family: AF_INET\0");
+                term.push(&sl2);
+                term.push(b"\0");
+            }
+        } else {
+            let mut ln = [0u8; 160];
+            scat(&mut ln, b"Request timeout for icmp_seq \0");
+            i2s(term.ping_seq, &mut nb);
+            scat(&mut ln, &nb);
+            term.push(&ln);
+        }
+        if term.ping_left > 0 {
+            term.ping_left -= 1;
+            if term.ping_left == 0 {
+                ping_finalize(term);
+            }
+        }
+    }
+}
+
 fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
     unsafe {
         let mut expanded = [0u8; 256];
@@ -665,6 +1464,8 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
             term.push(b"  help clear exit pwd cd ls cat echo mkdir touch stat rm cp mv install\0");
             term.push(b"  rmdir head tail wc grep env export unset history\0");
             term.push(b"  uname whoami uptime ticks ps kill reboot poweroff brilho\0");
+            term.push(b"  ping [-c N] [-W s] [-i s] [-w s] [-v] <host/IP> (Ctrl-C para)\0");
+            term.push(b"  gputest (abre a suite IronGFX em janela)\0");
         } else if seqs(cmd, b"clear\0") {
             term.count = 0;
             term.view = 0;
@@ -1394,6 +2195,23 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
         } else if seqs(cmd, b"poweroff\0") || seqs(cmd, b"shutdown\0") {
             term.pushc(b"Desligando...\0", 0xF7768E);
             sys_shutdown();
+        } else if seqs(cmd, b"gputest\0") || seqs(cmd, b"gputeste\0") {
+            // abre a suite IronGFX em janela (nao sobe mais no boot)
+            term.push(b"GPUTEST: abrindo... (veredito no boot.log)\0");
+            let rc = sc(
+                47,
+                b"/system/servidor-grafico/bin/gputest\0".as_ptr() as i64,
+                b"gputest\0".as_ptr() as i64,
+                0,
+                0,
+                0,
+                0,
+            );
+            if rc != 0 {
+                term.pusherr(b"gputest: falha ao abrir\0");
+            }
+        } else if seqs(cmd, b"ping\0") || sstarts(cmd, b"ping \0") {
+            cmd_ping(term, cmd);
         } else {
             let mut msg = [0u8; 160];
             scat(&mut msg, b"comando nao encontrado: \0");
@@ -1566,6 +2384,23 @@ pub extern "C" fn _start() -> ! {
         let mut fb = FbInfo { w: 0, h: 0, pitch: 0, bpp: 0 };
         sys_fb_info(&mut fb);
         trixie_irongfx::fx_check(&mut fxs);
+        // Sem janela propria (kind!=0: fb direto/desktop), respawna
+        // via launch_gui como navegador/gputest: pelo dock ja' vem
+        // em janela; lancado "seco" (proc_exec) abria fullscreen.
+        if fxs.kind != 0 {
+            let rc = sc(
+                47,
+                b"/aplicativos/Terminal/bin/terminal\0".as_ptr() as i64,
+                b"Terminal\0".as_ptr() as i64,
+                0,
+                0,
+                0,
+                0,
+            );
+            if rc == 0 {
+                sys_exit();
+            }
+        }
         let mut term = Term::new();
         let mut inp = [0u8; 128];
         let (mut ip, mut cur) = (0i32, 0i32);
@@ -1599,7 +2434,12 @@ pub extern "C" fn _start() -> ! {
                     if key != K_PGUP && key != K_PGDN {
                         term.follow = true;
                     }
-                    if key == 27 {
+                    if term.ping_on && (key == 3 || key == 27) {
+                        // Ctrl-C/Esc: interrompe o ping com estatisticas
+                        ping_finalize(&mut term);
+                    } else if term.ping_on {
+                        // demais teclas ignoradas enquanto pinga
+                    } else if key == 27 {
                         // keep running; ESC does nothing
                     } else if key == '\n' as i32 || key == '\r' as i32 {
                         let mut pl = [0u8; 180];
@@ -1822,6 +2662,7 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
             }
+            ping_step(&mut term);
             {
                 let mut hh = 2166136261u32;
                 hh = term_hash_mix(hh, term.count as u32);

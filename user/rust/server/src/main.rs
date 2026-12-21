@@ -996,10 +996,17 @@ pub extern "C" fn _start() -> ! {
             if FOCUS_NEWEST || nwin > prev_nwin_auto {
                 FOCUS_NEWEST = false;
                 focused_tid = 0;
-                for wi in (0..nwin).rev() {
-                    if wins[wi as usize].minimized == 0 {
-                        focused_tid = wins[wi as usize].tid;
-                        break;
+                // Janela MAIS NOVA = maior tid. Pegar a ultima da lista
+                // falhava: sys_win_front joga a focada p/ o ultimo slot
+                // do array, entao uma janela recem-criada (slot livre no
+                // inicio) nunca era a "ultima" — ficava escondida atras
+                // da anterior (janela preta do navegador HW/QEMU).
+                let mut best_tid = -1i32;
+                for wi in 0..nwin as usize {
+                    let wn = &wins[wi];
+                    if wn.minimized == 0 && wn.tid > best_tid {
+                        best_tid = wn.tid;
+                        focused_tid = wn.tid;
                     }
                 }
                 if focused_tid != 0 {

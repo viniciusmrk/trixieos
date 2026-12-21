@@ -1049,6 +1049,50 @@ unsafe fn px(s: &FxSurface, x: i32, y: i32, rgb: u32) {
         }
     }
 }
+/// Divisão por 255 sem instrução de divisão (v <= 65025).
+#[inline]
+fn div255(v: u32) -> u32 {
+    (v + 1 + (v >> 8)) >> 8
+}
+
+/// Mistura `rgb` sobre o pixel existente com alpha 0..255.
+#[inline]
+unsafe fn blend_px(s: &FxSurface, x: i32, y: i32, rgb: u32, a: u32) {
+    unsafe {
+        if a == 0 {
+            return;
+        }
+        if a >= 255 {
+            px(s, x, y, rgb);
+            return;
+        }
+        let d = px_get(s, x, y);
+        let ia = 255 - a;
+        let r = div255((rgb & 0xFF) * a + (d & 0xFF) * ia);
+        let g = div255(((rgb >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * ia);
+        let b = div255(((rgb >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * ia);
+        px(s, x, y, r | (g << 8) | (b << 16));
+    }
+}
+
+#[inline]
+fn in_clip(s: &FxSurface, x: i32, y: i32) -> bool {
+    x >= 0
+        && y >= 0
+        && x < s.w as i32
+        && y < s.h as i32
+        && (s.clip_on == 0 || (x >= s.cx && y >= s.cy && x < s.cx + s.cw && y < s.cy + s.ch))
+}
+
+#[inline]
+unsafe fn blend_c(s: &FxSurface, x: i32, y: i32, rgb: u32, a: u32) {
+    unsafe {
+        if in_clip(s, x, y) {
+            blend_px(s, x, y, rgb, a);
+        }
+    }
+}
+
 #[inline]
 unsafe fn px_get(s: &FxSurface, x: i32, y: i32) -> u32 {
     unsafe {
@@ -1261,8 +1305,14 @@ pub unsafe extern "C" fn fx_fill_rounded(s: *mut FxSurface, x: i32, y: i32, w: i
                 sys_fill(x, y + r, w, h - 2 * r, rgb);
             }
             for i in 0..r {
-                let dy = r - i;
-                let inset = r - fx_isqrt(r.wrapping_mul(r).wrapping_sub(dy.wrapping_mul(dy)));
+                let d = r - i;
+                let q = r.wrapping_mul(r).wrapping_sub(d.wrapping_mul(d));
+                let mut ir = fx_isqrt(q);
+                // sem blend no fallback: arredonda a cobertura (mais fiel que truncar)
+                if q - ir * ir > ir {
+                    ir += 1;
+                }
+                let inset = r - ir;
                 if w - 2 * inset > 0 {
                     sys_fill(x + inset, y + i, w - 2 * inset, 1, rgb);
                     sys_fill(x + inset, y + h - 1 - i, w - 2 * inset, 1, rgb);
@@ -1282,16 +1332,159 @@ pub unsafe extern "C" fn fx_fill_rounded(s: *mut FxSurface, x: i32, y: i32, w: i
             return;
         }
         fx_fill(s, x, y + r, w, h - 2 * r, rgb);
-        for dy in 0..r {
+        let mut dy = 0;
+        while dy < r {
             let d = r - dy;
-            let inset = r - fx_isqrt(r.wrapping_mul(r).wrapping_sub(d.wrapping_mul(d)));
-            let rw = w - inset * 2;
-            if rw <= 0 {
-                continue;
+            let q = r.wrapping_mul(r).wrapping_sub(d.wrapping_mul(d));
+            let ir = fx_isqrt(q);
+            let inset = r - ir;
+            // Agrupa linhas consecutivas com o mesmo inset num unico fill.
+            let mut n = 1;
+            while dy + n < r {
+                let dd = r - (dy + n);
+                let qq = r.wrapping_mul(r).wrapping_sub(dd.wrapping_mul(dd));
+                if fx_isqrt(qq) != ir {
+                    break;
+                }
+                n += 1;
             }
-            fx_fill(s, x + inset, y + dy, rw, 1, rgb);
-            fx_fill(s, x + inset, y + h - 1 - dy, rw, 1, rgb);
+            let rw = w - inset * 2;
+            if rw > 0 {
+                fx_fill(s, x + inset, y + dy, rw, n, rgb);
+                fx_fill(s, x + inset, y + h - dy - n, rw, n, rgb);
+                // AA do canto: cobertura fracionaria do pixel logo fora do span.
+                let mut k = 0;
+                let mut flushed = false;
+                while k < n {
+                    let dd = r - (dy + k);
+                    let qq = r.wrapping_mul(r).wrapping_sub(dd.wrapping_mul(dd));
+                    let ii = fx_isqrt(qq);
+                    let rem = (qq - ii * ii) as u32;
+                    let den = (ii * 2 + 1).max(1) as u32;
+                    let a = (rem * 255 / den).min(255);
+                    if a > 0 {
+                        if !flushed {
+                            gpu_flush();
+                            flushed = true;
+                        }
+                        blend_c(sref, x + inset - 1, y + dy + k, rgb, a);
+                        blend_c(sref, x + w - inset, y + dy + k, rgb, a);
+                        blend_c(sref, x + inset - 1, y + h - 1 - dy - k, rgb, a);
+                        blend_c(sref, x + w - inset, y + h - 1 - dy - k, rgb, a);
+                    }
+                    k += 1;
+                }
+            }
+            dy += n;
         }
+    }
+}
+
+/// Versao com alpha de `fx_fill_rounded` (mistura com o fundo).
+#[no_mangle]
+pub unsafe extern "C" fn fx_fill_rounded_a(
+    s: *mut FxSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r_in: i32,
+    rgb: u32,
+    a_in: i32,
+) {
+    if s.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let a = a_in.clamp(0, 255) as u32;
+    if a == 0 {
+        return;
+    }
+    if a >= 255 {
+        fx_fill_rounded(s, x, y, w, h, r_in, rgb);
+        return;
+    }
+    unsafe {
+        let sref = &mut *s;
+        if sref.mapped == 0 {
+            fx_fill_rounded(s, x, y, w, h, r_in, rgb);
+            return;
+        }
+        let (mut x, mut y, mut w, mut h) = (x, y, w, h);
+        if x < 0 { w += x; x = 0; }
+        if y < 0 { h += y; y = 0; }
+        if x >= sref.w as i32 || y >= sref.h as i32 || w <= 0 || h <= 0 {
+            return;
+        }
+        if x + w > sref.w as i32 { w = sref.w as i32 - x; }
+        if y + h > sref.h as i32 { h = sref.h as i32 - y; }
+        if sref.clip_on != 0 {
+            let x1 = x + w;
+            let y1 = y + h;
+            if x < sref.cx { w -= sref.cx - x; x = sref.cx; }
+            if y < sref.cy { h -= sref.cy - y; y = sref.cy; }
+            if x1 > sref.cx + sref.cw { w = (sref.cx + sref.cw) - x; }
+            if y1 > sref.cy + sref.ch { h = (sref.cy + sref.ch) - y; }
+            if w <= 0 || h <= 0 {
+                return;
+            }
+        }
+        let mut r = r_in;
+        if r < 0 { r = 0; }
+        if r * 2 > w { r = w / 2; }
+        if r * 2 > h { r = h / 2; }
+        gpu_flush();
+        dmg_add(s, x, y, w, h);
+        let mut by = y + r;
+        while by < y + h - r {
+            let mut bx = x;
+            while bx < x + w {
+                blend_px(sref, bx, by, rgb, a);
+                bx += 1;
+            }
+            by += 1;
+        }
+        let mut dy = 0;
+        while dy < r {
+            let d = r - dy;
+            let q = r.wrapping_mul(r).wrapping_sub(d.wrapping_mul(d));
+            let inset = r - fx_isqrt(q);
+            let rw = w - inset * 2;
+            if rw > 0 {
+                let mut k = 0;
+                while k < rw {
+                    blend_px(sref, x + inset + k, y + dy, rgb, a);
+                    blend_px(sref, x + inset + k, y + h - 1 - dy, rgb, a);
+                    k += 1;
+                }
+            }
+            dy += 1;
+        }
+    }
+}
+
+/// Preenche um retângulo arredondado com uma borda de 1 px.
+/// A borda acompanha o raio do canto, então cantos e lados ficam
+/// consistentes (usada em barras de endereço, cards e botões).
+#[no_mangle]
+pub unsafe extern "C" fn fx_fill_rounded_border(
+    s: *mut FxSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r_in: i32,
+    rgb: u32,
+    border: u32,
+) {
+    if s.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        fx_fill_rounded(s, x, y, w, h, r_in, border);
+        let mut r = r_in;
+        if r < 0 { r = 0; }
+        if r > 0 { r -= 1; }
+        fx_fill_rounded(s, x + 1, y + 1, w - 2, h - 2, r, rgb);
     }
 }
 
@@ -1315,6 +1508,289 @@ pub unsafe extern "C" fn fx_put_pixel(s: *mut FxSurface, x: i32, y: i32, rgb: u3
         gpu_flush();
         dmg_add(s as *mut FxSurface, x, y, 1, 1);
         px(s, x, y, rgb);
+    }
+}
+
+// ---------- primitivas vetoriais (AA + alpha) ----------
+
+/// Desenha um pixel com alpha (0..255), misturando com o fundo.
+#[no_mangle]
+pub unsafe extern "C" fn fx_put_pixel_a(s: *mut FxSurface, x: i32, y: i32, rgb: u32, a_in: i32) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        let sref = &mut *s;
+        let a = a_in.clamp(0, 255) as u32;
+        if a == 0 {
+            return;
+        }
+        if sref.mapped == 0 {
+            sys_put_pixel(x, y, rgb);
+            return;
+        }
+        if !in_clip(sref, x, y) {
+            return;
+        }
+        gpu_flush();
+        dmg_add(s, x, y, 1, 1);
+        blend_px(sref, x, y, rgb, a);
+    }
+}
+
+/// Preenche um retângulo com alpha (mistura com o fundo).
+#[no_mangle]
+pub unsafe extern "C" fn fx_fill_a(
+    s: *mut FxSurface,
+    x0: i32,
+    y0: i32,
+    w0: i32,
+    h0: i32,
+    rgb: u32,
+    a_in: i32,
+) {
+    if s.is_null() {
+        return;
+    }
+    let a = a_in.clamp(0, 255) as u32;
+    if a == 0 || w0 <= 0 || h0 <= 0 {
+        return;
+    }
+    if a >= 255 {
+        fx_fill(s, x0, y0, w0, h0, rgb);
+        return;
+    }
+    unsafe {
+        let sref = &mut *s;
+        if sref.mapped == 0 {
+            sys_fill(x0, y0, w0, h0, rgb);
+            return;
+        }
+        let mut x = x0;
+        let mut y = y0;
+        let mut w = w0;
+        let mut h = h0;
+        if x < 0 { w += x; x = 0; }
+        if y < 0 { h += y; y = 0; }
+        if x >= sref.w as i32 || y >= sref.h as i32 || w <= 0 || h <= 0 {
+            return;
+        }
+        if x + w > sref.w as i32 { w = sref.w as i32 - x; }
+        if y + h > sref.h as i32 { h = sref.h as i32 - y; }
+        if sref.clip_on != 0 {
+            let x1 = x + w;
+            let y1 = y + h;
+            if x < sref.cx { w -= sref.cx - x; x = sref.cx; }
+            if y < sref.cy { h -= sref.cy - y; y = sref.cy; }
+            if x1 > sref.cx + sref.cw { w = (sref.cx + sref.cw) - x; }
+            if y1 > sref.cy + sref.ch { h = (sref.cy + sref.ch) - y; }
+            if w <= 0 || h <= 0 {
+                return;
+            }
+        }
+        gpu_flush();
+        dmg_add(s, x, y, w, h);
+        let mut yy = y;
+        while yy < y + h {
+            let mut xx = x;
+            while xx < x + w {
+                blend_px(sref, xx, yy, rgb, a);
+                xx += 1;
+            }
+            yy += 1;
+        }
+    }
+}
+
+/// Círculo preenchido com borda suavizada (AA).
+#[no_mangle]
+pub unsafe extern "C" fn fx_disc(s: *mut FxSurface, cx: i32, cy: i32, r: i32, rgb: u32) {
+    if s.is_null() || r <= 0 {
+        return;
+    }
+    unsafe {
+        let sref = &mut *s;
+        if sref.mapped == 0 {
+            let mut yy = -r;
+            while yy <= r {
+                let dx = fx_isqrt(r * r - yy * yy);
+                sys_fill(cx - dx, cy + yy, dx * 2 + 1, 1, rgb);
+                yy += 1;
+            }
+            return;
+        }
+        gpu_flush();
+        dmg_add(s, cx - r, cy - r, r * 2 + 1, r * 2 + 1);
+        let rf = r as i64;
+        let mut yy = -r;
+        while yy <= r {
+            let mut xx = -r;
+            while xx <= r {
+                let d2 = (xx as i64) * (xx as i64) + (yy as i64) * (yy as i64);
+                if d2 <= rf * rf {
+                    let a = (((rf * rf - d2) * 255) / (2 * rf).max(1)).min(255) as u32;
+                    blend_c(sref, cx + xx, cy + yy, rgb, a);
+                }
+                xx += 1;
+            }
+            yy += 1;
+        }
+    }
+}
+
+unsafe fn ring_px(
+    s: &FxSurface,
+    cx: i32,
+    cy: i32,
+    r: i32,
+    th: i32,
+    qmask: u32,
+    rgb: u32,
+) {
+    unsafe {
+        let rf = r as i64;
+        let mut yy = -r - th;
+        while yy <= r + th {
+            let mut xx = -r - th;
+            while xx <= r + th {
+                let q = if xx >= 0 {
+                    if yy < 0 { 0 } else { 3 }
+                } else if yy < 0 {
+                    1
+                } else {
+                    2
+                };
+                if qmask & (1u32 << q) != 0 {
+                    let d2 = (xx as i64) * (xx as i64) + (yy as i64) * (yy as i64);
+                    let d = fx_isqrt(d2.min(i32::MAX as i64) as i32) as i64;
+                    let dist = (d - rf).abs();
+                    let cov = (th + 1 - 2 * dist as i32).clamp(0, 2);
+                    if cov > 0 {
+                        blend_c(s, cx + xx, cy + yy, rgb, (cov as u32) * 127);
+                    }
+                }
+                xx += 1;
+            }
+            yy += 1;
+        }
+    }
+}
+
+/// Anel circular com espessura `thick` e AA. `qmask` seleciona os
+/// quadrantes desenhados: bit0=topo-direita, 1=topo-esquerda,
+/// 2=baixo-esquerda, 3=baixo-direita.
+#[no_mangle]
+pub unsafe extern "C" fn fx_arc_q(
+    s: *mut FxSurface,
+    cx: i32,
+    cy: i32,
+    r: i32,
+    thick: i32,
+    qmask: u32,
+    rgb: u32,
+) {
+    if s.is_null() || r <= 0 {
+        return;
+    }
+    let th = thick.max(1);
+    unsafe {
+        let sref = &mut *s;
+        if sref.mapped == 0 {
+            let mut yy = -r - th;
+            while yy <= r + th {
+                let mut xx = -r - th;
+                while xx <= r + th {
+                    let d = fx_isqrt(xx * xx + yy * yy);
+                    if (d - r).abs() <= th / 2 {
+                        let q = if xx >= 0 { if yy < 0 { 0 } else { 3 } } else if yy < 0 { 1 } else { 2 };
+                        if qmask & (1u32 << q) != 0 {
+                            sys_put_pixel(cx + xx, cy + yy, rgb);
+                        }
+                    }
+                    xx += 1;
+                }
+                yy += 1;
+            }
+            return;
+        }
+        gpu_flush();
+        let e = r + th + 1;
+        dmg_add(s, cx - e, cy - e, e * 2 + 1, e * 2 + 1);
+        ring_px(sref, cx, cy, r, th, qmask, rgb);
+    }
+}
+
+/// Anel circular completo com AA.
+#[no_mangle]
+pub unsafe extern "C" fn fx_ring(s: *mut FxSurface, cx: i32, cy: i32, r: i32, thick: i32, rgb: u32) {
+    fx_arc_q(s, cx, cy, r, thick, 0xF, rgb);
+}
+
+/// Linha de Bresenham com espessura em pixels.
+#[no_mangle]
+pub unsafe extern "C" fn fx_line(
+    s: *mut FxSurface,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thick: i32,
+    rgb: u32,
+) {
+    if s.is_null() {
+        return;
+    }
+    let th = thick.max(1);
+    let half = th / 2;
+    unsafe {
+        let sref = &mut *s;
+        let mapped = sref.mapped != 0;
+        if mapped {
+            gpu_flush();
+            let mx = x0.min(x1) - half;
+            let my = y0.min(y1) - half;
+            let mw = (x0 - x1).abs() + th;
+            let mh = (y0 - y1).abs() + th;
+            dmg_add(s, mx, my, mw, mh);
+        }
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut x = x0;
+        let mut y = y0;
+        loop {
+            let mut oy = 0;
+            while oy < th {
+                let mut ox = 0;
+                while ox < th {
+                    let pxx = x - half + ox;
+                    let pyy = y - half + oy;
+                    if mapped {
+                        if in_clip(sref, pxx, pyy) {
+                            px(sref, pxx, pyy, rgb);
+                        }
+                    } else {
+                        sys_put_pixel(pxx, pyy, rgb);
+                    }
+                    ox += 1;
+                }
+                oy += 1;
+            }
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
     }
 }
 
@@ -1486,6 +1962,138 @@ unsafe fn draw_char(s: &FxSurface, x: i32, y: i32, cp_in: u32, fg: u32, bg: u32)
                 let colr = if (bits as u32) & (0x80u32 >> col) != 0 { fg } else { bg };
                 px(s, xx, yy, colr);
             }
+        }
+    }
+}
+
+/// Desenha texto com escala inteira (1 = normal, 2 = dobro, 3 = triplo).
+/// Usa a mesma fonte bitmap, ampliando cada pixel do glyph — permite
+/// titulos e hierarquia visual sem depender de uma fonte vetorial.
+#[no_mangle]
+pub unsafe extern "C" fn fx_text_scaled(
+    s: *mut FxSurface,
+    x: i32,
+    y_in: i32,
+    strp: *const u8,
+    fg: u32,
+    bg: u32,
+    scale: i32,
+) {
+    if s.is_null() || strp.is_null() {
+        return;
+    }
+    let sc = scale.clamp(1, 4);
+    unsafe {
+        let surf = &mut *s;
+        let len = cstr_len(strp);
+        let mut cx = x;
+        let mut i = 0usize;
+        while i < len {
+            let p0 = byte_cstr(strp, len, i);
+            if p0 == b'\n' {
+                cx = x;
+                i += 1;
+                continue;
+            }
+            let p1 = byte_cstr(strp, len, i + 1);
+            let p2 = byte_cstr(strp, len, i + 2);
+            let p3 = byte_cstr(strp, len, i + 3);
+            let (cp, adv): (u32, usize) = if p0 < 0x80 {
+                (p0 as u32, 1)
+            } else if (p0 & 0xE0) == 0xC0 && (p1 & 0xC0) == 0x80 {
+                ((((p0 & 0x1F) as u32) << 6) | ((p1 & 0x3F) as u32), 2)
+            } else if (p0 & 0xF0) == 0xE0 && (p1 & 0xC0) == 0x80 && (p2 & 0xC0) == 0x80 {
+                ((((p0 & 0x0F) as u32) << 12) | (((p1 & 0x3F) as u32) << 6) | ((p2 & 0x3F) as u32), 3)
+            } else if (p0 & 0xF8) == 0xF0 && (p1 & 0xC0) == 0x80 && (p2 & 0xC0) == 0x80 && (p3 & 0xC0) == 0x80 {
+                ((((p0 & 0x07) as u32) << 18) | (((p1 & 0x3F) as u32) << 12) | (((p2 & 0x3F) as u32) << 6) | ((p3 & 0x3F) as u32), 4)
+            } else {
+                (p0 as u32, 1)
+            };
+            i += adv;
+            // seleciona o glyph (mesma logica de draw_char)
+            let (gw, gh, glyph): (i32, i32, [u8; 16]) = if FONT_READY == 1 {
+                let mut gi: u16 = 0xFFFF;
+                if cp < 256 {
+                    gi = PSF_MAP[cp as usize];
+                }
+                if gi == 0xFFFF && cp < 256 {
+                    gi = PSF_MAP[b'?' as usize];
+                }
+                if gi == 0xFFFF {
+                    gi = 0;
+                }
+                let mut g = [0u8; 16];
+                let n = GLYPHS[gi as usize].len().min(16);
+                g[..n].copy_from_slice(&GLYPHS[gi as usize][..n]);
+                (GW as i32, GH as i32, g)
+            } else {
+                let c = if cp > 255 || cp < 32 || (cp >= 127 && cp < 160) {
+                    b'?' as u32
+                } else {
+                    cp
+                };
+                (8, 16, FONT8X16[(c & 0xFF) as usize])
+            };
+            for row in 0..gh {
+                let bits = glyph[row as usize];
+                for sy in 0..sc {
+                    let py = y_in + row * sc + sy;
+                    if py < 0 || py >= surf.h as i32 {
+                        continue;
+                    }
+                    if surf.clip_on != 0 && (py < surf.cy || py >= surf.cy + surf.ch) {
+                        continue;
+                    }
+                    let mut col = 0i32;
+                    while col < gw {
+                        let on = (bits as u32) & (0x80u32 >> col) != 0;
+                        let mut n = 1i32;
+                        while col + n < gw
+                            && (((bits as u32) & (0x80u32 >> (col + n))) != 0) == on
+                        {
+                            n += 1;
+                        }
+                        let mut xs = cx + col * sc;
+                        let mut x1 = cx + (col + n) * sc;
+                        if xs < 0 {
+                            xs = 0;
+                        }
+                        if x1 > surf.w as i32 {
+                            x1 = surf.w as i32;
+                        }
+                        if surf.clip_on != 0 {
+                            if xs < surf.cx {
+                                xs = surf.cx;
+                            }
+                            if x1 > surf.cx + surf.cw {
+                                x1 = surf.cx + surf.cw;
+                            }
+                        }
+                        let colr = if on { fg } else { bg };
+                        if surf.bpp == 4 {
+                            // caminho rapido: linha ARGB8888 escrita direta
+                            let rowp = surf
+                                .base
+                                .add((py as usize).wrapping_mul(surf.pitch as usize))
+                                as *mut u32;
+                            let mut xx = xs;
+                            while xx < x1 {
+                                (rowp.add(xx as usize)).write_unaligned(colr & 0xFFFFFF);
+                                xx += 1;
+                            }
+                        } else {
+                            let mut xx = xs;
+                            while xx < x1 {
+                                px(surf, xx, py, colr);
+                                xx += 1;
+                            }
+                        }
+                        col += n;
+                    }
+                }
+            }
+            dmg_add(s, cx, y_in, gw * sc, gh * sc);
+            cx += gw * sc;
         }
     }
 }

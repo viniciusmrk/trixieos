@@ -8,9 +8,16 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+use kataan::heap::Handle;
+
 use core::arch::asm;
 use core::panic::PanicInfo;
 use trixie_irongfx::FxSurface;
+use kataan::Interp;
+use kataan::parser::Parser;
+use kataan::nanbox::NanBox;
+use kataan::nbexec::Ctx;
 
 // panic_handler vem da libirongfx (mesmo padrao do gputest)
 
@@ -40,6 +47,37 @@ pub extern "C" fn __tls_sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, 
 unsafe fn sys_write(s: &[u8]) -> i64 {
     unsafe { sc(1, s.as_ptr() as i64, 0, 0, 0, 0, 0) }
 }
+// ---------- allocator (sys_sbrk, syscall 48) ----------
+struct SbrkAlloc;
+unsafe impl core::alloc::GlobalAlloc for SbrkAlloc {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        unsafe {
+            let size = layout.size().max(1);
+            let align = layout.align().max(1);
+            let cur = sc(48, 0, 0, 0, 0, 0, 0) as usize;
+            // alinha
+            let aligned = (cur + align - 1) & !(align - 1);
+            let pad = aligned - cur;
+            if pad > 0 {
+                let r = sc(48, pad as i64, 0, 0, 0, 0, 0);
+                if r == -1 { return core::ptr::null_mut(); }
+            }
+            let r = sc(48, size as i64, 0, 0, 0, 0, 0);
+            if r == -1 { return core::ptr::null_mut(); }
+            r as *mut u8
+        }
+    }
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: core::alloc::Layout) {}
+}
+#[global_allocator]
+static GLOBAL_ALLOC: SbrkAlloc = SbrkAlloc;
+unsafe fn vfs_read(path: &[u8], buf: &mut [u8]) -> i64 {
+    unsafe { sc(30, path.as_ptr() as i64, buf.as_mut_ptr() as i64, buf.len() as i64, 0, 0, 0) }
+}
+unsafe fn vfs_write(path: &[u8], buf: &[u8]) -> i64 {
+    unsafe { sc(31, path.as_ptr() as i64, buf.as_ptr() as i64, buf.len() as i64, 0, 0, 0) }
+}
+
 unsafe fn sys_exit() -> ! {
     unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
     loop {
@@ -67,8 +105,13 @@ unsafe fn sys_get_event(e: &mut AppEvent) -> i64 {
 
 const K_UP: i32 = 0x80;
 const K_DOWN: i32 = 0x81;
+const K_LEFT: i32 = 0x82;
+const K_RIGHT: i32 = 0x83;
 const K_PGUP: i32 = 0x86;
 const K_PGDN: i32 = 0x87;
+const K_HOME: i32 = 0x84;
+const K_END: i32 = 0x85;
+const HOME_URL: &[u8] = b"https://www.google.com/";
 
 // ---------- log serial ----------
 struct Line {
@@ -192,10 +235,17 @@ unsafe fn dns_resolve(host: &[u8]) -> u32 {
             let qid = ((sys_ticks() as u16) ^ 0xBEEF) as u64;
             q[0] = (qid >> 8) as u8;
             q[1] = qid as u8;
-            q[3] = 1; // flags byte baixo: RD=1 (q[2]=0)
+            q[2] = 1; // RD=1 (recursao desejada)
+    q[3] = 0;
             q[5] = 1; // qdcount=1
             let mut o = 12usize;
             let mut ok = true;
+            // copia sem os zeros finais
+            let mut hl = host.len();
+            while hl > 0 && host[hl - 1] == 0 {
+                hl -= 1;
+            }
+            let host = &host[..hl];
             for label in host.split(|&c| c == b'.') {
                 if label.is_empty() || label.len() > 63 || o + 1 + label.len() > q.len() {
                     ok = false;
@@ -226,7 +276,11 @@ unsafe fn dns_resolve(host: &[u8]) -> u32 {
                 continue;
             }
             let resp = &resp[..n as usize];
-            if get16(resp, 0) != qid as u16 {
+            if get16(resp, 0) != qid as u16 || resp[2] & 0x80 == 0 {
+                continue;
+            }
+            // origem tem que ser o servidor DNS na porta 53
+            if from.ip != dns || from.port != 53 {
                 continue;
             }
             let qd = get16(resp, 4) as usize;
@@ -252,15 +306,48 @@ unsafe fn dns_resolve(host: &[u8]) -> u32 {
                 skip_name(&mut p);
                 p += 4;
             }
+            // pergunta ecoada: confirma nome/tipo/classe (RFC 5452)
+            let mut qok = true;
+            let mut pp = 12usize;
+            for _ in 0..qd {
+                // nome
+                let mut pp0 = pp;
+                loop {
+                    if pp0 >= resp.len() { qok = false; break; }
+                    let l = resp[pp0] as usize;
+                    if l & 0xC0 == 0xC0 { pp0 += 2; break; }
+                    if l == 0 { pp0 += 1; break; }
+                    pp0 += 1 + l;
+                }
+                if !qok { break; }
+                if pp0 + 4 > resp.len() { qok = false; break; }
+                let qt = get16(resp, pp0);
+                let qc = get16(resp, pp0 + 2);
+                if qt != 1 || qc != 1 { qok = false; break; }
+                pp = pp0 + 4;
+            }
+            if !qok { continue; }
             for _ in 0..an {
-                skip_name(&mut p);
+                // nome do RR
+                let mut rr_name_start = p;
+                let mut rr_name_end = p;
+                loop {
+                    if rr_name_end >= resp.len() { break; }
+                    let l = resp[rr_name_end] as usize;
+                    if l & 0xC0 == 0xC0 { rr_name_end += 2; break; }
+                    if l == 0 { rr_name_end += 1; break; }
+                    rr_name_end += 1 + l;
+                }
+                p = rr_name_end;
                 if p + 10 > resp.len() {
                     break;
                 }
                 let typ = get16(resp, p);
                 let rdlen = get16(resp, p + 8) as usize;
                 p += 10;
-                if typ == 1 && rdlen == 4 && p + 4 <= resp.len() {
+                if typ == 5 && rdlen >= 2 && p + rdlen <= resp.len() {
+                    // CNAME: segue (simplificado: pula, segue o proximo RR)
+                } else if typ == 1 && rdlen == 4 && p + 4 <= resp.len() {
                     result = get32(resp, p);
                     break;
                 }
@@ -448,7 +535,7 @@ fn url_to_string(u: &Url, out: &mut [u8]) -> usize {
 }
 
 // ---------- paginas / layout ----------
-const PAGE_CAP: usize = 96 * 1024;
+const PAGE_CAP: usize = 100 * 1024 * 1024;
 static mut PAGE: [u8; PAGE_CAP] = [0; PAGE_CAP];
 static mut PAGE_LEN: usize = 0;
 
@@ -636,6 +723,124 @@ fn reg_link(url: &[u8]) -> i32 {
     }
 }
 
+/// Valor de atributo HTML (nome case-insensitive, aspas simples/
+/// duplas ou sem aspas). Base p/ href/value/placeholder/alt.
+fn attr_val<'a>(attrs: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut a = 0usize;
+    while a + name.len() <= attrs.len() {
+        if eq_ci(&attrs[a..a + name.len()], name) {
+            let mut k = a + name.len();
+            while k < attrs.len() && (attrs[k] == b' ' || attrs[k] == b'\t' || attrs[k] == b'=') {
+                k += 1;
+            }
+            if k < attrs.len() {
+                let (s0, e0) = if attrs[k] == b'"' || attrs[k] == b'\'' {
+                    let q = attrs[k];
+                    let s0 = k + 1;
+                    let mut e0 = s0;
+                    while e0 < attrs.len() && attrs[e0] != q {
+                        e0 += 1;
+                    }
+                    (s0, e0)
+                } else {
+                    let s0 = k;
+                    let mut e0 = s0;
+                    while e0 < attrs.len() && attrs[e0] != b' ' && attrs[e0] != b'>' {
+                        e0 += 1;
+                    }
+                    (s0, e0)
+                };
+                return Some(&attrs[s0..e0]);
+            }
+            return None;
+        }
+        a += 1;
+    }
+    None
+}
+
+/// Decodifica entidades de UMA palavra p/ `out`; devolve o tamanho.
+fn decode_word(raw: &[u8], out: &mut [u8; 256]) -> usize {
+    let mut wn = 0usize;
+    let mut k = 0usize;
+    while k < raw.len() {
+        let c = raw[k];
+        if c == b'&' {
+            let mut e = k + 1;
+            while e < raw.len() && e - k < 8 && raw[e] != b';' {
+                e += 1;
+            }
+            if e < raw.len() && raw[e] == b';' {
+                let ent = &raw[k + 1..e];
+                let rep: u8 = if eq_ci(ent, b"amp") {
+                    b'&'
+                } else if eq_ci(ent, b"lt") {
+                    b'<'
+                } else if eq_ci(ent, b"gt") {
+                    b'>'
+                } else if eq_ci(ent, b"quot") {
+                    b'"'
+                } else if eq_ci(ent, b"nbsp") {
+                    b' '
+                } else if ent.first() == Some(&b'#') {
+                    let mut v: u32 = 0;
+                    let mut okd = ent.len() > 1;
+                    for &dc in &ent[1..] {
+                        if dc.is_ascii_digit() {
+                            v = v * 10 + (dc - b'0') as u32;
+                        } else {
+                            okd = false;
+                        }
+                    }
+                    if okd && v >= 32 && v < 127 {
+                        v as u8
+                    } else {
+                        b'?'
+                    }
+                } else {
+                    b'?'
+                };
+                if wn < out.len() {
+                    out[wn] = rep;
+                    wn += 1;
+                }
+                k = e + 1;
+                continue;
+            }
+        }
+        let cc = if c >= 32 && c < 127 { c } else { b'?' };
+        if wn < out.len() {
+            out[wn] = cc;
+            wn += 1;
+        }
+        k += 1;
+    }
+    wn
+}
+
+/// Emite texto corrido (valor de input, alt de img, titulo) quebrando
+/// por palavras e decodificando entidades.
+fn emit_text_words(lay: &mut Layout, raw: &[u8]) {
+    let mut i = 0usize;
+    while i < raw.len() {
+        while i < raw.len() && (raw[i] == b' ' || raw[i] == b'\t' || raw[i] == b'\n' || raw[i] == b'\r') {
+            lay.pending_space = true;
+            i += 1;
+        }
+        let start = i;
+        while i < raw.len() && raw[i] != b' ' && raw[i] != b'\t' && raw[i] != b'\n' && raw[i] != b'\r' {
+            i += 1;
+        }
+        if i > start {
+            let mut word = [0u8; 256];
+            let wn = decode_word(&raw[start..i], &mut word);
+            if wn > 0 {
+                lay.emit_word(&word[..wn]);
+            }
+        }
+    }
+}
+
 fn layout_html(html: &[u8], width_chars: usize) {
     unsafe {
         N_LINES = 0;
@@ -652,6 +857,33 @@ fn layout_html(html: &[u8], width_chars: usize) {
             pre: false,
             pending_space: false,
         };
+        // <title> como primeira linha (titulo): paginas JS-only tem
+        // quase nenhum texto fora do head, mas o titulo sempre existe.
+        {
+            let mut t = 0usize;
+            while t + 6 < html.len() {
+                if html[t] == b'<' && eq_ci(&html[t + 1..t + 6], b"title") {
+                    let mut s0 = t + 6;
+                    while s0 < html.len() && html[s0] != b'>' {
+                        s0 += 1;
+                    }
+                    if s0 < html.len() {
+                        s0 += 1;
+                        let mut e0 = s0;
+                        while e0 < html.len() && html[e0] != b'<' {
+                            e0 += 1;
+                        }
+                        if e0 > s0 {
+                            lay.cur_kind = 1;
+                            emit_text_words(&mut lay, &html[s0..e0]);
+                            lay.newline();
+                        }
+                    }
+                    break;
+                }
+                t += 1;
+            }
+        }
         let mut i = 0usize;
         let mut skip_tag: [u8; 16] = [0; 16];
         let mut skip_len = 0usize;
@@ -732,7 +964,8 @@ fn layout_html(html: &[u8], width_chars: usize) {
                 };
                 let nm = lname(name);
                 let is = |s: &[u8]| eq_ci(name, s);
-                if !closing && (is(b"script") || is(b"style")) {
+                if !closing && (is(b"script") || is(b"style") || is(b"title")) {
+                    // title ja' virou a 1a linha no pre-scan acima
                     skip_len = name.len().min(16);
                     skip_tag[..skip_len].copy_from_slice(&nm[..skip_len]);
                 } else if !closing && is(b"head") {
@@ -821,10 +1054,36 @@ fn layout_html(html: &[u8], width_chars: usize) {
                             }
                         }
                     }
-                } else if is(b"img") && !closing {
-                    for c in b"[IMG]" {
-                        lay.emit_char(*c);
+                } else if is(b"input") && !closing {
+                    // rotulo visivel do controle: value (botoes) ou placeholder
+                    let label = attr_val(attrs, b"value").or_else(|| attr_val(attrs, b"placeholder"));
+                    if let Some(v) = label {
+                        if !v.is_empty() {
+                            emit_text_words(&mut lay, v);
+                            lay.newline();
+                        }
                     }
+                } else if is(b"textarea") && !closing {
+                    if let Some(v) = attr_val(attrs, b"placeholder") {
+                        if !v.is_empty() {
+                            emit_text_words(&mut lay, v);
+                        }
+                    }
+                } else if is(b"img") && !closing {
+                    match attr_val(attrs, b"alt") {
+                        Some(v) if !v.is_empty() => {
+                            lay.emit_char(b'[');
+                            emit_text_words(&mut lay, v);
+                            lay.emit_char(b']');
+                        }
+                        _ => {
+                            for c in b"[IMG]" {
+                                lay.emit_char(*c);
+                            }
+                        }
+                    }
+                } else if is(b"hr") && !closing {
+                    lay.newline();
                 }
                 i = if j < html.len() { j + 1 } else { j };
                 continue;
@@ -914,6 +1173,40 @@ fn layout_html(html: &[u8], width_chars: usize) {
                 i += 1;
             }
         }
+        // JS (Kataan) pode ter alterado elementos do DOM: mostra o
+        // valor atual dos que foram modificados (id: texto).
+        unsafe {
+            let mut any = false;
+            for e in 0..DOM_USED {
+                if DOM_DIRTY[e] {
+                    any = true;
+                    break;
+                }
+            }
+            if any {
+                lay.cur_kind = 1;
+                lay.newline();
+                for e in 0..DOM_USED {
+                    if !DOM_DIRTY[e] {
+                        continue;
+                    }
+                    lay.emit_char(b'[');
+                    lay.emit_char(b'j');
+                    lay.emit_char(b's');
+                    lay.emit_char(b']');
+                    lay.emit_char(b' ');
+                    let idl = DOM_IDL[e].min(48);
+                    let id = &DOM_ID[e][..idl];
+                    let mut q = alloc::vec::Vec::new();
+                    q.extend_from_slice(id);
+                    q.extend_from_slice(b": ");
+                    let tl = DOM_TXTL[e].min(255);
+                    q.extend_from_slice(&DOM_TXT[e][..tl]);
+                    emit_text_words(&mut lay, &q);
+                    lay.newline();
+                }
+            }
+        }
         lay.seg_end();
         lay.flush_line();
         N_LINES = lay.cur_line.min(MAX_LINES);
@@ -927,7 +1220,7 @@ struct FetchOk {
 
 /// Busca a URL (segue redirects). Enche PAGE (corpo sem headers,
 /// dechunkado se preciso). Retorna Some(status) ou None (erro rede).
-unsafe fn http_fetch(url: &Url, out_status: &mut [u8; 48]) -> Option<u16> {
+unsafe fn http_fetch(url: &Url, out_status: &mut [u8; 256]) -> Option<u16> {
     unsafe {
         let ip = dns_resolve(url.host_str());
         if ip == 0 {
@@ -999,7 +1292,7 @@ unsafe fn http_fetch(url: &Url, out_status: &mut [u8; 48]) -> Option<u16> {
             }
             put(&mut req, &mut rn, &tmp[..t]);
         }
-        put(&mut req, &mut rn, b"\r\nUser-Agent: TrixieOS-Browser/1.0\r\nAccept: text/html,*/*\r\nConnection: close\r\n\r\n");
+        put(&mut req, &mut rn, b"\r\nUser-Agent: TrixieOS-Browser/1.0\r\nAccept: text/html,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
         let send_ok = match tls_conn.as_mut() {
             Some(t) => t.send_app(&req[..rn]),
             None => {
@@ -1014,7 +1307,7 @@ unsafe fn http_fetch(url: &Url, out_status: &mut [u8; 48]) -> Option<u16> {
                 sent == rn as i64
             }
         };
-        let _ = send_ok;
+
         // le ate' EOF/timeout/cap
         let page = PAGE.as_mut_ptr();
         let mut total = 0usize;
@@ -1025,7 +1318,7 @@ unsafe fn http_fetch(url: &Url, out_status: &mut [u8; 48]) -> Option<u16> {
             let want = (PAGE_CAP - total).min(4096);
             let n = match tls_conn.as_mut() {
                 Some(t) => t.recv_app(core::slice::from_raw_parts_mut(page.add(total), want)),
-                None => sc(114, fd, page.add(total) as i64, want as i64, 8000, 0, 0),
+                None => sc(114, fd, page.add(total) as i64, want as i64, 30000, 0, 0),
             };
             if n <= 0 {
                 break;
@@ -1033,22 +1326,34 @@ unsafe fn http_fetch(url: &Url, out_status: &mut [u8; 48]) -> Option<u16> {
             total += n as usize;
         }
         let _ = sc(119, fd, 0, 0, 0, 0, 0);
+
         PAGE_LEN = total;
         if total == 0 {
             return None;
         }
-        // cabecalhos
-        let raw = &PAGE[..total];
-        let mut hend: Option<usize> = None;
+        // cabecalhos: fim = "\r\n\r\n" ou "\n\n" (busca linear simples)
+        let raw = core::slice::from_raw_parts(page, total);
+        let mut pos = total;
+        let mut found = false;
         let mut i = 0usize;
-        while i + 3 < total {
-            if &raw[i..i + 4] == b"\r\n\r\n" {
-                hend = Some(i + 4);
+        while i < total {
+            if i + 3 < total && raw[i] == 0x0D && raw[i+1] == 0x0A && raw[i+2] == 0x0D && raw[i+3] == 0x0A {
+                pos = i + 4;
+                found = true;
+                break;
+            }
+            if i + 1 < total && raw[i] == 0x0A && raw[i+1] == 0x0A {
+                pos = i + 2;
+                found = true;
                 break;
             }
             i += 1;
         }
-        let hend = hend?;
+        if !found {
+            PAGE_LEN = 0;
+            return None;
+        }
+        let hend = pos;
         let status = parse_status(&raw[..hend]);
         // guarda status "NNN texto" p/ barra
         {
@@ -1070,6 +1375,14 @@ unsafe fn http_fetch(url: &Url, out_status: &mut [u8; 48]) -> Option<u16> {
             if contains_ci(head, b"transfer-encoding: chunked") {
                 chunked = true;
             }
+            if contains_ci(head, b"content-encoding: gzip") {
+                // pedimos identity; se o servidor ignorou, nao ha' como
+                // mostrar o corpo — erro honesto em vez de binario na tela
+                let m = b" gzip nao suportado";
+                out_status[..m.len()].copy_from_slice(m);
+                PAGE_LEN = 0;
+                return None;
+            }
             if let Some(v) = header_val(head, b"Location") {
                 let n = v.len().min(255);
                 location[..n].copy_from_slice(&v[..n]);
@@ -1078,6 +1391,12 @@ unsafe fn http_fetch(url: &Url, out_status: &mut [u8; 48]) -> Option<u16> {
         }
         let body_off = hend;
         let mut body_len = total - body_off;
+        if body_len >= 2 && raw[body_off] == 0x1F && raw[body_off + 1] == 0x8B {
+            let m = b" gzip nao suportado";
+            out_status[..m.len()].copy_from_slice(m);
+            PAGE_LEN = 0;
+            return None;
+        }
         if chunked {
             body_len = dechunk(body_off, body_len);
         }
@@ -1090,7 +1409,7 @@ unsafe fn http_fetch(url: &Url, out_status: &mut [u8; 48]) -> Option<u16> {
             // redirect: quem chama relê PAGE apos resolver? Tratamos aqui:
             // devolve status especial via out_status prefixo "REDIR:"
             out_status[..6].copy_from_slice(b"REDIR:");
-            for i in 0..loc_len.min(42) {
+            for i in 0..loc_len.min(250) {
                 out_status[6 + i] = location[i];
             }
             return Some(status);
@@ -1210,13 +1529,17 @@ unsafe fn dechunk(off: usize, len: usize) -> usize {
 }
 
 // ---------- app ----------
+const TAB_H: i32 = 30;
 const TOOLBAR_H: i32 = 28;
+const TOP_H: i32 = TAB_H + TOOLBAR_H;
 const STATUS_H: i32 = 18;
 
 struct Browser {
     addr: [u8; 256],
     addr_len: usize,
     addr_focus: bool,
+    addr_sel: bool,
+    addr_cursor: usize,
     scroll: i32,
     status: [u8; 160],
     status_len: usize,
@@ -1227,6 +1550,8 @@ struct Browser {
     cur_url: [u8; 256],
     cur_len: usize,
     secure: bool,
+    title: [u8; 64],
+    title_len: usize,
 }
 impl Browser {
     fn new() -> Self {
@@ -1234,6 +1559,8 @@ impl Browser {
             addr: [0; 256],
             addr_len: 0,
             addr_focus: false,
+            addr_sel: false,
+            addr_cursor: 0,
             scroll: 0,
             status: [0; 160],
             status_len: 0,
@@ -1244,7 +1571,15 @@ impl Browser {
             cur_url: [0; 256],
             cur_len: 0,
             secure: false,
+            title: [0; 64],
+            title_len: 0,
         }
+    }
+    fn set_title(&mut self, s: &[u8]) {
+        let n = s.len().min(63);
+        self.title = [0; 64];
+        self.title[..n].copy_from_slice(&s[..n]);
+        self.title_len = n;
     }
     fn set_status(&mut self, s: &[u8]) {
         let n = s.len().min(159);
@@ -1253,8 +1588,60 @@ impl Browser {
     }
     fn set_addr(&mut self, s: &[u8]) {
         let n = s.len().min(255);
+        self.addr = [0; 256];
         self.addr[..n].copy_from_slice(&s[..n]);
         self.addr_len = n;
+        self.addr_cursor = n;
+        self.addr_sel = false;
+    }
+    /// Insere um byte na posicao do cursor.
+    fn addr_insert(&mut self, c: u8) {
+        if self.addr_sel {
+            self.addr = [0; 256];
+            self.addr_len = 0;
+            self.addr_cursor = 0;
+            self.addr_sel = false;
+        }
+        if self.addr_len >= 255 {
+            return;
+        }
+        let i = self.addr_cursor.min(self.addr_len);
+        let mut k = self.addr_len;
+        while k > i {
+            self.addr[k] = self.addr[k - 1];
+            k -= 1;
+        }
+        self.addr[i] = c;
+        self.addr_len += 1;
+        self.addr_cursor = i + 1;
+    }
+    /// Apaga o byte antes do cursor (backspace) ou no cursor (delete).
+    fn addr_delete(&mut self, at_cursor: bool) {
+        if self.addr_sel {
+            self.addr = [0; 256];
+            self.addr_len = 0;
+            self.addr_cursor = 0;
+            self.addr_sel = false;
+            return;
+        }
+        let i = if at_cursor {
+            self.addr_cursor.min(self.addr_len)
+        } else if self.addr_cursor > 0 {
+            self.addr_cursor - 1
+        } else {
+            return;
+        };
+        if i >= self.addr_len {
+            return;
+        }
+        let mut k = i;
+        while k + 1 < self.addr_len {
+            self.addr[k] = self.addr[k + 1];
+            k += 1;
+        }
+        self.addr_len -= 1;
+        self.addr[self.addr_len] = 0;
+        self.addr_cursor = i;
     }
     fn push_hist(&mut self, u: &[u8]) {
         if self.hist_pos >= 0 && (self.hist_pos as usize) < self.hist_n {
@@ -1282,7 +1669,596 @@ impl Browser {
     }
 }
 
-unsafe fn navigate(b: &mut Browser, input: &[u8], from_hist: bool) {
+/// Completa o endereco digitado: um nome de host "google.com" (sem
+/// esquema, sem barra inicial, contendo '.') vira "https://google.com/".
+/// URLs com esquema, caminhos absolutos e pesquisa ficam intactos.
+fn complete_addr(b: &mut Browser) {
+    unsafe {
+        let n = b.addr_len;
+        if n == 0 || n + 8 > 255 {
+            return;
+        }
+        let s = &b.addr[..n];
+        // ja' tem esquema?
+        let mut has_scheme = false;
+        let mut i = 0usize;
+        while i + 2 < n {
+            if s[i] == b':' && s[i + 1] == b'/' && s[i + 2] == b'/' {
+                has_scheme = true;
+                break;
+            }
+            i += 1;
+        }
+        if has_scheme || s[0] == b'/' {
+            return;
+        }
+        // precisa parecer host: contem '.' e nao tem espacos
+        let mut has_dot = false;
+        let mut has_space = false;
+        for &c in s {
+            if c == b'.' {
+                has_dot = true;
+            }
+            if c == b' ' {
+                has_space = true;
+            }
+        }
+        // busca (sem esquema e sem '.'): vira busca no portal padrao
+        // (Google). Espacos viram '+' na query.
+        if !has_dot {
+            if n + 34 + 1 > 255 {
+                return;
+            }
+            let prefix: &[u8] = b"https://www.google.com/search?q=";
+            let mut t = [0u8; 256];
+            for k in 0..prefix.len() {
+                t[k] = prefix[k];
+            }
+            for k in 0..n {
+                t[34 + k] = s[k];
+            }
+            for k in 34..34 + n {
+                if t[k] == b' ' {
+                    t[k] = b'+';
+                }
+            }
+            t[34 + n] = 0;
+            for k in 0..(n + 34) {
+                b.addr[k] = t[k];
+            }
+            b.addr_len = n + 34;
+            return;
+        }
+        if has_space {
+            return;
+        }
+        // prepend https://
+        let scheme = b"https://";
+        for k in (0..n).rev() {
+            b.addr[k + 8] = b.addr[k];
+        }
+        b.addr[..8].copy_from_slice(scheme);
+        b.addr_len = n + 8;
+    }
+}
+
+
+// ---------- JavaScript (Kataan Phase 2): DOM minimo + host functions ----------
+const DOM_N: usize = 32;
+static mut DOM_ID: [[u8; 48]; DOM_N] = [[0; 48]; DOM_N];
+/// tags dos elementos com id (parser minimo)
+static mut DOM_E_TAG: [[u8; 16]; DOM_N] = [[0; 16]; DOM_N];
+/// listeners registrados: (id, tipo de evento)
+static mut EL_LISTEN_N: usize = 0;
+static mut EL_LISTEN_ID: [[u8; 64]; 32] = [[0; 64]; 32];
+static mut EL_LISTEN_IDL: [usize; 32] = [0; 32];
+static mut EL_LISTEN_EV: [[u8; 32]; 32] = [[0; 32]; 32];
+static mut EL_LISTEN_EVL: [usize; 32] = [0; 32];
+static mut DOM_IDL: [usize; DOM_N] = [0; DOM_N];
+static mut DOM_TXT: [[u8; 256]; DOM_N] = [[0; 256]; DOM_N];
+static mut DOM_TXTL: [usize; DOM_N] = [0; DOM_N];
+static mut DOM_USED: usize = 0;
+static mut DOM_DIRTY: [bool; DOM_N] = [false; DOM_N];
+/// bits brutos do prototipo de elemento (NanBox e' transparente sobre u64)
+static mut ELEM_PROTO_BITS: u64 = 0;
+
+unsafe fn dom_slot(id: &[u8]) -> usize {
+    unsafe {
+        for i in 0..DOM_USED {
+            if DOM_IDL[i] == id.len() && DOM_ID[i][..id.len()] == id[..] {
+                return i;
+            }
+        }
+        if DOM_USED >= DOM_N {
+            return DOM_N - 1;
+        }
+        let i = DOM_USED;
+        DOM_USED += 1;
+        let n = id.len().min(48);
+        DOM_ID[i][..n].copy_from_slice(&id[..n]);
+        DOM_IDL[i] = n;
+        DOM_TXT[i] = [0; 256];
+        DOM_TXTL[i] = 0;
+        i
+    }
+}
+/// Registra (id, evento). No-op se ja existir.
+unsafe fn el_listener_add(id: &[u8], ev: &[u8]) {
+    unsafe {
+        for i in 0..EL_LISTEN_N {
+            if EL_LISTEN_IDL[i] == id.len() && EL_LISTEN_ID[i][..id.len()] == id[..id.len()] && EL_LISTEN_EVL[i] == ev.len() && EL_LISTEN_EV[i][..ev.len()] == ev[..ev.len()] {
+                return;
+            }
+        }
+        if EL_LISTEN_N >= 32 {
+            return;
+        }
+        let n = id.len().min(64);
+        EL_LISTEN_ID[EL_LISTEN_N][..n].copy_from_slice(&id[..n]);
+        EL_LISTEN_IDL[EL_LISTEN_N] = n;
+        let m = ev.len().min(32);
+        EL_LISTEN_EV[EL_LISTEN_N][..m].copy_from_slice(&ev[..m]);
+        EL_LISTEN_EVL[EL_LISTEN_N] = m;
+        EL_LISTEN_N += 1;
+    }
+}
+
+unsafe fn dom_set_tag(id: &[u8], tag: &[u8]) {
+    unsafe {
+        let i = dom_slot(id);
+        let n = tag.len().min(16);
+        DOM_E_TAG[i][..n].copy_from_slice(&tag[..n]);
+    }
+}
+
+unsafe fn dom_set_text(id: &[u8], txt: &[u8]) {
+    unsafe {
+        let i = dom_slot(id);
+        let n = txt.len().min(255);
+        DOM_TXT[i][..n].copy_from_slice(&txt[..n]);
+        DOM_TXTL[i] = n;
+    }
+}
+unsafe fn dom_js_set_text(id: &[u8], txt: &[u8]) {
+    unsafe {
+        dom_set_text(id, txt);
+        let i = dom_slot(id);
+        DOM_DIRTY[i] = true;
+    }
+}
+unsafe fn dom_get_text(id: &[u8]) -> (usize, usize) {
+    unsafe {
+        let i = dom_slot(id);
+        (i, DOM_TXTL[i])
+    }
+}
+/// Pre-scan: elementos com id="..." ganham entrada no DOM com seu texto
+unsafe fn dom_scan(html: &[u8]) {
+    unsafe {
+        DOM_USED = 0;
+        DOM_DIRTY = [false; DOM_N];
+        let mut i = 0usize;
+        while i + 4 < html.len() {
+            // procura id="..." ou id='...'
+            if html[i] == b'i' && html[i + 1] == b'd' {
+                let mut j = i + 2;
+                while j < html.len() && (html[j] == b' ' || html[j] == b'\t') {
+                    j += 1;
+                }
+                if j < html.len() && html[j] == b'=' {
+                    j += 1;
+                    while j < html.len() && (html[j] == b' ' || html[j] == b'\t') {
+                        j += 1;
+                    }
+                    if j < html.len() && (html[j] == b'"' || html[j] == b'\'') {
+                        let q = html[j];
+                        j += 1;
+                        let s = j;
+                        while j < html.len() && html[j] != q && html[j] != b'>' {
+                            j += 1;
+                        }
+                        if j < html.len() && j > s {
+                            let id = &html[s..j];
+                            // tag name (parser minimo)
+                            let mut r = 0usize;
+                            for k in 0..i {
+                                if html[k] == b'<' {
+                                    r = k;
+                                }
+                            }
+                            let mut t = r + 1;
+                            while t < i && html[t] != b' ' && html[t] != b'>' && html[t] != b'/' {
+                                t += 1;
+                            }
+                            let tag = &html[r + 1..t];
+                            dom_set_tag(id, tag);
+                            // texto: do '>' que fecha a tag ate' proximo '<'
+                            let mut k = j;
+                            while k < html.len() && html[k] != b'>' {
+                                k += 1;
+                            }
+                            if k < html.len() {
+                                k += 1;
+                                let ts = k;
+                                while k < html.len() && html[k] != b'<' {
+                                    k += 1;
+                                }
+                                if k > ts {
+                                    dom_set_text(id, &html[ts..k]);
+                                }
+                            }
+                            i = j;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Extrai corpos de <script> inline (ignora src=) para um buffer.
+unsafe fn extract_scripts(html: &[u8], out: &mut [u8]) -> usize {
+    unsafe {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i + 7 < html.len() {
+            if html[i] == b'<' && eq_ci(&html[i + 1..(i + 7).min(html.len())], b"script") {
+                // encontra o '>' da tag de abertura
+                let mut j = i + 7;
+                while j < html.len() && html[j] != b'>' {
+                    j += 1;
+                }
+                if j >= html.len() {
+                    break;
+                }
+                let tag = &html[i..=j];
+                // scripte externo (src=) nao tem corpo executavel
+                let external = find_ci(tag, b"src=");
+                // conteudo ate' </script>
+                let mut k = j + 1;
+                let mut close = html.len();
+                while k + 8 < html.len() {
+                    if html[k] == b'<' && html[k + 1] == b'/' && eq_ci(&html[k + 2..k + 8], b"script") {
+                        close = k;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !external && close > j + 1 && close < html.len() {
+                    // so executa se o </script> foi realmente encontrado;
+                    // script ate' o fim do buffer esta' truncado pelo download
+                    let body = &html[j + 1..close];
+                    // so executa script que caiba INTEIRO no buffer:
+                    // codigo truncado causa erro de parse confuso.
+                    if body.len() + 1 <= out.len() - n {
+                        out[n..n + body.len()].copy_from_slice(body);
+                        n += body.len();
+                        out[n] = b'\n';
+                        n += 1;
+                    }
+                }
+                i = if close < html.len() { close + 8 } else { html.len() };
+                continue;
+            }
+            i += 1;
+        }
+        n
+    }
+}
+
+/// Registra console.log, document.getElementById e funcoes de DOM no Interp.
+unsafe fn js_setup(js: &mut Interp) {
+    unsafe {
+        // console.log / log
+        let logfn = js.register_fn("__trixie_log", 1, |ctx: &mut Ctx<'_>, _this, args| {
+            let mut line = [0u8; 512];
+            let mut ln = 0usize;
+            for (ix, a) in args.iter().enumerate() {
+                if ix > 0 && ln < 511 {
+                    line[ln] = b' ';
+                    ln += 1;
+                }
+                match ctx.to_string(*a) {
+                    Ok(s) => {
+                        for &c in s.as_bytes() {
+                            if ln < 511 {
+                                line[ln] = c;
+                                ln += 1;
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            if ln > 0 {
+                let mut d = Line::new();
+                d.s(b"[JS] ");
+                d.s(&line[..ln]);
+                d.emit();
+            }
+            Ok(ctx.undefined())
+        });
+        let console_h = js.realm_mut().new_object();
+        let console = NanBox::handle(console_h.to_raw());
+        js.realm_mut().set_property(console_h, "log", logfn);
+        js.declare_global("console", console);
+        js.declare_global("log", logfn);
+
+        // getter/setter de textContent/innerHTML (leitura de __eid no this)
+        let getter = js.register_fn("__dom_get", 0, |ctx: &mut Ctx<'_>, this, _args| {
+            let idv = ctx.get(this, "__eid").unwrap_or_else(|_| ctx.undefined());
+            let id = ctx.to_string(idv).unwrap_or_default();
+            let (i, len) = dom_get_text(id.as_bytes());
+            let _ = i;
+            Ok(ctx.string(core::str::from_utf8(&DOM_TXT[dom_slot(id.as_bytes())][..len]).unwrap_or("")))
+        });
+        let setter = js.register_fn("__dom_set", 1, |ctx: &mut Ctx<'_>, this, args| {
+            let idv = ctx.get(this, "__eid").unwrap_or_else(|_| ctx.undefined());
+            let id = ctx.to_string(idv).unwrap_or_default();
+            let val = if args.is_empty() {
+                alloc::string::String::new()
+            } else {
+                ctx.to_string(args[0]).unwrap_or_default()
+            };
+            dom_js_set_text(id.as_bytes(), val.as_bytes());
+            Ok(ctx.undefined())
+        });
+        // prototipo de elemento com os accessors
+        let proto_h = js.realm_mut().new_object();
+        let proto = NanBox::handle(proto_h.to_raw());
+        js.realm_mut().define_accessor(proto_h, "textContent", getter, setter);
+        js.realm_mut().define_accessor(proto_h, "innerHTML", getter, setter);
+        // addEventListener real: registra (id, tipo) para o elemento
+        let addl = js.register_fn("__el_add_listener", 2, |ctx: &mut Ctx<'_>, this, args| {
+            // id do elemento (this.__eid)
+            let id = {
+                let idv = ctx.get(this, "__eid").unwrap_or_else(|_| ctx.undefined());
+                let mut id = ctx.to_string(idv).unwrap_or_default();
+                if id.starts_with('#') {
+                    id = alloc::string::String::from(&id[1..]);
+                }
+                id
+            };
+            let ev = if args.len() >= 1 {
+                ctx.to_string(args[0]).unwrap_or_default()
+            } else {
+                alloc::string::String::new()
+            };
+            el_listener_add(id.as_bytes(), ev.as_bytes());
+            Ok(ctx.undefined())
+        });
+        js.realm_mut().set_property(proto_h, "addEventListener", addl);
+        ELEM_PROTO_BITS = proto.to_bits();
+
+        // document.getElementById
+        let getel = js.register_fn("__get_el", 1, |ctx: &mut Ctx<'_>, _this, args| {
+            let mut id = if args.is_empty() {
+                alloc::string::String::new()
+            } else {
+                ctx.to_string(args[0]).unwrap_or_default()
+            };
+            // querySelector("#id") e getElementById("id"): strip do '#'
+            if id.starts_with('#') {
+                id = alloc::string::String::from(&id[1..]);
+            }
+            let obj = ctx.new_object();
+            let eid = ctx.string(&id);
+            ctx.set(obj, "__eid", eid);
+            // proto real (via [[Set]]), para que os accessors de
+            // textContent/innerHTML sejam encontrados na cadeia
+            let p = NanBox::from_bits(ELEM_PROTO_BITS);
+            let _ = ctx.set_property(obj, "__proto__", p);
+            // NAO cria propriedades own: deixamos os accessors do proto
+            // lidarem com leitura/escrita de textContent/innerHTML.
+            Ok(obj)
+        });
+        js.declare_global("__get_el", getel);
+        // document.getElementById / querySelector / addEventListener
+        let doc_h = js.realm_mut().new_object();
+        let document = NanBox::handle(doc_h.to_raw());
+        js.realm_mut().set_property(doc_h, "getElementById", getel);
+        js.realm_mut().set_property(doc_h, "querySelector", getel);
+        js.realm_mut().set_property(doc_h, "addEventListener", addl);
+        js.declare_global("document", document);
+        // window global: location = HOME_URL, document
+        let home_str = core::str::from_utf8(HOME_URL).unwrap_or("");
+        let win_h = js.realm_mut().new_object();
+        let loc_h = js.realm_mut().new_string(home_str);
+        let loc_nan = NanBox::handle(loc_h.to_raw());
+        js.realm_mut().set_property(win_h, "location", loc_nan);
+        let doc_nan = NanBox::handle(doc_h.to_raw());
+        js.realm_mut().set_property(win_h, "document", doc_nan);
+        let win = NanBox::handle(win_h.to_raw());
+        js.declare_global("window", win);
+        let settext = js.register_fn("setText", 2, |ctx: &mut Ctx<'_>, _t, args| {
+            if args.len() >= 2 {
+                let id = ctx.to_string(args[0]).unwrap_or_default();
+                let v = ctx.to_string(args[1]).unwrap_or_default();
+                dom_js_set_text(id.as_bytes(), v.as_bytes());
+            }
+            Ok(ctx.undefined())
+        });
+        js.declare_global("setText", settext);
+    }
+}
+
+/// Executa os <script> inline da pagina apos o fetch.
+unsafe fn js_run_scripts(js: &mut Interp, html: &[u8]) {
+    unsafe {
+        dom_scan(html);
+        static mut SCRIPT_BUF: [u8; 65536] = [0; 65536];
+        let n = extract_scripts(html, &mut SCRIPT_BUF);
+        if n == 0 {
+            return;
+        }
+        let src = core::str::from_utf8(&SCRIPT_BUF[..n]);
+        let src = match src {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        match Parser::parse_program(src) {
+            Ok(program) => match js.run(&program) {
+                Ok(_) => {
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] BROWSER JS executado (");
+                    d.dec(n as u64);
+                    d.s(b" bytes)");
+                    d.emit();
+                }
+                Err(e) => {
+                    let mut d = Line::new();
+                    d.s(b"[KLOG] BROWSER JS erro: ");
+                    d.s(alloc::format!("{:?}", e).as_bytes());
+                    d.emit();
+                }
+            },
+            Err(e) => {
+                let mut d = Line::new();
+                d.s(b"[KLOG] BROWSER JS parse erro: ");
+                d.s(alloc::format!("{:?}", e).as_bytes());
+                d.emit();
+            }
+        }
+    }
+}
+
+// ---------- cache de navegacao em disco (/usuario/trixie/cache) ----------
+const CACHE_N: usize = 8;
+static mut CACHE_SLOT: usize = 0;
+
+/// Procura a URL no index.txt e devolve o slot (0..CACHE_N) ou -1.
+unsafe fn cache_lookup(url: &[u8]) -> i32 {
+    unsafe {
+        let mut idx = [0u8; 2048];
+        let n = vfs_read(b"/usuario/trixie/cache/index.txt\0", &mut idx);
+        if n <= 0 {
+            return -1;
+        }
+        let mut pos = 0usize;
+        while pos < n as usize {
+            let mut e = pos;
+            while e < n as usize && idx[e] != b'\n' {
+                e += 1;
+            }
+            // linha: "N URL"
+            let mut k = pos;
+            while k < e && idx[k] >= b'0' && idx[k] <= b'9' {
+                k += 1;
+            }
+            if k > pos && k < e && idx[k] == b' ' {
+                let slot = idx[pos] - b'0';
+                let u = &idx[k + 1..e];
+                if slot < CACHE_N as u8 && u == url {
+                    return slot as i32;
+                }
+            }
+            pos = if e < n as usize { e + 1 } else { e };
+        }
+        -1
+    }
+}
+
+/// Salva a pagina atual no cache em disco e atualiza o index.
+unsafe fn cache_save(url: &[u8], html: &[u8]) {
+    unsafe {
+        if html.is_empty() || html.len() > PAGE_CAP {
+            return;
+        }
+        let slot = CACHE_SLOT;
+        CACHE_SLOT = (CACHE_SLOT + 1) % CACHE_N;
+        let mut path = [0u8; 64];
+        let plen = {
+            let pre = b"/usuario/trixie/cache/p";
+            path[..pre.len()].copy_from_slice(pre);
+            path[pre.len()] = b'0' + slot as u8;
+            path[pre.len() + 1] = b'.';
+            path[pre.len() + 2] = b'h';
+            path[pre.len() + 3] = b't';
+            path[pre.len() + 4] = b'm';
+            path[pre.len() + 5] = 0;
+            pre.len() + 5
+        };
+        let _ = vfs_write(&path[..plen], html);
+
+        // reescreve o indice: remove o slot antigo, acrescenta o novo
+        let mut idx = [0u8; 2048];
+        let n = vfs_read(b"/usuario/trixie/cache/index.txt\0", &mut idx).max(0) as usize;
+        let mut out = [0u8; 2048];
+        let mut on = 0usize;
+        let mut pos = 0usize;
+        while pos < n {
+            let mut e = pos;
+            while e < n && idx[e] != b'\n' { e += 1; }
+            let keep = !(idx[pos] >= b'0' && idx[pos] <= b'9' && idx[pos] - b'0' == slot as u8);
+            if keep && e > pos && on + (e - pos) + 2 < out.len() {
+                out[on..on + (e - pos)].copy_from_slice(&idx[pos..e]);
+                out[on + (e - pos)] = b'\n';
+                on += (e - pos) + 1;
+            }
+            pos = if e < n { e + 1 } else { e };
+        }
+        let pre = b"/usuario/trixie/cache/index.txt\0";
+        if on + 32 < out.len() {
+            out[on] = b'0' + slot as u8;
+            out[on + 1] = b' ';
+            let ul = url.len().min(200);
+            out[on + 2..on + 2 + ul].copy_from_slice(&url[..ul]);
+            out[on + 2 + ul] = b'\n';
+            on += 2 + ul + 1;
+        }
+        let _ = vfs_write(&pre[..pre.len() - 1], &out[..on]);
+    }
+}
+
+/// Carrega uma pagina do cache para PAGE. Devolve true se achou.
+unsafe fn cache_load(slot: i32) -> bool {
+    unsafe {
+        if slot < 0 || slot >= CACHE_N as i32 {
+            return false;
+        }
+        let mut path = [0u8; 64];
+        let pre = b"/usuario/trixie/cache/p";
+        path[..pre.len()].copy_from_slice(pre);
+        path[pre.len()] = b'0' + slot as u8;
+        path[pre.len()+1] = b'.';
+        path[pre.len()+2] = b'h';
+        path[pre.len()+3] = b't';
+        path[pre.len()+4] = b'm';
+        path[pre.len()+5] = 0;
+        let n = vfs_read(&path[..pre.len()+5], &mut PAGE);
+        if n > 0 {
+            PAGE_LEN = n as usize;
+            return true;
+        }
+        false
+    }
+}
+
+/// Extrai o <title> do HTML para a aba.
+fn extract_title(html: &[u8]) -> &[u8] {
+    let mut t = 0usize;
+    while t + 6 < html.len() {
+        if html[t] == b'<' && eq_ci(&html[t + 1..t + 6], b"title") {
+            let mut s0 = t + 6;
+            while s0 < html.len() && html[s0] != b'>' { s0 += 1; }
+            if s0 < html.len() {
+                s0 += 1;
+                let mut e0 = s0;
+                while e0 < html.len() && html[e0] != b'<' { e0 += 1; }
+                if e0 > s0 {
+                    let n = (e0 - s0).min(63);
+                    return &html[s0..s0 + n];
+                }
+            }
+            break;
+        }
+        t += 1;
+    }
+    b""
+}
+
+unsafe fn navigate(b: &mut Browser, js: &mut Interp, input: &[u8], from_hist: bool) {
     unsafe {
         let base_url = parse_url(&b.cur_url[..b.cur_len], None);
         let mut url = match parse_url(input, base_url.as_ref()) {
@@ -1304,10 +2280,10 @@ unsafe fn navigate(b: &mut Browser, input: &[u8], from_hist: bool) {
         b.set_status(b"Carregando...");
         b.set_addr(&full[..fl]);
         // segue redirects (ate' 5)
-        let mut status_buf = [0u8; 48];
+        let mut status_buf = [0u8; 256];
         let mut final_status: Option<u16> = None;
         for _hop in 0..5 {
-            status_buf = [0; 48];
+            status_buf = [0; 256];
             match http_fetch(&url, &mut status_buf) {
                 Some(st) => {
                     final_status = Some(st);
@@ -1372,11 +2348,58 @@ unsafe fn navigate(b: &mut Browser, input: &[u8], from_hist: bool) {
                     ln.dec(PAGE_LEN as u64);
                     ln.emit();
                 }
+                // grava no cache de navegacao do usuario
+                if PAGE_LEN > 0 {
+                    let plen = PAGE_LEN;
+                    let mut u = [0u8; 256];
+                    let ul = url_to_string(&url, &mut u);
+                    cache_save(&u[..ul], &PAGE[..plen]);
+                }
+                // titulo da aba a partir do <title> da pagina
+                if PAGE_LEN > 0 {
+                    let t = extract_title(&PAGE[..PAGE_LEN]);
+                    if !t.is_empty() {
+                        b.set_title(t);
+                    }
+                }
+                // Phase 2: executa <script> inline apos o fetch
+                if PAGE_LEN > 0 {
+                    unsafe {
+                        let plen = PAGE_LEN;
+                        js_run_scripts(js, &PAGE[..plen]);
+                    }
+                }
             }
             None => {
-                // distingue DNS de conexao pelo sino? mensagem generica honesta
-                b.set_status(b"Erro: DNS/conexao falhou (host fora do ar?)");
-                blog(b"[KLOG] BROWSER erro de rede na navegacao\n");
+                // motivo detalhado no serial (TLS ... / vazio = DNS/conn)
+                let mut d = Line::new();
+                d.s(b"[KLOG] BROWSER erro de rede na navegacao motivo=");
+                let stlen = status_buf.iter().position(|&c| c == 0).unwrap_or(status_buf.len());
+                d.s(&status_buf[..stlen]);
+                d.emit();
+                // tenta o cache de navegacao (modo offline, como o Windows).
+                // cur_url so' e' gravada no sucesso: usa a URL resolvida aqui.
+                let mut u = [0u8; 256];
+                let ul = url_to_string(&url, &mut u);
+                let slot = cache_lookup(&u[..ul]);
+                if slot >= 0 && cache_load(slot) {
+                    b.set_status(b"Modo offline: pagina do cache");
+                    {
+                        let mut d = Line::new();
+                        d.s(b"[KLOG] BROWSER cache hit slot=");
+                        d.dec(slot as u64);
+                        d.emit();
+                    }
+                    let t = extract_title(&PAGE[..PAGE_LEN]);
+                    if !t.is_empty() {
+                        b.set_title(t);
+                    }
+                } else {
+                    b.set_status(b"Erro: DNS/conexao falhou (host fora do ar?)");
+                    // Nao renderiza pagina vazia: zera PAGE_LEN e sai do
+                    // navigate para evitar acesso fora dos limites no layout.
+                    unsafe { PAGE_LEN = 0; }
+                }
                 return;
             }
         }
@@ -1386,70 +2409,126 @@ unsafe fn navigate(b: &mut Browser, input: &[u8], from_hist: bool) {
 unsafe fn relayout(b: &Browser, w: i32) {
     unsafe {
         let _ = b;
+        if PAGE_LEN == 0 {
+            // sem conteudo: nao chama layout (evita slice vazio e
+            // possivel panic no parser de HTML)
+            N_LINES = 0;
+            return;
+        }
         let content_w = (w - 16).max(64);
         let html = &PAGE[..PAGE_LEN];
         layout_html(html, (content_w / 8) as usize);
     }
 }
 
+/// Assinatura do estado visivel: o loop so' redesenha/apresenta quando
+/// ela muda. Redesenhar a janela inteira a cada 30ms deixava o
+/// compositor ler o winbuf no meio do desenho (frame rasgado:
+/// toolbar sem barra de status) e acordava o servidor sem parar.
+fn draw_sig(b: &Browser, w: i32, h: i32, mx: i32, my: i32) -> u64 {
+    let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut mix = |v: u64| {
+        s ^= v.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        s = s.rotate_left(27).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    };
+    mix(w as u32 as u64);
+    mix(h as u32 as u64);
+    mix(mx as u32 as u64);
+    mix(my as u32 as u64);
+    mix(b.scroll as u32 as u64);
+    mix(if b.addr_focus { 1 } else { 0 });
+    mix(if b.addr_sel { 1 } else { 0 });
+    mix(b.addr_cursor as u64);
+    mix(if b.secure { 1 } else { 0 });
+    mix(b.hist_pos as u32 as u64);
+    unsafe {
+        mix(PAGE_LEN as u64);
+        mix(N_LINES as u64);
+    }
+    for i in 0..b.addr_len {
+        mix(b.addr[i] as u64 + 1);
+    }
+    mix(0xFFFF);
+    for i in 0..b.status_len {
+        mix(b.status[i] as u64 + 1);
+    }
+    s
+}
+
 unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i32) {
     unsafe {
         // fundo geral (area da pagina)
         trixie_irongfx::fx_fill(desk, 0, 0, w, h, 0xE8EBEF);
+        // ---- barra de abas (visual) ----
+        trixie_irongfx::fx_fill(desk, 0, 0, w, TAB_H, 0xE8E8E8);
+        // aba ativa (pill arredondada)
+        let tab_w = (w - 20).min(260);
+        trixie_irongfx::fx_fill_rounded(desk, 6, 3, tab_w, TAB_H - 3, 7, 0xFFFFFF);
+        // acento azul no topo da aba (estilo Firefox)
+        trixie_irongfx::fx_fill(desk, 6, 3, tab_w, 2, 0x1C75FF);
+        trixie_irongfx::fx_fill(desk, 6, TAB_H - 2, tab_w, 2, 0x1C75FF);
+        // icone da aba (glomerulo)
+        trixie_irongfx::fx_fill_rounded(desk, 12, 10, 12, 12, 3, 0xE8EDF3);
+        trixie_irongfx::fx_fill(desk, 15, 13, 6, 6, 0x111111);
+        // titulo da aba (do <title> da pagina)
+        {
+            let src: &[u8] = if b.title_len > 0 { &b.title[..b.title_len] } else { b"Nova aba" };
+            let mut t = [0u8; 64];
+            let tn = src.len().min(63);
+            t[..tn].copy_from_slice(&src[..tn]);
+            t[tn] = 0;
+            if tn <= 10 {
+                trixie_irongfx::fx_text_scaled(desk, 28, 4, t.as_ptr(), 0x111111, 0xFFFFFF, 2);
+            } else {
+                let t2 = &t[..20.min(tn)];
+                trixie_irongfx::fx_text(desk, 28, 10, t2.as_ptr(), 0x111111, 0xFFFFFF);
+            }
+        }
+        // botao + (nova aba) decorativo
+        trixie_irongfx::fx_text(desk, tab_w - 4, 10, b"+ ".as_ptr(), 0x6B7280, 0xFFFFFF);
         // ---- toolbar ----
-        trixie_irongfx::fx_fill(desk, 0, 0, w, TOOLBAR_H, 0x303847);
-        trixie_irongfx::fx_fill(desk, 0, TOOLBAR_H - 1, w, 1, 0x1F2530);
+        trixie_irongfx::fx_fill(desk, 0, TAB_H, w, TOOLBAR_H, 0xF0F0F0);
+        trixie_irongfx::fx_fill(desk, 0, TAB_H + TOOLBAR_H - 1, w, 1, 0xCFD4DC);
         // botoes-icone: voltar, avancar, reload, inicio
         let mut bx = 6;
         for ic in 0..5 {
-            let hov = mx >= bx && mx < bx + 26 && my >= 2 && my < 26;
-            let bg = if hov { 0x46506636 } else { 0x3B4352 };
-            trixie_irongfx::fx_fill_rounded(desk, bx, 3, 26, 20, 5, bg & 0xFFFFFF);
-            let fg = if ic == 1 && b.hist_pos + 1 >= b.hist_n as i32 { 0x6B7280 } else { 0xE8EDF3 };
+            let hov = mx >= bx && mx < bx + 26 && my >= TAB_H + 2 && my < TAB_H + 26;
+            if hov {
+                // hover com alpha: tom neutro suave sobre a toolbar
+                trixie_irongfx::fx_fill_rounded_a(desk, bx, TAB_H + 3, 26, 20, 5, 0x5A6B80, 30);
+            }
+            let fg = if ic == 1 && b.hist_pos + 1 >= b.hist_n as i32 { 0x6B7280 } else { 0x111111 };
             match ic {
                 0 => {
-                    // chevron esquerda
-                    for k in 0..8i32 {
-                        trixie_irongfx::fx_fill(desk, bx + 13 - k, 7 + k, 2, 2, fg);
-                        trixie_irongfx::fx_fill(desk, bx + 13 - k, 15 - k, 2, 2, fg);
-                    }
+                    // chevron esquerda (vetorial)
+                    trixie_irongfx::fx_line(desk, bx + 17, TAB_H + 8, bx + 10, TAB_H + 13, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 10, TAB_H + 13, bx + 17, TAB_H + 18, 2, fg);
                 }
                 1 => {
-                    for k in 0..8i32 {
-                        trixie_irongfx::fx_fill(desk, bx + 11 + k, 7 + k, 2, 2, fg);
-                        trixie_irongfx::fx_fill(desk, bx + 11 + k, 15 - k, 2, 2, fg);
-                    }
+                    trixie_irongfx::fx_line(desk, bx + 9, TAB_H + 8, bx + 16, TAB_H + 13, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 16, TAB_H + 13, bx + 9, TAB_H + 18, 2, fg);
                 }
                 2 => {
-                    // seta circular simplificada: anel + ponta
-                    for a in 0..24 {
-                        let (dx, dy): (i32, i32) = match a {
-                            0..=5 => (6 + a % 6, 6),
-                            6..=11 => (12, 6 + (a - 6) % 6),
-                            12..=17 => (12 - (a - 12) % 6, 12),
-                            _ => (6, 12 - (a - 18) % 6),
-                        };
-                        trixie_irongfx::fx_fill(desk, bx + dx, 3 + dy, 2, 2, fg);
-                    }
-                    trixie_irongfx::fx_fill(desk, bx + 11, 5, 4, 2, fg);
+                    // recarregar: arco de 3/4 (AA) + ponta de seta
+                    trixie_irongfx::fx_arc_q(desk, bx + 13, TAB_H + 12, 6, 2, 0b1110, fg);
+                    trixie_irongfx::fx_line(desk, bx + 13, TAB_H + 4, bx + 19, TAB_H + 6, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 19, TAB_H + 6, bx + 14, TAB_H + 8, 2, fg);
                 }
                 3 => {
-                    // casa
-                    trixie_irongfx::fx_fill(desk, bx + 8, 12, 10, 8, fg);
-                    for k in 0..7i32 {
-                        trixie_irongfx::fx_fill(desk, bx + 12 - k, 6 + k, 2, 2, fg);
-                        trixie_irongfx::fx_fill(desk, bx + 12 + k, 6 + k, 2, 2, fg);
-                    }
-                    trixie_irongfx::fx_fill(desk, bx + 12, 17, 3, 3, bg & 0xFFFFFF);
+                    // casa: telhado + contorno do corpo + porta
+                    trixie_irongfx::fx_line(desk, bx + 7, TAB_H + 12, bx + 13, TAB_H + 5, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 13, TAB_H + 5, bx + 19, TAB_H + 12, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 8, TAB_H + 11, bx + 8, TAB_H + 19, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 18, TAB_H + 11, bx + 18, TAB_H + 19, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 8, TAB_H + 19, bx + 18, TAB_H + 19, 2, fg);
+                    trixie_irongfx::fx_fill(desk, bx + 12, TAB_H + 14, 3, 5, fg);
                 }
                 _ => {
-                    // download: seta para baixo sobre uma linha
-                    trixie_irongfx::fx_fill(desk, bx + 12, 6, 2, 10, fg);
-                    for k in 0..5i32 {
-                        trixie_irongfx::fx_fill(desk, bx + 12 - k, 13 + k, 2, 2, fg);
-                        trixie_irongfx::fx_fill(desk, bx + 12 + k, 13 + k, 2, 2, fg);
-                    }
-                    trixie_irongfx::fx_fill(desk, bx + 7, 20, 12, 2, fg);
+                    // baixar: haste + chevron + base
+                    trixie_irongfx::fx_line(desk, bx + 13, TAB_H + 6, bx + 13, TAB_H + 14, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 9, TAB_H + 11, bx + 13, TAB_H + 15, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 17, TAB_H + 11, bx + 13, TAB_H + 15, 2, fg);
+                    trixie_irongfx::fx_line(desk, bx + 7, TAB_H + 19, bx + 19, TAB_H + 19, 2, fg);
                 }
             }
             bx += 30;
@@ -1457,55 +2536,76 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
         // barra de enderecos
         let ax = 160;
         let aw = (w - ax - 8).max(40);
-        trixie_irongfx::fx_fill_rounded(desk, ax, 4, aw, 20, 5, 0xFFFFFF);
+        let ay = TAB_H + 4;
+        trixie_irongfx::fx_fill_rounded_border(desk, ax, ay, aw, 20, 5, 0xFFFFFF, 0xCDD3DB);
         if b.addr_focus {
-            trixie_irongfx::fx_fill(desk, ax, 4, aw, 1, 0x34C759);
-            trixie_irongfx::fx_fill(desk, ax, 23, aw, 1, 0x34C759);
-            trixie_irongfx::fx_fill(desk, ax, 4, 1, 20, 0x34C759);
-            trixie_irongfx::fx_fill(desk, ax + aw - 1, 4, 1, 20, 0x34C759);
+            trixie_irongfx::fx_fill(desk, ax, ay, aw, 1, 0x1C75FF);
+            trixie_irongfx::fx_fill(desk, ax, ay + 19, aw, 1, 0x1C75FF);
+            trixie_irongfx::fx_fill(desk, ax, ay, 1, 20, 0x1C75FF);
+            trixie_irongfx::fx_fill(desk, ax + aw - 1, ay, 1, 20, 0x1C75FF);
         } else {
-            trixie_irongfx::fx_fill(desk, ax, 23, aw, 1, 0xCDD3DB);
+            trixie_irongfx::fx_fill(desk, ax, ay + 19, aw, 1, 0xCDD3DB);
         }
         // cadeado https (dentro da barra, a esquerda do texto)
         let mut tx = ax + 6;
         if b.secure {
             let lx = ax + 5;
-            trixie_irongfx::fx_fill(desk, lx + 2, 11, 10, 7, 0x34C759);
-            trixie_irongfx::fx_fill(desk, lx + 4, 8, 6, 3, 0x34C759);
-            trixie_irongfx::fx_fill(desk, lx + 5, 6, 1, 3, 0x34C759);
-            trixie_irongfx::fx_fill(desk, lx + 8, 6, 1, 3, 0x34C759);
-            trixie_irongfx::fx_fill(desk, lx + 6, 13, 2, 3, 0xFFFFFF);
+            trixie_irongfx::fx_fill(desk, lx + 2, TAB_H + 11, 10, 7, 0x1C75FF);
+            trixie_irongfx::fx_fill(desk, lx + 4, TAB_H + 8, 6, 3, 0x1C75FF);
+            trixie_irongfx::fx_fill(desk, lx + 5, TAB_H + 6, 1, 3, 0x1C75FF);
+            trixie_irongfx::fx_fill(desk, lx + 8, TAB_H + 6, 1, 3, 0x1C75FF);
+            trixie_irongfx::fx_fill(desk, lx + 6, TAB_H + 13, 2, 3, 0xFFFFFF);
             tx += 16;
         }
         {
             let mut txt = [0u8; 257];
             let n = b.addr_len.min(255);
             txt[..n].copy_from_slice(&b.addr[..n]);
-            trixie_irongfx::fx_text(desk, tx, 6, txt.as_ptr(), 0x111111, 0xFFFFFF);
-            if b.addr_focus && tx + (n as i32) * 8 < ax + aw - 4 {
-                trixie_irongfx::fx_fill(desk, tx + (n as i32) * 8, 6, 1, 16, 0x111111);
+            txt[n] = 0;
+            // selecao: fundo azul sobre todo o texto
+            if b.addr_focus && b.addr_sel && n > 0 {
+                trixie_irongfx::fx_fill(desk, tx, TAB_H + 5, (n as i32) * 8, 18, 0x0078D7);
+                trixie_irongfx::fx_text(desk, tx, TAB_H + 6, txt.as_ptr(), 0xFFFFFF, 0x0078D7);
+            } else {
+                trixie_irongfx::fx_text(desk, tx, TAB_H + 6, txt.as_ptr(), 0x111111, 0xFFFFFF);
+            }
+            // caret piscando na posicao do cursor
+            if b.addr_focus {
+                let cur = b.addr_cursor.min(n) as i32;
+                if tx + cur * 8 < ax + aw - 4 {
+                    trixie_irongfx::fx_fill(desk, tx + cur * 8, TAB_H + 6, 2, 16, 0x111111);
+                }
             }
         }
         // ---- conteudo: cartao branco com margens ----
         let card_x = 8;
-        let card_y = TOOLBAR_H + 6;
+        let card_y = TOP_H + 6;
         let card_w = w - 16;
         let card_h = h - card_y - STATUS_H - 6;
-        trixie_irongfx::fx_fill_rounded(desk, card_x, card_y, card_w, card_h, 6, 0xFFFFFF);
+        trixie_irongfx::fx_fill_rounded_border(desk, card_x, card_y, card_w, card_h, 6, 0xFFFFFF, 0xE4E8ED);
         let text_x = card_x + 12;
         let text_y0 = card_y + 10;
         let view_lines = (((card_h - 16) / 16).max(0)) as usize;
         let scroll = (b.scroll.max(0) as usize).min(N_LINES);
         let show_err = b.status_len >= 5 && &b.status[..4] == b"Erro";
         if N_LINES == 0 {
-            // estado vazio: mensagem centrada
-            let (msg, _col): (&[u8], u32) = if show_err {
-                (b"Falha ao carregar a pagina.\0", 0xB42318)
+            if show_err {
+                // estado de erro: mensagem centrada
+                let msg: &[u8] = b"Falha ao carregar a pagina.\0";
+                let mw = (msg.len() - 1) as i32 * 8;
+                trixie_irongfx::fx_text(desk, card_x + (card_w - mw) / 2, card_y + 40, msg.as_ptr(), 0xB42318, 0xFFFFFF);
             } else {
-                (b"Digite um endereco e pressione Enter.\0", 0x6B7280)
-            };
-            let mw = (msg.len() - 1) as i32 * 8;
-            trixie_irongfx::fx_text(desk, card_x + (card_w - mw) / 2, card_y + 40, msg.as_ptr(), 0x6B7280, 0xFFFFFF);
+                // nova aba: cabecalho estilo Firefox (titulo 2x +
+                // sublinhado azul, como os titulos h1)
+                let fox: &[u8] = b"Firefox\0";
+                let fchars = (fox.len() - 1) as i32;
+                trixie_irongfx::fx_text_scaled(desk, text_x, text_y0, fox.as_ptr(), 0x14356E, 0xFFFFFF, 2);
+                trixie_irongfx::fx_fill(desk, text_x, text_y0 + 33, fchars * 16, 2, 0x1C75FF);
+                // mensagem
+                let msg: &[u8] = b"Digite um endereco e pressione Enter.\0";
+                let mw = (msg.len() - 1) as i32 * 8;
+                trixie_irongfx::fx_text(desk, card_x + (card_w - mw) / 2, card_y + 40, msg.as_ptr(), 0x6B7280, 0xFFFFFF);
+            }
         }
         for vi in 0..view_lines {
             let li = scroll + vi;
@@ -1536,10 +2636,12 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
             }
             let mut txt = [0u8; 257];
             txt[..line.len as usize].copy_from_slice(&line.text[..line.len as usize]);
-            let fg = if line.kind == 1 { 0x14356E } else { 0x111111 };
-            trixie_irongfx::fx_text(desk, text_x, y, txt.as_ptr(), fg, 0xFFFFFF);
             if line.kind == 1 {
-                trixie_irongfx::fx_fill(desk, text_x, y + 13, (line.len as i32) * 8, 1, 0x14356E);
+                // titulo: fonte 2x + sublinhado
+                trixie_irongfx::fx_text_scaled(desk, text_x, y, txt.as_ptr(), 0x14356E, 0xFFFFFF, 2);
+                trixie_irongfx::fx_fill(desk, text_x, y + 33, (line.len as i32) * 16, 2, 0x1C75FF);
+            } else {
+                trixie_irongfx::fx_text(desk, text_x, y, txt.as_ptr(), 0x111111, 0xFFFFFF);
             }
             // links: azul + sublinhado
             for si in 0..N_SEGS {
@@ -1566,7 +2668,7 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
             let sx = card_x + card_w - 8;
             let sy = text_y0;
             let sh = (view_lines as i32) * 16;
-            trixie_irongfx::fx_fill(desk, sx, sy, 4, sh, 0xEDF0F3);
+            trixie_irongfx::fx_fill(desk, sx, sy, 4, sh, 0xDDE3EA);
             let frac = (sh * view_lines as i32) / N_LINES as i32;
             let thumb_h = if frac < 20 { 20 } else { frac };
             let max_scroll = (N_LINES - view_lines) as i32;
@@ -1574,12 +2676,12 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
             trixie_irongfx::fx_fill(desk, sx, sy + pos, 4, thumb_h, 0x9AA4B2);
         }
         // ---- barra de status ----
-        trixie_irongfx::fx_fill(desk, 0, h - STATUS_H, w, STATUS_H, 0x303847);
+        trixie_irongfx::fx_fill(desk, 0, h - STATUS_H, w, STATUS_H, 0xF0F0F0);
         {
             let mut txt = [0u8; 161];
             txt[..b.status_len].copy_from_slice(&b.status[..b.status_len]);
-            let col = if show_err { 0xFF8A80 } else { 0xC9D1D9 };
-            trixie_irongfx::fx_text(desk, 8, h - STATUS_H + 1, txt.as_ptr(), col, 0x303847);
+            let col = if show_err { 0xFF8A80 } else { 0x111111 };
+            trixie_irongfx::fx_text(desk, 8, h - STATUS_H + 1, txt.as_ptr(), col, 0xF0F0F0);
         }
     }
 }
@@ -1594,29 +2696,51 @@ pub extern "C" fn _start() -> ! {
             let path = b"/system/servidor-grafico/bin/navegador\0";
             let title = b"Navegador\0";
             let rc = sc(47, path.as_ptr() as i64, title.as_ptr() as i64, 0, 0, 0, 0);
-            if rc == 0 {
-                sys_exit();
+            {
+                let mut d = Line::new();
+                d.s(b"[KLOG] BROWSER sem janela: launch_gui rc=");
+                d.dec(rc as u64);
+                d.s(b" saindo");
+                d.emit();
             }
+            sys_exit();
         }
         let mut desk = ws;
         let mut b = Browser::new();
         b.set_status(b"Iniciando...");
         blog(b"[KLOG] BROWSER iniciado\n");
+        // JS runtime (Kataan) — desabilitado nesta build: a
+        // instancia e' criada mas nenhum script roda. Reativar na
+        // Phase 2 (DOM + host functions). Criar o Interp aqui pode
+        // alocar memoria que corrompe o buffer PAGE (bytes=0).
+        let mut js = Interp::new();
+        js_setup(&mut js);
+        // DOM minimo: mapa id -> texto de um elemento (apenas para
+        // getElementById/console.log). Phase 2.1.
+        // scripts extraidos de <script> sao executados apos o fetch.
+        let mut script_buf = [0u8; 8192];
+        let mut script_len = 0usize;
         // pagina inicial
-        let home = b"http://www.google.com/\0";
-        let home = &home[..home.len() - 1];
+        let home = HOME_URL;
         b.set_addr(home);
         let mut last_mb = 0i32;
         let mut need_layout = false;
         let mut first = true;
+        let mut last_sig: u64 = 0;
+        let mut have_sig = false;
         loop {
             trixie_irongfx::fx_check(&mut desk);
             let w = desk.w as i32;
             let h = desk.h as i32;
             if w > 0 && h > 0 && first {
                 first = false;
-                navigate(&mut b, home, false);
+                navigate(&mut b, &mut js, home, false);
                 need_layout = true;
+                // se a navegacao falhou (sem rede), nao tenta layout
+                // de pagina vazia: zera o estado e segue (UI responsiva)
+                if PAGE_LEN == 0 {
+                    need_layout = false;
+                }
             }
             // drena eventos
             let mut ev = AppEvent { ty: 0, key: 0, mx: 0, my: 0, mb: 0 };
@@ -1639,20 +2763,42 @@ pub extern "C" fn _start() -> ! {
                 if b.addr_focus {
                     if key == 10 || key == 13 {
                         b.addr_focus = false;
+                        b.addr_sel = false;
+                        // Completa URL: "google.com" -> "https://google.com/"
+                        complete_addr(&mut b);
                         let inp: [u8; 256] = b.addr;
                         let il = b.addr_len;
-                        navigate(&mut b, &inp[..il], false);
+                        navigate(&mut b, &mut js, &inp[..il], false);
                         need_layout = true;
-                    } else if key == 8 || key == 127 {
-                        if b.addr_len > 0 {
-                            b.addr_len -= 1;
-                            b.addr[b.addr_len] = 0;
+                    } else if key == K_LEFT {
+                        if b.addr_cursor > 0 {
+                            b.addr_cursor -= 1;
                         }
+                        b.addr_sel = false;
+                    } else if key == K_RIGHT {
+                        if b.addr_cursor < b.addr_len {
+                            b.addr_cursor += 1;
+                        }
+                        b.addr_sel = false;
+                    } else if key == K_HOME {
+                        b.addr_cursor = 0;
+                        b.addr_sel = false;
+                    } else if key == K_END {
+                        b.addr_cursor = b.addr_len;
+                        b.addr_sel = false;
+                    } else if key == 8 {
+                        b.addr_delete(false); // backspace
+                    } else if key == 127 {
+                        b.addr_delete(true); // delete
+                    } else if key == 1 {
+                        // Ctrl+A: seleciona tudo
+                        b.addr_sel = true;
+                        b.addr_cursor = b.addr_len;
                     } else if key == 27 {
                         b.addr_focus = false;
+                        b.addr_sel = false;
                     } else if key >= 32 && key < 127 && b.addr_len < 255 {
-                        b.addr[b.addr_len] = key as u8;
-                        b.addr_len += 1;
+                        b.addr_insert(key as u8);
                     }
                 } else {
                     match key {
@@ -1673,44 +2819,63 @@ pub extern "C" fn _start() -> ! {
             }
             if click {
                 let ax = 160;
-                if my >= 4 && my < 24 && mx >= ax && mx < w - 8 {
-                    if !b.addr_focus {
-                        // edicao do link comeca pronta em www.google.com
-                        // (pedido do usuario); cliques seguintes so focam
-                        b.set_addr(b"www.google.com");
-                    }
+                if my >= TAB_H + 4 && my < TAB_H + 24 && mx >= ax && mx < w - 8 {
+                    // clicar posiciona o cursor no caractere clicado
+                    let tx = ax + 6 + if b.secure { 16 } else { 0 };
+                    let col = if mx > tx { ((mx - tx) / 8) as usize } else { 0 };
+                    b.addr_cursor = col.min(b.addr_len);
                     b.addr_focus = true;
-                } else if mx >= 6 && mx < 32 && my >= 4 && my < 24 {
+                    b.addr_sel = false;
+                } else if mx >= 6 && mx < 32 && my >= TAB_H + 4 && my < TAB_H + 24 {
                     // Voltar
                     if b.hist_pos > 0 {
                         b.hist_pos -= 1;
                         let hp = b.hist_pos as usize;
                         let u: [u8; 256] = b.hist[hp];
                         let ul = b.hist_len[hp];
-                        navigate(&mut b, &u[..ul], true);
+                        navigate(&mut b, &mut js, &u[..ul], true);
                         need_layout = true;
                     }
-                } else if mx >= 36 && mx < 62 && my >= 4 && my < 24 {
+                } else if mx >= 36 && mx < 62 && my >= TAB_H + 4 && my < TAB_H + 24 {
                     // Avancar
                     if b.hist_pos + 1 < b.hist_n as i32 {
                         b.hist_pos += 1;
                         let hp = b.hist_pos as usize;
                         let u: [u8; 256] = b.hist[hp];
                         let ul = b.hist_len[hp];
-                        navigate(&mut b, &u[..ul], true);
+                        navigate(&mut b, &mut js, &u[..ul], true);
                         need_layout = true;
                     }
-                } else if mx >= 66 && mx < 92 && my >= 4 && my < 24 {
+                } else if mx >= 66 && mx < 92 && my >= TAB_H + 4 && my < TAB_H + 24 {
                     // Reload
                     if b.cur_len > 0 {
                         let u: [u8; 256] = b.cur_url;
                         let ul = b.cur_len;
-                        navigate(&mut b, &u[..ul], true);
+                        navigate(&mut b, &mut js, &u[..ul], true);
                         need_layout = true;
                     }
-                } else if my >= TOOLBAR_H + 6 {
+                } else if mx >= 96 && mx < 122 && my >= TAB_H + 4 && my < TAB_H + 24 {
+                    // Inicio (Home)
+                    navigate(&mut b, &mut js, HOME_URL, false);
+                    need_layout = true;
+                } else if mx >= 126 && mx < 152 && my >= TAB_H + 4 && my < TAB_H + 24 {
+                    // Download: salva a pagina atual
+                    if PAGE_LEN > 0 {
+                        unsafe {
+                            let path = b"/usuario/trixie/download.html\0";
+                            let rc = sc(31, path.as_ptr() as i64, PAGE.as_ptr() as i64, PAGE_LEN as i64, 0, 0, 0);
+                            if rc >= 0 {
+                                b.set_status(b"Salvo: /usuario/trixie/download.html");
+                            } else {
+                                b.set_status(b"Erro ao salvar pagina");
+                            }
+                        }
+                    } else {
+                        b.set_status(b"Nada para salvar");
+                    }
+                } else if my >= TOP_H + 6 {
                     // link?
-                    let li = b.scroll + (my - TOOLBAR_H - 6) / 16;
+                    let li = b.scroll + (my - TOP_H - 6) / 16;
                     if li >= 0 {
                         for si in 0..N_SEGS {
                             let seg = SEGS[si];
@@ -1720,7 +2885,7 @@ pub extern "C" fn _start() -> ! {
                                     let lu: [u8; 256] = LINK_URLS[id];
                                     let ll = LINK_LENS[id];
                                     b.addr_focus = false;
-                                    navigate(&mut b, &lu[..ll], false);
+                                    navigate(&mut b, &mut js, &lu[..ll], false);
                                     need_layout = true;
                                 }
                                 break;
@@ -1729,14 +2894,22 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
             }
-            if need_layout && w > 0 {
+            if need_layout && w > 0 && PAGE_LEN > 0 {
                 relayout(&b, w);
+                need_layout = false;
+            } else if need_layout && PAGE_LEN == 0 {
                 need_layout = false;
             }
             if w > 0 && h > 0 {
-                draw(&b, &mut desk, w, h, mx, my);
-                trixie_irongfx::fx_present(&mut desk);
+                let sig = draw_sig(&b, w, h, mx, my);
+                if !have_sig || sig != last_sig {
+                    draw(&b, &mut desk, w, h, mx, my);
+                    trixie_irongfx::fx_present(&mut desk);
+                    last_sig = sig;
+                    have_sig = true;
+                }
             }
+            // JS: desabilitado nesta build (placeholder).
             slp(30);
         }
     }

@@ -1192,55 +1192,6 @@ pub extern "C" fn _start() -> ! {
             /* Linha de debug "Render: fila/max/…" removida na
              * simplificacao: contadores uteis vivem na aba GPU. */
 
-            // --- Rede (sempre visivel, todas as abas) ---
-            {
-                #[repr(C)]
-                #[derive(Clone, Copy, Default)]
-                struct NetInfo {
-                    ip: u32, mask: u32, gw: u32, dns: u32,
-                    mac: [u8; 6], link: u8, drv: u8, dhcp: u8, rsv: u8,
-                    rx_pkts: u32, tx_pkts: u32, rx_bytes: u32, tx_bytes: u32,
-                }
-                let mut ni = NetInfo::default();
-                let _ = sc(120, &mut ni as *mut NetInfo as i64, 0, 0, 0, 0, 0);
-                let sy = h - 40;
-                trixie_irongfx::fx_fill(&mut fxs, 0, sy, w, 24, 0x1A1E26);
-                let mut ln = [0u8; 160];
-                let mut nb = [0u8; 24];
-                if ni.drv == 0 {
-                    scat(&mut ln, b"Rede: sem NIC ");
-                    trixie_irongfx::fx_text(&mut fxs, 10, sy + 4, ln.as_ptr(), 0x8892A0, 0x1A1E26);
-                } else {
-                    let col = if ni.ip != 0 { 0x34C759 } else if ni.link != 0 { 0xF5A623 } else { 0x8892A0 };
-                    scat(&mut ln, b"Rede:  ");
-                    if ni.ip != 0 {
-                        let oct = |ln: &mut [u8; 160], v: u32| {
-                            let mut b = [0u8; 24];
-                            u2s(v, &mut b);
-                            scat(ln, &b);
-                        };
-                        oct(&mut ln, (ni.ip >> 24) & 0xFF);
-                        scat(&mut ln, b". ");
-                        oct(&mut ln, (ni.ip >> 16) & 0xFF);
-                        scat(&mut ln, b". ");
-                        oct(&mut ln, (ni.ip >> 8) & 0xFF);
-                        scat(&mut ln, b". ");
-                        oct(&mut ln, ni.ip & 0xFF);
-                        scat(&mut ln, if ni.dhcp != 0 { b" (DHCP) " } else { b" (estatico) " });
-                    } else if ni.link != 0 {
-                        scat(&mut ln, b"link up, aguardando IP... ");
-                    } else {
-                        scat(&mut ln, b"sem link ");
-                    }
-                    scat(&mut ln, b"  RX  ");
-                    u2s(ni.rx_pkts, &mut nb);
-                    scat(&mut ln, &nb);
-                    scat(&mut ln, b" TX  ");
-                    u2s(ni.tx_pkts, &mut nb);
-                    scat(&mut ln, &nb);
-                    trixie_irongfx::fx_text(&mut fxs, 10, sy + 4, ln.as_ptr(), col, 0x1A1E26);
-                }
-            }
             drawn_valid = true;
             drawn_ncpus = ncpus;
             drawn_total = total_pct;

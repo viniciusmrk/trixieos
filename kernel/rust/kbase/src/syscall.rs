@@ -3269,6 +3269,11 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 let r = crate::net::net_ping((*f).rdi as u32, (*f).rsi as u32);
                 if r < 0 { (-1i64) as u64 } else { r as u64 }
             }
+            123 => {
+                // net_dhcp_user(mode): cliente DHCP em userspace assume (1) ou devolve (0)
+                let r = crate::net::net_dhcp_user((*f).rdi as u32);
+                if r != 0 { (-1i64) as u64 } else { 0 }
+            }
             _ => {
                 serial::swrite(b"[KLOG] unknown syscall\n\0".as_ptr());
                 u64::MAX

@@ -507,14 +507,18 @@ extern "C" fn logsvc_launcher() {
     serial::log_service_start();
 }
 
-extern "C" fn gputest_launcher() {
-    sched::sched_sleep_ms(9000);
-    if syscall::proc_exec(
-        b"/system/servidor-grafico/bin/gputest\0".as_ptr(),
-        core::ptr::null(),
-    ) == 0
-    {
-        serial::swrite(b"[KLOG] gputest iniciado (disco)\n\0".as_ptr());
+extern "C" fn dhcpclient_launcher() {
+    sched::sched_sleep_ms(4000);
+    if syscall::proc_exec(b"/system/servidor-grafico/bin/dhcp-client\0".as_ptr(), core::ptr::null()) == 0 {
+        serial::swrite(b"[KLOG] dhcp-client iniciado (disco)\n\0".as_ptr());
+    }
+}
+
+#[allow(dead_code)]
+extern "C" fn navegador_launcher() {
+    sched::sched_sleep_ms(16000);
+    if syscall::proc_exec(b"/system/servidor-grafico/bin/navegador\0".as_ptr(), core::ptr::null()) == 0 {
+        serial::swrite(b"[KLOG] navegador iniciado (disco)\n\0".as_ptr());
     }
 }
 
@@ -1092,7 +1096,9 @@ pub extern "C" fn kmain(magic: u32, info_addr: u32) {
                 desktop_up = true;
             }
             sched::sched_spawn(Some(logsvc_launcher), b"logsvc-launch\0".as_ptr());
-            sched::sched_spawn(Some(gputest_launcher), b"gputest-launch\0".as_ptr());
+            sched::sched_spawn(Some(dhcpclient_launcher), b"dhcp-client-launch\0".as_ptr());
+            // gputest e nettest sobem sozinhos; o navegador NAO sobe no
+            // boot: abre pela dock/terminal sob demanda.
             sched::sched_spawn(Some(nettest_launcher), b"nettest-launch\0".as_ptr());
         }
         if desktop_up {

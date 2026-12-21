@@ -1062,7 +1062,8 @@ fn bcs_init() {
 // ---------- RCS: ring de render (F1 do plano PRM/Windows) ----------
 // Legacy ring do RenderCS (vol.02c: 0x2030/34/38/3C, MI_MODE 0x209C,
 // INSTPM 0x20C0; HWS_PGA GEN7 0x4080). Nesta etapa so' o ring vivo:
-// batch = PIPE_CONTROL (vol.02b RenderCS) + MI_FLUSH_DW store ->
+// batch = PIPE_CONTROL (vol.02b RenderCS); fence = breadcrumb
+// PIPE_CONTROL QW-write no ring apos o BATCH_START (i915 Gen7) ->
 // mailbox proprio, sem tocar no caminho BCS (ready continua BCS).
 const RCS_TAIL: u32 = 0x2030;
 const RCS_HEAD: u32 = 0x2034;
@@ -1152,8 +1153,49 @@ fn rcs_ring_program() -> i32 {
     }
 }
 
-/// Self-test do ring RCS: PIPE_CONTROL (stall + RT flush) +
-/// MI_FLUSH_DW store seq=1 no mailbox RCS. 0 = ring vivo.
+// PIPE_CONTROL Gen7 (GFX_OP_PIPE_CONTROL(4) do i915): header +
+// 3 dwords. O codigo antigo usava 0x7A000003 (pacote de 5 dwords)
+// com so' 3 seguindo: a instrucao seguinte era consumida como dado
+// do pacote e o batch dessincronizava (HEAD parava no BATCH_START,
+// FAULT=0, mailbox intocado — o sintoma do self-test/quad no HW).
+const PC_HDR: u32 = 0x7A00_0002;
+const PC_CS_STALL: u32 = 1 << 20;
+const PC_RT_FLUSH: u32 = 1 << 12;
+const PC_DEPTH_FLUSH: u32 = 1 << 0;
+const PC_DC_FLUSH: u32 = 1 << 5;
+const PC_FLUSH_EN: u32 = 1 << 7;
+const PC_QW_WRITE: u32 = 1 << 14;
+const PC_GLOBAL_GTT_IVB: u32 = 1 << 24;
+static mut RCS_SEQ: u32 = 0;
+
+fn rcs_next_seq() -> u32 {
+    unsafe {
+        RCS_SEQ = RCS_SEQ.wrapping_add(1);
+        if RCS_SEQ == 0 {
+            RCS_SEQ = 1;
+        }
+        RCS_SEQ
+    }
+}
+
+/// Breadcrumb do ring RCS (i915 gen7_emit_breadcrumb_rcs): depois do
+/// MI_BATCH_BUFFER_START, um PIPE_CONTROL com post-sync QW write no
+/// mailbox. MI_FLUSH_DW NAO serve no RCS: o PRM o lista como
+/// "All except Render" — no render quem faz fence e' PIPE_CONTROL.
+unsafe fn rcs_emit_breadcrumb(ring: *mut u32, off_dw: usize, seq: u32) {
+    unsafe {
+        ring.add(off_dw).write_volatile(PC_HDR);
+        ring.add(off_dw + 1).write_volatile(
+            PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH | PC_FLUSH_EN | PC_QW_WRITE
+                | PC_GLOBAL_GTT_IVB | PC_CS_STALL,
+        );
+        ring.add(off_dw + 2).write_volatile(RCS_MAILBOX_GGTT);
+        ring.add(off_dw + 3).write_volatile(seq);
+    }
+}
+
+/// Self-test do ring RCS: batch com PIPE_CONTROL (stall+flush) +
+/// BBE; fence = breadcrumb PIPE_CONTROL do ring. 0 = ring vivo.
 fn rcs_self_test() -> i32 {
     unsafe {
         let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
@@ -1161,28 +1203,26 @@ fn rcs_self_test() -> i32 {
         let batch = core::ptr::addr_of_mut!(RCS_BATCH) as *mut u32;
         mb.write_volatile(0);
         clflush_range(mb as *const u8, 8);
-        // batch (secure, GGTT): PIPE_CONTROL + MI_FLUSH_DW store + END
-        batch.add(0).write_volatile(0x7A00_0003); // PIPE_CONTROL len=3
-        batch.add(1).write_volatile((1u32 << 20) | (1u32 << 12)); // CS stall + RT flush
+        let seq = rcs_next_seq();
+        // batch (secure, GGTT): PIPE_CONTROL + MI_BATCH_BUFFER_END
+        batch.add(0).write_volatile(PC_HDR);
+        batch.add(1).write_volatile(PC_CS_STALL | PC_RT_FLUSH);
         batch.add(2).write_volatile(0);
         batch.add(3).write_volatile(0);
-        batch.add(4).write_volatile(0x1304_4002); // MI_FLUSH_DW PostSync store QW
-        batch.add(5).write_volatile(RCS_MAILBOX_GGTT | (1u32 << 2));
-        batch.add(6).write_volatile(1);
-        batch.add(7).write_volatile(0);
-        batch.add(8).write_volatile(0x0500_0000); // MI_BATCH_BUFFER_END
+        batch.add(4).write_volatile(0x0500_0000); // MI_BATCH_BUFFER_END
         clflush_range(batch as *const u8, 64);
-        // ring: MI_BATCH_BUFFER_START (secure GGTT, bit8=0) em append
-        let roff = rcs_ring_reserve(8);
+        // ring: BATCH_START (secure GGTT) + breadcrumb, em append
+        let roff = rcs_ring_reserve(24);
         ring.add((roff / 4) as usize).write_volatile(0x1880_0000);
         ring.add((roff / 4 + 1) as usize).write_volatile(RCS_BATCH_GGTT);
-        clflush_range(ring as *const u8, 64);
+        rcs_emit_breadcrumb(ring, (roff / 4 + 2) as usize, seq);
+        clflush_range(ring.add((roff / 4) as usize) as *const u8, 24);
         sfence();
-        wr(RCS_TAIL, roff + 8);
+        wr(RCS_TAIL, roff + 24);
         let t0 = rdtsc();
         loop {
             clflush_range(mb as *const u8, 4);
-            if mb.read_volatile() == 1 {
+            if mb.read_volatile() == seq {
                 return 0;
             }
             if rdtsc().wrapping_sub(t0) > 300_000_000 {
@@ -1459,26 +1499,34 @@ fn rcs_quad_test() -> i32 {
         sfence();
 
         // ---- dispara pelo ring (append apos o self-test) ----
-        // PIPE_CONTROL antes do batch (flush_render do igt: stall +
-        // flush limpa estado stale do pipeline antes do 3D).
+        // Ring: PIPE_CONTROL pre (stall+flush) + BATCH_START +
+        // breadcrumb (fence no mailbox). Conclusao pelo mailbox;
+        // o pixel do RT e' a verificacao do desenho.
         let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
-        let roff = rcs_ring_reserve(24);
-        ring.add((roff / 4) as usize).write_volatile(0x7A00_0003);
-        ring.add((roff / 4 + 1) as usize).write_volatile((1u32 << 20) | (1u32 << 12));
+        let mb = core::ptr::addr_of_mut!(RCS_MAILBOX) as *mut u32;
+        let seq = rcs_next_seq();
+        let roff = rcs_ring_reserve(40);
+        ring.add((roff / 4) as usize).write_volatile(PC_HDR);
+        ring.add((roff / 4 + 1) as usize).write_volatile(PC_CS_STALL | PC_RT_FLUSH);
         ring.add((roff / 4 + 2) as usize).write_volatile(0);
         ring.add((roff / 4 + 3) as usize).write_volatile(0);
         ring.add((roff / 4 + 4) as usize).write_volatile(0x1880_0000);
         ring.add((roff / 4 + 5) as usize).write_volatile(bbase);
-        clflush_range(ring as *const u8, 64);
+        rcs_emit_breadcrumb(ring, (roff / 4 + 6) as usize, seq);
+        clflush_range(ring.add((roff / 4) as usize) as *const u8, 40);
         sfence();
-        wr(RCS_TAIL, roff + 24);
-        // conclusao: pixel do RT (BR do quad = amarelo)
+        wr(RCS_TAIL, roff + 40);
+        // conclusao: breadcrumb do ring; pixel do RT (BR = amarelo)
         let center = rt.add((32 * 128 + 32) as usize);
         let t0 = rdtsc();
         loop {
-            clflush_range(center as *const u8, 4);
-            if center.read_volatile() & 0x00FF_FFFF == 0x00FF_FF00 {
-                return 0;
+            clflush_range(mb as *const u8, 4);
+            if mb.read_volatile() == seq {
+                clflush_range(center as *const u8, 4);
+                if center.read_volatile() & 0x00FF_FFFF == 0x00FF_FF00 {
+                    return 0;
+                }
+                break;
             }
             if rdtsc().wrapping_sub(t0) > 600_000_000 {
                 break;
@@ -1486,19 +1534,21 @@ fn rcs_quad_test() -> i32 {
             pause();
         }
         clflush_range(center as *const u8, 4);
-        sl2(b"[KLOG] IGPU: RCS quad diag HEAD=\\0");
+        sl2(b"[KLOG] IGPU: RCS quad diag HEAD=\0");
         shex(rd(RCS_HEAD));
-        sl2(b" TAIL=\\0");
+        sl2(b" TAIL=\0");
         shex(rd(RCS_TAIL));
-        sl2(b" FAULT=\\0");
+        sl2(b" FAULT=\0");
         shex(rd(RCS_FAULT));
-        sl2(b" INSTPM=\\0");
+        sl2(b" INSTPM=\0");
         shex(rd(RCS_INSTPM));
-        sl2(b" RTtl=\\0");
+        sl2(b" RTtl=\0");
         shex(rt.read_volatile());
-        sl2(b" RTbr=\\0");
+        sl2(b" RTbr=\0");
         shex(center.read_volatile());
-        sl2(b"\\n\\0");
+        sl2(b" mb=\0");
+        shex(mb.read_volatile());
+        sl2(b"\n\0");
         -1
     }
 }
@@ -1675,27 +1725,26 @@ fn rcs_draw_quad_impl(
         emit(batch, &mut o, 0x0500_0000);
         clflush_range(batch as *const u8, 8192);
         sfence();
-        // ring: PIPE_CONTROL (flush pre-batch, como o igt) +
-        // BATCH_START + PIPE_CONTROL (stall ate o flush do batch),
-        // em append no offset corrente do HEAD.
+        // ring: PIPE_CONTROL pre (stall+flush) + BATCH_START +
+        // breadcrumb PIPE_CONTROL (fence no mailbox), em append.
         let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
+        let mb = core::ptr::addr_of_mut!(RCS_MAILBOX) as *mut u32;
+        let seq = rcs_next_seq();
         let roff = rcs_ring_reserve(40);
-        ring.add((roff / 4) as usize).write_volatile(0x7A00_0003);
-        ring.add((roff / 4 + 1) as usize).write_volatile((1u32 << 20) | (1u32 << 12));
+        ring.add((roff / 4) as usize).write_volatile(PC_HDR);
+        ring.add((roff / 4 + 1) as usize).write_volatile(PC_CS_STALL | PC_RT_FLUSH);
         ring.add((roff / 4 + 2) as usize).write_volatile(0);
         ring.add((roff / 4 + 3) as usize).write_volatile(0);
         ring.add((roff / 4 + 4) as usize).write_volatile(0x1880_0000);
         ring.add((roff / 4 + 5) as usize).write_volatile(bbase);
-        ring.add((roff / 4 + 6) as usize).write_volatile(0x7A00_0003);
-        ring.add((roff / 4 + 7) as usize).write_volatile((1u32 << 20) | (1u32 << 12));
-        ring.add((roff / 4 + 8) as usize).write_volatile(0);
-        ring.add((roff / 4 + 9) as usize).write_volatile(0);
-        clflush_range(ring as *const u8, 64);
+        rcs_emit_breadcrumb(ring, (roff / 4 + 6) as usize, seq);
+        clflush_range(ring.add((roff / 4) as usize) as *const u8, 40);
         sfence();
         wr(RCS_TAIL, roff + 40);
         let t0 = rdtsc();
         loop {
-            if rd(RCS_HEAD) & 0x3FFF == (roff + 40) & 0x3FFF {
+            clflush_range(mb as *const u8, 4);
+            if mb.read_volatile() == seq {
                 return 0;
             }
             if rdtsc().wrapping_sub(t0) > 600_000_000 {

@@ -65,6 +65,8 @@ cp user/rust/server/target/x86_64-unknown-none/release/servidor-grafico "$STAGE/
 (cd user/rust/logsvc && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/logsvc falhou" >&2; exit 1; }
 cp user/rust/logsvc/target/x86_64-unknown-none/release/logsvc "$STAGE/system/servidor-grafico/bin/logsvc"
+# dhcp-client: cliente DHCP em userspace, roda como servico no boot.
+build_app_rs dhcpclient dhcp-client "$STAGE/system/servidor-grafico/bin/dhcp-client"
 # gputest: bateria da API IronGFX (roda 1x/boot, veredito no boot.log).
 (cd user/rust/gputest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/gputest falhou" >&2; exit 1; }
