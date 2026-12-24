@@ -805,13 +805,18 @@ fn scan_dock_apps(rows: &mut [DockRow; 16]) -> i32 {
     }
 }
 
-const COL_BG: u32 = 0x14171D;
-const COL_PANEL: u32 = 0x1B1F27;
-const COL_TEXT: u32 = 0xE8EDF3;
-const COL_DIM: u32 = 0x8892A0;
-const COL_ACCENT: u32 = 0x2B7FFF;
-const COL_GREEN: u32 = 0x34C759;
-const COL_LINE: u32 = 0x2A3038;
+// Paleta unica (tokens de user/rust/ironui/src/theme.rs)
+const COL_BG: u32 = 0x1E1E2E; // th::BG
+const COL_PANEL: u32 = 0x232831; // th::PANEL
+const COL_TEXT: u32 = 0xEAF0FA; // th::TEXT
+const COL_DIM: u32 = 0xAAB4C2; // th::TEXT_DIM
+const COL_ACCENT: u32 = 0x4DA3FF; // th::ACCENT
+const COL_GREEN: u32 = 0x4CAF50; // th::OK
+const COL_LINE: u32 = 0x3A4A66; // th::BORDER
+const COL_HOVER: u32 = 0x343B47; // th::HOVER
+const COL_SURFACE2: u32 = 0x232E45; // th::SURFACE2
+const COL_INPUT_BG: u32 = 0x171B22; // th::INPUT_BG
+const COL_SIDEBAR: u32 = 0x181B21; // th::SIDEBAR_BG
 
 const ZERO_SURFACE: FxSurface = FxSurface {
     base: core::ptr::null_mut(),
@@ -848,8 +853,8 @@ const ZERO_SURFACE: FxSurface = FxSurface {
 
 fn spec_row(fxs: &mut FxSurface, y: i32, label: &[u8], value: &[u8]) {
     unsafe {
-        trixie_irongfx::fx_text(fxs, 196, y, label.as_ptr(), COL_DIM, COL_BG);
-        trixie_irongfx::fx_text(fxs, 330, y, value.as_ptr(), COL_TEXT, COL_BG);
+        trixie_irongfx::fx_text_scaled(fxs, 220, y, label.as_ptr(), COL_DIM, COL_BG, 1);
+        trixie_irongfx::fx_text_scaled(fxs, 330, y, value.as_ptr(), COL_TEXT, COL_BG, 1);
     }
 }
 
@@ -1335,18 +1340,18 @@ pub extern "C" fn _start() -> ! {
             have_hash = true;
 
             trixie_irongfx::fx_fill(&mut fxs, 0, 0, w, h, COL_BG);
-            trixie_irongfx::fx_fill(&mut fxs, 0, 0, 176, h, COL_PANEL);
-            trixie_irongfx::fx_text_scaled(&mut fxs, 14, 4, b"Config\0".as_ptr(), 0x7FB3FF, COL_PANEL, 2);
+            trixie_irongfx::fx_fill(&mut fxs, 0, 0, 176, h, COL_SIDEBAR);
+            trixie_irongfx::fx_text_scaled(&mut fxs, 14, 4, b"Config\0".as_ptr(), COL_ACCENT, COL_PANEL, 2);
             trixie_irongfx::fx_fill(&mut fxs, 14, 42, 148, 2, COL_ACCENT);
             for i in 0..6 {
                 let ny = 56 + i * 44;
-                let mut bgc = if tab == i as i32 { 0x2B5EA8 } else { COL_PANEL };
-                let fg = if tab == i as i32 { 0xFFFFFF } else { COL_DIM };
+                let mut bgc = if tab == i as i32 { COL_ACCENT } else { COL_PANEL };
+                let fg = if tab == i as i32 { COL_TEXT } else { COL_DIM };
                 if hov == 100 + i as i32 && tab != i as i32 {
-                    bgc = 0x252B35;
+                    bgc = COL_HOVER;
                 }
                 trixie_irongfx::fx_fill(&mut fxs, 10, ny, 156, 38, bgc);
-                let ic = if tab == i as i32 { 0xFFFFFF } else { COL_DIM };
+                let ic = if tab == i as i32 { COL_TEXT } else { COL_DIM };
                 if i == 0 {
                     trixie_irongfx::fx_rect(&mut fxs, 18, ny + 10, 18, 13, ic);
                     trixie_irongfx::fx_fill(&mut fxs, 25, ny + 23, 4, 4, ic);
@@ -1378,9 +1383,9 @@ pub extern "C" fn _start() -> ! {
                             trixie_irongfx::fx_fill(&mut fxs, 27 - hw, ny + 15 + dy, hw * 2 + 1, 1, ic);
                         }
                     }
-                    trixie_irongfx::fx_text(&mut fxs, 25, ny + 11, b"i\0".as_ptr(), ic, bgc);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 25, ny + 11, b"i\0".as_ptr(), ic, bgc, 1);
                 }
-                trixie_irongfx::fx_text(&mut fxs, 44, ny + 14, tab_names[i as usize].as_ptr(), fg, bgc);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 44, ny + 14, tab_names[i as usize].as_ptr(), fg, bgc, 1);
             }
             trixie_irongfx::fx_fill(&mut fxs, 176, 0, 1, h, COL_LINE);
             let mut y = 84i32;
@@ -1410,15 +1415,15 @@ pub extern "C" fn _start() -> ! {
                     scat(&mut ln, &nb);
                     scat(&mut ln, b")\0");
                 }
-                trixie_irongfx::fx_text(&mut fxs, 196, y, ln.as_ptr(), COL_TEXT, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, ln.as_ptr(), COL_TEXT, COL_BG, 1);
                 y += 22;
                 ln = [0u8; 200];
                 scat(&mut ln, b"GPU: \0");
                 scat(&mut ln, &gpu_model);
-                trixie_irongfx::fx_text(&mut fxs, 196, y, ln.as_ptr(), COL_DIM, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, ln.as_ptr(), COL_DIM, COL_BG, 1);
                 y += 34;
-                trixie_irongfx::fx_text(&mut fxs, 196, track_y - 20, b"Brilho do painel\0".as_ptr(), COL_TEXT, COL_BG);
-                let track_col = if bright >= 0 { COL_PANEL } else { 0x1A1E26 };
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, track_y - 20, b"Brilho do painel\0".as_ptr(), COL_TEXT, COL_BG, 1);
+                let track_col = if bright >= 0 { COL_PANEL } else { COL_BG };
                 trixie_irongfx::fx_fill(&mut fxs, track_x - 38, track_y - 6, 26, 22, COL_PANEL);
                 trixie_irongfx::fx_rect(
                     &mut fxs,
@@ -1428,14 +1433,7 @@ pub extern "C" fn _start() -> ! {
                     22,
                     if hov == 210 { COL_ACCENT } else { COL_LINE },
                 );
-                trixie_irongfx::fx_text(
-                    &mut fxs,
-                    track_x - 29,
-                    track_y - 2,
-                    b"-\0".as_ptr(),
-                    if bright >= 0 { COL_TEXT } else { COL_DIM },
-                    COL_PANEL,
-                );
+                trixie_irongfx::fx_text_scaled(&mut fxs, track_x - 29, track_y - 2, b"-\0".as_ptr(), if bright >= 0 { COL_TEXT } else { COL_DIM }, COL_PANEL, 1);
                 trixie_irongfx::fx_fill(&mut fxs, track_x + track_w + 12, track_y - 6, 26, 22, COL_PANEL);
                 trixie_irongfx::fx_rect(
                     &mut fxs,
@@ -1445,14 +1443,7 @@ pub extern "C" fn _start() -> ! {
                     22,
                     if hov == 211 { COL_ACCENT } else { COL_LINE },
                 );
-                trixie_irongfx::fx_text(
-                    &mut fxs,
-                    track_x + track_w + 21,
-                    track_y - 2,
-                    b"+\0".as_ptr(),
-                    if bright >= 0 { COL_TEXT } else { COL_DIM },
-                    COL_PANEL,
-                );
+                trixie_irongfx::fx_text_scaled(&mut fxs, track_x + track_w + 21, track_y - 2, b"+\0".as_ptr(), if bright >= 0 { COL_TEXT } else { COL_DIM }, COL_PANEL, 1);
                 trixie_irongfx::fx_fill(&mut fxs, track_x, track_y, track_w, 10, track_col);
                 if bright >= 0 {
                     let fillw = track_w * bright / 100;
@@ -1461,7 +1452,7 @@ pub extern "C" fn _start() -> ! {
                     if kx < track_x {
                         kx = track_x;
                     }
-                    trixie_irongfx::fx_fill(&mut fxs, kx, track_y - 4, 10, 18, 0xFFFFFF);
+                    trixie_irongfx::fx_fill(&mut fxs, kx, track_y - 4, 10, 18, COL_TEXT);
                 }
                 ln = [0u8; 200];
                 if bright >= 0 {
@@ -1471,43 +1462,15 @@ pub extern "C" fn _start() -> ! {
                 } else {
                     scat(&mut ln, b"-\0");
                 }
-                trixie_irongfx::fx_text(
-                    &mut fxs,
-                    track_x + track_w + 46,
-                    track_y + 2,
-                    ln.as_ptr(),
-                    if bright >= 0 { COL_GREEN } else { COL_DIM },
-                    COL_BG,
-                );
+                trixie_irongfx::fx_text_scaled(&mut fxs, track_x + track_w + 46, track_y + 2, ln.as_ptr(), if bright >= 0 { COL_GREEN } else { COL_DIM }, COL_BG, 1);
                 y = track_y + 36;
                 if bright >= 0 {
-                    trixie_irongfx::fx_text(
-                        &mut fxs,
-                        196,
-                        y,
-                        b"Arraste o controle ou use as teclas + e -\0".as_ptr(),
-                        COL_DIM,
-                        COL_BG,
-                    );
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Arraste o controle ou use as teclas + e -\0".as_ptr(), COL_DIM, COL_BG, 1);
                 } else {
-                    trixie_irongfx::fx_text(
-                        &mut fxs,
-                        196,
-                        y,
-                        b"Brilho: nao suportado neste hardware\0".as_ptr(),
-                        COL_DIM,
-                        COL_BG,
-                    );
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Brilho: nao suportado neste hardware\0".as_ptr(), COL_DIM, COL_BG, 1);
                 }
                 y += 22;
-                trixie_irongfx::fx_text(
-                    &mut fxs,
-                    196,
-                    y,
-                    b"Modo de video: GOP herdado (modesetting pendente)\0".as_ptr(),
-                    COL_DIM,
-                    COL_BG,
-                );
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Modo de video: GOP herdado (modesetting pendente)\0".as_ptr(), COL_DIM, COL_BG, 1);
                 {
                     let tog_y = y + 24;
                     trixie_irongfx::fx_fill(&mut fxs, 196, tog_y, 20, 20, COL_PANEL);
@@ -1522,22 +1485,8 @@ pub extern "C" fn _start() -> ! {
                     if shadows_on {
                         trixie_irongfx::fx_fill(&mut fxs, 200, tog_y + 4, 12, 12, COL_ACCENT);
                     }
-                    trixie_irongfx::fx_text(
-                        &mut fxs,
-                        224,
-                        tog_y + 5,
-                        b"Sombras das janelas e menus\0".as_ptr(),
-                        COL_TEXT,
-                        COL_BG,
-                    );
-                    trixie_irongfx::fx_text(
-                        &mut fxs,
-                        224,
-                        tog_y + 24,
-                        b"Aplica na hora, sem reiniciar\0".as_ptr(),
-                        COL_DIM,
-                        COL_BG,
-                    );
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 224, tog_y + 5, b"Sombras das janelas e menus\0".as_ptr(), COL_TEXT, COL_BG, 1);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 224, tog_y + 24, b"Aplica na hora, sem reiniciar\0".as_ptr(), COL_DIM, COL_BG, 1);
                 }
             } else if tab == 1 {
                 y -= scr_row * 20;
@@ -1547,17 +1496,10 @@ pub extern "C" fn _start() -> ! {
                 u2s(dock_n as u32, &mut nb);
                 scat(&mut ln, &nb);
                 scat(&mut ln, b" app(s)\0");
-                trixie_irongfx::fx_text(&mut fxs, 372, y, ln.as_ptr(), COL_DIM, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 372, y, ln.as_ptr(), COL_DIM, COL_BG, 1);
                 y += 26;
                 if dock_n == 0 {
-                    trixie_irongfx::fx_text(
-                        &mut fxs,
-                        196,
-                        y,
-                        b"Nenhum app encontrado em /aplicativos.\0".as_ptr(),
-                        COL_DIM,
-                        COL_BG,
-                    );
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Nenhum app encontrado em /aplicativos.\0".as_ptr(), COL_DIM, COL_BG, 1);
                 }
                 for i in 0..dock_n as usize {
                     if y >= h - 40 {
@@ -1570,8 +1512,8 @@ pub extern "C" fn _start() -> ! {
                         } else {
                             trixie_irongfx::fx_fill(&mut fxs, bx, by, 14, 14, COL_ACCENT);
                             for d in 0..8 {
-                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, 0xFFFFFF);
-                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, 0xFFFFFF);
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, COL_TEXT);
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, COL_TEXT);
                             }
                         }
                     }
@@ -1591,35 +1533,14 @@ pub extern "C" fn _start() -> ! {
                     y += 20;
                 }
                 y += 6;
-                trixie_irongfx::fx_text(
-                    &mut fxs,
-                    196,
-                    y,
-                    b"Desmarcar oculta o app do dock (salva em dock.cfg).\0".as_ptr(),
-                    COL_DIM,
-                    COL_BG,
-                );
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Desmarcar oculta o app do dock (salva em dock.cfg).\0".as_ptr(), COL_DIM, COL_BG, 1);
             } else if tab == 2 {
                 trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Rede\0".as_ptr(), COL_ACCENT, COL_BG, 2);
                 y += 26;
                 if n_nets == 0 {
-                    trixie_irongfx::fx_text(
-                        &mut fxs,
-                        196,
-                        y,
-                        b"Nenhuma interface de rede detectada no PCI.\0".as_ptr(),
-                        COL_DIM,
-                        COL_BG,
-                    );
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Nenhuma interface de rede detectada no PCI.\0".as_ptr(), COL_DIM, COL_BG, 1);
                 } else {
-                    trixie_irongfx::fx_text(
-                        &mut fxs,
-                        196,
-                        y,
-                        b"Dispositivo        Barramento     IRQ\0".as_ptr(),
-                        COL_DIM,
-                        COL_BG,
-                    );
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Dispositivo        Barramento     IRQ\0".as_ptr(), COL_DIM, COL_BG, 1);
                     y += 20;
                     for i in 0..n_nets as usize {
                         let mut h1 = [0u8; 8];
@@ -1642,7 +1563,7 @@ pub extern "C" fn _start() -> ! {
                         scat(&mut ln, b"   IRQ \0");
                         u2s(nets[i].irq as u32, &mut nb);
                         scat(&mut ln, &nb);
-                        trixie_irongfx::fx_text(&mut fxs, 196, y, ln.as_ptr(), COL_TEXT, COL_BG);
+                        trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, ln.as_ptr(), COL_TEXT, COL_BG, 1);
                         y += 20;
                     }
                 }
@@ -1659,27 +1580,20 @@ pub extern "C" fn _start() -> ! {
                     if ni.link == 0 {
                         scat(&mut ln, b"  link down\0");
                     }
-                    trixie_irongfx::fx_text(&mut fxs, 196, y, ln.as_ptr(), COL_TEXT, COL_BG);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, ln.as_ptr(), COL_TEXT, COL_BG, 1);
                 }
                 y += 24;
                 NET_BTN_Y = y;
                 {
-                    let m = if sys_net_ip_info().dhcp != 0 { 0x2B5EA8 } else { COL_PANEL };
+                    let m = if sys_net_ip_info().dhcp != 0 { COL_ACCENT } else { COL_PANEL };
                     trixie_irongfx::fx_fill_rounded(&mut fxs, 196, y, 62, 22, 5, m);
-                    trixie_irongfx::fx_text(&mut fxs, 208, y + 3, b"DHCP\0".as_ptr(), 0xFFFFFF, m);
-                    let m2 = if sys_net_ip_info().dhcp == 0 { 0x2B5EA8 } else { COL_PANEL };
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 208, y + 3, b"DHCP\0".as_ptr(), COL_TEXT, m, 1);
+                    let m2 = if sys_net_ip_info().dhcp == 0 { COL_ACCENT } else { COL_PANEL };
                     trixie_irongfx::fx_fill_rounded(&mut fxs, 266, y, 70, 22, 5, m2);
-                    trixie_irongfx::fx_text(&mut fxs, 274, y + 3, b"Manual\0".as_ptr(), 0xFFFFFF, m2);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 274, y + 3, b"Manual\0".as_ptr(), COL_TEXT, m2, 1);
                 }
                 y += 30;
-                trixie_irongfx::fx_text(
-                    &mut fxs,
-                    196,
-                    y,
-                    b"Mascara, gateway e DNS abaixo; clique num campo p/ editar.\0".as_ptr(),
-                    COL_DIM,
-                    COL_BG,
-                );
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Mascara, gateway e DNS abaixo; clique num campo p/ editar.\0".as_ptr(), COL_DIM, COL_BG, 1);
                 {
                     let ni = sys_net_ip_info();
                     let vals = [ni.ip, ni.mask, ni.gw, ni.dns, ni.dns2];
@@ -1688,10 +1602,10 @@ pub extern "C" fn _start() -> ! {
                     NET_FIELD_Y = y;
                     for fi in 0..5usize {
                         let fy = y + (fi as i32) * 26;
-                        trixie_irongfx::fx_text(&mut fxs, 196, fy + 2, labels[fi].as_ptr(), COL_TEXT, COL_BG);
+                        trixie_irongfx::fx_text_scaled(&mut fxs, 220, fy + 2, labels[fi].as_ptr(), COL_TEXT, COL_BG, 1);
                         let dhcp_on = sys_net_ip_info().dhcp != 0;
-                        let boxc = if EDIT_SEL == fi as i32 { 0x2B5EA8 } else if dhcp_on { COL_DIM } else { COL_PANEL };
-                        trixie_irongfx::fx_fill_rounded(&mut fxs, 268, fy, 170, 21, 4, 0xFFFFFF);
+                        let boxc = if EDIT_SEL == fi as i32 { COL_ACCENT } else if dhcp_on { COL_DIM } else { COL_PANEL };
+                        trixie_irongfx::fx_fill_rounded(&mut fxs, 268, fy, 170, 21, 4, COL_INPUT_BG);
                         trixie_irongfx::fx_fill(&mut fxs, 268, fy + 20, 170, 1, boxc);
                         let mut tb = [0u8; 18];
                         let tn = if EDIT_SEL == fi as i32 || !dhcp_on {
@@ -1703,14 +1617,14 @@ pub extern "C" fn _start() -> ! {
                             ip_to_buf(vals[fi], &mut tb)
                         };
                         tb[tn] = 0;
-                        trixie_irongfx::fx_text(&mut fxs, 274, fy + 2, tb.as_ptr(), 0x111111, 0xFFFFFF);
+                        trixie_irongfx::fx_text_scaled(&mut fxs, 274, fy + 2, tb.as_ptr(), COL_TEXT, COL_INPUT_BG, 1);
                         if EDIT_SEL == fi as i32 {
-                            trixie_irongfx::fx_fill(&mut fxs, 274 + (tn as i32) * 8, fy + 2, 1, 16, 0x111111);
+                            trixie_irongfx::fx_fill(&mut fxs, 274 + (tn as i32) * 8, fy + 2, 1, 16, COL_DIM);
                         }
                     }
                     y = NET_FIELD_Y + 5 * 26 + 4;
-                    trixie_irongfx::fx_fill_rounded(&mut fxs, 196, y, 76, 22, 5, 0x2E7D32);
-                    trixie_irongfx::fx_text(&mut fxs, 208, y + 3, b"Aplicar\0".as_ptr(), 0xFFFFFF, 0x2E7D32);
+                    trixie_irongfx::fx_fill_rounded(&mut fxs, 196, y, 76, 22, 5, COL_GREEN);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 208, y + 3, b"Aplicar\0".as_ptr(), COL_TEXT, COL_GREEN, 1);
                 }
                 y += 30;
             } else if tab == 3 {
@@ -1722,7 +1636,7 @@ pub extern "C" fn _start() -> ! {
                 cur[cn] = 0;
                 scat(&mut ln, b"Agora: \0");
                 scat(&mut ln, &cur);
-                trixie_irongfx::fx_text(&mut fxs, 196, DT_Y0 + 8, ln.as_ptr(), COL_TEXT, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, DT_Y0 + 8, ln.as_ptr(), COL_TEXT, COL_BG, 1);
                 ln = [0u8; 200];
                 let tz = sc(128, 0, 0, 0, 0, 0, 0) as i32;
                 let tzh = tz / 3600;
@@ -1733,36 +1647,36 @@ pub extern "C" fn _start() -> ! {
                 u2s(tv as u32, &mut nb);
                 scat(&mut ln, &nb);
                 if tz == -3 * 3600 { scat(&mut ln, b" (Brasilia - padrao)\0"); }
-                trixie_irongfx::fx_text(&mut fxs, 196, DT_Y0 + 26, ln.as_ptr(), COL_TEXT, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, DT_Y0 + 26, ln.as_ptr(), COL_TEXT, COL_BG, 1);
 
                 let row = DT_Y0 + 44;
                 let blabels: [&[u8]; 4] = [b"-1h\0", b"+1h\0", b"-1min\0", b"+1min\0"];
                 for k in 0..4usize {
                     let bx = 196 + (k as i32) * 62;
-                    let col = if inr(mx, my, bx, row, 54, 22) { 0x3A6FB0 } else { 0x2B5EA8 };
+                    let col = if inr(mx, my, bx, row, 54, 22) { COL_ACCENT } else { COL_ACCENT };
                     trixie_irongfx::fx_fill_rounded(&mut fxs, bx, row, 54, 22, 5, col);
-                    trixie_irongfx::fx_text(&mut fxs, bx + 8, row + 3, blabels[k].as_ptr(), 0xFFFFFF, col);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, bx + 8, row + 3, blabels[k].as_ptr(), COL_TEXT, col, 1);
                 }
                 let nrow = DT_Y0 + 76;
-                let ncol = if inr(mx, my, 196, nrow, 208, 22) { 0x2E7D5A } else { 0x2E7D32 };
+                let ncol = if inr(mx, my, 196, nrow, 208, 22) { COL_SURFACE2 } else { COL_GREEN };
                 trixie_irongfx::fx_fill_rounded(&mut fxs, 196, nrow, 208, 22, 5, ncol);
-                trixie_irongfx::fx_text(&mut fxs, 208, nrow + 3, b"Sincronizar NTP (pool.ntp.br)\0".as_ptr(), 0xFFFFFF, ncol);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 208, nrow + 3, b"Sincronizar NTP (pool.ntp.br)\0".as_ptr(), COL_TEXT, ncol, 1);
                 if DT_MSG_LEN > 0 {
                     let mut m = [0u8; 82];
                     m[..DT_MSG_LEN].copy_from_slice(&DT_MSG[..DT_MSG_LEN]);
                     m[DT_MSG_LEN] = 0;
-                    trixie_irongfx::fx_text(&mut fxs, 196, DT_Y0 + 102, m.as_ptr(), COL_DIM, COL_BG);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, DT_Y0 + 102, m.as_ptr(), COL_DIM, COL_BG, 1);
                 }
                 let trow = DT_Y0 + 118;
-                if inr(mx, my, 196, trow, 26, 22) { trixie_irongfx::fx_fill_rounded(&mut fxs, 196, trow, 26, 22, 5, 0x3A6FB0); }
+                if inr(mx, my, 196, trow, 26, 22) { trixie_irongfx::fx_fill_rounded(&mut fxs, 196, trow, 26, 22, 5, COL_ACCENT); }
                 else { trixie_irongfx::fx_fill_rounded(&mut fxs, 196, trow, 26, 22, 5, COL_PANEL); }
-                trixie_irongfx::fx_text(&mut fxs, 206, trow + 3, b"-\0".as_ptr(), 0xFFFFFF, COL_PANEL);
-                if inr(mx, my, 228, trow, 26, 22) { trixie_irongfx::fx_fill_rounded(&mut fxs, 228, trow, 26, 22, 5, 0x3A6FB0); }
+                trixie_irongfx::fx_text_scaled(&mut fxs, 206, trow + 3, b"-\0".as_ptr(), COL_TEXT, COL_PANEL, 1);
+                if inr(mx, my, 228, trow, 26, 22) { trixie_irongfx::fx_fill_rounded(&mut fxs, 228, trow, 26, 22, 5, COL_ACCENT); }
                 else { trixie_irongfx::fx_fill_rounded(&mut fxs, 228, trow, 26, 22, 5, COL_PANEL); }
-                trixie_irongfx::fx_text(&mut fxs, 238, trow + 3, b"+\0".as_ptr(), 0xFFFFFF, COL_PANEL);
-                let bcol = if inr(mx, my, 266, trow, 84, 22) { 0x3A6FB0 } else { COL_PANEL };
+                trixie_irongfx::fx_text_scaled(&mut fxs, 238, trow + 3, b"+\0".as_ptr(), COL_TEXT, COL_PANEL, 1);
+                let bcol = if inr(mx, my, 266, trow, 84, 22) { COL_ACCENT } else { COL_PANEL };
                 trixie_irongfx::fx_fill_rounded(&mut fxs, 266, trow, 84, 22, 5, bcol);
-                trixie_irongfx::fx_text(&mut fxs, 272, trow + 3, b"Brasilia\0".as_ptr(), 0xFFFFFF, bcol);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 272, trow + 3, b"Brasilia\0".as_ptr(), COL_TEXT, bcol, 1);
             } else if tab == 4 {
                 y -= scr_row * 20;
                 trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Inicializacao\0".as_ptr(), COL_ACCENT, COL_BG, 2);
@@ -1771,17 +1685,10 @@ pub extern "C" fn _start() -> ! {
                 u2s(dock_n as u32, &mut nb);
                 scat(&mut ln, &nb);
                 scat(&mut ln, b" app(s)\0");
-                trixie_irongfx::fx_text(&mut fxs, 424, y, ln.as_ptr(), COL_DIM, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 424, y, ln.as_ptr(), COL_DIM, COL_BG, 1);
                 y += 26;
                 if dock_n == 0 {
-                    trixie_irongfx::fx_text(
-                        &mut fxs,
-                        196,
-                        y,
-                        b"Nenhum app encontrado em /aplicativos.\0".as_ptr(),
-                        COL_DIM,
-                        COL_BG,
-                    );
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Nenhum app encontrado em /aplicativos.\0".as_ptr(), COL_DIM, COL_BG, 1);
                 }
                 for i in 0..dock_n as usize {
                     if y >= h - 40 {
@@ -1792,8 +1699,8 @@ pub extern "C" fn _start() -> ! {
                         if autostart_on[i] {
                             trixie_irongfx::fx_fill(&mut fxs, bx, by, 14, 14, COL_ACCENT);
                             for d in 0..8 {
-                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, 0xFFFFFF);
-                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, 0xFFFFFF);
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, COL_TEXT);
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, COL_TEXT);
                             }
                         } else {
                             trixie_irongfx::fx_rect(&mut fxs, bx, by, 14, 14, COL_DIM);
@@ -1815,24 +1722,17 @@ pub extern "C" fn _start() -> ! {
                     y += 20;
                 }
                 y += 6;
-                trixie_irongfx::fx_text(
-                    &mut fxs,
-                    196,
-                    y,
-                    b"Marcados abrem sozinhos ao iniciar a sessao.\0".as_ptr(),
-                    COL_DIM,
-                    COL_BG,
-                );
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Marcados abrem sozinhos ao iniciar a sessao.\0".as_ptr(), COL_DIM, COL_BG, 1);
                 // botao Adicionar (seletor de apps)
                 let ay = 26 + (dock_n as i32) * 20 + 46;
-                let bcol = if inr(mx, my, 196, ay, 210, 22) { 0x3A6FB0 } else { 0x2E7D5A };
+                let bcol = if inr(mx, my, 196, ay, 210, 22) { COL_ACCENT } else { COL_SURFACE2 };
                 trixie_irongfx::fx_fill_rounded(&mut fxs, 196, ay, 210, 22, 5, bcol);
-                trixie_irongfx::fx_text_scaled(&mut fxs, 208, ay + 3, b"Adicionar caminho\0".as_ptr(), 0xFFFFFF, bcol, 1);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 208, ay + 3, b"Adicionar caminho\0".as_ptr(), COL_TEXT, bcol, 1);
             } else {
                 y -= scr_row * 20;
                 trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Sobre\0".as_ptr(), COL_ACCENT, COL_BG, 2);
                 y += 26;
-                trixie_irongfx::fx_text(&mut fxs, 196, y, b"Sistema\0".as_ptr(), COL_DIM, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Sistema\0".as_ptr(), COL_DIM, COL_BG, 1);
                 y += 20;
                 ln = [0u8; 200];
                 scat(&mut ln, b"TrixieOS BUILD #\0");
@@ -1841,7 +1741,7 @@ pub extern "C" fn _start() -> ! {
                 y += 20;
                 spec_row(&mut fxs, y, b"Kernel\0", b"x86_64\0");
                 y += 28;
-                trixie_irongfx::fx_text(&mut fxs, 196, y, b"Hardware\0".as_ptr(), COL_DIM, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Hardware\0".as_ptr(), COL_DIM, COL_BG, 1);
                 y += 20;
                 spec_row(&mut fxs, y, b"CPU\0", &cpu_model);
                 y += 20;
@@ -1887,7 +1787,7 @@ pub extern "C" fn _start() -> ! {
                 }
                 spec_row(&mut fxs, y, b"Memoria de video\0", &ln);
                 y += 28;
-                trixie_irongfx::fx_text(&mut fxs, 196, y, b"Graficos\0".as_ptr(), COL_DIM, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Graficos\0".as_ptr(), COL_DIM, COL_BG, 1);
                 y += 20;
                 // API grafica: detectada automaticamente pelos caps do IronGFX
                 let mut api_ln = [0u8; 200];
@@ -1924,12 +1824,12 @@ pub extern "C" fn _start() -> ! {
                 y += 20;
                 spec_row(&mut fxs, y, b"Modo de video\0", b"GOP herdado\0");
                 y += 28;
-                trixie_irongfx::fx_text(&mut fxs, 196, y, b"Configuracoes v1.0\0".as_ptr(), COL_DIM, COL_BG);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Configuracoes v1.0\0".as_ptr(), COL_DIM, COL_BG, 1);
             }
 
             trixie_irongfx::fx_reset_clip(&mut fxs);
             if (tab == 1 || tab == 4 || tab == 5) && max_row > 0 {
-                trixie_irongfx::fx_fill(&mut fxs, w - 16, sb_track_y, 10, sb_track_h, 0x1F242E);
+                trixie_irongfx::fx_fill(&mut fxs, w - 16, sb_track_y, 10, sb_track_h, COL_LINE);
                 trixie_irongfx::fx_fill(
                     &mut fxs,
                     w - 16,
@@ -1945,8 +1845,8 @@ pub extern "C" fn _start() -> ! {
                 let y0 = (h - 200) / 2;
                 trixie_irongfx::fx_fill_rounded(&mut fxs, x0, y0, mw, 200, 8, COL_PANEL);
                 trixie_irongfx::fx_rect(&mut fxs, x0, y0, mw, 200, COL_ACCENT);
-                trixie_irongfx::fx_fill(&mut fxs, x0, y0, mw, 28, 0x2B5EA8);
-                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 12, y0 + 8, b"Escolher executavel\0".as_ptr(), COL_TEXT, 0x2B5EA8, 1);
+                trixie_irongfx::fx_fill(&mut fxs, x0, y0, mw, 28, COL_ACCENT);
+                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 12, y0 + 8, b"Escolher executavel\0".as_ptr(), COL_TEXT, COL_ACCENT, 1);
                 trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 14, y0 + 44, b"Selecione um app (clique para adicionar):\0".as_ptr(), COL_DIM, COL_PANEL, 1);
                 for i in 0..dock_n as usize {
                     let ry = y0 + 60 + (i as i32) * 20;
@@ -1959,8 +1859,8 @@ pub extern "C" fn _start() -> ! {
                         if autostart_on[i] {
                             trixie_irongfx::fx_fill(&mut fxs, bx, by, 14, 14, COL_ACCENT);
                             for d in 0..8 {
-                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, 0xFFFFFF);
-                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, 0xFFFFFF);
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, COL_TEXT);
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, COL_TEXT);
                             }
                         } else {
                             trixie_irongfx::fx_rect(&mut fxs, bx, by, 14, 14, COL_DIM);

@@ -34,6 +34,8 @@ cantos arredondados, sem sombras por padrão).
   (`TITLEBAR`).
 - **Linhas de lista**: altura 20; checkbox 14×14; alinhamento:
   checkbox em `(196, y+1)`, título em `(220, y)`, caminho em `(376, y)`.
+- **Textos de info/labels** (fora das linhas de lista): também começam em
+  `x=220` (mesma coluna do título), para não sobrepor o checkbox.
 - **Botões**: `fx_fill_rounded` com raio 5; hover muda a cor
   (ex.: `0x2E7D5A` normal, `0x3A6FB0` no hover).
 
