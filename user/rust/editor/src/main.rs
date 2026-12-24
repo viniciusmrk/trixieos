@@ -17,33 +17,13 @@ const K_PGUP: i32 = 0x86;
 const K_PGDN: i32 = 0x87;
 const K_DEL: i32 = 0x88;
 
-// ---------- syscalls ----------
-#[inline(always)]
-unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
-    let ret: i64;
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") n => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            in("r10") a4,
-            in("r8") a5,
-            in("r9") a6,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-unsafe fn sys_exit() -> ! {
-    unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
-    loop {
-        unsafe { asm!("hlt") }
-    }
-}
+// ---------- syscalls (IronUI) ----------
+pub use ironui::sc;
+unsafe fn sys_exit() -> ! { ironui::sys_exit() }
+
+extern crate alloc;
+#[global_allocator]
+static GLOBAL_ALLOC: ironui::heap::SbrkAlloc = ironui::heap::SbrkAlloc;
 #[repr(C)]
 struct FbInfo {
     w: u32,
@@ -54,20 +34,9 @@ struct FbInfo {
 unsafe fn sys_fb_info(o: &mut FbInfo) -> i64 {
     unsafe { sc(10, o as *mut FbInfo as i64, 0, 0, 0, 0, 0) }
 }
-#[repr(C)]
-struct AppEvent {
-    ty: i32,
-    key: i32,
-    mx: i32,
-    my: i32,
-    mb: i32,
-}
-unsafe fn sys_get_event(e: &mut AppEvent) -> i64 {
-    unsafe { sc(16, e as *mut AppEvent as i64, 0, 0, 0, 0, 0) }
-}
-unsafe fn sys_sleep(ms: i64) {
-    unsafe { sc(17, ms, 0, 0, 0, 0, 0) };
-}
+use ironui::Event as AppEvent;
+unsafe fn sys_get_event(e: &mut AppEvent) -> i64 { unsafe { ironui::sys_get_event(e) } }
+unsafe fn sys_sleep(ms: i64) { unsafe { ironui::sys_sleep(ms) }; }
 unsafe fn sys_ticks() -> i64 {
     unsafe { sc(18, 0, 0, 0, 0, 0, 0) }
 }

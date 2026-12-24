@@ -2671,7 +2671,7 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 let c = FxCaps2 {
                     abi_major: 1,
-                    abi_minor: 2,
+                    abi_minor: 5,
                     engines,
                     max_queues: FX_QUEUE_MAX,
                     max_surf_w: 8192,
@@ -3273,6 +3273,20 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 // net_dhcp_user(mode): cliente DHCP em userspace assume (1) ou devolve (0)
                 let r = crate::net::net_dhcp_user((*f).rdi as u32);
                 if r != 0 { (-1i64) as u64 } else { 0 }
+            }
+            126 => {
+                // time_set_epoch(utc): ajusta relogio (persiste no RTC)
+                crate::timer::timer_set_epoch((*f).rdi);
+                0
+            }
+            127 => {
+                // time_set_tz(offset_secs): fuso de exibicao
+                crate::timer::timer_set_tz((*f).rdi as i32);
+                0
+            }
+            128 => {
+                // time_get_tz() -> offset em segundos
+                crate::timer::timer_get_tz() as i64 as u64
             }
             _ => {
                 serial::swrite(b"[KLOG] unknown syscall\n\0".as_ptr());

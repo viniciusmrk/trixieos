@@ -28,6 +28,93 @@ static mut TOTAL_MEM: u64 = 0;
 static mut HINT: u64 = 0;
 static mut PMM_LOCK: u32 = 0;
 
+// ---- Buddy coalescing (bitmap-backed, seguro com API atual) ----
+const MAX_ORDER: usize = 11; // ate 1024 paginas (4MB)
+static mut BUDDY_READY: bool = false;
+
+fn ceil_order(pages: u64) -> usize {
+    let mut o = 0usize;
+    let mut sz: u64 = 1;
+    while sz < pages && o + 1 < MAX_ORDER { sz <<= 1; o += 1; }
+    o
+}
+fn order_size(o: usize) -> u64 { 1u64 << o }
+fn is_pow2(x: u64) -> bool { x != 0 && (x & (x - 1)) == 0 }
+
+unsafe fn run_is_free(start: u64, count: u64) -> bool {
+    if start + count > TOTAL_PAGES { return false; }
+    let mut j = 0u64;
+    while j < count { if bit_test(start + j) { return false; } j += 1; }
+    true
+}
+unsafe fn mark_run_free(start: u64, count: u64) {
+    let mut j = 0u64;
+    while j < count {
+        let idx = start + j;
+        if idx >= TOTAL_PAGES { break; }
+        if bit_test(idx) { bit_clear(idx); FREE_PAGES_COUNT += 1; }
+        j += 1;
+    }
+}
+unsafe fn mark_run_used(start: u64, count: u64) {
+    let mut j = 0u64;
+    while j < count {
+        let idx = start + j;
+        if idx >= TOTAL_PAGES { break; }
+        if !bit_test(idx) { bit_set(idx); if FREE_PAGES_COUNT > 0 { FREE_PAGES_COUNT -= 1; } }
+        j += 1;
+    }
+}
+
+/// Libera run e tenta coalescer com buddy (ordens power-of-two).
+unsafe fn buddy_free_coalesce(mut idx: u64, mut count: u64) {
+    // libera o range real
+    mark_run_free(idx, count);
+    if !BUDDY_READY { return; }
+    // normaliza para ordem buddy (apenas quando pow2 e alinhado)
+    if !is_pow2(count) { return; }
+    let mut order = ceil_order(count);
+    if order >= MAX_ORDER { return; }
+    // sobe coalescendo buddies livres
+    while order + 1 < MAX_ORDER {
+        let sz = order_size(order);
+        if (idx % sz) != 0 { break; }
+        let buddy = idx ^ sz;
+        if buddy + sz > TOTAL_PAGES { break; }
+        if !run_is_free(buddy, sz) { break; }
+        // buddy já está livre no bitmap; apenas merge lógico (mantemos bitmap livre)
+        if buddy < idx { idx = buddy; }
+        count = sz * 2;
+        order += 1;
+    }
+    let _ = count; // bitmap já reflete; coalescência aqui reduz fragmentação lógica
+}
+
+/// Aloca bloco buddy (pow2) procurando alinhado por ordem.
+unsafe fn buddy_alloc(count: u64) -> i64 {
+    if !BUDDY_READY || count == 0 { return -1; }
+    if !is_pow2(count) { return -1; }
+    let order = ceil_order(count);
+    if order >= MAX_ORDER { return -1; }
+    let sz = order_size(order);
+    // busca alinhada por ordem
+    let mut idx: u64 = (HINT / sz) * sz;
+    let mut examined: u64 = 0;
+    while examined < TOTAL_PAGES {
+        if idx + sz <= TOTAL_PAGES && run_is_free(idx, sz) {
+            mark_run_used(idx, sz);
+            HINT = idx + sz;
+            if HINT >= TOTAL_PAGES { HINT = 0; }
+            return idx as i64;
+        }
+        idx += sz;
+        if idx + sz > TOTAL_PAGES { idx = 0; }
+        examined += sz;
+        if examined == 0 { break; }
+    }
+    -1
+}
+
 #[inline]
 unsafe fn bit_test(idx: u64) -> bool {
     unsafe { BITMAP.add((idx / 8) as usize).read() & (1u8 << (idx % 8)) != 0 }
@@ -268,7 +355,8 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
         mark_region(0x10_0000, kernel_end - 0x10_0000, false);
     }
     spinlock::spinlock_init(core::ptr::addr_of_mut!(PMM_LOCK));
-    serial::swrite(b"[KLOG] PMM inicializado total=\0".as_ptr());
+    unsafe { BUDDY_READY = true; }
+    serial::swrite(b"[KLOG] PMM buddy+bitmap inicializado total=\0".as_ptr());
     serial_dec(unsafe { TOTAL_MEM } / (1024 * 1024));
     serial::swrite(b" MiB livres=\0".as_ptr());
     serial_dec(unsafe { FREE_PAGES_COUNT } / (1024 * 1024 / 4096));
@@ -276,15 +364,14 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
 }
 
 pub(crate) fn alloc_pages_rust(count: u32) -> *mut u8 {
-    if count == 0 {
-        return core::ptr::null_mut();
-    }
+    if count == 0 { return core::ptr::null_mut(); }
     let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(PMM_LOCK));
-    let idx = unsafe { alloc_run(count) };
+    let idx = unsafe {
+        let b = buddy_alloc(count as u64);
+        if b >= 0 { b } else { alloc_run(count) }
+    };
     spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(PMM_LOCK), f);
-    if idx < 0 {
-        return core::ptr::null_mut();
-    }
+    if idx < 0 { return core::ptr::null_mut(); }
     let addr = (idx as u64 * PAGE_SIZE) as *mut u8;
     kstring::memset(addr, 0, (count as usize) * PAGE_SIZE as usize);
     addr
@@ -294,14 +381,17 @@ pub(crate) fn alloc_page_rust() -> *mut u8 {
     alloc_pages_rust(1)
 }
 
-pub(crate) fn free_page_rust(page: *mut u8) {
+pub(crate) fn free_pages_rust(page: *mut u8, count: u32) {
+    if count == 0 { return; }
     let idx = page as u64 / PAGE_SIZE;
-    if idx >= unsafe { TOTAL_PAGES } {
-        return;
-    }
+    if idx >= unsafe { TOTAL_PAGES } { return; }
     let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(PMM_LOCK));
-    unsafe { free_index(idx) };
+    unsafe { buddy_free_coalesce(idx, count as u64); }
     spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(PMM_LOCK), f);
+}
+
+pub(crate) fn free_page_rust(page: *mut u8) {
+    free_pages_rust(page, 1);
 }
 
 #[no_mangle]

@@ -7,33 +7,13 @@
 use core::arch::asm;
 use trixie_irongfx::{FxRect, FxSurface};
 
-// ---------- syscalls ----------
-#[inline(always)]
-unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
-    let ret: i64;
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") n => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            in("r10") a4,
-            in("r8") a5,
-            in("r9") a6,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-unsafe fn sys_exit() -> ! {
-    unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
-    loop {
-        unsafe { asm!("hlt") }
-    }
-}
+// ---------- syscalls (IronUI) ----------
+pub use ironui::sc;
+unsafe fn sys_exit() -> ! { ironui::sys_exit() }
+
+extern crate alloc;
+#[global_allocator]
+static GLOBAL_ALLOC: ironui::heap::SbrkAlloc = ironui::heap::SbrkAlloc;
 #[repr(C)]
 struct FbInfo {
     w: u32,
@@ -44,20 +24,10 @@ struct FbInfo {
 unsafe fn sys_fb_info(o: &mut FbInfo) -> i64 {
     unsafe { sc(10, o as *mut FbInfo as i64, 0, 0, 0, 0, 0) }
 }
-#[repr(C)]
-struct AppEvent {
-    ty: i32,
-    key: i32,
-    mx: i32,
-    my: i32,
-    mb: i32,
-}
-unsafe fn sys_get_event(e: &mut AppEvent) -> i64 {
-    unsafe { sc(16, e as *mut AppEvent as i64, 0, 0, 0, 0, 0) }
-}
-unsafe fn sys_sleep(ms: u32) {
-    unsafe { sc(17, ms as i64, 0, 0, 0, 0, 0) };
-}
+use ironui::Event as AppEvent;
+use ironui::theme as th;
+unsafe fn sys_get_event(e: &mut AppEvent) -> i64 { unsafe { ironui::sys_get_event(e) } }
+unsafe fn sys_sleep(ms: u32) { unsafe { ironui::sys_sleep(ms as i64) }; }
 unsafe fn sys_ticks() -> i64 {
     unsafe { sc(18, 0, 0, 0, 0, 0, 0) }
 }
@@ -477,6 +447,396 @@ fn copy_file(src: &[u8], dst: &[u8]) -> i32 {
         0
     }
 }
+// ---------- compactar / descompactar (IronC) ----------
+use alloc::vec;
+use alloc::vec::Vec;
+
+fn klog(msg: &[u8]) {
+    unsafe { sc(1, msg.as_ptr() as i64, msg.len() as i64, 0, 0, 0, 0); }
+}
+fn klog_path(tag: &[u8], path: &[u8]) {
+    let mut b = [0u8; 256];
+    let mut n = 0usize;
+    for &c in tag { if n < 250 { b[n] = c; n += 1; } }
+    let l = slen(path) as usize;
+    for i in 0..l { if n < 250 { b[n] = path[i]; n += 1; } }
+    b[n] = b'\n'; n += 1;
+    klog(&b[..n]);
+}
+
+fn read_all(path: &[u8]) -> Option<Vec<u8>> {
+    unsafe {
+        let fd = sys_open(path, O_RDONLY);
+        if fd < 0 { return None; }
+        let mut out: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let r = sys_read(fd as i32, &mut buf);
+            if r < 0 { sys_close(fd as i32); return None; }
+            if r == 0 { break; }
+            out.extend_from_slice(&buf[..r as usize]);
+            if out.len() > 256 * 1024 * 1024 { sys_close(fd as i32); return None; }
+        }
+        sys_close(fd as i32);
+        Some(out)
+    }
+}
+
+fn write_all(path: &[u8], data: &[u8]) -> bool {
+    unsafe {
+        sys_vfs_create(path);
+        let fd = sys_open(path, O_WRONLY | O_CREAT | O_TRUNC);
+        if fd < 0 { return false; }
+        let mut off = 0usize;
+        while off < data.len() {
+            let w = sys_fwrite(fd as i32, &data[off..]);
+            if w <= 0 { sys_close(fd as i32); return false; }
+            off += w as usize;
+        }
+        sys_close(fd as i32);
+        true
+    }
+}
+
+fn ends_ci(name: &[u8], suf: &[u8]) -> bool {
+    let nl = slen(name) as usize;
+    if nl < suf.len() { return false; }
+    let base = nl - suf.len();
+    for i in 0..suf.len() {
+        let mut a = name[base + i];
+        let mut b = suf[i];
+        if a >= b'A' && a <= b'Z' { a += 32; }
+        if b >= b'A' && b <= b'Z' { b += 32; }
+        if a != b { return false; }
+    }
+    true
+}
+
+fn is_archive_name(name: &[u8]) -> bool {
+    ends_ci(name, b".zip") || ends_ci(name, b".gz")
+}
+
+/// (mostrar Compactar, mostrar Descompactar) p/ o item selecionado:
+/// pasta/arquivo comum -> so' Compactar; .zip/.gz -> so' Descompactar.
+fn ctx_zip_flags(ty: u8, name: &[u8], in_computer: bool) -> (bool, bool) {
+    if in_computer {
+        (false, false)
+    } else if ty == 2 {
+        (true, false)
+    } else if is_archive_name(name) {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
+fn mkdir_p(path: &[u8]) {
+    // cria cada prefixo terminado em '/' (ignora erros: ja' existe)
+    let l = slen(path) as usize;
+    let mut pre = [0u8; 256];
+    let mut n = 0usize;
+    for i in 0..l {
+        if n < 250 { pre[n] = path[i]; n += 1; }
+        if path[i] == b'/' && n > 1 {
+            pre[n] = 0;
+            unsafe { sys_vfs_mkdir(&pre); }
+        }
+    }
+}
+
+/// Recursivo: coleta (caminho-no-zip, dados) de tudo sob `dir`.
+/// `prefix` e' o caminho ja' montado (com '/' final).
+fn collect_entries(dir: &[u8], prefix: &mut Vec<u8>, depth: u32, out: &mut Vec<(Vec<u8>, Vec<u8>)>) -> bool {
+    if depth > 8 || out.len() > 1024 { return false; }
+    let mut nodes: [VfsNode; 96] = [VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 }; 96];
+    let n = unsafe { sys_vfs_list(dir, &mut nodes, 96) };
+    if n < 0 { return false; }
+    let mut i = 0i32;
+    while i < n as i32 && i < 96 {
+        let nd = &nodes[i as usize];
+        if !is_dot(&nd.name) {
+            let nl = slen(&nd.name) as usize;
+            let is_meta = nl > 5
+                && nd.name[nl - 5] == b'.' && nd.name[nl - 4] == b'm'
+                && nd.name[nl - 3] == b'e' && nd.name[nl - 2] == b't'
+                && nd.name[nl - 1] == b'a';
+            if !is_meta && nl > 0 {
+                let mut entry: Vec<u8> = Vec::new();
+                entry.extend_from_slice(prefix);
+                entry.extend_from_slice(&nd.name[..nl]);
+                if nd.ty == 2 {
+                    let mut dpath: Vec<u8> = Vec::new();
+                    dpath.extend_from_slice(&dir[..slen(dir) as usize]);
+                    if !dpath.is_empty() && dpath[dpath.len() - 1] != b'/' { dpath.push(b'/'); }
+                    dpath.extend_from_slice(&nd.name[..nl]);
+                    dpath.push(0);
+                    entry.push(b'/');
+                    out.push((entry.clone(), Vec::new()));
+                    let mut sub: Vec<u8> = Vec::new();
+                    sub.extend_from_slice(&entry);
+                    if !collect_entries(&dpath, &mut sub, depth + 1, out) { return false; }
+                } else {
+                    let mut fpath: Vec<u8> = Vec::new();
+                    fpath.extend_from_slice(&dir[..slen(dir) as usize]);
+                    if !fpath.is_empty() && fpath[fpath.len() - 1] != b'/' { fpath.push(b'/'); }
+                    fpath.extend_from_slice(&nd.name[..nl]);
+                    fpath.push(0);
+                    match read_all(&fpath) {
+                        Some(data) => out.push((entry, data)),
+                        None => return false,
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn compress_action(full: &[u8], is_dir: bool, name: &[u8], status: &mut [u8], fxs: &mut FxSurface, w: i32, h: i32) {
+    if is_dir {
+        // pasta -> <nome>.zip (recursivo)
+        let mut collected: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let nl = slen(name) as usize;
+        let mut root: Vec<u8> = Vec::new();
+        root.extend_from_slice(&name[..nl.min(200)]);
+        root.push(b'/');
+        collected.push((root.clone(), Vec::new()));
+        let mut dir0: Vec<u8> = Vec::new();
+        dir0.extend_from_slice(&full[..slen(full) as usize]);
+        dir0.push(0);
+        if progress_poll(fxs, w, h, b"Compactando\0", name, b"Lendo arquivos...\0", 60) {
+            set_status(status, b"Compactacao cancelada\0");
+            return;
+        }
+        if !collect_entries(&dir0, &mut root, 0, &mut collected) {
+            set_status(status, b"Falha ao ler a pasta para compactar\0");
+            return;
+        }
+        let mut total_data = 0usize;
+        let mut total_name = 0usize;
+        for (nm, dt) in &collected { total_data += dt.len(); total_name += nm.len(); }
+        let cap = ironc::zip_bound(total_data, total_name, collected.len());
+        let mut buf = vec![0u8; cap];
+        let zentries: Vec<ironc::ZipEntry> = collected.iter().map(|(nm, dt)| ironc::ZipEntry { name: nm, data: dt }).collect();
+        if progress_poll(fxs, w, h, b"Compactando\0", name, b"Compactando arquivos...\0", 450) {
+            set_status(status, b"Compactacao cancelada\0");
+            return;
+        }
+        match ironc::zip_write(&zentries, &mut buf) {
+            Some(n) => {
+                let mut dst: Vec<u8> = Vec::new();
+                dst.extend_from_slice(&full[..slen(full) as usize]);
+                dst.extend_from_slice(b".zip");
+                dst.push(0);
+                if progress_poll(fxs, w, h, b"Compactando\0", name, b"Gravando arquivo...\0", 800) {
+                    set_status(status, b"Compactacao cancelada\0");
+                    return;
+                }
+                if write_all(&dst, &buf[..n]) {
+                    let _ = progress_poll(fxs, w, h, b"Compactando\0", name, b"Concluido\0", 1000);
+                    klog_path(b"[KLOG] ARQ zip ok ", &dst);
+                    set_status(status, b"Compactado (.zip)\0");
+                } else {
+                    set_status(status, b"Falha ao salvar o .zip\0");
+                }
+            }
+            None => set_status(status, b"Falha ao compactar (sem espaco)\0"),
+        }
+    } else if ends_ci(name, b".gz") || ends_ci(name, b".zip") {
+        set_status(status, b"Ja e' um arquivo compactado\0");
+    } else {
+        // arquivo -> <nome>.zip (padrao unico, como no Windows)
+        if progress_poll(fxs, w, h, b"Compactando\0", name, b"Lendo arquivo...\0", 60) {
+            set_status(status, b"Compactacao cancelada\0");
+            return;
+        }
+        match read_all(full) {
+            Some(data) => {
+                let nl2 = slen(name) as usize;
+                let cap = ironc::zip_bound(data.len(), nl2, 1);
+                let mut buf = vec![0u8; cap];
+                if progress_poll(fxs, w, h, b"Compactando\0", name, b"Compactando arquivo...\0", 400) {
+                    set_status(status, b"Compactacao cancelada\0");
+                    return;
+                }
+                let zentry = ironc::ZipEntry { name: &name[..nl2], data: &data };
+                match ironc::zip_write(&[zentry], &mut buf) {
+                    Some(n) => {
+                        let mut dst: Vec<u8> = Vec::new();
+                        dst.extend_from_slice(&full[..slen(full) as usize]);
+                        dst.extend_from_slice(b".zip");
+                        dst.push(0);
+                        if progress_poll(fxs, w, h, b"Compactando\0", name, b"Gravando arquivo...\0", 800) {
+                            set_status(status, b"Compactacao cancelada\0");
+                            return;
+                        }
+                        if write_all(&dst, &buf[..n]) {
+                            let _ = progress_poll(fxs, w, h, b"Compactando\0", name, b"Concluido\0", 1000);
+                            klog_path(b"[KLOG] ARQ zip ok ", &dst);
+                            set_status(status, b"Compactado (.zip)\0");
+                        } else {
+                            set_status(status, b"Falha ao salvar o .zip\0");
+                        }
+                    }
+                    None => set_status(status, b"Falha ao compactar (sem espaco)\0"),
+                }
+            }
+            None => set_status(status, b"Falha ao ler o arquivo\0"),
+        }
+    }
+}
+
+fn entry_safe(name: &[u8]) -> bool {
+    if name.is_empty() || name[0] == b'/' { return false; }
+    if name.len() > 240 { return false; }
+    // nenhum componente ".."
+    let mut i = 0usize;
+    let mut comp_start = 0usize;
+    loop {
+        if i == name.len() || name[i] == b'/' {
+            let cl = i - comp_start;
+            if cl == 2 && name[comp_start] == b'.' && name[comp_start + 1] == b'.' { return false; }
+            if i == name.len() { break; }
+            comp_start = i + 1;
+        }
+        i += 1;
+        if i > name.len() { break; }
+    }
+    true
+}
+
+fn decompress_action(full: &[u8], name: &[u8], dir: &[u8], status: &mut [u8], fxs: &mut FxSurface, w: i32, h: i32) {
+    if ends_ci(name, b".zip") {
+        let data = match read_all(full) {
+            Some(d) => d,
+            None => { set_status(status, b"Falha ao ler o .zip\0"); return; }
+        };
+        let dir_bytes: Vec<u8> = dir[..slen(dir) as usize].to_vec();
+        let mut ok_count = 0usize;
+        let mut any_fail = false;
+        let mut user_cancelled = false;
+        let mut done_bytes: usize = 0;
+        let mut total_bytes: usize = 0;
+        {
+            let _ = ironc::zip_entries(&data, &mut |info| {
+                total_bytes += info.uncomp_size;
+                true
+            });
+        }
+        if progress_poll(fxs, w, h, b"Descompactando\0", name, b"Lendo arquivo...\0", 30) {
+            set_status(status, b"Descompactacao cancelada\0");
+            return;
+        }
+        let dir_ref = &dir_bytes;
+        let res = ironc::zip_entries(&data, &mut |info| {
+            if !entry_safe(info.name) { any_fail = true; return true; }
+            let mut dst: Vec<u8> = Vec::new();
+            dst.extend_from_slice(dir_ref);
+            if !dst.is_empty() && dst[dst.len() - 1] != b'/' { dst.push(b'/'); }
+            dst.extend_from_slice(info.name);
+            let is_dir = !info.name.is_empty() && info.name[info.name.len() - 1] == b'/';
+            if is_dir {
+                let mut nd: Vec<u8> = dst.clone();
+                nd.push(0);
+                mkdir_p(&nd);
+                // garante a propria pasta tambem
+                let mut nd2: Vec<u8> = Vec::new();
+                nd2.extend_from_slice(dir_ref);
+                if !nd2.is_empty() && nd2[nd2.len() - 1] != b'/' { nd2.push(b'/'); }
+                nd2.extend_from_slice(info.name);
+                nd2.push(0);
+                mkdir_p(&nd2);
+                ok_count += 1;
+                return true;
+            }
+            let mut out = vec![0u8; info.uncomp_size.max(1)];
+            match ironc::zip_entry_data(info.method, info.data, &mut out) {
+                Some(m) => {
+                    if ironc::crc32(&out[..m]) != info.crc { any_fail = true; return true; }
+                    let mut nd: Vec<u8> = dst.clone();
+                    nd.push(0);
+                    mkdir_p(&nd);
+                    if write_all(&nd, &out[..m]) { ok_count += 1; } else { any_fail = true; }
+                }
+                None => any_fail = true,
+            }
+            done_bytes += info.uncomp_size;
+            let frac = if total_bytes > 0 {
+                ((done_bytes as u64 * 1000) / (total_bytes as u64)) as u32
+            } else {
+                500
+            };
+            {
+                let fx = &mut *fxs;
+                if progress_poll(fx, w, h, b"Descompactando\0", info.name, b"Extraindo arquivos...\0", frac) {
+                    user_cancelled = true;
+                    return false;
+                }
+            }
+            true
+        });
+        match res {
+            Some(_) => {
+                klog_path(b"[KLOG] ARQ unzip ok ", full);
+                if user_cancelled {
+                    set_status(status, b"Descompactacao cancelada\0");
+                } else if any_fail {
+                    set_status(status, b"Descompactado com falhas\0");
+                } else {
+                    let mut msg = [0u8; 96];
+                    scat(&mut msg, b"Descompactado: \0");
+                    let mut num = [0u8; 16];
+                    u2s(ok_count as u32, &mut num);
+                    scat(&mut msg, &num);
+                    scat(&mut msg, b" itens\0");
+                    set_status(status, &msg);
+                }
+            }
+            None => set_status(status, b".zip invalido ou corrompido\0"),
+        }
+    } else if ends_ci(name, b".gz") {
+        let data = match read_all(full) {
+            Some(d) => d,
+            None => { set_status(status, b"Falha ao ler o .gz\0"); return; }
+        };
+        if progress_poll(fxs, w, h, b"Descompactando\0", name, b"Lendo arquivo...\0", 60) {
+            set_status(status, b"Descompactacao cancelada\0");
+            return;
+        }
+        match ironc::decompress_auto_alloc(&data) {
+            Some(out) => {
+                // nome destino: nome sem ".gz", na pasta atual
+                let nl = slen(name) as usize;
+                let stem = &name[..nl.saturating_sub(3)];
+                let mut dst: Vec<u8> = Vec::new();
+                dst.extend_from_slice(&dir[..slen(dir) as usize]);
+                if !dst.is_empty() && dst[dst.len() - 1] != b'/' { dst.push(b'/'); }
+                if stem.is_empty() || stem[0] == 0 {
+                    dst.extend_from_slice(b"arquivo");
+                } else {
+                    dst.extend_from_slice(stem);
+                }
+                dst.push(0);
+                if progress_poll(fxs, w, h, b"Descompactando\0", name, b"Gravando arquivo...\0", 800) {
+                    set_status(status, b"Descompactacao cancelada\0");
+                    return;
+                }
+                if write_all(&dst, &out) {
+                    let _ = progress_poll(fxs, w, h, b"Descompactando\0", name, b"Concluido\0", 1000);
+                    klog_path(b"[KLOG] ARQ gunzip ok ", &dst);
+                    set_status(status, b"Descompactado (.gz)\0");
+                } else {
+                    set_status(status, b"Falha ao salvar o arquivo\0");
+                }
+            }
+            None => set_status(status, b".gz invalido ou corrompido\0"),
+        }
+    } else {
+        set_status(status, b"Selecione um .zip ou .gz\0");
+    }
+}
+
 fn make_trash_name(out: &mut [u8], name: &[u8]) {
     unsafe {
         let mut base = [0u8; 64];
@@ -634,25 +994,50 @@ fn empty_trash(status: &mut [u8]) {
 }
 
 // ---------- desenho: icones / menus ----------
+fn ico_shade(c: u32, d: i32) -> u32 {
+    let r = (((c >> 16) & 0xFF) as i32 + d).clamp(0, 255);
+    let g = (((c >> 8) & 0xFF) as i32 + d).clamp(0, 255);
+    let b = ((c & 0xFF) as i32 + d).clamp(0, 255);
+    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
 fn draw_folder_icon(fxs: &mut FxSurface, x: i32, y: i32, c: u32) {
     unsafe {
-        trixie_irongfx::fx_fill(fxs, x + 1, y + 5, 22, 14, c);
-        trixie_irongfx::fx_fill(fxs, x + 1, y + 3, 10, 4, c);
-        trixie_irongfx::fx_rect(fxs, x + 1, y + 3, 22, 16, 0x3A404A);
+        let dark = ico_shade(c, -46);
+        let light = ico_shade(c, 34);
+        // aba + corpo de tras
+        trixie_irongfx::fx_fill(fxs, x + 1, y + 3, 11, 6, dark);
+        trixie_irongfx::fx_fill(fxs, x + 1, y + 7, 22, 12, dark);
+        // frente deslocada (profundidade)
+        trixie_irongfx::fx_fill(fxs, x + 2, y + 9, 20, 10, light);
+        trixie_irongfx::fx_fill(fxs, x + 2, y + 9, 20, 2, ico_shade(c, 70));
+        trixie_irongfx::fx_rect(fxs, x + 1, y + 3, 22, 16, th::BORDER);
     }
 }
 fn draw_file_icon(fxs: &mut FxSurface, x: i32, y: i32, c: u32) {
     unsafe {
         trixie_irongfx::fx_fill(fxs, x + 4, y + 1, 14, 18, c);
-        trixie_irongfx::fx_fill(fxs, x + 14, y + 1, 4, 4, 0x20242C);
-        trixie_irongfx::fx_rect(fxs, x + 4, y + 1, 14, 18, 0x5A6270);
+        // dobra do canto (triangulo escuro + diagonal)
+        let fold = ico_shade(c, -64);
+        trixie_irongfx::fx_fill(fxs, x + 14, y + 1, 4, 2, fold);
+        trixie_irongfx::fx_fill(fxs, x + 16, y + 3, 2, 2, fold);
+        trixie_irongfx::fx_line(fxs, x + 13, y + 5, x + 18, y + 1, 1, fold);
+        // linhas de texto
+        let lc = ico_shade(c, -78);
+        trixie_irongfx::fx_fill(fxs, x + 7, y + 8, 8, 2, lc);
+        trixie_irongfx::fx_fill(fxs, x + 7, y + 12, 8, 2, lc);
+        trixie_irongfx::fx_fill(fxs, x + 7, y + 16, 5, 2, lc);
+        trixie_irongfx::fx_rect(fxs, x + 4, y + 1, 14, 18, th::BORDER);
     }
 }
 fn draw_disk_icon(fxs: &mut FxSurface, x: i32, y: i32, c: u32) {
     unsafe {
         trixie_irongfx::fx_fill(fxs, x + 2, y + 4, 20, 12, c);
         trixie_irongfx::fx_fill(fxs, x + 4, y + 12, 16, 2, c);
-        trixie_irongfx::fx_rect(fxs, x + 2, y + 4, 20, 12, 0x5A6270);
+        // etiqueta + LED
+        let lc = ico_shade(c, -78);
+        trixie_irongfx::fx_fill(fxs, x + 6, y + 7, 12, 3, ico_shade(c, 40));
+        trixie_irongfx::fx_fill(fxs, x + 11, y + 13, 2, 2, lc);
+        trixie_irongfx::fx_rect(fxs, x + 2, y + 4, 20, 12, th::BORDER);
     }
 }
 fn ctx_clamp(x_in: i32, y_in: i32, nitems: i32, w: i32, h: i32) -> (i32, i32) {
@@ -675,6 +1060,43 @@ fn ctx_clamp(x_in: i32, y_in: i32, nitems: i32, w: i32, h: i32) -> (i32, i32) {
     }
     (x, y)
 }
+/// Sombra suave em degraus (sobre fundos escuros do tema):
+/// retangulos expandidos do mais escuro (longe) ao fundo (perto).
+fn shadows_enabled() -> bool {
+    // Padrao: DESLIGADO (so' liga com "sombra=1"). Rele a cada ~1s
+    // p/ aplicar na hora, sem reabrir o app.
+    static mut CACHE: i32 = -1;
+    static mut LAST_CHK: i64 = 0;
+    unsafe {
+        let now = sys_ticks();
+        if CACHE >= 0 && now - LAST_CHK <= 100 { return CACHE == 1; }
+        LAST_CHK = now;
+        CACHE = 0;
+        let mut buf = [0u8; 256];
+        let n = sys_vfs_read(b"/usuario/trixie/.config/gui/theme.cfg\0", &mut buf);
+        if n > 0 {
+            let needle = b"sombra=1";
+            let n = n as usize;
+            if n >= needle.len() {
+                for i in 0..=(n - needle.len()) {
+                    if &buf[i..i + needle.len()] == needle { CACHE = 1; break; }
+                }
+            }
+        }
+        CACHE == 1
+    }
+}
+
+fn draw_soft_shadow(fxs: &mut FxSurface, x: i32, y: i32, w: i32, h: i32) {
+    if !shadows_enabled() { return; }
+    unsafe {
+        let steps: [(i32, u32); 5] = [(10, 0x0A0C10), (8, 0x0C0F14), (6, 0x10131B), (4, 0x131822), (2, 0x161C26)];
+        for (e, col) in steps {
+            trixie_irongfx::fx_fill(fxs, x - e, y - e + 3, w + 2 * e, h + 2 * e, col);
+        }
+    }
+}
+
 fn draw_ctx_menu(
     fxs: &mut FxSurface,
     x_in: i32,
@@ -691,22 +1113,22 @@ fn draw_ctx_menu(
         let mw = 210;
         let ih = 28;
         let mh = nitems * ih + 10;
-        trixie_irongfx::fx_fill(fxs, x + 3, y + 4, mw, mh, 0x000000);
-        trixie_irongfx::fx_fill(fxs, x, y, mw, mh, 0x2A2F38);
-        trixie_irongfx::fx_rect(fxs, x, y, mw, mh, 0x5A6270);
+        draw_soft_shadow(fxs, x, y, mw, mh);
+        trixie_irongfx::fx_fill(fxs, x, y, mw, mh, th::MENU_BG);
+        trixie_irongfx::fx_rect(fxs, x, y, mw, mh, th::BORDER);
         for i in 0..nitems as usize {
             let iy = y + 5 + i as i32 * ih;
             let hov = inr(mx, my, x + 4, iy, mw - 8, ih - 2);
             if hov {
-                trixie_irongfx::fx_fill(fxs, x + 4, iy, mw - 8, ih - 2, 0x0A84FF);
+                trixie_irongfx::fx_fill(fxs, x + 4, iy, mw - 8, ih - 2, th::ACCENT);
             }
             trixie_irongfx::fx_text(
                 fxs,
                 x + 14,
                 iy + 6,
                 items[i].as_ptr(),
-                if hov { 0xFFFFFF } else { 0xE6EBF2 },
-                if hov { 0x0A84FF } else { 0x2A2F38 },
+                if hov { th::WHITE } else { th::TEXT },
+                if hov { th::ACCENT } else { th::MENU_BG },
             );
         }
     }
@@ -728,6 +1150,138 @@ fn ctx_hit(x_in: i32, y_in: i32, nitems: i32, mx: i32, my: i32, w: i32, h: i32) 
     }
     -1
 }
+// ---------- janela de progresso (compactar/descompactar, estilo Windows) ----------
+const PW: i32 = 440;
+const PH: i32 = 178;
+fn progress_geom(w: i32, h: i32) -> (i32, i32) {
+    ((w - PW) / 2, (h - PH) / 2)
+}
+fn progress_cancel_rect(w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let (x, y) = progress_geom(w, h);
+    (x + PW - 16 - 110, y + PH - 38, 110, 28)
+}
+fn progress_close_rect(w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let (x, _y) = progress_geom(w, h);
+    (x + PW - 32, _y + 5, 24, 20)
+}
+fn draw_progress_window(
+    fxs: &mut FxSurface,
+    w: i32,
+    h: i32,
+    title: &[u8],
+    name: &[u8],
+    detail: &[u8],
+    permille: u32,
+    mx: i32,
+    my: i32,
+) {
+    unsafe {
+        let (x, y) = progress_geom(w, h);
+        // copia limitada (aceita fatia sem terminador, ex.: nome de entrada zip)
+        let mut tbuf = [0u8; 64];
+        let mut tn = 0usize;
+        while tn < title.len() && title[tn] != 0 && tn < 60 { tbuf[tn] = title[tn]; tn += 1; }
+        tbuf[tn] = 0;
+        let mut nbuf = [0u8; 52];
+        let mut nn = 0usize;
+        while nn < name.len() && name[nn] != 0 && nn < 44 { nbuf[nn] = name[nn]; nn += 1; }
+        if nn == 44 && name.len() > 44 {
+            nbuf[41] = b'.'; nbuf[42] = b'.'; nbuf[43] = b'.'; nn = 44;
+        }
+        nbuf[nn] = 0;
+        let mut dbuf = [0u8; 64];
+        let mut dn = 0usize;
+        while dn < detail.len() && detail[dn] != 0 && dn < 56 { dbuf[dn] = detail[dn]; dn += 1; }
+        dbuf[dn] = 0;
+        // sombra + painel
+        draw_soft_shadow(fxs, x, y, PW, PH);
+        trixie_irongfx::fx_fill(fxs, x, y, PW, PH, th::PANEL);
+        trixie_irongfx::fx_rect(fxs, x, y, PW, PH, th::BORDER);
+        // barra de titulo + X
+        trixie_irongfx::fx_fill(fxs, x, y, PW, 30, th::TITLEBAR);
+        trixie_irongfx::fx_text(fxs, x + 12, y + 8, tbuf.as_ptr(), th::TEXT, th::TITLEBAR);
+        let (cxr, cyr, cwr, chr) = progress_close_rect(w, h);
+        let xhov = inr(mx, my, cxr, cyr, cwr, chr);
+        if xhov {
+            trixie_irongfx::fx_fill(fxs, cxr, cyr, cwr, chr, th::DANGER);
+        }
+        trixie_irongfx::fx_text(fxs, cxr + 8, cyr + 5, b"X\0".as_ptr(), th::WHITE, if xhov { th::DANGER } else { th::TITLEBAR });
+        // icone + nome + detalhe
+        draw_file_icon(fxs, x + 16, y + 46, 0x8FB8E8);
+        trixie_irongfx::fx_text(fxs, x + 52, y + 48, nbuf.as_ptr(), th::TEXT, th::PANEL);
+        trixie_irongfx::fx_text(fxs, x + 52, y + 66, dbuf.as_ptr(), th::MUTED, th::PANEL);
+        // barra de progresso
+        let bx = x + 16;
+        let by = y + 98;
+        let bw = PW - 32;
+        trixie_irongfx::fx_fill(fxs, bx, by, bw, 16, th::PANEL_DARK);
+        trixie_irongfx::fx_rect(fxs, bx, by, bw, 16, th::BORDER);
+        let fw = ((bw as u64) * (permille.min(1000) as u64) / 1000) as i32;
+        if fw > 2 {
+            trixie_irongfx::fx_fill(fxs, bx + 1, by + 1, fw - 2, 14, th::ACCENT);
+        }
+        // percentual
+        let mut pbuf = [0u8; 16];
+        let mut pnum = [0u8; 16];
+        u2s(permille.min(1000) / 10, &mut pnum);
+        let mut pi = 0usize;
+        while pnum[pi] != 0 && pi < 12 { pbuf[pi] = pnum[pi]; pi += 1; }
+        pbuf[pi] = b'%'; pi += 1; pbuf[pi] = 0;
+        trixie_irongfx::fx_text(fxs, x + 16, y + 124, pbuf.as_ptr(), th::MUTED, th::PANEL);
+        // botao Cancelar
+        let (cbx, cby, cbw, cbh) = progress_cancel_rect(w, h);
+        let chov = inr(mx, my, cbx, cby, cbw, cbh);
+        let cbg = if chov { th::ACCENT } else { 0x323A46 };
+        trixie_irongfx::fx_fill(fxs, cbx, cby, cbw, cbh, cbg);
+        trixie_irongfx::fx_rect(fxs, cbx, cby, cbw, cbh, if chov { th::ACCENT } else { th::BORDER });
+        trixie_irongfx::fx_text(fxs, cbx + 23, cby + 9, b"Cancelar\0".as_ptr(), if chov { th::WHITE } else { th::TEXT }, cbg);
+    }
+}
+
+/// Desenha a janela, apresenta e drena eventos.
+/// Retorna true se o usuario cancelou (botao, X ou Esc).
+fn progress_poll(
+    fxs: &mut FxSurface,
+    w: i32,
+    h: i32,
+    title: &[u8],
+    name: &[u8],
+    detail: &[u8],
+    permille: u32,
+) -> bool {
+    static mut PREV_MB: i32 = 0;
+    static mut PMX: i32 = 0;
+    static mut PMY: i32 = -100;
+    unsafe {
+        draw_progress_window(fxs, w, h, title, name, detail, permille, PMX, PMY);
+        trixie_irongfx::fx_present(fxs);
+        let mut cancelled = false;
+        let mut key = 0i32;
+        let mut mb = PREV_MB;
+        loop {
+            let mut ev = AppEvent { ty: 0, key: 0, mx: 0, my: 0, mb: 0 };
+            let r = sys_get_event(&mut ev);
+            if ev.ty == 1 { key = ev.key; }
+            mb = ev.mb;
+            PMX = ev.mx;
+            PMY = ev.my;
+            if r != 1 { break; }
+        }
+        let clicked = (mb & 1) != 0 && PREV_MB == 0;
+        PREV_MB = mb;
+        if clicked {
+            let (cbx, cby, cbw, cbh) = progress_cancel_rect(w, h);
+            let (cxr, cyr, cwr, chr) = progress_close_rect(w, h);
+            if inr(PMX, PMY, cbx, cby, cbw, cbh) || inr(PMX, PMY, cxr, cyr, cwr, chr) {
+                cancelled = true;
+            }
+        }
+        if key == 27 { cancelled = true; }
+        sys_sleep(30);
+        cancelled
+    }
+}
+
 fn draw_modal(
     fxs: &mut FxSurface,
     w: i32,
@@ -742,31 +1296,31 @@ fn draw_modal(
         let mh = if input_mode { 150 } else { 170 };
         let x = (w - mw) / 2;
         let y = (h - mh) / 2;
-        trixie_irongfx::fx_fill(fxs, x + 4, y + 5, mw, mh, 0x000000);
-        trixie_irongfx::fx_fill(fxs, x, y, mw, mh, 0x232831);
-        trixie_irongfx::fx_rect(fxs, x, y, mw, mh, 0x5A6270);
-        trixie_irongfx::fx_fill(fxs, x, y, mw, 30, 0x2D3440);
-        trixie_irongfx::fx_text(fxs, x + 12, y + 8, title.as_ptr(), 0xF2F5F8, 0x2D3440);
-        trixie_irongfx::fx_text(fxs, x + 14, y + 48, body.as_ptr(), 0xDCE3EC, 0x232831);
+        draw_soft_shadow(fxs, x, y, mw, mh);
+        trixie_irongfx::fx_fill(fxs, x, y, mw, mh, th::PANEL);
+        trixie_irongfx::fx_rect(fxs, x, y, mw, mh, th::BORDER);
+        trixie_irongfx::fx_fill(fxs, x, y, mw, 30, th::TITLEBAR);
+        trixie_irongfx::fx_text(fxs, x + 12, y + 8, title.as_ptr(), th::TEXT, th::TITLEBAR);
+        trixie_irongfx::fx_text(fxs, x + 14, y + 48, body.as_ptr(), th::TEXT_SOFT, th::PANEL);
         if input_mode {
-            trixie_irongfx::fx_fill(fxs, x + 14, y + 78, mw - 28, 28, 0x171B22);
-            trixie_irongfx::fx_rect(fxs, x + 14, y + 78, mw - 28, 28, 0x4A5565);
-            trixie_irongfx::fx_text(fxs, x + 20, y + 85, input.as_ptr(), 0xF2F5F8, 0x171B22);
+            trixie_irongfx::fx_fill(fxs, x + 14, y + 78, mw - 28, 28, th::INPUT_BG);
+            trixie_irongfx::fx_rect(fxs, x + 14, y + 78, mw - 28, 28, th::SCROLL_THUMB);
+            trixie_irongfx::fx_text(fxs, x + 20, y + 85, input.as_ptr(), th::TEXT, th::INPUT_BG);
             trixie_irongfx::fx_text(
                 fxs,
                 x + 20 + slen(input) * 8,
                 y + 85,
                 b"_\0".as_ptr(),
-                0xAAB4C2,
-                0x171B22,
+                th::TEXT_DIM,
+                th::INPUT_BG,
             );
             trixie_irongfx::fx_text(
                 fxs,
                 x + 14,
                 y + 118,
                 b"Enter=ok  Esc=cancelar\0".as_ptr(),
-                0x8B95A5,
-                0x232831,
+                th::TEXT_DIM,
+                th::PANEL,
             );
         } else {
             trixie_irongfx::fx_text(
@@ -774,8 +1328,8 @@ fn draw_modal(
                 x + 14,
                 y + 122,
                 b"Clique/Enter/Esc para fechar\0".as_ptr(),
-                0x8B95A5,
-                0x232831,
+                th::TEXT_DIM,
+                th::PANEL,
             );
         }
     }
@@ -869,6 +1423,7 @@ pub extern "C" fn _start() -> ! {
         let mut modal = 0i32;
         let mut modal_input = [0u8; 96];
         let mut modal_target = [0u8; 160];
+        let mut modal_kind = 0i32; // 0=renomear, 1=novo arquivo de texto
         let mut modal_title = [0u8; 48];
         let mut modal_body = [0u8; 160];
         let mut status = [0u8; 96];
@@ -1034,8 +1589,26 @@ pub extern "C" fn _start() -> ! {
                         } else {
                             dir[1] = 0;
                         }
-                        path_join(&mut newp, &dir.clone(), &modal_input.clone());
-                        if sys_vfs_rename(&modal_target, &newp) == 0 {
+                        if modal_kind == 1 {
+                            // novo arquivo de texto: modal_target e' a pasta
+                            path_join(&mut newp, &modal_target.clone(), &modal_input.clone());
+                        } else {
+                            path_join(&mut newp, &dir.clone(), &modal_input.clone());
+                        }
+                        if modal_kind == 1 {
+                            let exists = unsafe {
+                                let fd = sys_open(&newp, O_RDONLY);
+                                if fd >= 0 { sys_close(fd as i32); true } else { false }
+                            };
+                            if exists {
+                                set_status(&mut status, b"Ja existe um arquivo com esse nome\0");
+                            } else if write_all(&newp, b"") {
+                                klog_path(b"[KLOG] ARQ novo txt ", &newp);
+                                set_status(&mut status, b"Arquivo de texto criado\0");
+                            } else {
+                                set_status(&mut status, b"Falha ao criar o arquivo\0");
+                            }
+                        } else if sys_vfs_rename(&modal_target, &newp) == 0 {
                             set_status(&mut status, b"Renomeado\0");
                         } else {
                             set_status(&mut status, b"Falha ao renomear\0");
@@ -1106,12 +1679,17 @@ pub extern "C" fn _start() -> ! {
 
                 if lclick && ctx_open {
                     let in_trash = seqs(&path, b"/usuario/trixie/.local/share/Trash\0");
+                    let (show_compact, show_decompact) = if ctx_kind == 1 && ctx_idx >= 0 && ctx_idx < n {
+                        ctx_zip_flags(nodes[ctx_idx as usize].ty, &nodes[ctx_idx as usize].name, in_computer)
+                    } else {
+                        (false, false)
+                    };
                     let nitems = if ctx_kind == 1 {
-                        if in_trash { 3 } else { 8 }
+                        if in_trash { 3 } else { 8 + (show_compact as i32) + (show_decompact as i32) }
                     } else if in_trash {
                         3
                     } else {
-                        4
+                        5
                     };
                     let ci = ctx_hit(ctx_x, ctx_y, nitems, mx, my, w, h);
                     if ctx_kind == 1 && ctx_idx >= 0 && ctx_idx < n {
@@ -1184,6 +1762,7 @@ pub extern "C" fn _start() -> ! {
                                 set_status(&mut status, b"Nao e possivel renomear aqui\0");
                             } else {
                                 modal = 1;
+                                modal_kind = 0;
                                 scpy(&mut modal_title, b"Renomear\0");
                                 scpy(&mut modal_body, b"Novo nome:\0");
                                 scpy(
@@ -1256,6 +1835,18 @@ pub extern "C" fn _start() -> ! {
                             scat(&mut modal_body, b"B\0");
                         } else if ci == 7 {
                             set_status(&mut status, b"Fixar no Dock: indisponivel\0");
+                        } else if ci == 8 {
+                            if show_compact {
+                                compress_action(&full, nodes[ctx_idx as usize].ty == 2, &nodes[ctx_idx as usize].name, &mut status, &mut fxs, w, h);
+                            } else if show_decompact {
+                                decompress_action(&full, &nodes[ctx_idx as usize].name, &path, &mut status, &mut fxs, w, h);
+                            }
+                            sel = -1;
+                        } else if ci == 9 {
+                            if show_decompact {
+                                decompress_action(&full, &nodes[ctx_idx as usize].name, &path, &mut status, &mut fxs, w, h);
+                            }
+                            sel = -1;
                         }
                     } else if ctx_kind == 2 {
                         if in_trash {
@@ -1315,6 +1906,17 @@ pub extern "C" fn _start() -> ! {
                                 set_status(&mut status, b"Pasta criada\0");
                             } else {
                                 set_status(&mut status, b"Falha ao criar pasta\0");
+                            }
+                        } else if ci == 4 {
+                            if in_computer {
+                                set_status(&mut status, b"Abra uma pasta para criar o arquivo\0");
+                            } else {
+                                modal = 1;
+                                modal_kind = 1;
+                                scpy(&mut modal_title, b"Novo arquivo de texto\0");
+                                scpy(&mut modal_body, b"Nome do arquivo:\0");
+                                scpy(&mut modal_input, b"Novo texto.txt\0");
+                                scpy(&mut modal_target, &path);
                             }
                         } else if ci == 3 {
                             modal = 2;
@@ -1564,57 +2166,57 @@ pub extern "C" fn _start() -> ! {
             trixie_irongfx::fx_fill(&mut fxs, 0, top_h - 1, w, 1, 0x353B45);
             let (nb_, nbh) = (0x2D3340u32, 0x3A4252u32);
             trixie_irongfx::fx_fill(&mut fxs, 12, 10, 30, 28, if inr(mx, my, 12, 10, 30, 28) { nbh } else { nb_ });
-            trixie_irongfx::fx_rect(&mut fxs, 12, 10, 30, 28, 0x4A5565);
-            trixie_irongfx::fx_text(&mut fxs, 21, 16, b"<\0".as_ptr(), 0xE6EBF2, if inr(mx, my, 12, 10, 30, 28) { nbh } else { nb_ });
+            trixie_irongfx::fx_rect(&mut fxs, 12, 10, 30, 28, th::SCROLL_THUMB);
+            trixie_irongfx::fx_text(&mut fxs, 21, 16, b"<\0".as_ptr(), th::TEXT, if inr(mx, my, 12, 10, 30, 28) { nbh } else { nb_ });
             trixie_irongfx::fx_fill(&mut fxs, 46, 10, 30, 28, if inr(mx, my, 46, 10, 30, 28) { nbh } else { nb_ });
-            trixie_irongfx::fx_rect(&mut fxs, 46, 10, 30, 28, 0x4A5565);
-            trixie_irongfx::fx_text(&mut fxs, 55, 16, b">\0".as_ptr(), 0xE6EBF2, if inr(mx, my, 46, 10, 30, 28) { nbh } else { nb_ });
+            trixie_irongfx::fx_rect(&mut fxs, 46, 10, 30, 28, th::SCROLL_THUMB);
+            trixie_irongfx::fx_text(&mut fxs, 55, 16, b">\0".as_ptr(), th::TEXT, if inr(mx, my, 46, 10, 30, 28) { nbh } else { nb_ });
             trixie_irongfx::fx_fill(&mut fxs, 80, 10, 30, 28, if inr(mx, my, 80, 10, 30, 28) { nbh } else { nb_ });
-            trixie_irongfx::fx_rect(&mut fxs, 80, 10, 30, 28, 0x4A5565);
-            trixie_irongfx::fx_text(&mut fxs, 89, 16, b"^\0".as_ptr(), 0xE6EBF2, if inr(mx, my, 80, 10, 30, 28) { nbh } else { nb_ });
-            trixie_irongfx::fx_fill(&mut fxs, 122, 10, w - 134, 28, 0x1A1E26);
+            trixie_irongfx::fx_rect(&mut fxs, 80, 10, 30, 28, th::SCROLL_THUMB);
+            trixie_irongfx::fx_text(&mut fxs, 89, 16, b"^\0".as_ptr(), th::TEXT, if inr(mx, my, 80, 10, 30, 28) { nbh } else { nb_ });
+            trixie_irongfx::fx_fill(&mut fxs, 122, 10, w - 134, 28, th::WIN_BG);
             trixie_irongfx::fx_rect(&mut fxs, 122, 10, w - 134, 28, 0x3E4755);
             trixie_irongfx::fx_text(
                 &mut fxs,
                 132,
                 16,
                 if in_computer { b"Computador\0".as_ptr() } else { path.as_ptr() },
-                0xC8D3E0,
-                0x1A1E26,
+                th::TEXT_SOFT,
+                th::WIN_BG,
             );
 
-            trixie_irongfx::fx_fill(&mut fxs, 0, top_h, side_w, h - top_h, 0x20242C);
-            trixie_irongfx::fx_fill(&mut fxs, side_w - 1, top_h, 1, h - top_h, 0x343B47);
-            trixie_irongfx::fx_text(&mut fxs, 16, top_h + 14, b"Locais\0".as_ptr(), 0x8B95A5, 0x20242C);
+            trixie_irongfx::fx_fill(&mut fxs, 0, top_h, side_w, h - top_h, th::PANEL_DARK);
+            trixie_irongfx::fx_fill(&mut fxs, side_w - 1, top_h, 1, h - top_h, th::HOVER);
+            trixie_irongfx::fx_text(&mut fxs, 16, top_h + 14, b"Locais\0".as_ptr(), th::TEXT_DIM, th::PANEL_DARK);
             for i in 0..scn as usize {
                 let iyv = top_h + 36 + i as i32 * 34;
                 let active = seqs(&path, sc[i].path);
                 let hov = inr(mx, my, 8, iyv, side_w - 16, 30);
-                let bgc = if active { 0x2B5EA8 } else if hov { 0x2A303A } else { 0x20242C };
+                let bgc = if active { 0x2B5EA8 } else if hov { 0x2A303A } else { th::PANEL_DARK };
                 if active || hov {
                     trixie_irongfx::fx_fill(&mut fxs, 8, iyv, side_w - 16, 30, bgc);
                 }
                 if sc[i].special != 0 {
-                    draw_disk_icon(&mut fxs, 16, iyv + 6, if active { 0xFFFFFF } else { 0x8AB4F8 });
+                    draw_disk_icon(&mut fxs, 16, iyv + 6, if active { th::WHITE } else { th::ACCENT });
                 } else {
-                    draw_folder_icon(&mut fxs, 16, iyv + 5, if active { 0xFFFFFF } else { 0x7DCFFF });
+                    draw_folder_icon(&mut fxs, 16, iyv + 5, if active { th::WHITE } else { th::ACCENT });
                 }
                 trixie_irongfx::fx_text(
                     &mut fxs,
                     44,
                     iyv + 8,
                     sc[i].name.as_ptr(),
-                    if active { 0xFFFFFF } else { 0xDCE3EC },
+                    if active { th::WHITE } else { th::TEXT_SOFT },
                     bgc,
                 );
             }
 
-            trixie_irongfx::fx_fill(&mut fxs, list_x - 4, list_y - 4, list_w + 8, list_h + 8, 0x181B21);
-            trixie_irongfx::fx_rect(&mut fxs, list_x - 4, list_y - 4, list_w + 8, list_h + 8, 0x343B47);
-            trixie_irongfx::fx_text(&mut fxs, list_x, list_y, b"Nome\0".as_ptr(), 0x8893A2, 0x181B21);
+            trixie_irongfx::fx_fill(&mut fxs, list_x - 4, list_y - 4, list_w + 8, list_h + 8, th::SIDEBAR_BG);
+            trixie_irongfx::fx_rect(&mut fxs, list_x - 4, list_y - 4, list_w + 8, list_h + 8, th::HOVER);
+            trixie_irongfx::fx_text(&mut fxs, list_x, list_y, b"Nome\0".as_ptr(), th::MUTED, th::SIDEBAR_BG);
 
             if n == 0 {
-                trixie_irongfx::fx_text(&mut fxs, list_x + 10, y0 + 10, b"Pasta vazia\0".as_ptr(), 0x7C8796, 0x181B21);
+                trixie_irongfx::fx_text(&mut fxs, list_x + 10, y0 + 10, b"Pasta vazia\0".as_ptr(), 0x7C8796, th::SIDEBAR_BG);
             }
             for i in scroll..n {
                 if i >= scroll + mshow {
@@ -1623,31 +2225,31 @@ pub extern "C" fn _start() -> ! {
                 let ry = y0 + (i - scroll) * row_h;
                 let is_sel = i == sel;
                 let hov = inr(mx, my, list_x, ry, list_w, row_h - 2);
-                let bgc = if is_sel { 0x2C5FA8 } else if hov { 0x242933 } else { 0x181B21 };
+                let bgc = if is_sel { 0x2C5FA8 } else if hov { 0x242933 } else { th::SIDEBAR_BG };
                 if is_sel || hov {
                     trixie_irongfx::fx_fill(&mut fxs, list_x, ry, list_w, row_h - 2, bgc);
                 }
                 if in_computer {
-                    draw_disk_icon(&mut fxs, list_x + 8, ry + 5, if is_sel { 0xFFFFFF } else { 0x8AB4F8 });
+                    draw_disk_icon(&mut fxs, list_x + 8, ry + 5, if is_sel { th::WHITE } else { th::ACCENT });
                 } else if nodes[i as usize].ty == 2 {
-                    draw_folder_icon(&mut fxs, list_x + 8, ry + 4, if is_sel { 0xFFFFFF } else { 0x7DCFFF });
+                    draw_folder_icon(&mut fxs, list_x + 8, ry + 4, if is_sel { th::WHITE } else { th::ACCENT });
                 } else {
-                    draw_file_icon(&mut fxs, list_x + 8, ry + 3, if is_sel { 0xFFFFFF } else { 0xD6DEE8 });
+                    draw_file_icon(&mut fxs, list_x + 8, ry + 3, if is_sel { th::WHITE } else { th::TEXT_SOFT });
                 }
                 trixie_irongfx::fx_text(
                     &mut fxs,
                     list_x + 38,
                     ry + 7,
                     nodes[i as usize].name.as_ptr(),
-                    if is_sel { 0xFFFFFF } else { 0xDCE3EC },
+                    if is_sel { th::WHITE } else { th::TEXT_SOFT },
                     bgc,
                 );
             }
 
-            trixie_irongfx::fx_fill(&mut fxs, 0, h - 22, w, 22, 0x20242C);
-            trixie_irongfx::fx_rect(&mut fxs, 0, h - 22, w, 1, 0x343B47);
+            trixie_irongfx::fx_fill(&mut fxs, 0, h - 22, w, 22, th::PANEL_DARK);
+            trixie_irongfx::fx_rect(&mut fxs, 0, h - 22, w, 1, th::HOVER);
             if status[0] != 0 {
-                trixie_irongfx::fx_text(&mut fxs, 10, h - 15, status.as_ptr(), 0xAAB4C2, 0x20242C);
+                trixie_irongfx::fx_text(&mut fxs, 10, h - 15, status.as_ptr(), th::TEXT_DIM, th::PANEL_DARK);
             } else {
                 trixie_irongfx::fx_text(
                     &mut fxs,
@@ -1655,7 +2257,7 @@ pub extern "C" fn _start() -> ! {
                     h - 15,
                     b"Clique direito: menu de contexto\0".as_ptr(),
                     0x6F7A8A,
-                    0x20242C,
+                    th::PANEL_DARK,
                 );
             }
             {
@@ -1692,15 +2294,15 @@ pub extern "C" fn _start() -> ! {
                         w - 10 - slen(&db) * 8,
                         h - 15,
                         db.as_ptr(),
-                        0x8893A2,
-                        0x20242C,
+                        th::MUTED,
+                        th::PANEL_DARK,
                     );
                 }
             }
 
             if ctx_open {
                 let in_trash = seqs(&path, b"/usuario/trixie/.local/share/Trash\0");
-                let file_items: [&[u8]; 8] = [
+                let mut file_items: [&[u8]; 10] = [
                     b"Abrir\0",
                     b"Abrir com...\0",
                     b"Renomear\0",
@@ -1709,12 +2311,23 @@ pub extern "C" fn _start() -> ! {
                     b"Excluir (Lixeira)\0",
                     b"Propriedades\0",
                     b"Fixar no Dock\0",
+                    b"Compactar\0",
+                    b"Descompactar\0",
                 ];
+                let (d_show_c, d_show_d) = if ctx_kind == 1 && ctx_idx >= 0 && ctx_idx < n {
+                    ctx_zip_flags(nodes[ctx_idx as usize].ty, &nodes[ctx_idx as usize].name, in_computer)
+                } else {
+                    (false, false)
+                };
+                let mut file_len = 8usize;
+                if d_show_c { file_items[file_len] = b"Compactar\0"; file_len += 1; }
+                if d_show_d { file_items[file_len] = b"Descompactar\0"; file_len += 1; }
+                let file_items: &[&[u8]] = &file_items[..file_len];
                 let trash_file_items: [&[u8]; 3] = [b"Restaurar\0", b"Excluir permanentemente\0", b"Propriedades\0"];
-                let empty_items: [&[u8]; 4] = [b"Atualizar\0", b"Colar\0", b"Nova pasta\0", b"Propriedades da pasta\0"];
+                let empty_items: [&[u8]; 5] = [b"Atualizar\0", b"Colar\0", b"Nova pasta\0", b"Propriedades da pasta\0", b"Novo arquivo de texto\0"];
                 let trash_empty_items: [&[u8]; 3] = [b"Atualizar\0", b"Esvaziar lixeira\0", b"Propriedades da pasta\0"];
                 let items: &[&[u8]] = if ctx_kind == 1 {
-                    if in_trash { &trash_file_items } else { &file_items }
+                    if in_trash { &trash_file_items } else { file_items }
                 } else if in_trash {
                     &trash_empty_items
                 } else {

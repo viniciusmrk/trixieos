@@ -1,0 +1,5 @@
+name=Web
+version=1.0
+exec=bin/web
+icon=/aplicativos/Web/resources/icon.bmp
+author=TrixieOS

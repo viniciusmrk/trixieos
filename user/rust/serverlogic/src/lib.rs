@@ -358,7 +358,8 @@ fn clamp_rect(x0: i32, y0: i32, x1: i32, y1: i32, w: i32, h: i32, out: *mut i32)
 /// `out` valido para 4 escritas de i32.
 #[no_mangle]
 pub unsafe extern "C" fn rs_srv_win_damage_rect(wx: i32, wy: i32, ww: i32, wh: i32, w: i32, h: i32, out: *mut i32) -> i32 {
-    clamp_rect(wx - 1, wy - 1, wx + ww + 1, wy + wh + 1, w, h, out)
+    // +30 de margem: cabe a sombra da janela (24px + offset)
+    clamp_rect(wx - 31, wy - 31, wx + ww + 31, wy + wh + 31, w, h, out)
 }
 
 /// Damage do arrastar: uniao do rect atual (wx-1..) com o anterior
@@ -372,15 +373,15 @@ pub unsafe extern "C" fn rs_srv_drag_damage_rect(
     px: i32, py: i32, pw: i32, ph: i32,
     w: i32, h: i32, out: *mut i32,
 ) -> i32 {
-    let mut x0 = wx - 1;
-    let mut y0 = wy - 1;
-    let mut x1 = wx + ww + 1;
-    let mut y1 = wy + wh + 1;
+    let mut x0 = wx - 31;
+    let mut y0 = wy - 31;
+    let mut x1 = wx + ww + 31;
+    let mut y1 = wy + wh + 31;
     if px >= 0 {
-        if px - 1 < x0 { x0 = px - 1; }
-        if py - 1 < y0 { y0 = py - 1; }
-        if px + pw + 1 > x1 { x1 = px + pw + 1; }
-        if py + ph + 1 > y1 { y1 = py + ph + 1; }
+        if px - 31 < x0 { x0 = px - 31; }
+        if py - 31 < y0 { y0 = py - 31; }
+        if px + pw + 31 > x1 { x1 = px + pw + 31; }
+        if py + ph + 31 > y1 { y1 = py + ph + 31; }
     }
     clamp_rect(x0, y0, x1, y1, w, h, out)
 }

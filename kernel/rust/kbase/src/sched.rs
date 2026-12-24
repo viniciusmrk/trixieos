@@ -532,6 +532,29 @@ fn rq_contains_any(x: *mut Task) -> bool {
     false
 }
 
+/// Remove a tarefa de todas as filas de execucao (chamado no reap:
+/// zerar a Task com ela ainda na fila fazia o pick_next escolher um
+/// "zumbi" zerado (state 0 == TASK_READY) e iretq para a pilha liberada).
+unsafe fn rq_remove_all(t: *mut Task) {
+    unsafe {
+        let n = worker_cpu_count().max(1) as usize;
+        for c in 0..n {
+            let mut prev: *mut Task = core::ptr::null_mut();
+            let mut p = RUNQ[c];
+            while !p.is_null() {
+                let nx = (*p).next;
+                if p == t {
+                    if prev.is_null() { RUNQ[c] = nx; } else { (*prev).next = nx; }
+                } else {
+                    prev = p;
+                }
+                p = nx;
+            }
+        }
+        (*t).next = core::ptr::null_mut();
+    }
+}
+
 fn rq_push(cpu: usize, t: *mut Task) {
     unsafe {
         if rq_contains_any(t) {
@@ -762,7 +785,7 @@ fn pick_next(cpu: i32) -> *mut Task {
                     rq_push(steal_target as usize, t);
                     continue;
                 }
-                if (*t).state == TASK_READY {
+                if (*t).id > 0 && (*t).state == TASK_READY {
                     STAT_STEALS[cpu as usize].fetch_add(1, Ordering::Relaxed);
                     return t;
                 }
@@ -773,7 +796,7 @@ fn pick_next(cpu: i32) -> *mut Task {
             if t.is_null() {
                 break;
             }
-            if (*t).state == TASK_READY || (*t).state == TASK_RUNNING {
+            if (*t).id > 0 && ((*t).state == TASK_READY || (*t).state == TASK_RUNNING) {
                 return t;
             }
         }
@@ -823,14 +846,31 @@ fn log_dec(tag: *const u8, v_in: i32) {
     serial::write_raw_cstr(nb.as_ptr());
 }
 
+/// Frame de retorno plausivel? cs/ss coerentes, rflags com bit1,
+/// rip canonico. Um iretq com frame corrompido vira #GP no kernel
+/// (panic) -- melhor reconstruir a tarefa.
+fn frame_valid(rsp: u64) -> bool {
+    if rsp == 0 {
+        return false;
+    }
+    let f = rsp as *const InterruptFrame;
+    unsafe {
+        let (cs, ss, rf, rip) = ((*f).cs, (*f).ss, (*f).rflags, (*f).rip);
+        let cs_ok = cs == 0x08 || cs == 0x23;
+        let ss_ok = if cs == 0x23 { ss == 0x1b } else { ss == 0x10 };
+        cs_ok && ss_ok && (rf & 2) != 0 && rip < 0x0000_8000_0000_0000
+    }
+}
+
 fn fix_frame(t: *mut Task) -> u64 {
     unsafe {
         if t.is_null() || (*t).stack_base.is_null() || (*t).rsp == 0 || (*t).entry_rip == 0 {
             return if t.is_null() { 0 } else { (*t).rsp };
         }
         let lo = (*t).stack_base as u64;
-        let hi = lo + ((*t).stack_pages as u64) << 12;
-        if ((*t).rsp >= lo && (*t).rsp < hi) || smp::smp_rsp_in_syscall_stack((*t).rsp) != 0 {
+        let hi = lo + (((*t).stack_pages as u64) << 12); // + e' mais forte que <<
+        let in_range = ((*t).rsp >= lo && (*t).rsp < hi) || smp::smp_rsp_in_syscall_stack((*t).rsp) != 0;
+        if in_range && frame_valid((*t).rsp) {
             return (*t).rsp;
         }
         static FF_LEFT: AtomicI32 = AtomicI32::new(12);
@@ -841,6 +881,7 @@ fn fix_frame(t: *mut Task) -> u64 {
             log_dec(b"\0".as_ptr(), (*t).id);
             log_hex(b" rsp=\0".as_ptr(), (*t).rsp);
             log_hex(b" stack=\0".as_ptr(), lo);
+            if in_range { serial::write_raw_cstr(b" motivo=frame invalido\0".as_ptr()); }
             serial::write_raw_cstr(b"\n\0".as_ptr());
             serial::serial_lock_end(sfl);
         }
@@ -849,7 +890,7 @@ fn fix_frame(t: *mut Task) -> u64 {
         (*nf).rip = (*t).entry_rip;
         (*nf).cs = if (*t).entry_cs != 0 { (*t).entry_cs as u64 } else { 0x08 };
         (*nf).rflags = 0x202;
-        (*nf).ss = if (*t).entry_ss != 0 { (*t).entry_ss as u64 } else { 0x10 };
+        (*nf).ss = if (*nf).cs == 0x23 { 0x1b } else if (*t).entry_ss != 0 { (*t).entry_ss as u64 } else { 0x10 };
         (*nf).rsp = if (*nf).cs == 0x23 { (*t).entry_rsp } else { hi };
         (*nf).rdi = (*t).entry_arg;
         (*nf).int_no = 48;
@@ -1565,6 +1606,7 @@ pub extern "C" fn sched_reap_task(id: i32) {
     unsafe {
         for i in 0..MAX_TASKS {
             if TASKS[i].id == id && (TASKS[i].state == TASK_ZOMBIE || TASKS[i].state == TASK_DEAD) {
+                rq_remove_all(core::ptr::addr_of_mut!(TASKS[i]));
                 if !TASKS[i].stack_base.is_null() {
                     for p in 0..TASKS[i].stack_pages {
                         pmm::free_page_rust(TASKS[i].stack_base.add((p * 4096) as usize));

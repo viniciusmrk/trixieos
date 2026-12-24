@@ -150,7 +150,7 @@ const TCP_ESTAB: u8 = 4;
 const TCP_FIN_WAIT: u8 = 5;
 
 const MAX_SOCK: usize = 8;
-const RXBUF_SIZE: usize = 8192;
+const RXBUF_SIZE: usize = 32768;
 
 #[derive(Clone, Copy)]
 struct Pcb {
@@ -574,7 +574,12 @@ unsafe fn tcp_send_seg_locked(p: &Pcb, flags: u8, seq: u32, ack: u32, data: *con
         put32(t, 8, ack);
         t.add(12).write(5 << 4);
         t.add(13).write(flags);
-        put16(t, 14, 8192); // window
+        // Janela real: espaco livre no rxbuf (fluxo TCP). Anunciar 8192
+        // fixo com buffer cheio fazia o remetente continuar enviando e
+        // os segmentos serem descartados (download truncado).
+        let mut wnd = RXBUF_SIZE.saturating_sub(p.rx_len);
+        if wnd > 0xFFFF { wnd = 0xFFFF; }
+        put16(t, 14, wnd as u16);
         // checksum com pseudo-header
         if dlen > 0 {
             core::ptr::copy_nonoverlapping(data, t.add(20), dlen);
@@ -1565,7 +1570,7 @@ pub fn net_connect(fd: i32, ip: u32, port: u16, timeout_ms: u32) -> i32 {
                 unlock(f);
                 return -1;
             }
-            crate::sched::sched_sleep_ms(10);
+            crate::sched::sched_sleep_ms(2);
         }
     }
 }
@@ -1585,7 +1590,7 @@ fn wait_rtx_free(fd: i32, timeout_ticks: u64) -> bool {
         if now_tick().wrapping_sub(t0) > timeout_ticks {
             return false;
         }
-        crate::sched::sched_sleep_ms(10);
+        crate::sched::sched_sleep_ms(2);
     }
 }
 
@@ -1671,7 +1676,7 @@ pub fn net_recv(fd: i32, out: *mut u8, len: usize, timeout_ms: u32) -> i32 {
             if now_tick().wrapping_sub(t0) > tout {
                 return -1;
             }
-            crate::sched::sched_sleep_ms(10);
+            crate::sched::sched_sleep_ms(2);
         }
     }
 }
@@ -1746,7 +1751,7 @@ pub fn net_recvfrom(
             if now_tick().wrapping_sub(t0) > tout {
                 return -1;
             }
-            crate::sched::sched_sleep_ms(10);
+            crate::sched::sched_sleep_ms(2);
         }
     }
 }
@@ -1805,7 +1810,7 @@ pub fn net_accept(fd: i32, from_ip: *mut u32, from_port: *mut u16, timeout_ms: u
             if now_tick().wrapping_sub(t0) > tout {
                 return -1;
             }
-            crate::sched::sched_sleep_ms(10);
+            crate::sched::sched_sleep_ms(2);
         }
     }
 }
@@ -1845,7 +1850,7 @@ pub fn net_close_sock(fd: i32) -> i32 {
                 if done {
                     break;
                 }
-                crate::sched::sched_sleep_ms(10);
+                crate::sched::sched_sleep_ms(2);
             }
         }
         let f = lock();
@@ -2025,7 +2030,7 @@ pub fn net_ping(ip: u32, timeout_ms: u32) -> i32 {
             if now_tick().wrapping_sub(t0) > tout {
                 return -1;
             }
-            crate::sched::sched_sleep_ms(10);
+            crate::sched::sched_sleep_ms(2);
         }
     }
 }

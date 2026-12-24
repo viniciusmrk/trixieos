@@ -757,7 +757,7 @@ pub unsafe extern "C" fn fx_caps(s: *const FxSurface) -> FxCaps {
         c.max_surf_h = 8192;
         c.surfaces = 16;
         c.abi_major = 1;
-        c.abi_minor = 0;
+        c.abi_minor = 5; /* 1.5: blit RGBA escalado + fills otimizados */
         c.formats = 3; /* estimativa 1.0 ate a consulta */
         c.reserved[0] = 0;
         // Caps honesto: pergunta ao kernel (syscall 94). Sem resposta
@@ -1538,6 +1538,116 @@ pub unsafe extern "C" fn fx_put_pixel_a(s: *mut FxSurface, x: i32, y: i32, rgb: 
     }
 }
 
+/// Blit RGBA8888 (R,G,B,A) com escala nearest-neighbor e alpha.
+/// 1 gpu_flush + 1 dmg_add para o retângulo inteiro (muito mais rápido
+/// que fx_put_pixel por pixel). src_stride em bytes (0 = sw*4).
+#[no_mangle]
+pub unsafe extern "C" fn fx_blit_rgba_scaled(
+    s: *mut FxSurface,
+    x: i32,
+    y: i32,
+    dw: i32,
+    dh: i32,
+    src: *const u8,
+    sw: i32,
+    sh: i32,
+    src_stride: i32,
+) {
+    if s.is_null() || src.is_null() || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 {
+        return;
+    }
+    unsafe {
+        let sref = &mut *s;
+        if sref.mapped == 0 || sref.base.is_null() {
+            return;
+        }
+        // clip destino
+        let mut dx0 = x;
+        let mut dy0 = y;
+        let mut dx1 = x + dw;
+        let mut dy1 = y + dh;
+        if dx0 < 0 { dx0 = 0; }
+        if dy0 < 0 { dy0 = 0; }
+        if dx1 > sref.w as i32 { dx1 = sref.w as i32; }
+        if dy1 > sref.h as i32 { dy1 = sref.h as i32; }
+        if sref.clip_on != 0 {
+            if dx0 < sref.cx { dx0 = sref.cx; }
+            if dy0 < sref.cy { dy0 = sref.cy; }
+            if dx1 > sref.cx + sref.cw { dx1 = sref.cx + sref.cw; }
+            if dy1 > sref.cy + sref.ch { dy1 = sref.cy + sref.ch; }
+        }
+        if dx1 <= dx0 || dy1 <= dy0 {
+            return;
+        }
+        gpu_flush();
+        dmg_add(s, dx0, dy0, dx1 - dx0, dy1 - dy0);
+        let stride = if src_stride > 0 { src_stride as usize } else { (sw as usize) * 4 };
+        let mut dy = dy0;
+        while dy < dy1 {
+            let sy = (((dy - y) as i64 * sh as i64) / (dh as i64)) as i32;
+            let sy = if sy < 0 { 0 } else if sy >= sh { sh - 1 } else { sy };
+            let srow = src.add((sy as usize) * stride);
+            let mut dxp = dx0;
+            // ponteiro destino da linha
+            if sref.bpp == 4 {
+                let drow = (sref.base.add((dy as usize) * sref.pitch as usize) as *mut u32).add(dxp as usize);
+                while dxp < dx1 {
+                    let sx = (((dxp - x) as i64 * sw as i64) / (dw as i64)) as i32;
+                    let sx = if sx < 0 { 0 } else if sx >= sw { sw - 1 } else { sx };
+                    let sp = srow.add((sx as usize) * 4);
+                    let sr = *sp as u32;
+                    let sg = *sp.add(1) as u32;
+                    let sb = *sp.add(2) as u32;
+                    let sa = *sp.add(3) as u32;
+                    // framebuffer e' 0x00RRGGBB (como fx_fill): aqui
+                    // montamos B | G<<8 | R<<16 a partir de RGBA
+                    if sa >= 250 {
+                        drow.add((dxp - dx0) as usize).write_unaligned(sb | (sg << 8) | (sr << 16));
+                    } else if sa > 5 {
+                        let d = drow.add((dxp - dx0) as usize).read_unaligned() & 0xFFFFFF;
+                        let ia = 255 - sa;
+                        let rr = div255(sr * sa + ((d >> 16) & 0xFF) * ia);
+                        let gg = div255(sg * sa + ((d >> 8) & 0xFF) * ia);
+                        let bb = div255(sb * sa + (d & 0xFF) * ia);
+                        drow.add((dxp - dx0) as usize).write_unaligned(bb | (gg << 8) | (rr << 16));
+                    }
+                    dxp += 1;
+                }
+            } else {
+                let drow = sref.base.add((dy as usize) * sref.pitch as usize).add((dxp as usize) * 3);
+                let mut i = 0i32;
+                let wline = dx1 - dx0;
+                while i < wline {
+                    let sx = ((((dx0 + i) - x) as i64 * sw as i64) / (dw as i64)) as i32;
+                    let sx = if sx < 0 { 0 } else if sx >= sw { sw - 1 } else { sx };
+                    let sp = srow.add((sx as usize) * 4);
+                    let sr = *sp as u32;
+                    let sg = *sp.add(1) as u32;
+                    let sb = *sp.add(2) as u32;
+                    let sa = *sp.add(3) as u32;
+                    let dp = drow.add((i as usize) * 3);
+                    // bpp3: framebuffer e' [B,G,R] (como fx_fill)
+                    if sa >= 250 {
+                        dp.write(sb as u8);
+                        dp.add(1).write(sg as u8);
+                        dp.add(2).write(sr as u8);
+                    } else if sa > 5 {
+                        let db = dp.read() as u32;
+                        let dg = dp.add(1).read() as u32;
+                        let dr = dp.add(2).read() as u32;
+                        let ia = 255 - sa;
+                        dp.write(div255(sb * sa + db * ia) as u8);
+                        dp.add(1).write(div255(sg * sa + dg * ia) as u8);
+                        dp.add(2).write(div255(sr * sa + dr * ia) as u8);
+                    }
+                    i += 1;
+                }
+            }
+            dy += 1;
+        }
+    }
+}
+
 /// Preenche um retângulo com alpha (mistura com o fundo).
 #[no_mangle]
 pub unsafe extern "C" fn fx_fill_a(
@@ -1895,6 +2005,52 @@ unsafe fn font_load() {
     }
 }
 
+/// Mistura fg sobre bg com cobertura alpha 0..255 (antialiasing).
+fn blend_aa(fg: u32, bg: u32, a: u32) -> u32 {
+    if a >= 255 { return fg; }
+    if a == 0 { return bg; }
+    let ia = 255 - a;
+    let r = (((fg >> 16) & 0xFF) * a + ((bg >> 16) & 0xFF) * ia) / 255;
+    let g = (((fg >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * ia) / 255;
+    let b = ((fg & 0xFF) * a + (bg & 0xFF) * ia) / 255;
+    (r << 16) | (g << 8) | b
+}
+
+fn glyph_bit(rows: &[u8], gw: i32, gh: i32, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || x >= gw || y >= gh { return 0; }
+    if ((rows[y as usize] as u32) & (0x80u32 >> (x as u32))) != 0 { 1 } else { 0 }
+}
+
+/// Cobertura AA (0..255) num pixel do glyph via filtro tent 3x3 sobre
+/// o bitmap binario: suaviza as bordas mantendo as metricas 8xN.
+fn tent_alpha(rows: &[u8], gw: i32, gh: i32, col: i32, row: i32) -> u32 {
+    let c = glyph_bit(rows, gw, gh, col, row);
+    let e = glyph_bit(rows, gw, gh, col - 1, row) + glyph_bit(rows, gw, gh, col + 1, row)
+        + glyph_bit(rows, gw, gh, col, row - 1) + glyph_bit(rows, gw, gh, col, row + 1);
+    let k = glyph_bit(rows, gw, gh, col - 1, row - 1) + glyph_bit(rows, gw, gh, col + 1, row - 1)
+        + glyph_bit(rows, gw, gh, col - 1, row + 1) + glyph_bit(rows, gw, gh, col + 1, row + 1);
+    let a = (4 * c + 2 * e + k) * 255 / 16;
+    // curva de contraste: corta o halo fraco (que embaçava o texto
+    // 8px) e firma os traços; bordas fortes seguem graduadas
+    let a2 = (a as i32 * 5) / 3 - 56;
+    a2.clamp(0, 255) as u32
+}
+
+/// Cobertura AA bilinear ao ampliar o glyph por `sc` (substitui o
+/// pixel-doubling serrilhado do fx_text_scaled).
+fn bilinear_alpha(rows: &[u8], gw: i32, gh: i32, sc: i32, dx: i32, dy: i32) -> u32 {
+    let sx = ((dx * 2 + 1) * 128) / sc - 128;
+    let sy = ((dy * 2 + 1) * 128) / sc - 128;
+    let x0 = sx.div_euclid(256);
+    let fx = sx.rem_euclid(256) as u32;
+    let y0 = sy.div_euclid(256);
+    let fy = sy.rem_euclid(256) as u32;
+    let v = |x: i32, y: i32| -> u32 { glyph_bit(rows, gw, gh, x, y) * 255 };
+    let top = v(x0, y0) * (256 - fx) + v(x0 + 1, y0) * fx;
+    let bot = v(x0, y0 + 1) * (256 - fx) + v(x0 + 1, y0 + 1) * fx;
+    (top * (256 - fy) + bot * fy) / 65536
+}
+
 unsafe fn draw_char(s: &FxSurface, x: i32, y: i32, cp_in: u32, fg: u32, bg: u32) {
     unsafe {
         let mut cp = cp_in;
@@ -1929,7 +2085,8 @@ unsafe fn draw_char(s: &FxSurface, x: i32, y: i32, cp_in: u32, fg: u32, bg: u32)
                     if s.clip_on != 0 && (xx < s.cx || yy < s.cy || xx >= s.cx + s.cw || yy >= s.cy + s.ch) {
                         continue;
                     }
-                    let colr = if (bits as u32) & (0x80u32 >> col) != 0 { fg } else { bg };
+                    let a = tent_alpha(glyph_row, gw as i32, gh as i32, col as i32, row as i32);
+                    let colr = blend_aa(fg, bg, a);
                     px(s, xx, yy, colr);
                 }
             }
@@ -1959,7 +2116,8 @@ unsafe fn draw_char(s: &FxSurface, x: i32, y: i32, cp_in: u32, fg: u32, bg: u32)
                 if s.clip_on != 0 && (xx < s.cx || yy < s.cy || xx >= s.cx + s.cw || yy >= s.cy + s.ch) {
                     continue;
                 }
-                let colr = if (bits as u32) & (0x80u32 >> col) != 0 { fg } else { bg };
+                let a = tent_alpha(glyph_row, gw as i32, gh as i32, col as i32, row as i32);
+                let colr = blend_aa(fg, bg, a);
                 px(s, xx, yy, colr);
             }
         }
@@ -2034,62 +2192,28 @@ pub unsafe extern "C" fn fx_text_scaled(
                 };
                 (8, 16, FONT8X16[(c & 0xFF) as usize])
             };
-            for row in 0..gh {
-                let bits = glyph[row as usize];
-                for sy in 0..sc {
-                    let py = y_in + row * sc + sy;
-                    if py < 0 || py >= surf.h as i32 {
+            for drow in 0..gh * sc {
+                let py = y_in + drow;
+                if py < 0 || py >= surf.h as i32 {
+                    continue;
+                }
+                if surf.clip_on != 0 && (py < surf.cy || py >= surf.cy + surf.ch) {
+                    continue;
+                }
+                for dcol in 0..gw * sc {
+                    let xx = cx + dcol;
+                    if xx < 0 || xx >= surf.w as i32 {
                         continue;
                     }
-                    if surf.clip_on != 0 && (py < surf.cy || py >= surf.cy + surf.ch) {
+                    if surf.clip_on != 0 && (xx < surf.cx || xx >= surf.cx + surf.cw) {
                         continue;
                     }
-                    let mut col = 0i32;
-                    while col < gw {
-                        let on = (bits as u32) & (0x80u32 >> col) != 0;
-                        let mut n = 1i32;
-                        while col + n < gw
-                            && (((bits as u32) & (0x80u32 >> (col + n))) != 0) == on
-                        {
-                            n += 1;
-                        }
-                        let mut xs = cx + col * sc;
-                        let mut x1 = cx + (col + n) * sc;
-                        if xs < 0 {
-                            xs = 0;
-                        }
-                        if x1 > surf.w as i32 {
-                            x1 = surf.w as i32;
-                        }
-                        if surf.clip_on != 0 {
-                            if xs < surf.cx {
-                                xs = surf.cx;
-                            }
-                            if x1 > surf.cx + surf.cw {
-                                x1 = surf.cx + surf.cw;
-                            }
-                        }
-                        let colr = if on { fg } else { bg };
-                        if surf.bpp == 4 {
-                            // caminho rapido: linha ARGB8888 escrita direta
-                            let rowp = surf
-                                .base
-                                .add((py as usize).wrapping_mul(surf.pitch as usize))
-                                as *mut u32;
-                            let mut xx = xs;
-                            while xx < x1 {
-                                (rowp.add(xx as usize)).write_unaligned(colr & 0xFFFFFF);
-                                xx += 1;
-                            }
-                        } else {
-                            let mut xx = xs;
-                            while xx < x1 {
-                                px(surf, xx, py, colr);
-                                xx += 1;
-                            }
-                        }
-                        col += n;
-                    }
+                    let a = if sc == 1 {
+                        tent_alpha(&glyph, gw, gh, dcol, drow)
+                    } else {
+                        bilinear_alpha(&glyph, gw, gh, sc, dcol, drow)
+                    };
+                    px(surf, xx, py, blend_aa(fg, bg, a));
                 }
             }
             dmg_add(s, cx, y_in, gw * sc, gh * sc);
@@ -2717,4 +2841,134 @@ pub unsafe extern "C" fn fx_commit_window(tid: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn fx_warm_bmp(path: *const u8, w: i32, h: i32) {
     unsafe { sys_fx_warm_bmp(path, w, h) };
+}
+
+// ---------- primitivas modernas (aditivas, p/ chrome de apps) ----------
+
+/// Gradiente vertical top->bottom (0xRRGGBB). Usado em barras/pills
+/// de chrome. Sem GPU: linhas escritas pela CPU; damage registrado.
+#[no_mangle]
+pub unsafe extern "C" fn fx_fill_gradient_v(
+    s: *mut FxSurface,
+    x0: i32,
+    y0: i32,
+    w0: i32,
+    h0: i32,
+    top: u32,
+    bottom: u32,
+) {
+    if s.is_null() || w0 <= 0 || h0 <= 0 {
+        return;
+    }
+    unsafe {
+        let sref = &mut *s;
+        if sref.mapped == 0 {
+            sys_fill(x0, y0, w0, h0, top);
+            return;
+        }
+        let (mut x, mut y, mut w, mut h) = (x0, y0, w0, h0);
+        if x < 0 { w += x; x = 0; }
+        if y < 0 { h += y; y = 0; }
+        if x >= sref.w as i32 || y >= sref.h as i32 || w <= 0 || h <= 0 {
+            return;
+        }
+        if x + w > sref.w as i32 { w = sref.w as i32 - x; }
+        if y + h > sref.h as i32 { h = sref.h as i32 - y; }
+        if sref.clip_on != 0 {
+            if x < sref.cx { w -= sref.cx - x; x = sref.cx; }
+            if y < sref.cy { h -= sref.cy - y; y = sref.cy; }
+            if x + w > sref.cx + sref.cw { w = (sref.cx + sref.cw) - x; }
+            if y + h > sref.cy + sref.ch { h = (sref.cy + sref.ch) - y; }
+            if w <= 0 || h <= 0 { return; }
+        }
+        gpu_flush();
+        dmg_add(s, x, y, w, h);
+        let (tr, tg, tb) = ((top >> 16) & 0xFF, (top >> 8) & 0xFF, top & 0xFF);
+        let (br, bgc, bb) = ((bottom >> 16) & 0xFF, (bottom >> 8) & 0xFF, bottom & 0xFF);
+        let rows_total = h0.max(1);
+        for r in 0..h {
+            let src_row = (y + r - y0).max(0);
+            let t: u32 = if rows_total > 1 {
+                ((src_row as u32) * 255) / ((rows_total - 1) as u32)
+            } else {
+                0
+            };
+            let mix = |a: u32, b: u32| -> u32 { (a * (255 - t) + b * t) / 255 };
+            let rgb = (mix(tr, br) << 16) | (mix(tg, bgc) << 8) | mix(tb, bb);
+            if sref.bpp == 4 {
+                let rowp = (sref.base.add((y + r) as usize * sref.pitch as usize) as *mut u32).add(x as usize);
+                let mut cx = 0i32;
+                while cx < w {
+                    rowp.add(cx as usize).write_unaligned(rgb);
+                    cx += 1;
+                }
+            } else {
+                let b0 = rgb as u8;
+                let b1 = (rgb >> 8) as u8;
+                let b2 = (rgb >> 16) as u8;
+                let rowp = sref.base.add((y + r) as usize * sref.pitch as usize).add((x as usize) * 3);
+                let mut cx = 0i32;
+                while cx < w {
+                    rowp.add((cx as usize) * 3).write(b0);
+                    rowp.add((cx as usize) * 3 + 1).write(b1);
+                    rowp.add((cx as usize) * 3 + 2).write(b2);
+                    cx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Sombra suave (4 camadas alpha) sob um retangulo arredondado —
+/// elevacao visual de cards/pills sobre o fundo do app.
+#[no_mangle]
+pub unsafe extern "C" fn fx_shadow_rounded(
+    s: *mut FxSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+    rgb: u32,
+    alpha: i32,
+) {
+    if s.is_null() || w <= 0 || h <= 0 || alpha <= 0 {
+        return;
+    }
+    unsafe {
+        if (*s).mapped == 0 {
+            return;
+        }
+        let a0 = alpha.clamp(0, 255);
+        let mut k: i32 = 4;
+        while k >= 1 {
+            let exp = k * 2;
+            let a = (a0 * (5 - k)) / 4;
+            fx_fill_rounded_a(s, x - exp / 2, y + 2, w + exp, h + exp, r + exp / 2, rgb, a);
+            k -= 1;
+        }
+    }
+}
+
+/// Texto centrado na area (ASCII: 8px/caractere, como fx_text).
+#[no_mangle]
+pub unsafe extern "C" fn fx_text_centered(
+    s: *mut FxSurface,
+    area_x: i32,
+    area_w: i32,
+    y: i32,
+    strp: *const u8,
+    fg: u32,
+    bg: u32,
+) {
+    if s.is_null() || strp.is_null() || area_w <= 0 {
+        return;
+    }
+    unsafe {
+        let len = cstr_len(strp) as i32;
+        let tw = len * 8;
+        let mut x = area_x + (area_w - tw) / 2;
+        if x < area_x { x = area_x; }
+        fx_text(s, x, y, strp, fg, bg);
+    }
 }

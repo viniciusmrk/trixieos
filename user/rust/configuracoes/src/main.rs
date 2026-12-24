@@ -6,34 +6,15 @@
 
 use core::arch::asm;
 use trixie_irongfx::{FxRect, FxSurface};
+extern crate alloc;
 
-// ---------- syscalls ----------
-#[inline(always)]
-unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
-    let ret: i64;
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") n => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            in("r10") a4,
-            in("r8") a5,
-            in("r9") a6,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-unsafe fn sys_exit() -> ! {
-    unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
-    loop {
-        unsafe { asm!("hlt") }
-    }
-}
+// ---------- syscalls (IronUI) ----------
+pub use ironui::sc;
+
+// ---------- allocator (sbrk simples) ----------
+#[global_allocator]
+static GLOBAL_ALLOC: ironui::heap::SbrkAlloc = ironui::heap::SbrkAlloc;
+unsafe fn sys_exit() -> ! { ironui::sys_exit() }
 #[repr(C)]
 struct FbInfo {
     w: u32,
@@ -44,20 +25,9 @@ struct FbInfo {
 unsafe fn sys_fb_info(o: &mut FbInfo) -> i64 {
     unsafe { sc(10, o as *mut FbInfo as i64, 0, 0, 0, 0, 0) }
 }
-#[repr(C)]
-struct AppEvent {
-    ty: i32,
-    key: i32,
-    mx: i32,
-    my: i32,
-    mb: i32,
-}
-unsafe fn sys_get_event(e: &mut AppEvent) -> i64 {
-    unsafe { sc(16, e as *mut AppEvent as i64, 0, 0, 0, 0, 0) }
-}
-unsafe fn sys_sleep(ms: i64) {
-    unsafe { sc(17, ms, 0, 0, 0, 0, 0) };
-}
+use ironui::Event as AppEvent;
+unsafe fn sys_get_event(e: &mut AppEvent) -> i64 { unsafe { ironui::sys_get_event(e) } }
+unsafe fn sys_sleep(ms: i64) { unsafe { ironui::sys_sleep(ms) }; }
 unsafe fn sys_vfs_read(path: &[u8], buf: &mut [u8]) -> i64 {
     unsafe { sc(30, path.as_ptr() as i64, buf.as_mut_ptr() as i64, buf.len() as i64, 0, 0, 0) }
 }
@@ -71,6 +41,12 @@ struct VfsNode {
 }
 unsafe fn sys_vfs_list(path: &[u8], buf: &mut [VfsNode], max: i32) -> i64 {
     unsafe { sc(32, path.as_ptr() as i64, buf.as_mut_ptr() as i64, max as i64, 0, 0, 0) }
+}
+unsafe fn sys_vfs_write(path: &[u8], buf: &[u8]) -> i64 {
+    unsafe { sc(31, path.as_ptr() as i64, buf.as_ptr() as i64, buf.len() as i64, 0, 0, 0) }
+}
+unsafe fn sys_vfs_mkdir(path: &[u8]) -> i64 {
+    unsafe { sc(34, path.as_ptr() as i64, 0, 0, 0, 0, 0) }
 }
 unsafe fn sys_meminfo() -> u64 {
     unsafe { sc(69, 0, 0, 0, 0, 0, 0) as u64 }
@@ -206,6 +182,9 @@ fn ip_str(ip: u32, out: &mut [u8; 24]) -> usize {
     n
 }
 static mut NET_BTN_Y: i32 = -1;
+static mut DT_MSG: [u8; 80] = [0; 80];
+static mut DT_MSG_LEN: usize = 0;
+const DT_Y0: i32 = 110; // topo do conteudo da aba Data/Hora (fixo)
 static mut NET_FIELD_Y: i32 = -1;
 static mut EDIT_SEL: i32 = -1;
 static mut EDIT_BUFS: [[u8; 18]; 5] = [[0; 18]; 5];
@@ -269,6 +248,24 @@ fn slen(s: &[u8]) -> i32 {
         n += 1;
     }
     n
+}
+fn path_basename(p: &[u8]) -> [u8; 48] {
+    let l = slen(p) as usize;
+    let mut start = 0usize;
+    for k in 0..l {
+        if p[k] == b'/' {
+            start = k + 1;
+        }
+    }
+    let mut t = [0u8; 48];
+    let mut tl = if l > start { l - start } else { 0 };
+    if tl > 47 {
+        tl = 47;
+    }
+    for k in 0..tl {
+        t[k] = p[start + k];
+    }
+    t
 }
 fn scat(d: &mut [u8], src: &[u8]) {
     let mut i = slen(d) as usize;
@@ -336,6 +333,41 @@ fn hex4(v: u32, b: &mut [u8]) {
     }
     b[4] = 0;
 }
+// ---------- data/hora ----------
+unsafe fn wall_local() -> u32 { unsafe { sc(79, 0, 0, 0, 0, 0, 0) as u32 } }
+fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+fn put2(v: i64, out: &mut [u8], at: &mut usize) {
+    out[*at] = b'0' + ((v / 10) % 10) as u8; *at += 1;
+    out[*at] = b'0' + (v % 10) as u8; *at += 1;
+}
+/// "AAAA-MM-DD HH:MM:SS" a partir da epoca local.
+fn fmt_datetime(epoch: u32, out: &mut [u8; 24]) -> usize {
+    let e = epoch as i64;
+    let days = e / 86400;
+    let tod = e % 86400;
+    let (y, m, d) = civil_from_days(days);
+    let mut n = 0usize;
+    for k in (0..4).rev() { out[n] = b'0' + (((y / (10i64.pow(k as u32))) % 10) as u8); n += 1; }
+    out[n] = b'-'; n += 1; put2(m, out, &mut n);
+    out[n] = b'-'; n += 1; put2(d, out, &mut n);
+    out[n] = b' '; n += 1;
+    put2(tod / 3600, out, &mut n);
+    out[n] = b':'; n += 1; put2((tod / 60) % 60, out, &mut n);
+    out[n] = b':'; n += 1; put2(tod % 60, out, &mut n);
+    n
+}
+
 fn inr(mx: i32, my: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
     mx >= x && mx < x + w && my >= y && my < y + h
 }
@@ -609,6 +641,120 @@ fn dock_cfg_apply(rows: &mut [DockRow], dock_n: i32) {
     }
 }
 
+const THEME_CFG_PATH: &[u8] = b"/usuario/trixie/.config/gui/theme.cfg\0";
+
+fn theme_shadow_read() -> bool {
+    // Padrao: DESLIGADO (so' liga com "sombra=1" explicito).
+    unsafe {
+        let mut buf = [0u8; 256];
+        let n = sys_vfs_read(THEME_CFG_PATH, &mut buf);
+        if n <= 0 { return false; }
+        let n = n as usize;
+        let needle = b"sombra=1";
+        if n >= needle.len() {
+            for i in 0..=(n - needle.len()) {
+                if &buf[i..i + needle.len()] == needle { return true; }
+            }
+        }
+        false
+    }
+}
+
+fn theme_shadow_write(on: bool) {
+    unsafe {
+        for d in [
+            b"/usuario\0".as_slice(),
+            b"/usuario/trixie\0".as_slice(),
+            b"/usuario/trixie/.config\0".as_slice(),
+            b"/usuario/trixie/.config/gui\0".as_slice(),
+        ] {
+            let _ = sys_vfs_mkdir(d);
+        }
+        let content: &[u8] = if on { b"sombra=1\n" } else { b"sombra=0\n" };
+        let _ = sys_vfs_write(THEME_CFG_PATH, content);
+    }
+}
+
+const AUTOSTART_CFG_PATH: &[u8] = b"/usuario/trixie/.config/gui/autostart.cfg\0";
+
+fn autostart_read(rows: &mut [DockRow; 16], mut n: i32, on: &mut [bool; 16]) -> i32 {
+    unsafe {
+        let mut buf = [0u8; 2048];
+        let r = sys_vfs_read(AUTOSTART_CFG_PATH, &mut buf);
+        if r <= 0 {
+            return n;
+        }
+        let r = r as usize;
+        buf[r.min(2047)] = 0;
+        let mut i = 0usize;
+        while i < r {
+            let ls = i;
+            while i < r && buf[i] != b'\n' {
+                i += 1;
+            }
+            let mut le = i;
+            if i < r {
+                i += 1;
+            }
+            while le > ls && (buf[le - 1] == b'\r' || buf[le - 1] == b' ') {
+                le -= 1;
+            }
+            if le > ls && buf[ls] != b'#' {
+                let mut found = false;
+                for k in 0..n as usize {
+                    let pl = slen(&rows[k].path) as usize;
+                    if pl == le - ls && &rows[k].path[..pl] == &buf[ls..le] {
+                        on[k] = true;
+                        found = true;
+                    }
+                }
+                if !found && n < 16 {
+                    let mut row = ZERO_ROW;
+                    let pl = (le - ls).min(127);
+                    for k in 0..pl {
+                        row.path[k] = buf[ls + k];
+                    }
+                    row.path[pl] = 0;
+                    row.title = path_basename(&row.path);
+                    rows[n as usize] = row;
+                    on[n as usize] = true;
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+fn autostart_write(rows: &[DockRow; 16], n: i32, on: &[bool; 16]) {
+    unsafe {
+        for d in [
+            b"/usuario\0".as_slice(),
+            b"/usuario/trixie\0".as_slice(),
+            b"/usuario/trixie/.config\0".as_slice(),
+            b"/usuario/trixie/.config/gui\0".as_slice(),
+        ] {
+            let _ = sys_vfs_mkdir(d);
+        }
+        let mut buf = [0u8; 2048];
+        let mut len = 0usize;
+        for k in 0..n as usize {
+            if on[k] {
+                let pl = slen(&rows[k].path) as usize;
+                for j in 0..pl {
+                    if len < 2040 {
+                        buf[len] = rows[k].path[j];
+                        len += 1;
+                    }
+                }
+                buf[len] = b'\n';
+                len += 1;
+            }
+        }
+        let _ = sys_vfs_write(AUTOSTART_CFG_PATH, &buf[..len]);
+    }
+}
+
 fn scan_dock_apps(rows: &mut [DockRow; 16]) -> i32 {
     unsafe {
         let mut dock_n = 0i32;
@@ -721,25 +867,27 @@ pub extern "C" fn _start() -> ! {
             scpy(&mut gpu_model, b"GPU desconhecida\0");
         }
         let mut gfx_engines = 0u32;
-        {
-            let mut caps = FxCaps {
-                abi_major: 0,
-                abi_minor: 0,
-                engines: 0,
-                max_queues: 0,
-                max_surf_w: 0,
-                max_surf_h: 0,
-                formats: 0,
-                reserved: [0; 2],
-            };
-            if sys_fx_caps_query(&mut caps) == 0 {
-                gfx_engines = caps.engines;
-            }
+        let mut caps = FxCaps {
+            abi_major: 0,
+            abi_minor: 0,
+            engines: 0,
+            max_queues: 0,
+            max_surf_w: 0,
+            max_surf_h: 0,
+            formats: 0,
+            reserved: [0; 2],
+        };
+        if sys_fx_caps_query(&mut caps) == 0 {
+            gfx_engines = caps.engines;
         }
         let mut info = LogInfo { build: [0; 24], scr_w: 0, scr_h: 0, scr_pitch: 0, cpus: 0 };
         parse_bootlog(&mut info);
         let mut dock_rows = [ZERO_ROW; 16];
-        let dock_n = scan_dock_apps(&mut dock_rows);
+        let mut dock_n = scan_dock_apps(&mut dock_rows);
+        let mut autostart_on = [false; 16];
+        dock_n = autostart_read(&mut dock_rows, dock_n, &mut autostart_on);
+        let mut add_open = false;
+        let mut add_list_mode = false;
         let mut nets = [NetDevInfo {
             vendor: 0,
             device: 0,
@@ -767,12 +915,13 @@ pub extern "C" fn _start() -> ! {
                 -1
             }
         };
+        let mut shadows_on = theme_shadow_read();
         let mut ram_tot_mb = 0u32;
         let mut ram_free_mb = 0u32;
         let (mut ggtt_free_s, mut ggtt_tot_s, mut stolen_mb_v) = (0u64, 0u64, 0u64);
         let mut tab = 0i32;
         let mut scr_row = 0i32;
-        let tab_names: [&[u8]; 4] = [b"Tela\0", b"Dock\0", b"Rede\0", b"Sobre\0"];
+        let tab_names: [&[u8]; 6] = [b"Tela\0", b"Dock\0", b"Rede\0", b"Data/Hora\0", b"Inicializacao\0", b"Sobre\0"];
         let mut last_hash = 0u32;
         let mut have_hash = false;
         let mut prev_mb = 0i32;
@@ -797,14 +946,18 @@ pub extern "C" fn _start() -> ! {
                     break;
                 }
             }
-            if key == 27 {
+            if add_open {
+                if key == 27 || key == '\n' as i32 || key == '\r' as i32 {
+                    add_open = false;
+                }
+            } else if key == 27 {
                 sys_exit();
             }
-            if ('1' as i32..='4' as i32).contains(&key) && !(tab == 2 && EDIT_SEL >= 0) {
+            if !add_open && ('1' as i32..='6' as i32).contains(&key) && !(tab == 2 && EDIT_SEL >= 0) {
                 tab = key - '1' as i32;
                 scr_row = 0;
             }
-            if tab == 1 || tab == 3 {
+            if tab == 1 || tab == 4 || tab == 5 {
                 if key == 0x81 {
                     scr_row += 1;
                 }
@@ -834,9 +987,9 @@ pub extern "C" fn _start() -> ! {
                 track_w = 120;
             }
             let track_y = 170;
-            let content_h = if tab == 1 {
+            let content_h = if tab == 1 || tab == 4 {
                 26 + dock_n * 20 + 26
-            } else if tab == 3 {
+            } else if tab == 5 {
                 382
             } else {
                 0
@@ -883,7 +1036,7 @@ pub extern "C" fn _start() -> ! {
                 } else {
                     0
                 };
-            if (tab == 1 || tab == 3) && max_row > 0 && (mb & 1) != 0 && mx >= w - 22 {
+            if (tab == 1 || tab == 4 || tab == 5) && max_row > 0 && (mb & 1) != 0 && mx >= w - 22 {
                 if my < sb_thumb_y {
                     scr_row -= vis_rows;
                 } else if my > sb_thumb_y + sb_thumb_h {
@@ -913,7 +1066,22 @@ pub extern "C" fn _start() -> ! {
                 }
             }
             if lclick {
-                for i in 0..4 {
+                if add_open && add_list_mode {
+                    // seletor: clicar numa linha escolhe o app
+                    let cx = (w - 380) / 2;
+                    let cy = (h - 200) / 2;
+                    for i in 0..dock_n as usize {
+                        if inr(mx, my, cx + 14, cy + 60 + (i as i32) * 20, 350, 20) {
+                            if !autostart_on[i] {
+                                autostart_on[i] = true;
+                                autostart_write(&dock_rows, dock_n, &autostart_on);
+                            }
+                            add_open = false;
+                            break;
+                        }
+                    }
+                }
+                for i in 0..6 {
                     if inr(mx, my, 10, 56 + i * 44, 156, 38) {
                         tab = i as i32;
                         scr_row = 0;
@@ -959,6 +1127,54 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
+                if tab == 3 {
+                    let tz = sc(128, 0, 0, 0, 0, 0, 0) as i32;
+                    let utc = wall_local() as i32 - tz;
+                    let row = DT_Y0 + 44;
+                    let mut delta = 0i32;
+                    if inr(mx, my, 196, row, 54, 22) { delta = -3600; }
+                    else if inr(mx, my, 258, row, 54, 22) { delta = 3600; }
+                    else if inr(mx, my, 320, row, 54, 22) { delta = -60; }
+                    else if inr(mx, my, 382, row, 54, 22) { delta = 60; }
+                    if delta != 0 {
+                        let _ = sc(126, (utc + delta) as i64, 0, 0, 0, 0, 0);
+                    }
+                    let nrow = DT_Y0 + 76;
+                    if inr(mx, my, 196, nrow, 208, 22) {
+                        let t = ironui::net::ntp_sync(b"pool.ntp.br\0");
+                        if t > 0 {
+                            let _ = sc(126, t as i64, 0, 0, 0, 0, 0);
+                            let m = b"NTP OK: horario sincronizado (pool.ntp.br)\0";
+                            DT_MSG[..m.len()].copy_from_slice(m); DT_MSG_LEN = m.len() - 1;
+                        } else {
+                            let m = b"NTP falhou: verifique a rede\0";
+                            DT_MSG[..m.len()].copy_from_slice(m); DT_MSG_LEN = m.len() - 1;
+                        }
+                    }
+                    let trow = DT_Y0 + 118;
+                    if inr(mx, my, 196, trow, 26, 22) {
+                        let _ = sc(127, (tz - 3600) as i64, 0, 0, 0, 0, 0);
+                    } else if inr(mx, my, 228, trow, 26, 22) {
+                        let _ = sc(127, (tz + 3600) as i64, 0, 0, 0, 0, 0);
+                    } else if inr(mx, my, 266, trow, 84, 22) {
+                        let _ = sc(127, -3 * 3600i64, 0, 0, 0, 0, 0);
+                    }
+                }
+                if tab == 4 && mx >= 196 && mx < 214 {
+                    let ri = scr_row + (my - 110) / 20;
+                    if ri >= 0
+                        && ri < dock_n
+                        && my >= 110 + ri * 20 - scr_row * 20
+                        && my < 110 + ri * 20 - scr_row * 20 + 20
+                    {
+                        autostart_on[ri as usize] = !autostart_on[ri as usize];
+                        autostart_write(&dock_rows, dock_n, &autostart_on);
+                    }
+                }
+                if tab == 4 && inr(mx, my, 196, 26 + (dock_n as i32) * 20 + 46, 210, 22) {
+                    add_open = true;
+                    add_list_mode = true;
+                }
                 if tab == 1 && mx >= 196 && mx < 214 {
                     let ri = scr_row + (my - 110) / 20;
                     if ri >= 0
@@ -971,6 +1187,10 @@ pub extern "C" fn _start() -> ! {
                             dock_rows[ri as usize].hidden = nh != 0;
                         }
                     }
+                }
+                if tab == 0 && inr(mx, my, 192, track_y + 82, 300, 22) {
+                    shadows_on = !shadows_on;
+                    theme_shadow_write(shadows_on);
                 }
                 if bright >= 0 {
                     if inr(mx, my, track_x - 38, track_y - 6, 26, 22) {
@@ -1005,7 +1225,7 @@ pub extern "C" fn _start() -> ! {
             }
 
             let mut hov = -1i32;
-            for i in 0..4 {
+            for i in 0..6 {
                 if inr(mx, my, 10, 56 + i * 44, 156, 38) {
                     hov = 100 + i as i32;
                 }
@@ -1019,6 +1239,9 @@ pub extern "C" fn _start() -> ! {
             if inr(mx, my, track_x + track_w + 12, track_y - 6, 26, 22) {
                 hov = 211;
             }
+            if tab == 0 && inr(mx, my, 192, track_y + 82, 300, 22) {
+                hov = 212;
+            }
             if tab == 1 {
                 for i in 0..dock_n as usize {
                     if inr(mx, my, 196, 110 + (i as i32 - scr_row) * 20, 18, 18) {
@@ -1026,7 +1249,14 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
             }
-            if (tab == 1 || tab == 3)
+            if tab == 4 {
+                for i in 0..dock_n as usize {
+                    if inr(mx, my, 196, 110 + (i as i32 - scr_row) * 20, 18, 18) {
+                        hov = 500 + i as i32;
+                    }
+                }
+            }
+            if (tab == 1 || tab == 4 || tab == 5)
                 && max_row > 0
                 && mx >= w - 22
                 && my >= sb_track_y
@@ -1034,7 +1264,7 @@ pub extern "C" fn _start() -> ! {
             {
                 hov = 400;
             }
-            if tab == 3 {
+            if tab == 4 {
                 let mut rs = RenderStats {
                     ops: 0,
                     timeouts: 0,
@@ -1070,6 +1300,7 @@ pub extern "C" fn _start() -> ! {
             let mut hh = 2166136261u32;
             hh = hash_mix(hh, tab as u32);
             hh = hash_mix(hh, bright as u32);
+            hh = hash_mix(hh, shadows_on as u32);
             hh = hash_mix(hh, hov as u32);
             hh = hash_mix(hh, (mx * (mb & 1)) as u32);
             hh = hash_mix(hh, w as u32);
@@ -1107,7 +1338,7 @@ pub extern "C" fn _start() -> ! {
             trixie_irongfx::fx_fill(&mut fxs, 0, 0, 176, h, COL_PANEL);
             trixie_irongfx::fx_text_scaled(&mut fxs, 14, 4, b"Config\0".as_ptr(), 0x7FB3FF, COL_PANEL, 2);
             trixie_irongfx::fx_fill(&mut fxs, 14, 42, 148, 2, COL_ACCENT);
-            for i in 0..4 {
+            for i in 0..6 {
                 let ny = 56 + i * 44;
                 let mut bgc = if tab == i as i32 { 0x2B5EA8 } else { COL_PANEL };
                 let fg = if tab == i as i32 { 0xFFFFFF } else { COL_DIM };
@@ -1153,7 +1384,7 @@ pub extern "C" fn _start() -> ! {
             }
             trixie_irongfx::fx_fill(&mut fxs, 176, 0, 1, h, COL_LINE);
             let mut y = 84i32;
-            if tab == 1 || tab == 3 {
+            if tab == 1 || tab == 4 || tab == 5 {
                 trixie_irongfx::fx_set_clip(&mut fxs, 186, 80, w - 186, h - 96);
             }
             let mut ln = [0u8; 200];
@@ -1277,6 +1508,37 @@ pub extern "C" fn _start() -> ! {
                     COL_DIM,
                     COL_BG,
                 );
+                {
+                    let tog_y = y + 24;
+                    trixie_irongfx::fx_fill(&mut fxs, 196, tog_y, 20, 20, COL_PANEL);
+                    trixie_irongfx::fx_rect(
+                        &mut fxs,
+                        196,
+                        tog_y,
+                        20,
+                        20,
+                        if hov == 212 { COL_ACCENT } else { COL_LINE },
+                    );
+                    if shadows_on {
+                        trixie_irongfx::fx_fill(&mut fxs, 200, tog_y + 4, 12, 12, COL_ACCENT);
+                    }
+                    trixie_irongfx::fx_text(
+                        &mut fxs,
+                        224,
+                        tog_y + 5,
+                        b"Sombras das janelas e menus\0".as_ptr(),
+                        COL_TEXT,
+                        COL_BG,
+                    );
+                    trixie_irongfx::fx_text(
+                        &mut fxs,
+                        224,
+                        tog_y + 24,
+                        b"Aplica na hora, sem reiniciar\0".as_ptr(),
+                        COL_DIM,
+                        COL_BG,
+                    );
+                }
             } else if tab == 1 {
                 y -= scr_row * 20;
                 trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Dock\0".as_ptr(), COL_ACCENT, COL_BG, 2);
@@ -1313,14 +1575,7 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                     }
-                    trixie_irongfx::fx_text(
-                        &mut fxs,
-                        220,
-                        y,
-                        dock_rows[i].title.as_ptr(),
-                        if dock_rows[i].hidden { COL_DIM } else { COL_TEXT },
-                        COL_BG,
-                    );
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, dock_rows[i].title.as_ptr(), if dock_rows[i].hidden { COL_DIM } else { COL_TEXT }, COL_BG, 1);
                     let mut maxc = (w - 396) / 8;
                     if maxc < 10 {
                         maxc = 10;
@@ -1332,7 +1587,7 @@ pub extern "C" fn _start() -> ! {
                         p[(maxc - 1) as usize] = b'.';
                         p[maxc as usize] = 0;
                     }
-                    trixie_irongfx::fx_text(&mut fxs, 376, y, p.as_ptr(), COL_DIM, COL_BG);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 376, y, p.as_ptr(), COL_DIM, COL_BG, 1);
                     y += 20;
                 }
                 y += 6;
@@ -1458,6 +1713,121 @@ pub extern "C" fn _start() -> ! {
                     trixie_irongfx::fx_text(&mut fxs, 208, y + 3, b"Aplicar\0".as_ptr(), 0xFFFFFF, 0x2E7D32);
                 }
                 y += 30;
+            } else if tab == 3 {
+                trixie_irongfx::fx_text_scaled(&mut fxs, 192, DT_Y0 - 16, b"Data e Hora\0".as_ptr(), COL_ACCENT, COL_BG, 2);
+                let mut ln = [0u8; 200];
+                let mut nb = [0u8; 24];
+                let mut cur = [0u8; 24];
+                let cn = fmt_datetime(wall_local(), &mut cur);
+                cur[cn] = 0;
+                scat(&mut ln, b"Agora: \0");
+                scat(&mut ln, &cur);
+                trixie_irongfx::fx_text(&mut fxs, 196, DT_Y0 + 8, ln.as_ptr(), COL_TEXT, COL_BG);
+                ln = [0u8; 200];
+                let tz = sc(128, 0, 0, 0, 0, 0, 0) as i32;
+                let tzh = tz / 3600;
+                scat(&mut ln, b"Fuso: UTC\0");
+                if tzh >= 0 { scat(&mut ln, b"+"); }
+                let mut tv = tzh;
+                if tv < 0 { scat(&mut ln, b"-"); tv = -tv; }
+                u2s(tv as u32, &mut nb);
+                scat(&mut ln, &nb);
+                if tz == -3 * 3600 { scat(&mut ln, b" (Brasilia - padrao)\0"); }
+                trixie_irongfx::fx_text(&mut fxs, 196, DT_Y0 + 26, ln.as_ptr(), COL_TEXT, COL_BG);
+
+                let row = DT_Y0 + 44;
+                let blabels: [&[u8]; 4] = [b"-1h\0", b"+1h\0", b"-1min\0", b"+1min\0"];
+                for k in 0..4usize {
+                    let bx = 196 + (k as i32) * 62;
+                    let col = if inr(mx, my, bx, row, 54, 22) { 0x3A6FB0 } else { 0x2B5EA8 };
+                    trixie_irongfx::fx_fill_rounded(&mut fxs, bx, row, 54, 22, 5, col);
+                    trixie_irongfx::fx_text(&mut fxs, bx + 8, row + 3, blabels[k].as_ptr(), 0xFFFFFF, col);
+                }
+                let nrow = DT_Y0 + 76;
+                let ncol = if inr(mx, my, 196, nrow, 208, 22) { 0x2E7D5A } else { 0x2E7D32 };
+                trixie_irongfx::fx_fill_rounded(&mut fxs, 196, nrow, 208, 22, 5, ncol);
+                trixie_irongfx::fx_text(&mut fxs, 208, nrow + 3, b"Sincronizar NTP (pool.ntp.br)\0".as_ptr(), 0xFFFFFF, ncol);
+                if DT_MSG_LEN > 0 {
+                    let mut m = [0u8; 82];
+                    m[..DT_MSG_LEN].copy_from_slice(&DT_MSG[..DT_MSG_LEN]);
+                    m[DT_MSG_LEN] = 0;
+                    trixie_irongfx::fx_text(&mut fxs, 196, DT_Y0 + 102, m.as_ptr(), COL_DIM, COL_BG);
+                }
+                let trow = DT_Y0 + 118;
+                if inr(mx, my, 196, trow, 26, 22) { trixie_irongfx::fx_fill_rounded(&mut fxs, 196, trow, 26, 22, 5, 0x3A6FB0); }
+                else { trixie_irongfx::fx_fill_rounded(&mut fxs, 196, trow, 26, 22, 5, COL_PANEL); }
+                trixie_irongfx::fx_text(&mut fxs, 206, trow + 3, b"-\0".as_ptr(), 0xFFFFFF, COL_PANEL);
+                if inr(mx, my, 228, trow, 26, 22) { trixie_irongfx::fx_fill_rounded(&mut fxs, 228, trow, 26, 22, 5, 0x3A6FB0); }
+                else { trixie_irongfx::fx_fill_rounded(&mut fxs, 228, trow, 26, 22, 5, COL_PANEL); }
+                trixie_irongfx::fx_text(&mut fxs, 238, trow + 3, b"+\0".as_ptr(), 0xFFFFFF, COL_PANEL);
+                let bcol = if inr(mx, my, 266, trow, 84, 22) { 0x3A6FB0 } else { COL_PANEL };
+                trixie_irongfx::fx_fill_rounded(&mut fxs, 266, trow, 84, 22, 5, bcol);
+                trixie_irongfx::fx_text(&mut fxs, 272, trow + 3, b"Brasilia\0".as_ptr(), 0xFFFFFF, bcol);
+            } else if tab == 4 {
+                y -= scr_row * 20;
+                trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Inicializacao\0".as_ptr(), COL_ACCENT, COL_BG, 2);
+                ln = [0u8; 200];
+                scat(&mut ln, b"  \0");
+                u2s(dock_n as u32, &mut nb);
+                scat(&mut ln, &nb);
+                scat(&mut ln, b" app(s)\0");
+                trixie_irongfx::fx_text(&mut fxs, 424, y, ln.as_ptr(), COL_DIM, COL_BG);
+                y += 26;
+                if dock_n == 0 {
+                    trixie_irongfx::fx_text(
+                        &mut fxs,
+                        196,
+                        y,
+                        b"Nenhum app encontrado em /aplicativos.\0".as_ptr(),
+                        COL_DIM,
+                        COL_BG,
+                    );
+                }
+                for i in 0..dock_n as usize {
+                    if y >= h - 40 {
+                        break;
+                    }
+                    {
+                        let (bx, by) = (196, y + 1);
+                        if autostart_on[i] {
+                            trixie_irongfx::fx_fill(&mut fxs, bx, by, 14, 14, COL_ACCENT);
+                            for d in 0..8 {
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, 0xFFFFFF);
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, 0xFFFFFF);
+                            }
+                        } else {
+                            trixie_irongfx::fx_rect(&mut fxs, bx, by, 14, 14, COL_DIM);
+                        }
+                    }
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, dock_rows[i].title.as_ptr(), COL_TEXT, COL_BG, 1);
+                    let mut maxc = (w - 396) / 8;
+                    if maxc < 10 {
+                        maxc = 10;
+                    }
+                    let mut pth = [0u8; 160];
+                    scpy(&mut pth, &dock_rows[i].path);
+                    if slen(&pth) > maxc {
+                        pth[(maxc - 2) as usize] = b'.';
+                        pth[(maxc - 1) as usize] = b'.';
+                        pth[maxc as usize] = 0;
+                    }
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 376, y, pth.as_ptr(), COL_DIM, COL_BG, 1);
+                    y += 20;
+                }
+                y += 6;
+                trixie_irongfx::fx_text(
+                    &mut fxs,
+                    196,
+                    y,
+                    b"Marcados abrem sozinhos ao iniciar a sessao.\0".as_ptr(),
+                    COL_DIM,
+                    COL_BG,
+                );
+                // botao Adicionar (seletor de apps)
+                let ay = 26 + (dock_n as i32) * 20 + 46;
+                let bcol = if inr(mx, my, 196, ay, 210, 22) { 0x3A6FB0 } else { 0x2E7D5A };
+                trixie_irongfx::fx_fill_rounded(&mut fxs, 196, ay, 210, 22, 5, bcol);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 208, ay + 3, b"Adicionar caminho\0".as_ptr(), 0xFFFFFF, bcol, 1);
             } else {
                 y -= scr_row * 20;
                 trixie_irongfx::fx_text_scaled(&mut fxs, 192, y - 6, b"Sobre\0".as_ptr(), COL_ACCENT, COL_BG, 2);
@@ -1519,16 +1889,20 @@ pub extern "C" fn _start() -> ! {
                 y += 28;
                 trixie_irongfx::fx_text(&mut fxs, 196, y, b"Graficos\0".as_ptr(), COL_DIM, COL_BG);
                 y += 20;
-                spec_row(
-                    &mut fxs,
-                    y,
-                    b"API grafica\0",
-                    if gfx_engines & 1 != 0 {
-                        b"IronGFX 2D (BCS)\0"
-                    } else {
-                        b"IronGFX 2D (software)\0"
-                    },
-                );
+                // API grafica: detectada automaticamente pelos caps do IronGFX
+                let mut api_ln = [0u8; 200];
+                let mut nb2 = [0u8; 24];
+                scat(&mut api_ln, b"IronGFX \0");
+                u2s(caps.abi_major as u32, &mut nb2); scat(&mut api_ln, &nb2);
+                scat(&mut api_ln, b".\0");
+                u2s(caps.abi_minor as u32, &mut nb2); scat(&mut api_ln, &nb2);
+                if gfx_engines & 1 != 0 {
+                    scat(&mut api_ln, b" (2D: BCS ativo)\0");
+                } else {
+                    scat(&mut api_ln, b" (2D: software)\0");
+                }
+                if gfx_engines & 2 != 0 { /* 3D reservado/ativo */ }
+                spec_row(&mut fxs, y, b"API grafica\0", &api_ln);
                 y += 20;
                 ln = [0u8; 200];
                 if info.scr_w > 0 && info.scr_h > 0 {
@@ -1554,7 +1928,7 @@ pub extern "C" fn _start() -> ! {
             }
 
             trixie_irongfx::fx_reset_clip(&mut fxs);
-            if (tab == 1 || tab == 3) && max_row > 0 {
+            if (tab == 1 || tab == 4 || tab == 5) && max_row > 0 {
                 trixie_irongfx::fx_fill(&mut fxs, w - 16, sb_track_y, 10, sb_track_h, 0x1F242E);
                 trixie_irongfx::fx_fill(
                     &mut fxs,
@@ -1564,6 +1938,50 @@ pub extern "C" fn _start() -> ! {
                     sb_thumb_h,
                     if hov == 400 { COL_ACCENT } else { COL_DIM },
                 );
+            }
+            if add_open && add_list_mode {
+                let mw = 380;
+                let x0 = (w - mw) / 2;
+                let y0 = (h - 200) / 2;
+                trixie_irongfx::fx_fill_rounded(&mut fxs, x0, y0, mw, 200, 8, COL_PANEL);
+                trixie_irongfx::fx_rect(&mut fxs, x0, y0, mw, 200, COL_ACCENT);
+                trixie_irongfx::fx_fill(&mut fxs, x0, y0, mw, 28, 0x2B5EA8);
+                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 12, y0 + 8, b"Escolher executavel\0".as_ptr(), COL_TEXT, 0x2B5EA8, 1);
+                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 14, y0 + 44, b"Selecione um app (clique para adicionar):\0".as_ptr(), COL_DIM, COL_PANEL, 1);
+                for i in 0..dock_n as usize {
+                    let ry = y0 + 60 + (i as i32) * 20;
+                    if ry + 20 > h - 2 {
+                        break;
+                    }
+                    // checkbox (mesmo padrão das listas: bx=196, by=y+1)
+                    {
+                        let (bx, by) = (x0 + 14, ry + 1);
+                        if autostart_on[i] {
+                            trixie_irongfx::fx_fill(&mut fxs, bx, by, 14, 14, COL_ACCENT);
+                            for d in 0..8 {
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, 0xFFFFFF);
+                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, 0xFFFFFF);
+                            }
+                        } else {
+                            trixie_irongfx::fx_rect(&mut fxs, bx, by, 14, 14, COL_DIM);
+                        }
+                    }
+                    // titulo (x=220 nos lists => x0+24)
+                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 24, ry, dock_rows[i].title.as_ptr(), COL_TEXT, COL_PANEL, 1);
+                    // caminho (x=376 nos lists => x0+180)
+                    let mut pth = [0u8; 160];
+                    scpy(&mut pth, &dock_rows[i].path);
+                    let mut maxc = (350 - (180 - 14)) / 8;
+                    if maxc < 8 {
+                        maxc = 8;
+                    }
+                    if slen(&pth) > maxc {
+                        pth[(maxc - 2) as usize] = b'.';
+                        pth[(maxc - 1) as usize] = b'.';
+                        pth[maxc as usize] = 0;
+                    }
+                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 180, ry, pth.as_ptr(), COL_DIM, COL_PANEL, 1);
+                }
             }
             trixie_irongfx::fx_present(&mut fxs);
             sys_sleep(33);

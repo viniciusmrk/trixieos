@@ -1,0 +1,22 @@
+[package]
+name = "web"
+version = "1.0.0"
+edition = "2021"
+description = "Web TrixieOS: navegador GUI com HTML+CSS, HTTPS (TLS 1.2) e downloads, sobre o servico TCP/IP (syscalls 110-121)"
+
+[[bin]]
+name = "web"
+path = "src/main.rs"
+
+[dependencies]
+trixie-irongfx = { path = "../irongfx" }
+ironui = { path = "../ironui" }
+ironc = { path = "../ironc" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+debug = false

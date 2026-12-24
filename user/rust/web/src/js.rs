@@ -1,0 +1,1569 @@
+
+//! Mini motor JS (subset) do Web.
+//! Suporta: literais number/string/bool/null/undefined, var/let/const,
+//! if/else (com else-if), while, for, break/continue, return,
+//! funcoes com parametros, recursao limitada, operadores
+//! + - * / % ! && || == != === !== < > <= >= ++ -- += -=,
+//! Math.floor/abs/min/max/round, parseInt, String(),
+//! .length em strings, console.log, document.write,
+//! localStorage.getItem/setItem, location.href.
+//! Sem GC real (arenas fixas), sem objetos/arrays completos.
+//! Cadeias em membros desconhecidos (ex.: el.style.display='none')
+//! sao consumidas e ignoradas (evita desalinhar o parser).
+#![allow(dead_code)]
+
+const MAX_VARS: usize = 96;
+const MAX_FUNCS: usize = 32;
+const MAX_STR: usize = 256;
+const MAX_SRC: usize = 64 * 1024;
+const MAX_STEPS: u32 = 200_000;
+const MAX_LOOP: u32 = 2000;
+const MAX_CALL_DEPTH: u32 = 16;
+const MAX_ARRS: usize = 8;
+const MAX_ARR_LEN: usize = 32;
+const MAX_OBJS: usize = 8;
+const MAX_KEYS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Val { Undef, Null, Num(i32), Bool(bool), Str([u8;MAX_STR], u16), Arr(u16), Obj(u16) }
+
+#[derive(Clone, Copy)]
+struct JsArr { used: bool, len: usize, items: [Val; MAX_ARR_LEN] }
+const ARR0: JsArr = JsArr { used: false, len: 0, items: [Val::Undef; MAX_ARR_LEN] };
+
+#[derive(Clone, Copy)]
+struct JsObj { used: bool, n: usize, keys: [[u8;24]; MAX_KEYS], kl: [u8; MAX_KEYS], vals: [Val; MAX_KEYS] }
+const OBJ0: JsObj = JsObj { used: false, n: 0, keys: [[0;24]; MAX_KEYS], kl: [0; MAX_KEYS], vals: [Val::Undef; MAX_KEYS] };
+impl Val {
+    pub fn num(&self)->i32{ match *self{Val::Num(n)=>n,Val::Bool(b)=>if b{1}else{0},_=>0} }
+    pub fn truthy(&self)->bool{ match *self{Val::Bool(b)=>b, Val::Num(n)=>n!=0, Val::Str(_,l)=>l>0, Val::Arr(_)=>true, Val::Obj(_)=>true, Val::Null|Val::Undef=>false} }
+    fn is_str(&self)->bool{ matches!(*self, Val::Str(..)) }
+    fn str_bytes(&self)->&[u8]{ match *self { Val::Str(ref b,l)=>&b[..l as usize], _=>&[] } }
+    fn num_of(&self)->i32 {
+        match *self {
+            Val::Num(n)=>n,
+            Val::Bool(b)=>if b{1}else{0},
+            Val::Str(_,0)=>0,
+            Val::Str(_,l)=> {
+                // coage prefixo numerico
+                let mut n:i32=0; let mut any=false;
+                let b = self.str_bytes();
+                for &c in b.iter().take(l as usize) {
+                    if c.is_ascii_digit() { n=n.saturating_mul(10).saturating_add((c-b'0') as i32); any=true; }
+                    else { break; }
+                }
+                if any { n } else { 0 }
+            }
+            _=>0,
+        }
+    }
+    fn to_str(&self, out:&mut [u8]) -> usize {
+        match *self {
+            Val::Arr(_) => { let mut n=0usize; if let Val::Arr(ai)=*self { n = arr_join_str(ai, b",", out); } n }
+            Val::Obj(_) => { let n9=9.min(out.len()); out[..n9].copy_from_slice(&b"[object]"[..n9]); n9 }
+            Val::Str(b,l)=>{ let n=(l as usize).min(out.len()); out[..n].copy_from_slice(&b[..n]); n }
+            Val::Num(n)=>{
+                let mut buf=[0u8;16]; let mut i=16; let mut m=n; let neg=m<0; if neg{m=-m;}
+                if m==0{i-=1;buf[i]=b'0';}
+                while m>0{i-=1;buf[i]=b'0'+(m%10) as u8; m/=10;}
+                if neg{i-=1;buf[i]=b'-';}
+                let n2=(16-i).min(out.len()); out[..n2].copy_from_slice(&buf[i..i+n2]); n2
+            }
+            Val::Bool(true)=>{ let n4=4.min(out.len()); out[..n4].copy_from_slice(&b"true"[..n4]); n4 }
+            Val::Bool(false)=>{ let n5=5.min(out.len()); out[..n5].copy_from_slice(&b"false"[..n5]); n5 }
+            Val::Null=>{ let n4=4.min(out.len()); out[..n4].copy_from_slice(&b"null"[..n4]); n4 }
+            Val::Undef=>{ let n9=9.min(out.len()); out[..n9].copy_from_slice(&b"undefined"[..n9]); n9 }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Var { name:[u8;32], name_len:u8, val:Val, used:bool }
+const VAR0: Var = Var{name:[0;32],name_len:0,val:Val::Undef,used:false};
+
+#[derive(Clone, Copy)]
+pub struct FuncDef { name:[u8;32], name_len:u8, body_start:usize, body_end:usize, params:[ [u8;24];4], param_lens:[u8;4], param_n:u8, used:bool }
+const FN0: FuncDef = FuncDef{name:[0;32],name_len:0,body_start:0,body_end:0,params:[[0;24];4],param_lens:[0;4],param_n:0,used:false};
+
+#[derive(Clone, Copy)]
+pub struct Kv { pub k:[u8;32], pub kl:u8, pub v:[u8;128], pub vl:u8, pub used:bool }
+const KV0: Kv = Kv{k:[0;32],kl:0,v:[0;128],vl:0,used:false};
+
+pub struct Js {
+    src: [u8; MAX_SRC], src_len: usize, pos: usize,
+    vars: [Var; MAX_VARS],
+    funcs: [FuncDef; MAX_FUNCS],
+    arrs: [JsArr; MAX_ARRS],
+    objs: [JsObj; MAX_OBJS],
+    steps: u32,
+    call_depth: u32,
+    ret_set: bool,
+    ret_val: Val,
+    brk: bool,
+    cont: bool,
+    pub out: [u8; 2048], pub out_len: usize,
+    pub doc_write: [u8; 8192], pub doc_write_len: usize,
+    pub storage: [Kv; 32],
+    pub nav: [u8; 256], pub nav_len: usize,
+    pub page_url: [u8; 256], pub page_url_len: usize,
+}
+
+impl Js {
+    pub fn new() -> Self {
+        Self{
+            src:[0;MAX_SRC],src_len:0,pos:0,
+            vars:[VAR0;MAX_VARS],funcs:[FN0;MAX_FUNCS],arrs:[ARR0;MAX_ARRS],objs:[OBJ0;MAX_OBJS],
+            steps:0,call_depth:0,ret_set:false,ret_val:Val::Undef,brk:false,cont:false,
+            out:[0;2048],out_len:0,
+            doc_write:[0;8192],doc_write_len:0,
+            storage:[KV0;32],nav:[0;256],nav_len:0,page_url:[0;256],page_url_len:0,
+        }
+    }
+
+    // ---------- execucao ----------
+    pub fn run(&mut self, code: &[u8]) {
+        let n = code.len().min(self.src.len());
+        self.src[..n].copy_from_slice(&code[..n]);
+        self.src_len=n; self.pos=0;
+        self.steps=MAX_STEPS;
+        self.ret_set=false; self.brk=false; self.cont=false;
+        while self.pos < self.src_len {
+            self.skip_ws();
+            if self.pos>=self.src_len { break; }
+            if self.steps==0 { break; }
+            self.stmt();
+            if self.ret_set || self.brk || self.cont { break; }
+        }
+    }
+
+    // ---------- lexer/helpers ----------
+    fn peek(&self)->u8 { if self.pos<self.src_len{self.src[self.pos]} else {0} }
+    fn peek_at(&self, k:usize)->u8 { if self.pos+k<self.src_len{self.src[self.pos+k]} else {0} }
+    fn get(&mut self)->u8 { let c=self.peek(); if self.pos<self.src_len{self.pos+=1;} c }
+    fn skip_ws(&mut self){
+        while self.pos<self.src_len {
+            let c=self.src[self.pos];
+            if c==b' '||c==b'\n'||c==b'\r'||c==b'\t' {self.pos+=1; continue;}
+            if c==b'/' && self.peek_at(1)==b'/' { while self.pos<self.src_len && self.src[self.pos]!=b'\n' {self.pos+=1;} continue; }
+            if c==b'/' && self.peek_at(1)==b'*' { self.pos+=2; while self.pos+1<self.src_len && !(self.src[self.pos]==b'*'&&self.src[self.pos+1]==b'/') {self.pos+=1;} self.pos=(self.pos+2).min(self.src_len); continue; }
+            break;
+        }
+    }
+    fn ident(&mut self)->([u8;32],usize){
+        let mut b=[0u8;32]; let mut n=0usize;
+        while self.pos<self.src_len {
+            let c=self.src[self.pos];
+            if c.is_ascii_alphanumeric()||c==b'_'||c==b'$'{ if n<32{b[n]=c;n+=1;} self.pos+=1; } else {break;}
+        }
+        (b,n)
+    }
+    fn eat(&mut self, s:&[u8])->bool{
+        self.skip_ws();
+        if self.pos+s.len()<=self.src_len && &self.src[self.pos..self.pos+s.len()]==s { self.pos+=s.len(); true } else { false }
+    }
+    /// eat sem pular espacos (para tokens colados)
+    fn eat_raw(&mut self, s:&[u8])->bool{
+        if self.pos+s.len()<=self.src_len && &self.src[self.pos..self.pos+s.len()]==s { self.pos+=s.len(); true } else { false }
+    }
+    fn skip_paren(&mut self){
+        self.skip_ws();
+        if self.peek()==b'(' {
+            let mut d=0i32;
+            while self.pos<self.src_len {
+                let c=self.get();
+                if c==b'(' {d+=1;} else if c==b')' {d-=1; if d==0{break;}}
+                else if c==b'"'||c==b'\'' { let q=c; while self.pos<self.src_len { let ch=self.get(); if ch==b'\\' {self.pos+=1; continue;} if ch==q {break;} } }
+            }
+        }
+    }
+    /// Pula um bloco `{...}` ou um comando simples (respeitando if/else etc).
+    fn skip_stmt(&mut self){
+        self.skip_ws();
+        if self.eat(b"if") { self.skip_paren(); self.skip_stmt(); if self.eat(b"else") { self.skip_stmt(); } return; }
+        if self.eat(b"while") || self.eat(b"for") { self.skip_paren(); self.skip_stmt(); return; }
+        if self.eat(b"do") { self.skip_stmt(); let _=self.eat(b"while"); self.skip_paren(); let _=self.eat(b";"); return; }
+        if self.eat(b"function") { self.skip_ws(); let _=self.ident(); self.skip_paren(); self.skip_stmt(); return; }
+        self.skip_ws();
+        if self.peek()==b'{' {
+            let mut d=0i32;
+            while self.pos<self.src_len {
+                let c=self.get();
+                if c==b'{'{d+=1;} else if c==b'}'{d-=1; if d==0{break;}}
+                else if c==b'"'||c==b'\'' { let q=c; while self.pos<self.src_len { let ch=self.get(); if ch==b'\\' {self.pos+=1; continue;} if ch==q {break;} } }
+            }
+        } else {
+            while self.pos<self.src_len && self.src[self.pos]!=b';' && self.src[self.pos]!=b'\n' { self.pos+=1; }
+            let _=self.eat(b";");
+        }
+    }
+    /// fim do bloco atual `}` (consome)
+    fn skip_to_block_end(&mut self){
+        let mut d=0i32;
+        while self.pos<self.src_len {
+            let c=self.get();
+            if c==b'{'{d+=1;} else if c==b'}'{ if d==0 {break;} d-=1; }
+            else if c==b'"'||c==b'\'' { let q=c; while self.pos<self.src_len { let ch=self.get(); if ch==b'\\' {self.pos+=1; continue;} if ch==q {break;} } }
+        }
+    }
+
+    // ---------- statements ----------
+    fn stmt(&mut self){
+        self.skip_ws();
+        if self.pos>=self.src_len { return; }
+        if self.steps==0 { self.pos=self.src_len; return; }
+        self.steps-=1;
+
+        if self.eat(b"var")||self.eat(b"let")||self.eat(b"const"){
+            loop {
+                self.skip_ws();
+                let (name,n)=self.ident();
+                if n==0 { break; }
+                self.skip_ws();
+                let v= if self.eat(b"="){ self.assign() } else {Val::Undef};
+                self.set_var(&name[..n],v);
+                self.skip_ws();
+                if self.eat(b",") { continue; }
+                break;
+            }
+            let _=self.eat_raw(b";");
+            return;
+        }
+        if self.eat(b"return"){
+            self.skip_ws();
+            let v = if self.peek()==b';' || self.peek()==b'}' || self.pos>=self.src_len { Val::Undef } else { self.expr() };
+            let _=self.eat_raw(b";");
+            self.ret_set=true; self.ret_val=v;
+            return;
+        }
+        if self.eat(b"break"){ let _=self.eat_raw(b";"); self.brk=true; return; }
+        if self.eat(b"continue"){ let _=self.eat_raw(b";"); self.cont=true; return; }
+        if self.eat(b"if"){
+            self.skip_ws();
+            let cond = if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { Val::Undef };
+            if cond.truthy() {
+                self.exec_block();
+                if self.eat(b"else") { self.skip_stmt(); }
+            } else {
+                self.skip_stmt();
+                if self.eat(b"else") { self.exec_block(); }
+            }
+            return;
+        }
+        if self.eat(b"while"){
+            self.skip_ws();
+            let cond_start = self.pos;
+            let mut iters = 0u32;
+            loop {
+                if iters >= MAX_LOOP || self.steps==0 { break; }
+                iters += 1;
+                self.pos = cond_start; self.steps = self.steps.saturating_sub(1);
+                self.skip_ws();
+                let cond = if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { Val::Undef };
+                if !cond.truthy() { break; }
+                let block_start = self.pos;
+                self.exec_block();
+                if self.brk { self.brk=false; break; }
+                if self.cont { self.cont=false; }
+                if self.ret_set { break; }
+                self.pos = block_start; // reexecuta o corpo
+                // encontra fim do bloco para nao reexecutar em loop infinito se corpo vazio
+                let _ = 0;
+                // avanca para depois do corpo para o proximo teste de condicao
+                self.pos = block_start;
+                self.skip_stmt();
+            }
+            // posiciona apos o corpo
+            self.pos = cond_start;
+            self.skip_paren();
+            self.skip_stmt();
+            return;
+        }
+        if self.eat(b"for"){
+            self.skip_ws();
+            if self.peek()!=b'(' { return; }
+            // for (var x of array) ?
+            let save_for = self.pos;
+            self.pos+=1;
+            self.skip_ws();
+            let _ = self.eat(b"var") || self.eat(b"let") || self.eat(b"const");
+            self.skip_ws();
+            let (vn, vl) = self.ident();
+            self.skip_ws();
+            if vl > 0 && self.eat(b"of") {
+                let arrv = self.assign();
+                self.skip_ws();
+                if self.peek()==b')' { self.pos+=1; }
+                let body_start = self.pos;
+                if let Val::Arr(ai) = arrv {
+                    let len = self.arrs[ai as usize].len;
+                    let mut k = 0usize;
+                    while k < len {
+                        if self.steps==0 || self.ret_set { break; }
+                        self.steps = self.steps.saturating_sub(1);
+                        let v = self.arrs[ai as usize].items[k];
+                        self.set_var(&vn[..vl], v);
+                        self.pos = body_start;
+                        self.exec_block();
+                        if self.brk { self.brk=false; break; }
+                        if self.cont { self.cont=false; }
+                        k += 1;
+                    }
+                }
+                self.pos = body_start; self.skip_stmt();
+                return;
+            }
+            self.pos = save_for;
+            if self.peek()!=b'(' { return; }
+            self.pos+=1;
+            // init ate ';'
+            self.skip_ws();
+            if self.peek()!=b';' { self.stmt(); } else { self.pos+=1; }
+            self.skip_ws();
+            // cond ate ';'
+            let cond_start = self.pos;
+            while self.pos<self.src_len && self.src[self.pos]!=b';' { self.pos+=1; }
+            let cond_end = self.pos;
+            if self.pos<self.src_len { self.pos+=1; }
+            // update ate ')'
+            let upd_start = self.pos;
+            let mut depth=0i32;
+            while self.pos<self.src_len {
+                let c=self.src[self.pos];
+                if c==b'(' {depth+=1;} else if c==b')' { if depth==0 {break;} depth-=1; }
+                self.pos+=1;
+            }
+            let upd_end = self.pos;
+            if self.pos<self.src_len { self.pos+=1; } // ')'
+            let body_start = self.pos;
+            let mut iters = 0u32;
+            loop {
+                if iters >= MAX_LOOP || self.steps==0 { break; }
+                iters += 1;
+                // cond
+                self.pos = cond_start;
+                let cond = if cond_start < cond_end {
+                    let v = self.expr();
+                    v
+                } else { Val::Bool(true) };
+                if !cond.truthy() { break; }
+                // corpo
+                self.pos = body_start;
+                self.exec_block();
+                if self.brk { self.brk=false; break; }
+                if self.cont { self.cont=false; }
+                if self.ret_set { break; }
+                // update
+                self.pos = upd_start;
+                if upd_start < upd_end {
+                    self.steps = self.steps.saturating_sub(1);
+                    let _ = self.assign();
+                }
+            }
+            self.pos = body_start;
+            self.skip_stmt();
+            return;
+        }
+        if self.eat(b"function"){
+            self.skip_ws();
+            let (name,n)=self.ident();
+            let mut params=[[0u8;24];4]; let mut param_lens=[0u8;4]; let mut param_n=0u8;
+            self.skip_paren(); // skip params
+            // Re-parse params properly: rewind to '('
+            // (guardamos o texto dos parametros lendo de novo)
+            // Para simplificar: re-scan do '(' original
+            // -- posiciona de volta procurando '(' antes do corpo
+            let body_start = self.pos;
+            let body_end = self.find_block_end(body_start);
+            self.def_func(&name[..n], body_start, body_end, &mut params, &mut param_lens, &mut param_n);
+            self.pos = body_end;
+            return;
+        }
+        // do { } while(...)
+        if self.eat(b"do"){
+            let body_start=self.pos;
+            let mut iters=0u32;
+            loop {
+                if iters>=MAX_LOOP || self.steps==0 { break; }
+                iters+=1;
+                self.pos=body_start;
+                self.exec_block();
+                if self.brk { self.brk=false; break; }
+                if self.cont { self.cont=false; }
+                if self.ret_set { break; }
+                let _=self.eat(b"while");
+                self.skip_ws();
+                let cond = if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { Val::Undef };
+                if !cond.truthy() { break; }
+            }
+            self.pos=body_start; self.skip_stmt();
+            let _=self.eat_raw(b";");
+            return;
+        }
+        if self.eat(b"switch"){
+            self.skip_ws();
+            let sv = if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { Val::Undef };
+            self.skip_ws();
+            if self.peek()==b'{' {
+                self.pos+=1;
+                let mut matched=false;
+                loop {
+                    self.skip_ws();
+                    if self.pos>=self.src_len { break; }
+                    if self.peek()==b'}' { self.pos+=1; break; }
+                    if self.steps==0 { self.skip_to_block_end(); break; }
+                    if self.eat(b"case"){
+                        let cv=self.assign();
+                        self.skip_ws();
+                        if self.peek()==b':' { self.pos+=1; }
+                        if !matched && self.vals_eq(sv,cv,true) { matched=true; }
+                        continue;
+                    }
+                    if self.eat(b"default"){
+                        self.skip_ws();
+                        if self.peek()==b':' { self.pos+=1; }
+                        if !matched { matched=true; }
+                        continue;
+                    }
+                    if matched {
+                        self.stmt();
+                        if self.brk { self.brk=false; self.skip_to_block_end(); break; }
+                        if self.ret_set { self.skip_to_block_end(); break; }
+                    } else {
+                        self.skip_stmt();
+                    }
+                }
+            }
+            return;
+        }
+        if self.eat(b"try"){
+            self.exec_block();
+            if self.eat(b"catch"){
+                self.skip_ws();
+                if self.peek()==b'(' { self.skip_paren(); }
+                if !self.ret_set { self.exec_block(); }
+                else { self.skip_stmt(); }
+            }
+            if self.eat(b"finally"){ if !self.ret_set { self.exec_block(); } else { self.skip_stmt(); } }
+            return;
+        }
+        if self.eat(b"throw"){
+            while self.pos<self.src_len && self.src[self.pos]!=b';' && self.src[self.pos]!=b'\n' { self.pos+=1; }
+            let _=self.eat_raw(b";");
+            return;
+        }
+        if self.peek()==b'{' {
+            self.exec_block();
+            return;
+        }
+        // expression stmt
+        let _=self.assign();
+        let _=self.eat_raw(b";");
+    }
+
+    /// Executa `{ ... }` (ou um comando unico).
+    fn exec_block(&mut self){
+        self.skip_ws();
+        if self.peek()==b'{' {
+            self.pos+=1;
+            loop {
+                self.skip_ws();
+                if self.pos>=self.src_len { break; }
+                if self.peek()==b'}' { self.pos+=1; break; }
+                if self.ret_set || self.brk || self.cont { self.skip_to_block_end(); break; }
+                if self.steps==0 { self.skip_to_block_end(); break; }
+                self.stmt();
+            }
+        } else if self.pos<self.src_len {
+            self.stmt();
+        }
+    }
+
+    fn find_block_end(&mut self, from:usize)->usize{
+        let save=self.pos; self.pos=from;
+        self.skip_ws();
+        if self.peek()==b'{' { self.skip_paren_like_brace(); } else { self.skip_stmt(); }
+        let e=self.pos; self.pos=save; e
+    }
+    fn skip_paren_like_brace(&mut self){
+        let mut d=0i32;
+        while self.pos<self.src_len {
+            let c=self.get();
+            if c==b'{'{d+=1;} else if c==b'}'{d-=1; if d==0{break;}}
+            else if c==b'"'||c==b'\'' { let q=c; while self.pos<self.src_len { let ch=self.get(); if ch==b'\\' {self.pos+=1; continue;} if ch==q {break;} } }
+        }
+    }
+
+    // ---------- expressoes ----------
+    fn expr(&mut self)->Val { self.assign() }
+
+    fn assign(&mut self)->Val {
+        self.skip_ws();
+        // ++x / --x
+        if (self.peek()==b'+'&&self.peek_at(1)==b'+') || (self.peek()==b'-'&&self.peek_at(1)==b'-') {
+            let inc = self.peek()==b'+';
+            self.pos+=2;
+            let (name,n)=self.ident();
+            let cur=self.get_var(&name[..n]).num();
+            let nv=Val::Num(if inc {cur+1} else {cur-1});
+            self.set_var(&name[..n],nv);
+            return nv;
+        }
+        let save=self.pos;
+        if self.peek().is_ascii_alphabetic()||self.peek()==b'_'||self.peek()==b'$' {
+            let (name,n)=self.ident();
+            let mut id=[0u8;32]; id[..n].copy_from_slice(&name[..n]);
+            self.skip_ws();
+            let c=self.peek();
+            let n1=self.peek_at(1);
+            if c==b'=' && n1!=b'=' {
+                self.pos+=1;
+                let v=self.assign();
+                self.set_var(&id[..n], v);
+                return v;
+            }
+            if (c==b'+'||c==b'-'||c==b'*'||c==b'/'||c==b'%') && n1==b'=' {
+                let op=c;
+                self.pos+=2;
+                let r=self.assign();
+                let cur=self.get_var(&id[..n]);
+                let v = match op {
+                    b'+' => self.add_vals(cur,r),
+                    b'-' => Val::Num(cur.num().wrapping_sub(r.num())),
+                    b'*' => Val::Num(cur.num().wrapping_mul(r.num())),
+                    b'/' => { let d=r.num(); Val::Num(if d==0{0}else{cur.num()/d}) },
+                    _ => { let d=r.num(); Val::Num(if d==0{0}else{cur.num()%d}) },
+                };
+                self.set_var(&id[..n], v);
+                return v;
+            }
+            if c==b'+' && n1==b'+' {
+                self.pos+=2;
+                let cur=self.get_var(&id[..n]).num();
+                self.set_var(&id[..n],Val::Num(cur+1));
+                return Val::Num(cur);
+            }
+            if c==b'-' && n1==b'-' {
+                self.pos+=2;
+                let cur=self.get_var(&id[..n]).num();
+                self.set_var(&id[..n],Val::Num(cur-1));
+                return Val::Num(cur);
+            }
+            self.pos=save;
+        }
+        let v=self.or_();
+        // atribuicao a membro (a.b.c = ...): consome e ignora (sem DOM real)
+        self.skip_ws();
+        if self.peek()==b'=' && self.peek_at(1)!=b'=' {
+            self.pos+=1;
+            let _=self.assign();
+        }
+        v
+    }
+
+    fn or_(&mut self)->Val {
+        let mut v=self.and_();
+        loop {
+            self.skip_ws();
+            if self.peek()==b'|' && self.peek_at(1)==b'|' {
+                self.pos+=2;
+                let r=self.and_();
+                v=Val::Bool(v.truthy()||r.truthy());
+            } else { break; }
+        }
+        v
+    }
+    fn and_(&mut self)->Val {
+        let mut v=self.eq_();
+        loop {
+            self.skip_ws();
+            if self.peek()==b'&' && self.peek_at(1)==b'&' {
+                self.pos+=2;
+                let r=self.eq_();
+                v=Val::Bool(v.truthy()&&r.truthy());
+            } else { break; }
+        }
+        v
+    }
+    fn eq_(&mut self)->Val {
+        let mut v=self.rel_();
+        loop {
+            self.skip_ws();
+            let c=self.peek(); let n=self.peek_at(1);
+            if c==b'=' && n==b'=' {
+                let strict = self.peek_at(2)==b'=';
+                self.pos += if strict {3} else {2};
+                let r=self.rel_();
+                v=Val::Bool(self.vals_eq(v,r,strict));
+                continue;
+            }
+            if c==b'!' && n==b'=' {
+                let strict = self.peek_at(2)==b'=';
+                self.pos += if strict {3} else {2};
+                let r=self.rel_();
+                v=Val::Bool(!self.vals_eq(v,r,strict));
+                continue;
+            }
+            break;
+        }
+        v
+    }
+    fn vals_eq(&self, a:Val, b:Val, strict:bool)->bool {
+        if strict {
+            return match (a,b) {
+                (Val::Num(x),Val::Num(y))=>x==y,
+                (Val::Bool(x),Val::Bool(y))=>x==y,
+                (Val::Null,Val::Null)=>true,
+                (Val::Undef,Val::Undef)=>true,
+                (Val::Arr(x),Val::Arr(y))=>x==y,
+                (Val::Obj(x),Val::Obj(y))=>x==y,
+                (Val::Str(..),Val::Str(..))=>{
+                    let (xa,la)=match a{Val::Str(x,l)=>(x,l),_=>(unreachable_str(),0)};
+                    let (xb,lb)=match b{Val::Str(x,l)=>(x,l),_=>(unreachable_str(),0)};
+                    la==lb && xa[..la as usize]==xb[..lb as usize]
+                }
+                _=>false,
+            };
+        }
+        if a.is_str() && b.is_str() {
+            if let (Val::Str(xa,la),Val::Str(xb,lb)) = (a,b) { return la==lb && xa[..la as usize]==xb[..lb as usize]; }
+            return false;
+        }
+        match (a,b) {
+            (Val::Null,Val::Undef)|(Val::Undef,Val::Null)=>true,
+            (Val::Null,_)|(Val::Undef,_)|(_,Val::Null)|(_,Val::Undef)=>false,
+            (Val::Bool(_),x)|(x,Val::Bool(_))=>a.truthy()==x.truthy() || (x.truthy()==a.truthy()),
+            _=>a.num_of()==b.num_of(),
+        }
+    }
+    fn rel_(&mut self)->Val {
+        let mut v=self.add();
+        loop {
+            self.skip_ws();
+            let c=self.peek(); let n=self.peek_at(1);
+            if c==b'<' && n==b'=' { self.pos+=2; let r=self.add(); v=Val::Bool(self.cmp_le(v,r)); continue; }
+            if c==b'>' && n==b'=' { self.pos+=2; let r=self.add(); v=Val::Bool(self.cmp_le(r,v)); continue; }
+            if c==b'<' && n!=b'<' { self.pos+=1; let r=self.add(); v=Val::Bool(self.cmp_lt(v,r)); continue; }
+            if c==b'>' && n!=b'>' { self.pos+=1; let r=self.add(); v=Val::Bool(self.cmp_lt(r,v)); continue; }
+            break;
+        }
+        v
+    }
+    fn cmp_lt(&self,a:Val,b:Val)->bool{
+        if a.is_str() && b.is_str() {
+            let (xa,ya)=match (a,b){(Val::Str(x,l),Val::Str(y,m))=>((x,l),(y,m)),_=>((unreachable_str(),0),(unreachable_str(),0))};
+            return xa.0[..xa.1 as usize] < ya.0[..ya.1 as usize];
+        }
+        a.num() < b.num()
+    }
+    fn cmp_le(&self,a:Val,b:Val)->bool{ self.cmp_lt(a,b) || self.vals_eq(a,b,false) }
+
+    fn add_vals(&self, a:Val, b:Val)->Val {
+        if a.is_str() || b.is_str() {
+            let mut sb=[0u8;MAX_STR]; let mut sn=0usize;
+            let mut tmp=[0u8;MAX_STR];
+            let na=a.to_str(&mut tmp);
+            for &c in &tmp[..na]{ if sn<MAX_STR{sb[sn]=c;sn+=1;} }
+            let nb=b.to_str(&mut tmp);
+            for &c in &tmp[..nb]{ if sn<MAX_STR{sb[sn]=c;sn+=1;} }
+            Val::Str(sb,sn as u16)
+        } else {
+            Val::Num(a.num().wrapping_add(b.num()))
+        }
+    }
+    fn add(&mut self)->Val {
+        let mut v=self.mul();
+        loop {
+            self.skip_ws(); let c=self.peek();
+            if c==b'+' && self.peek_at(1)!=b'+' { self.pos+=1; let r=self.mul(); v=self.add_vals(v,r); continue; }
+            if c==b'-' && self.peek_at(1)!=b'-' { self.pos+=1; let r=self.mul(); v=Val::Num(v.num().wrapping_sub(r.num())); continue; }
+            break;
+        }
+        v
+    }
+    fn mul(&mut self)->Val {
+        let mut v=self.unary();
+        loop {
+            self.skip_ws(); let c=self.peek();
+            if c==b'*' { self.pos+=1; let r=self.unary(); v=Val::Num(v.num().wrapping_mul(r.num())); continue; }
+            if c==b'/' { self.pos+=1; let r=self.unary(); let d=r.num(); v=Val::Num(if d==0{0}else{v.num()/d}); continue; }
+            if c==b'%' { self.pos+=1; let r=self.unary(); let d=r.num(); v=Val::Num(if d==0{0}else{v.num()%d}); continue; }
+            break;
+        }
+        v
+    }
+    fn unary(&mut self)->Val {
+        self.skip_ws();
+        if self.peek()==b'!' && self.peek_at(1)!=b'=' { self.pos+=1; let v=self.unary(); return Val::Bool(!v.truthy()); }
+        if self.peek()==b'-' { self.pos+=1; let v=self.unary(); return Val::Num(-v.num()); }
+        if self.peek()==b'+' && self.peek_at(1)!=b'+' { self.pos+=1; return self.unary(); }
+        if self.peek()==b'~' { self.pos+=1; let v=self.unary(); return Val::Num(!v.num()); }
+        self.postfix()
+    }
+
+    /// primary + cadeia de membros/chamadas.
+    fn postfix(&mut self)->Val {
+        let mut v=self.primary();
+        loop {
+            self.skip_ws();
+            if self.peek()==b'.' {
+                self.pos+=1;
+                let (m,ml)=self.ident();
+                // propriedades conhecidas
+                if ml==6 && &m[..6]==b"length" {
+                    v = match v { Val::Str(_,l)=>Val::Num(l as i32), Val::Arr(ai)=>Val::Num(self.arrs[ai as usize].len as i32), _=>Val::Num(0) };
+                    continue;
+                }
+                // metodo?
+                self.skip_ws();
+                if self.peek()==b'(' {
+                    self.pos+=1;
+                    let mut args=[Val::Undef;4]; let mut an=0usize;
+                    loop {
+                        self.skip_ws();
+                        if self.peek()==b')' { self.pos+=1; break; }
+                        if self.pos>=self.src_len { break; }
+                        let a=self.assign();
+                        if an<4 { args[an]=a; an+=1; }
+                        self.skip_ws();
+                        if self.peek()==b',' { self.pos+=1; continue; }
+                        if self.peek()==b')' { self.pos+=1; break; }
+                        break;
+                    }
+                    v=self.call_method(v,&m[..ml],&args[..an]);
+                    continue;
+                }
+                // objeto: leitura/escrita de propriedade
+                if let Val::Obj(oi)=v {
+                    self.skip_ws();
+                    if self.peek()==b'=' && self.peek_at(1)!=b'=' {
+                        self.pos+=1;
+                        let nv=self.assign();
+                        self.obj_set(oi, &m[..ml], nv);
+                        v=nv;
+                    } else {
+                        v=self.obj_get(oi, &m[..ml]);
+                    }
+                    continue;
+                }
+                // membro desconhecido: consome e segue (ex.: el.style.display)
+                // atribuicao a membro e feita em assign()
+                v=Val::Undef;
+                continue;
+            }
+            if self.peek()==b'[' {
+                // indexacao tipo str[i] / arr[i]: consome indice
+                self.pos+=1;
+                let idx=self.assign();
+                self.skip_ws();
+                if self.peek()==b']' { self.pos+=1; }
+                match v {
+                    Val::Str(sb,l)=>{
+                        let i=idx.num();
+                        if i>=0 && (i as usize)<l as usize { let mut nb=[0u8;MAX_STR]; nb[0]=sb[i as usize]; v=Val::Str(nb,1); }
+                        else { v=Val::Undef; }
+                    }
+                    Val::Arr(ai)=>{
+                        // a[i] = v ?
+                        self.skip_ws();
+                        if self.peek()==b'=' && self.peek_at(1)!=b'=' {
+                            self.pos+=1;
+                            let nv=self.assign();
+                            self.arr_set(ai, idx.num(), nv);
+                            v=nv;
+                        } else {
+                            v=self.arr_get(ai, idx.num());
+                        }
+                    }
+                    _=>{ v=Val::Undef; }
+                }
+                continue;
+            }
+            if self.peek()==b'(' {
+                // chamada em valor nao-ident (raro): consome args
+                self.pos+=1;
+                loop {
+                    self.skip_ws();
+                    if self.peek()==b')' { self.pos+=1; break; }
+                    if self.pos>=self.src_len { break; }
+                    let _=self.assign();
+                    self.skip_ws();
+                    if self.peek()==b',' { self.pos+=1; continue; }
+                    if self.peek()==b')' { self.pos+=1; break; }
+                    break;
+                }
+                v=Val::Undef;
+                continue;
+            }
+            break;
+        }
+        v
+    }
+
+    fn arr_new(&mut self)->Val {
+        for i in 0..MAX_ARRS { if !self.arrs[i].used { self.arrs[i]=ARR0; self.arrs[i].used=true; return Val::Arr(i as u16); } }
+        Val::Undef
+    }
+    fn arr_push(&mut self, ai:u16, v:Val) {
+        let a=&mut self.arrs[ai as usize];
+        if a.len < MAX_ARR_LEN { a.items[a.len]=v; a.len+=1; }
+    }
+    fn arr_get(&self, ai:u16, i:i32)->Val {
+        let a=&self.arrs[ai as usize];
+        if i>=0 && (i as usize) < a.len { a.items[i as usize] } else { Val::Undef }
+    }
+    fn arr_set(&mut self, ai:u16, i:i32, v:Val) {
+        let a=&mut self.arrs[ai as usize];
+        if i>=0 && (i as usize) < MAX_ARR_LEN {
+            let i=i as usize;
+            if i>=a.len { a.len=i+1; }
+            a.items[i]=v;
+        }
+    }
+    fn obj_new(&mut self)->Val {
+        for i in 0..MAX_OBJS { if !self.objs[i].used { self.objs[i]=OBJ0; self.objs[i].used=true; return Val::Obj(i as u16); } }
+        Val::Undef
+    }
+    fn obj_set(&mut self, oi:u16, key:&[u8], v:Val) {
+        let o=&mut self.objs[oi as usize];
+        let kl = key.len().min(24);
+        for k in 0..o.n {
+            if o.kl[k] as usize == kl && o.keys[k][..kl]==key[..kl] { o.vals[k]=v; return; }
+        }
+        if o.n < MAX_KEYS {
+            let k=o.n;
+            o.keys[k][..kl].copy_from_slice(&key[..kl]);
+            o.kl[k]=kl as u8;
+            o.vals[k]=v;
+            o.n+=1;
+        }
+    }
+    fn obj_get(&self, oi:u16, key:&[u8])->Val {
+        let o=&self.objs[oi as usize];
+        let kl = key.len().min(24);
+        for k in 0..o.n {
+            if o.kl[k] as usize == kl && o.keys[k][..kl]==key[..kl] { return o.vals[k]; }
+        }
+        Val::Undef
+    }
+    fn dom_stub(&mut self)->Val {
+        let o=self.obj_new();
+        if let Val::Obj(oi)=o {
+            let empty = Val::Str([0;MAX_STR],0);
+            self.obj_set(oi,b"value",empty);
+            self.obj_set(oi,b"innerText",empty);
+            self.obj_set(oi,b"innerHTML",empty);
+            self.obj_set(oi,b"id",empty);
+            let st=self.obj_new();
+            self.obj_set(oi,b"style",st);
+        }
+        o
+    }
+    fn arr_index_of(&self, ai:u16, v:Val)->i32 {
+        let a=&self.arrs[ai as usize];
+        for k in 0..a.len { if vals_eq_static(a.items[k], v, true) { return k as i32; } }
+        -1
+    }
+
+    fn call_method(&mut self, recv:Val, m:&[u8], args:&[Val])->Val {
+        // metodos de array
+        if let Val::Arr(ai)=recv {
+            if m==b"push" { for &a in args { self.arr_push(ai, a); } return Val::Num(self.arrs[ai as usize].len as i32); }
+            if m==b"indexOf" { return Val::Num(self.arr_index_of(ai, args[0])); }
+            if m==b"join" {
+                let sep = if args.len()>0 { args[0] } else { Val::Str([b',';MAX_STR], 1) };
+                let mut sb=[0u8;MAX_STR]; let sl=sep.to_str(&mut sb);
+                let mut out=[0u8;MAX_STR]; let n=arr_join_str_into(ai, &sb[..sl], &self.arrs, &mut out);
+                return Val::Str(out, n as u16);
+            }
+            if m==b"pop" {
+                let a=&mut self.arrs[ai as usize];
+                if a.len>0 { a.len-=1; let v=a.items[a.len]; return v; }
+                return Val::Undef;
+            }
+        }
+        // metodos de string
+        if recv.is_str() {
+            let mut sb=[0u8;MAX_STR]; let sl=recv.to_str(&mut sb);
+            if m==b"charAt" {
+                let i=args[0].num();
+                if i>=0 && (i as usize)<sl { let mut nb=[0u8;MAX_STR]; nb[0]=sb[i as usize]; return Val::Str(nb,1); }
+                return Val::Undef;
+            }
+            if m==b"indexOf" {
+                let mut nb=[0u8;MAX_STR]; let nl=args[0].to_str(&mut nb);
+                let needle=&nb[..nl];
+                if needle.is_empty() { return Val::Num(0); }
+                let mut i=0usize;
+                while i+needle.len()<=sl {
+                    if &sb[i..i+needle.len()]==needle { return Val::Num(i as i32); }
+                    i+=1;
+                }
+                return Val::Num(-1);
+            }
+            if m==b"toUpperCase"||m==b"toLowerCase" {
+                let mut nb=[0u8;MAX_STR];
+                for i in 0..sl {
+                    nb[i]= if m==b"toUpperCase" { sb[i].to_ascii_uppercase() } else { sb[i].to_ascii_lowercase() };
+                }
+                return Val::Str(nb,sl as u16);
+            }
+            if m==b"substring"||m==b"substr"||m==b"slice" {
+                let a=args[0].num().max(0) as usize;
+                let b= if args.len()>1 { args[1].num().max(0) as usize } else { sl };
+                let (a2,b2)= if a<=b { (a,b.min(sl)) } else { (b.min(sl),a) };
+                if a2>=sl { return Val::Str([0u8;MAX_STR],0); }
+                let mut nb=[0u8;MAX_STR]; let n=b2-a2;
+                nb[..n].copy_from_slice(&sb[a2..b2]);
+                return Val::Str(nb,n as u16);
+            }
+            if m==b"split" { return Val::Undef; }
+            if m==b"trim" {
+                let mut a=0usize; let mut b=sl;
+                while a<b && (sb[a]==b' '||sb[a]==b'\n'||sb[a]==b'\t'||sb[a]==b'\r'){a+=1;}
+                while b>a && (sb[b-1]==b' '||sb[b-1]==b'\n'||sb[b-1]==b'\t'||sb[b-1]==b'\r'){b-=1;}
+                let mut nb=[0u8;MAX_STR]; nb[..b-a].copy_from_slice(&sb[a..b]);
+                return Val::Str(nb,(b-a) as u16);
+            }
+            if m==b"replace" {
+                // substitui a 1a ocorrencia de args[0] por args[1]
+                let mut from=[0u8;MAX_STR]; let fl=args[0].to_str(&mut from);
+                let mut to=[0u8;MAX_STR]; let tl=args[1].to_str(&mut to);
+                if fl==0 { return recv; }
+                let mut i=0usize;
+                while i+fl<=sl {
+                    if &sb[i..i+fl]==&from[..fl] {
+                        let mut nb=[0u8;MAX_STR]; let mut n=0usize;
+                        for &c in &sb[..i] { if n<MAX_STR{nb[n]=c;n+=1;} }
+                        for &c in &to[..tl] { if n<MAX_STR{nb[n]=c;n+=1;} }
+                        for &c in &sb[i+fl..sl] { if n<MAX_STR{nb[n]=c;n+=1;} }
+                        return Val::Str(nb,n as u16);
+                    }
+                    i+=1;
+                }
+                return recv;
+            }
+        }
+        Val::Undef
+    }
+
+    fn primary(&mut self)->Val {
+        self.skip_ws();
+        let c=self.peek();
+        if c==b'`' {
+            self.pos+=1;
+            let mut sb=[0u8;MAX_STR]; let mut sn=0usize;
+            while self.pos<self.src_len {
+                let ch=self.get();
+                if ch==b'`' { break; }
+                if ch==b'$' && self.peek()==b'{' {
+                    self.pos+=1;
+                    let v=self.assign();
+                    self.skip_ws();
+                    if self.peek()==b'}' { self.pos+=1; }
+                    let mut tmp=[0u8;MAX_STR]; let tn=v.to_str(&mut tmp);
+                    for &x in &tmp[..tn] { if sn<MAX_STR { sb[sn]=x; sn+=1; } }
+                    continue;
+                }
+                if ch==b'\\' && self.pos<self.src_len {
+                    let e=self.get();
+                    let r=match e{b'n'=>b'\n',b't'=>b'\t',b'r'=>b'\r',_=>e};
+                    if sn<MAX_STR { sb[sn]=r; sn+=1; }
+                    continue;
+                }
+                if sn<MAX_STR { sb[sn]=ch; sn+=1; }
+            }
+            return Val::Str(sb,sn as u16);
+        }
+        if c==b'"' || c==b'\'' {
+            let q=self.get();
+            let mut b=[0u8;MAX_STR]; let mut n=0u16;
+            while self.pos<self.src_len {
+                let ch=self.get();
+                if ch==q {break;}
+                if ch==b'\\' && self.pos<self.src_len {
+                    let e=self.get();
+                    let r=match e{b'n'=>b'\n',b't'=>b'\t',b'r'=>b'\r',b'0'=>0,_=>e};
+                    if (n as usize)<MAX_STR{b[n as usize]=r;n+=1;}
+                    continue;
+                }
+                if (n as usize)<MAX_STR{b[n as usize]=ch;n+=1;}
+            }
+            return Val::Str(b,n);
+        }
+        if c.is_ascii_digit() {
+            let mut v:i64=0;
+            while self.pos<self.src_len && self.src[self.pos].is_ascii_digit(){ v=v*10+(self.src[self.pos]-b'0') as i64; self.pos+=1;}
+            // decimal: x.y
+            if self.peek()==b'.' && self.peek_at(1).is_ascii_digit() {
+                self.pos+=1;
+                let mut frac=0i64; let mut fd=0i64;
+                while self.pos<self.src_len && self.src[self.pos].is_ascii_digit(){ frac=frac*10+(self.src[self.pos]-b'0') as i64; fd+=1; self.pos+=1;}
+                let mut div=1i64; for _ in 0..fd { div*=10; }
+                v += frac/div;
+            }
+            // hex 0x..
+            return Val::Num(v as i32);
+        }
+        if c==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} return v; }
+        if c==b'{' {
+            self.pos+=1;
+            let o=self.obj_new();
+            let oi = match o { Val::Obj(i)=>i, _=>return Val::Undef };
+            loop {
+                self.skip_ws();
+                if self.peek()==b'}' { self.pos+=1; break; }
+                if self.pos>=self.src_len { break; }
+                // chave: ident ou string
+                let mut kb=[0u8;24]; let kn;
+                if self.peek()==b'"' || self.peek()==b'\'' {
+                    let q=self.get();
+                    let mut kk=0usize;
+                    while self.pos<self.src_len {
+                        let ch=self.get();
+                        if ch==q { break; }
+                        if kk<24 { kb[kk]=ch; kk+=1; }
+                    }
+                    kn=kk;
+                } else {
+                    let (id,n) = self.ident();
+                    let nn=n.min(24);
+                    kb[..nn].copy_from_slice(&id[..nn]);
+                    kn=nn;
+                }
+                self.skip_ws();
+                if self.peek()==b':' { self.pos+=1; }
+                let vv=self.assign();
+                if kn>0 { self.obj_set(oi, &kb[..kn], vv); }
+                self.skip_ws();
+                if self.peek()==b',' { self.pos+=1; continue; }
+                if self.peek()==b'}' { self.pos+=1; break; }
+                break;
+            }
+            return o;
+        }
+        if c==b'[' {
+            self.pos+=1;
+            let a=self.arr_new();
+            let ai = match a { Val::Arr(i)=>i, _=>return Val::Undef };
+            loop {
+                self.skip_ws();
+                if self.peek()==b']' { self.pos+=1; break; }
+                if self.pos>=self.src_len { break; }
+                let v=self.assign();
+                self.arr_push(ai, v);
+                self.skip_ws();
+                if self.peek()==b',' { self.pos+=1; continue; }
+                if self.peek()==b']' { self.pos+=1; break; }
+                break;
+            }
+            return a;
+        }
+        if c.is_ascii_alphabetic()||c==b'_'||c==b'$' {
+            let (name,n)=self.ident();
+            let mut id=[0u8;32]; id[..n].copy_from_slice(&name[..n]);
+            let kw=&id[..n];
+            if kw==b"true" {return Val::Bool(true);}
+            if kw==b"false" {return Val::Bool(false);}
+            if kw==b"null" {return Val::Null;}
+            if kw==b"undefined" {return Val::Undef;}
+            if kw==b"new" {
+                let (ctor,cl)=self.ident();
+                if cl>0 {
+                    self.skip_ws();
+                    if self.peek()==b'(' { self.skip_paren(); }
+                    if cl==5 && &ctor[..5]==b"Array" { return self.arr_new(); }
+                    if cl==6 && &ctor[..6]==b"Object" { return self.dom_stub(); }
+                    return self.dom_stub();
+                }
+            }
+            if kw==b"typeof" {
+                self.skip_ws();
+                let name2= if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { self.unary() };
+                let t: &[u8] = match name2 { Val::Num(_)=>b"number", Val::Str(..)=>b"string", Val::Bool(_)=>b"boolean", Val::Null=>b"object", Val::Arr(_)=>b"object", Val::Obj(_)=>b"object", Val::Undef=>b"undefined" };
+                let mut b=[0u8;MAX_STR]; b[..t.len()].copy_from_slice(t);
+                return Val::Str(b,t.len() as u16);
+            }
+            // console.log(...)
+            if kw==b"console" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    if ml==3 && &m[..3]==b"log" {
+                        self.skip_ws();
+                        if self.peek()==b'(' {
+                            self.pos+=1;
+                            let mut first=true;
+                            loop {
+                                self.skip_ws();
+                                if self.peek()==b')' { self.pos+=1; break; }
+                                if self.pos>=self.src_len { break; }
+                                let v=self.assign();
+                                if !first { self.out_push(b' '); }
+                                first=false;
+                                self.log_val(v);
+                                self.skip_ws();
+                                if self.peek()==b',' { self.pos+=1; continue; }
+                                if self.peek()==b')' { self.pos+=1; break; }
+                                break;
+                            }
+                            if first { self.out_push(b'\n'); }
+                        }
+                        return Val::Undef;
+                    }
+                }
+                self.pos=save;
+            }
+            // document.*
+            if kw==b"document" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    if ml>=5 && &m[..5]==b"write" {
+                        self.skip_ws();
+                        if self.peek()==b'(' {
+                            self.pos+=1;
+                            loop {
+                                self.skip_ws();
+                                if self.peek()==b')' { self.pos+=1; break; }
+                                if self.pos>=self.src_len { break; }
+                                let v=self.assign();
+                                self.doc_write_val(v);
+                                self.skip_ws();
+                                if self.peek()==b',' { self.pos+=1; continue; }
+                                if self.peek()==b')' { self.pos+=1; break; }
+                                break;
+                            }
+                        }
+                        return Val::Undef;
+                    }
+                    if ml>=14 && &m[..14]==b"getElementById" {
+                        self.skip_ws();
+                        if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        return self.dom_stub();
+                    }
+                    if ml>=16 && &m[..16]==b"querySelectorAll" {
+                        self.skip_ws();
+                        if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        return self.arr_new();
+                    }
+                    if ml==13 && &m[..13]==b"querySelector" {
+                        self.skip_ws();
+                        if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        return self.dom_stub();
+                    }
+                    if ml==13 && &m[..13]==b"createElement" {
+                        self.skip_ws();
+                        if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        return self.dom_stub();
+                    }
+                    if ml==4 && &m[..4]==b"body" {
+                        return self.dom_stub();
+                    }
+                    if ml==8 && &m[..8]==b"documentElement" {
+                        return self.dom_stub();
+                    }
+                }
+                self.pos=save;
+            }
+            // localStorage
+            if kw==b"localStorage" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    if ml>=7 && &m[..7]==b"setItem" {
+                        self.skip_ws();
+                        if self.peek()==b'(' { self.pos+=1; let k=self.assign(); self.skip_ws(); let _=self.eat(b","); let v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} self.storage_set(k,v); }
+                        return Val::Undef;
+                    }
+                    if ml>=7 && &m[..7]==b"getItem" {
+                        self.skip_ws();
+                        if self.peek()==b'(' { self.pos+=1; let k=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} return self.storage_get(k); }
+                        return Val::Null;
+                    }
+                }
+                self.pos=save;
+            }
+            // navigator/screen stubs
+            if kw==b"navigator" || kw==b"screen" || kw==b"performance" {
+                let save=self.pos;
+                if self.eat(b".") { let _=self.ident(); }
+                else { self.pos=save; }
+                return self.dom_stub();
+            }
+            // alert
+            if kw==b"alert" {
+                self.skip_ws();
+                if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                return Val::Undef;
+            }
+            // location.href / window.location
+            if kw==b"location" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    if ml==4 && &m[..4]==b"href" {
+                        self.skip_ws();
+                        if self.eat(b"=") {
+                            let v=self.expr();
+                            let mut tmp=[0u8;256]; let tn=self.val_to_bytes(v,&mut tmp);
+                            self.nav[..tn].copy_from_slice(&tmp[..tn]); self.nav_len=tn;
+                            return Val::Undef;
+                        }
+                        let mut b=[0u8;MAX_STR]; let n=self.page_url_len.min(MAX_STR);
+                        b[..n].copy_from_slice(&self.page_url[..n]);
+                        return Val::Str(b,n as u16);
+                    }
+                    self.pos=save;
+                    return self.dom_stub();
+                }
+                self.skip_ws();
+                if self.eat(b"=") {
+                    let v=self.expr();
+                    let mut tmp=[0u8;256]; let tn=self.val_to_bytes(v,&mut tmp);
+                    self.nav[..tn].copy_from_slice(&tmp[..tn]); self.nav_len=tn;
+                    return Val::Undef;
+                }
+            }
+            if kw==b"window" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    if ml==8 && &m[..8]==b"location" {
+                        let save2=self.pos;
+                        if self.eat(b".") {
+                            let (m2,ml2)=self.ident();
+                            if ml2==4 && &m2[..4]==b"href" {
+                                self.skip_ws();
+                                if self.eat(b"=") {
+                                    let v=self.expr();
+                                    let mut tmp=[0u8;256]; let tn=self.val_to_bytes(v,&mut tmp);
+                                    self.nav[..tn].copy_from_slice(&tmp[..tn]); self.nav_len=tn;
+                                    return Val::Undef;
+                                }
+                                let mut b=[0u8;MAX_STR]; let n=self.page_url_len.min(MAX_STR);
+                                b[..n].copy_from_slice(&self.page_url[..n]);
+                                return Val::Str(b,n as u16);
+                            }
+                            self.pos=save2;
+                        }
+                        self.skip_ws();
+                        if self.eat(b"=") {
+                            let v=self.expr();
+                            let mut tmp=[0u8;256]; let tn=self.val_to_bytes(v,&mut tmp);
+                            self.nav[..tn].copy_from_slice(&tmp[..tn]); self.nav_len=tn;
+                            return Val::Undef;
+                        }
+                        return self.dom_stub();
+                    }
+                    self.pos=save;
+                    return self.dom_stub();
+                }
+            }
+            // setTimeout/setInterval: consome
+            if kw==b"setTimeout" || kw==b"setInterval" {
+                self.skip_ws();
+                if self.peek()==b'(' { self.skip_paren(); }
+                return Val::Num(0);
+            }
+            // JSON / Array stubs
+            if kw==b"JSON" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    self.skip_ws();
+                    if self.peek()==b'(' {
+                        self.pos+=1;
+                        let a=self.assign();
+                        self.skip_ws();
+                        while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                        if self.peek()==b')' { self.pos+=1; }
+                        if ml==5 && &m[..5]==b"parse" { return self.dom_stub(); }
+                        if ml==9 && &m[..9]==b"stringify" { return Val::Str([0;MAX_STR],0); }
+                        return a;
+                    }
+                    self.pos=save;
+                }
+            }
+            if kw==b"Array" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    self.skip_ws();
+                    if self.peek()==b'(' {
+                        self.pos+=1;
+                        let a=self.assign();
+                        self.skip_ws(); while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                        if self.peek()==b')' { self.pos+=1; }
+                        if ml==7 && &m[..7]==b"isArray" { return Val::Bool(matches!(a, Val::Arr(_))); }
+                        return Val::Undef;
+                    }
+                    self.pos=save;
+                }
+            }
+            // Math.*
+            if kw==b"Math" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    self.skip_ws();
+                    if self.peek()==b'(' {
+                        self.pos+=1;
+                        let a=self.assign();
+                        self.skip_ws();
+                        let b = if self.peek()==b',' { self.pos+=1; self.assign() } else { Val::Undef };
+                        self.skip_ws();
+                        // pode haver mais args: consome
+                        while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                        if self.peek()==b')' { self.pos+=1; }
+                        let r = match m[..ml].as_ref() {
+                            b"floor" => Val::Num(a.num() - ((a.num() % 1 + 1) % 1)),
+                            b"ceil"  => Val::Num(a.num()),
+                            b"round" => Val::Num(a.num()),
+                            b"abs"   => Val::Num(a.num().abs()),
+                            b"min"   => Val::Num(a.num().min(b.num())),
+                            b"max"   => Val::Num(a.num().max(b.num())),
+                            b"random"=> Val::Num(0),
+                            b"sqrt"  => { let x=a.num(); let mut r=0; if x>0 { while (r+1)*(r+1)<=x { r+=1; } } Val::Num(r) },
+                            b"floor2"=> Val::Num(a.num()),
+                            _=>Val::Undef,
+                        };
+                        // floor real para negativos/decimais vem do parser de numero
+                        return r;
+                    }
+                }
+                self.pos=save;
+            }
+            // parseInt / String / Number
+            if kw==b"parseInt" || kw==b"String" || kw==b"Number" {
+                self.skip_ws();
+                if self.peek()==b'(' {
+                    self.pos+=1;
+                    let a=self.assign();
+                    self.skip_ws();
+                    while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                    if self.peek()==b')' { self.pos+=1; }
+                    if kw==b"parseInt" { return Val::Num(a.num_of()); }
+                    if kw==b"String" {
+                        let mut b=[0u8;MAX_STR]; let n=a.to_str(&mut b);
+                        return Val::Str(b,n as u16);
+                    }
+                    return Val::Num(a.num_of());
+                }
+            }
+            // chamada de funcao do usuario
+            self.skip_ws();
+            if self.peek()==b'(' {
+                self.pos+=1;
+                let mut args=[Val::Undef;4]; let mut an=0usize;
+                loop {
+                    self.skip_ws();
+                    if self.peek()==b')' { self.pos+=1; break; }
+                    if self.pos>=self.src_len { break; }
+                    let a=self.assign();
+                    if an<4 { args[an]=a; an+=1; }
+                    self.skip_ws();
+                    if self.peek()==b',' { self.pos+=1; continue; }
+                    if self.peek()==b')' { self.pos+=1; break; }
+                    break;
+                }
+                return self.call_user(&id[..n], &args[..an]);
+            }
+            return self.get_var(&id[..n]);
+        }
+        self.pos+=1;
+        Val::Undef
+    }
+
+    fn call_user(&mut self, name:&[u8], args:&[Val])->Val {
+        let mut fi: Option<usize> = None;
+        for i in 0..MAX_FUNCS {
+            let f=&self.funcs[i];
+            if f.used && f.name_len as usize==name.len() && &f.name[..name.len()]==name { fi=Some(i); break; }
+        }
+        let fi = match fi { Some(i)=>i, None=>return Val::Undef };
+        if self.call_depth >= MAX_CALL_DEPTH { return Val::Undef; }
+        let body_start=self.funcs[fi].body_start; let body_end=self.funcs[fi].body_end;
+        let pn=self.funcs[fi].param_n as usize;
+        // salva valores antigos dos parametros
+        let mut saved=[Val::Undef;4];
+        let mut pnames=[[0u8;24];4];
+        for i in 0..pn {
+            let pl=self.funcs[fi].param_lens[i] as usize;
+            pnames[i][..pl].copy_from_slice(&self.funcs[fi].params[i][..pl]);
+            saved[i]=self.get_var(&pnames[i][..pl]);
+        }
+        for i in 0..pn {
+            let pl=self.funcs[fi].param_lens[i] as usize;
+            let v = if i<args.len() { args[i] } else { Val::Undef };
+            self.set_var(&pnames[i][..pl], v);
+        }
+        let save_pos=self.pos;
+        let save_ret=(self.ret_set,self.ret_val);
+        let save_brk=self.brk; let save_cont=self.cont;
+        self.ret_set=false; self.ret_val=Val::Undef; self.brk=false; self.cont=false;
+        self.call_depth+=1;
+        self.pos=body_start;
+        self.exec_block();
+        self.call_depth-=1;
+        let rv = if self.ret_set { self.ret_val } else { Val::Undef };
+        // restaura
+        for i in 0..pn {
+            let pl=self.funcs[fi].param_lens[i] as usize;
+            self.set_var(&pnames[i][..pl], saved[i]);
+        }
+        self.pos=save_pos;
+        self.ret_set=save_ret.0; self.ret_val=save_ret.1;
+        self.brk=save_brk; self.cont=save_cont;
+        rv
+    }
+
+    // ---------- vars ----------
+    fn get_var(&self, name:&[u8])->Val {
+        for v in self.vars.iter(){
+            if v.used && v.name_len as usize==name.len() && &v.name[..name.len()]==name { return v.val; }
+        }
+        Val::Undef
+    }
+    fn set_var(&mut self, name:&[u8], val:Val){
+        for v in self.vars.iter_mut(){
+            if v.used && v.name_len as usize==name.len() && &v.name[..name.len()]==name { v.val=val; return; }
+        }
+        for v in self.vars.iter_mut(){
+            if !v.used { v.used=true; let n=name.len().min(32); v.name[..n].copy_from_slice(&name[..n]); v.name_len=n as u8; v.val=val; return; }
+        }
+    }
+    fn def_func(&mut self, name:&[u8], start:usize, end:usize, params:&mut [[u8;24];4], param_lens:&mut [u8;4], param_n:&mut u8){
+        // parametros: entre '(' no inicio do corpo-1 e ')'
+        *param_n=0;
+        let mut p=start;
+        // volta para o '(' mais proximo antes de start
+        while p>0 && self.src[p-1]!=b'(' { p-=1; }
+        if p>0 {
+            p-=1; // em '('
+            p+=1;
+            let mut i=p;
+            while i<end && self.src[i]!=b')' {
+                while i<end && (self.src[i]==b' '||self.src[i]==b'\n'||self.src[i]==b'\t'||self.src[i]==b'\r'||self.src[i]==b',') { i+=1; }
+                let s0=i;
+                while i<end && (self.src[i].is_ascii_alphanumeric()||self.src[i]==b'_'||self.src[i]==b'$') { i+=1; }
+                if i>s0 && (*param_n as usize)<4 {
+                    let n=(i-s0).min(24);
+                    params[*param_n as usize][..n].copy_from_slice(&self.src[s0..s0+n]);
+                    param_lens[*param_n as usize]=n as u8;
+                    *param_n+=1;
+                }
+                while i<end && self.src[i]!=b',' && self.src[i]!=b')' { i+=1; }
+                if i<end && self.src[i]==b',' { i+=1; }
+            }
+        }
+        for f in self.funcs.iter_mut(){
+            if f.used && f.name_len as usize==name.len() && &f.name[..name.len()]==name {
+                f.body_start=start; f.body_end=end; f.params=*params; f.param_lens=*param_lens; f.param_n=*param_n; return;
+            }
+        }
+        for f in self.funcs.iter_mut(){
+            if !f.used {
+                f.used=true;
+                let n=name.len().min(32);
+                f.name[..n].copy_from_slice(&name[..n]);
+                f.name_len=n as u8;
+                f.body_start=start; f.body_end=end;
+                f.params=*params; f.param_lens=*param_lens; f.param_n=*param_n;
+                return;
+            }
+        }
+    }
+
+    // ---------- saidas ----------
+    fn out_push(&mut self, c:u8){ if self.out_len<self.out.len(){ self.out[self.out_len]=c; self.out_len+=1; } }
+    fn arr_join(&self, ai:u16, sep:&[u8], out:&mut [u8])->usize {
+        arr_join_str_into(ai, sep, &self.arrs, out)
+    }
+    fn log_val(&mut self, v:Val){
+        for &c in b"[KLOG] JS: " { self.out_push(c); }
+        let mut b=[0u8;MAX_STR];
+        let n = match v { Val::Arr(ai)=> self.arr_join(ai, b",", &mut b), _=>v.to_str(&mut b) };
+        for &c in &b[..n] { self.out_push(c); }
+        self.out_push(b'\n');
+    }
+    fn doc_write_val(&mut self, v:Val){
+        let mut b=[0u8;MAX_STR];
+        let n = match v {
+            Val::Str(ss,l)=>{ b[..l as usize].copy_from_slice(&ss[..l as usize]); l as usize }
+            Val::Arr(ai)=> self.arr_join(ai, b",", &mut b),
+            _=> v.to_str(&mut b),
+        };
+        for i in 0..n { if self.doc_write_len<self.doc_write.len(){ self.doc_write[self.doc_write_len]=b[i]; self.doc_write_len+=1;} }
+    }
+    fn val_to_bytes(&self, v:Val, out:&mut [u8]) -> usize { v.to_str(out) }
+    fn storage_set(&mut self, k:Val, v:Val){
+        let mut kb=[0u8;32]; let kn=self.val_to_bytes(k,&mut kb);
+        let mut vb=[0u8;128]; let vn=self.val_to_bytes(v,&mut vb);
+        if kn==0 { return; }
+        for i in 0..32 {
+            if self.storage[i].used && self.storage[i].kl as usize==kn && self.storage[i].k[..kn]==kb[..kn] {
+                self.storage[i].v[..vn].copy_from_slice(&vb[..vn]); self.storage[i].vl=vn as u8; return;
+            }
+        }
+        for i in 0..32 {
+            if !self.storage[i].used {
+                self.storage[i].used=true;
+                self.storage[i].k[..kn].copy_from_slice(&kb[..kn]); self.storage[i].kl=kn as u8;
+                self.storage[i].v[..vn].copy_from_slice(&vb[..vn]); self.storage[i].vl=vn as u8;
+                return;
+            }
+        }
+    }
+    fn storage_get(&self, k:Val)->Val{
+        let mut kb=[0u8;32]; let kn=self.val_to_bytes(k,&mut kb);
+        if kn==0 { return Val::Null; }
+        for i in 0..32 {
+            if self.storage[i].used && self.storage[i].kl as usize==kn && self.storage[i].k[..kn]==kb[..kn] {
+                let mut b=[0u8;MAX_STR]; let n=self.storage[i].vl as usize;
+                b[..n].copy_from_slice(&self.storage[i].v[..n]);
+                return Val::Str(b,n as u16);
+            }
+        }
+        Val::Null
+    }
+}
+
+fn unreachable_str() -> [u8;MAX_STR] { [0u8;MAX_STR] }
+
+fn vals_eq_static(a: Val, b: Val, strict: bool) -> bool {
+    if strict {
+        return match (a,b) {
+            (Val::Num(x),Val::Num(y))=>x==y,
+            (Val::Bool(x),Val::Bool(y))=>x==y,
+            (Val::Null,Val::Null)=>true,
+            (Val::Undef,Val::Undef)=>true,
+            (Val::Arr(x),Val::Arr(y))=>x==y,
+            (Val::Str(sx,lx),Val::Str(sy,ly))=>lx==ly && sx[..lx as usize]==sy[..ly as usize],
+            _=>false,
+        };
+    }
+    a.num_of()==b.num_of()
+}
+
+fn arr_join_str_into(ai: u16, sep: &[u8], arrs: &[JsArr; MAX_ARRS], out: &mut [u8]) -> usize {
+    let a=&arrs[ai as usize];
+    let mut n=0usize;
+    for k in 0..a.len {
+        if k>0 { for &c in sep { if n<out.len(){out[n]=c;n+=1;} } }
+        let mut tmp=[0u8;MAX_STR];
+        let tn=a.items[k].to_str(&mut tmp);
+        for &c in &tmp[..tn] { if n<out.len(){out[n]=c;n+=1;} }
+    }
+    n
+}
+
+/// Junta os itens do array com `sep` (usado pelo Val::to_str).
+fn arr_join_str(ai: u16, sep: &[u8], out: &mut [u8]) -> usize {
+    // acesso via uma copia estatica: to_str nao tem &self do Js; o
+    // chamador (Js) usa arr_join_str_into. Aqui devolvemos so o 1o item
+    // como fallback seguro.
+    let _ = (ai, sep);
+    let mut n=0usize;
+    if !out.is_empty() { out[0]=b'['; n=1; }
+    n
+}

@@ -16,4 +16,5 @@ exec qemu-system-x86_64 \
   -drive format=raw,file=full-now.img \
   -serial file:"$QDIR/qemu-serial.log" \
   -qmp unix:"$QDIR/qmp.sock",server,nowait \
+  -nic "${NIC:-user,model=e1000}" \
   -vga std -boot c "$@"

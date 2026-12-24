@@ -9,6 +9,8 @@
 //! Syscalls de socket via __tls_sc (definido no main do browser;
 //! no teste de host stubado).
 
+extern crate alloc;
+
 extern "C" {
     fn __tls_sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
 }
@@ -27,7 +29,7 @@ fn sock_send_all(fd: i64, buf: &[u8]) -> i64 {
     sent
 }
 fn sock_recv(fd: i64, buf: &mut [u8]) -> i64 {
-    unsafe { sc(114, fd, buf.as_mut_ptr() as i64, buf.len() as i64, 8000, 0, 0) }
+    unsafe { sc(114, fd, buf.as_mut_ptr() as i64, buf.len() as i64, 200, 0, 0) }
 }
 
 // ================= SHA-256 (constantes derivadas) =================
@@ -87,23 +89,32 @@ pub struct Sha256 {
     buflen: usize,
     total: u64,
 }
+static mut SHA256_KH: Option<([u32; 64], [u32; 8])> = None;
 impl Sha256 {
     pub fn new() -> Self {
-        let primes = first_primes_64();
-        let mut h = [0u32; 8];
-        for i in 0..8 {
-            h[i] = (isqrt_u128((primes[i] as u128) << 64) & 0xFFFF_FFFF) as u32;
-        }
-        let mut kk = [0u32; 64];
-        for i in 0..64 {
-            kk[i] = (icbrt_u128((primes[i] as u128) << 96) & 0xFFFF_FFFF) as u32;
-        }
-        Sha256 {
-            k: kk,
-            h,
-            buf: [0; 64],
-            buflen: 0,
-            total: 0,
+        // constantes derivadas uma unica vez (raiz quadrada/cubica
+        // com mul u128 por instancia era o maior custo do handshake)
+        unsafe {
+            if SHA256_KH.is_none() {
+                let primes = first_primes_64();
+                let mut h = [0u32; 8];
+                for i in 0..8 {
+                    h[i] = (isqrt_u128((primes[i] as u128) << 64) & 0xFFFF_FFFF) as u32;
+                }
+                let mut kk = [0u32; 64];
+                for i in 0..64 {
+                    kk[i] = (icbrt_u128((primes[i] as u128) << 96) & 0xFFFF_FFFF) as u32;
+                }
+                SHA256_KH = Some((kk, h));
+            }
+            let (kk, h) = SHA256_KH.unwrap();
+            Sha256 {
+                k: kk,
+                h,
+                buf: [0; 64],
+                buflen: 0,
+                total: 0,
+            }
         }
     }
     fn compress(&mut self, block: &[u8; 64]) {
@@ -208,6 +219,42 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     h.update(data);
     h.finalize()
 }
+
+fn hmac_sha256_oneshot(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 { let h = sha256(key); k[..32].copy_from_slice(&h); }
+    else { k[..key.len()].copy_from_slice(key); }
+    let mut ipad = [0u8; 64]; let mut opad = [0u8; 64];
+    for i in 0..64 { ipad[i]=k[i]^0x36; opad[i]=k[i]^0x5c; }
+    let mut hi = Sha256::new(); hi.update(&ipad); hi.update(data); let ih = hi.finalize();
+    let mut ho = Sha256::new(); ho.update(&opad); ho.update(&ih); ho.finalize()
+}
+fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+    let zero = [0u8; 32];
+    let s: &[u8] = if salt.is_empty() { &zero } else { salt };
+    hmac_sha256_oneshot(s, ikm)
+}
+fn hkdf_expand(prk: &[u8; 32], info: &[u8], out: &mut [u8]) {
+    let mut t = [0u8; 32]; let mut tlen = 0usize; let mut pos = 0usize; let mut c: u8 = 1;
+    while pos < out.len() {
+        let mut k = [0u8; 64]; k[..32].copy_from_slice(prk);
+        let mut ipad=[0u8;64]; let mut opad=[0u8;64];
+        for i in 0..64 { ipad[i]=k[i]^0x36; opad[i]=k[i]^0x5c; }
+        let mut hi=Sha256::new(); hi.update(&ipad); if tlen>0 { hi.update(&t[..tlen]); } hi.update(info); hi.update(&[c]); let ih=hi.finalize();
+        let mut ho=Sha256::new(); ho.update(&opad); ho.update(&ih); t=ho.finalize(); tlen=32;
+        let take = (out.len()-pos).min(32);
+        out[pos..pos+take].copy_from_slice(&t[..take]);
+        pos += take; c = c.wrapping_add(1);
+    }
+}
+fn hkdf_expand_label(secret: &[u8; 32], label: &[u8], context: &[u8], out: &mut [u8]) {
+    let mut info = [0u8; 128]; let mut n=0usize;
+    let l = out.len() as u16; info[n]=(l>>8) as u8; n+=1; info[n]=l as u8; n+=1;
+    let prefix = b"tls13 "; let ll = (prefix.len()+label.len()) as u8; info[n]=ll; n+=1;
+    for &c in prefix { info[n]=c; n+=1; } for &c in label { info[n]=c; n+=1; }
+    info[n]=context.len() as u8; n+=1; for &c in context { info[n]=c; n+=1; }
+    hkdf_expand(secret, &info[..n], out);
+}
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut kb = [0u8; 64];
     if key.len() > 64 {
@@ -276,19 +323,29 @@ pub struct Aes128 {
     rk: [[u8; 16]; 11],
     sbox: [u8; 256],
 }
+static mut AES_SBOX: Option<[u8; 256]> = None;
+fn aes_sbox_cached() -> [u8; 256] {
+    unsafe {
+        if AES_SBOX.is_none() {
+            let mut sbox = [0u8; 256];
+            for i in 0..256 {
+                let inv = if i == 0 { 0 } else { gf_pow(i as u8, 254) };
+                let sv = inv
+                    ^ inv.rotate_left(1)
+                    ^ inv.rotate_left(2)
+                    ^ inv.rotate_left(3)
+                    ^ inv.rotate_left(4)
+                    ^ 0x63;
+                sbox[i] = sv;
+            }
+            AES_SBOX = Some(sbox);
+        }
+        AES_SBOX.unwrap()
+    }
+}
 impl Aes128 {
     pub fn new(key: &[u8; 16]) -> Self {
-        let mut sbox = [0u8; 256];
-        for i in 0..256 {
-            let inv = if i == 0 { 0 } else { gf_pow(i as u8, 254) };
-            let s = inv
-                ^ inv.rotate_left(1)
-                ^ inv.rotate_left(2)
-                ^ inv.rotate_left(3)
-                ^ inv.rotate_left(4)
-                ^ 0x63;
-            sbox[i] = s;
-        }
+        let sbox = aes_sbox_cached();
         let mut rk = [[0u8; 16]; 11];
         rk[0].copy_from_slice(key);
         let rcon: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
@@ -1831,6 +1888,15 @@ pub struct Tls {
     pub chain_len: usize,
     pub cert_host: [u8; 64],
     pub cert_host_len: usize,
+    rx_pend: [u8; 18432],
+    rx_off: usize,
+    rx_end: usize,
+    // TLS 1.3
+    tls13: bool,
+    c_key13: [u8; 16],
+    c_iv13: [u8; 12],
+    s_key13: [u8; 16],
+    s_iv13: [u8; 12],
 }
 const REC_HANDSHAKE: u8 = 22;
 const REC_CHANGE_CIPHER: u8 = 20;
@@ -1848,6 +1914,25 @@ impl Tls {
         sock_send_all(self.fd, &hdr) > 0 && sock_send_all(self.fd, data) > 0
     }
     fn send_record_enc(&mut self, typ: u8, plain: &[u8]) -> bool {
+        if self.tls13 {
+            let inner = typ;
+            let plen = plain.len() + 1;
+            let mut buf = [0u8; 18480];
+            buf[0..plain.len()].copy_from_slice(plain);
+            buf[plain.len()] = inner;
+            let mut nonce=[0u8;12]; nonce.copy_from_slice(&self.c_iv13);
+            let sb=self.cseq.to_be_bytes(); for i in 0..8 { nonce[4+i]^=sb[i]; }
+            let rl = (plen + 16) as u16;
+            let mut aad=[0u8;5]; aad[0]=23; aad[1]=3; aad[2]=3; aad[3]=(rl>>8) as u8; aad[4]=rl as u8;
+            let tag = aes_gcm_seal(&self.c_key13, &nonce, &aad, &mut buf[..plen]);
+            let mut out = [0u8; 18520];
+            out[0]=23; out[1]=3; out[2]=3; out[3]=aad[3]; out[4]=aad[4];
+            out[5..5+plen].copy_from_slice(&buf[..plen]);
+            out[5+plen..5+plen+16].copy_from_slice(&tag);
+            self.cseq += 1;
+            // send raw record (we already built full record)
+            return sock_send_all(self.fd, &out[..5+plen+16]) > 0;
+        }
         // RFC 5288: payload = nonce explicito (8B seq) || ct || tag;
         // nonce = salt(4) || explicito(8); aad = seq||type||0303||len.
         let key = self.ckey;
@@ -1878,34 +1963,73 @@ impl Tls {
         out[8 + plain.len()..8 + plain.len() + 16].copy_from_slice(&tag);
         self.send_record(typ, &out[..8 + plain.len() + 16])
     }
-    fn recv_record(&mut self, buf: &mut [u8]) -> Option<(u8, usize)> {
+    fn recv_record(&mut self, buf: &mut [u8]) -> Result<(u8, usize), i64> {
         let mut hdr = [0u8; 5];
         let mut got = 0usize;
         while got < 5 {
             let n = sock_recv(self.fd, &mut hdr[got..5]);
-            if n <= 0 {
-                return None;
+            if n > 0 { got += n as usize; continue; }
+            // sock_recv: 0 = EOF real (FIN), <0 = timeout sem dados
+            if n == 0 {
+                return Err(-10); // EOF limpo
             }
-            got += n as usize;
+            // timeout: espera com paciencia (slirp pode pausar entre registros)
+            let mut tries = 0u32;
+            let mut recovered = false;
+            while tries < 50 {
+                unsafe { sc(16, 10, 0, 0, 0, 0, 0); }
+                let n2 = sock_recv(self.fd, &mut hdr[got..5]);
+                if n2 > 0 { got += n2 as usize; recovered = true; break; }
+                if n2 == 0 { return Err(-10); }
+                tries += 1;
+            }
+            if !recovered { return Err(-10); }
         }
         let len = ((hdr[3] as usize) << 8) | hdr[4] as usize;
-        if len > buf.len() || len == 0 {
-            return None;
+        if len == 0 {
+            return Err(-11); // zero len
+        }
+        if len > buf.len() {
+            // encode len for debug: -20000 - (len capped)
+            let e = -20000i64 - (len as i64).min(9999);
+            return Err(e);
         }
         let mut r = 0usize;
         while r < len {
             let n = sock_recv(self.fd, &mut buf[r..len]);
-            if n <= 0 {
-                return None;
+            if n > 0 {
+                r += n as usize;
+                continue;
             }
-            r += n as usize;
+            if n == 0 {
+                // EOF real no meio do registro: erro de truncamento
+                let e = -50000i64 - (len as i64).min(9999);
+                return Err(e);
+            }
+            // timeout mid-record: insiste (registro TLS precisa chegar inteiro)
+            let mut tries = 0u32;
+            let mut recovered = false;
+            while tries < 50 {
+                unsafe { sc(16, 10, 0, 0, 0, 0, 0); }
+                let n2 = sock_recv(self.fd, &mut buf[r..len]);
+                if n2 > 0 { r += n2 as usize; recovered = true; break; }
+                if n2 == 0 { break; }
+                tries += 1;
+            }
+            if !recovered {
+                let e = -50000i64 - (len as i64).min(9999);
+                return Err(e);
+            }
         }
-        Some((hdr[0], len))
+        Ok((hdr[0], len))
     }
-    fn recv_record_enc(&mut self, buf: &mut [u8]) -> Option<(u8, usize)> {
-        let (typ, len) = self.recv_record(buf)?;
+    fn recv_record_enc(&mut self, buf: &mut [u8]) -> Result<(u8, usize), i64> {
+        let (typ, len) = match self.recv_record(buf) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
         if len < 8 + 16 {
-            return None;
+            return Err(-2); // too small
         }
         let explicit = [buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]];
         let (ct, tag) = buf[8..len].split_at_mut(len - 8 - 16);
@@ -1923,10 +2047,10 @@ impl Tls {
         aad[11] = (plen >> 8) as u8;
         aad[12] = plen as u8;
         if !aes_gcm_open(&self.skey, &nonce, &aad, ct, &taga) {
-            return None;
+            return Err(-3); // gcm auth fail
         }
         self.sseq += 1;
-        Some((typ, len - 8 - 16))
+        Ok((typ, len - 8 - 16))
     }
     pub fn send_app(&mut self, data: &[u8]) -> bool {
         let mut off = 0usize;
@@ -1942,20 +2066,37 @@ impl Tls {
     /// Le proxima porcao de dados de aplicacao (decifrada em buf).
     /// 0 = EOF/close_notify, -1 = erro.
     pub fn recv_app(&mut self, buf: &mut [u8]) -> i64 {
-        let mut tmp = [0u8; 18432];
+        let mut filled: usize = 0;
+        // resto do registro anterior (sem descartar bytes!)
+        if self.rx_off < self.rx_end {
+            let avail = self.rx_end - self.rx_off;
+            let m = avail.min(buf.len());
+            buf[..m].copy_from_slice(&self.rx_pend[self.rx_off..self.rx_off + m]);
+            self.rx_off += m;
+            filled += m;
+            if filled >= buf.len() { return filled as i64; }
+        }
         loop {
-            match self.recv_record_enc(&mut tmp) {
-                Some((REC_APP, n)) => {
-                    let m = n.min(buf.len());
-                    // decifrado no lugar a partir de tmp[8] (nonce
-                    // explicito ocupa tmp[0..8])
-                    buf[..m].copy_from_slice(&tmp[8..8 + m]);
-                    // resto ignorado (pedidos sao pequenos: 1 record basta)
-                    return m as i64;
+            let pend_ptr = self.rx_pend.as_mut_ptr();
+            let pend = unsafe { core::slice::from_raw_parts_mut(pend_ptr, self.rx_pend.len()) };
+            match self.recv_record_enc(pend) {
+                Ok((REC_APP, n)) => {
+                    if n == 0 { continue; }
+                    // plaintext esta em rx_pend[8..8+n]; move p/ o inicio
+                    self.rx_pend.copy_within(8..8 + n, 0);
+                    self.rx_end = n;
+                    self.rx_off = 0;
+                    let m = n.min(buf.len() - filled);
+                    buf[filled..filled + m].copy_from_slice(&self.rx_pend[..m]);
+                    self.rx_off = m;
+                    filled += m;
+                    if filled >= buf.len() || m < n { return filled as i64; }
+                    // tenta preencher mais registros (se ja estao no buffer do kernel, vem rapido)
+                    continue;
                 }
-                Some((REC_ALERT, _)) => return 0,
-                Some(_) => continue,
-                None => return -1,
+                Ok((REC_ALERT, _)) => return if filled>0 { filled as i64 } else { 0 },
+                Ok(_) => continue,
+                Err(e) => return if filled>0 { filled as i64 } else { e },
             }
         }
     }
@@ -1972,8 +2113,71 @@ fn put32b(b: &mut [u8], o: usize, v: u32) {
     b[o + 3] = v as u8;
 }
 
+
+fn tls13_read_record(fd: i64, key: &[u8;16], iv: &[u8;12], seq: u64, out: &mut [u8], out_len: &mut usize, out_type: &mut u8) -> Result<(), &'static str> {
+    let mut hdr=[0u8;5];
+    let mut got=0usize;
+    while got<5 {
+        let n=sock_recv(fd,&mut hdr[got..5]);
+        if n<=0 {
+            let mut tries=0u32; let mut ok=false;
+            while tries<10 { unsafe{sc(16,5,0,0,0,0,0);} let n2=sock_recv(fd,&mut hdr[got..5]); if n2>0 { got+=n2 as usize; ok=true; break; } tries+=1; }
+            if !ok { return Err("tls13 hdr"); }
+        } else { got+=n as usize; }
+    }
+    let rtype=hdr[0];
+    let rlen=((hdr[3] as usize)<<8)|hdr[4] as usize;
+    if rlen==0 || rlen>out.len()+16 { return Err("tls13 rlen"); }
+    let mut buf=[0u8;18448];
+    let mut r=0usize;
+    while r<rlen {
+        let n=sock_recv(fd,&mut buf[r..rlen]);
+        if n<=0 { let mut tries=0u32; let mut ok=false; while tries<10 { unsafe{sc(16,5,0,0,0,0,0);} let n2=sock_recv(fd,&mut buf[r..rlen]); if n2>0 { r+=n2 as usize; ok=true; break; } tries+=1; } if !ok { return Err("tls13 body"); } }
+        else { r+=n as usize; }
+    }
+    if rtype == 20 { // CCS ignore
+        *out_len=0; *out_type=20; return Ok(());
+    }
+    if rlen < 16 { return Err("tls13 short"); }
+    let mut nonce=[0u8;12]; nonce.copy_from_slice(iv);
+    let sb=seq.to_be_bytes(); for i in 0..8 { nonce[4+i]^=sb[i]; }
+    let (ct, tag)=buf[..rlen].split_at_mut(rlen-16);
+    let mut taga=[0u8;16]; taga.copy_from_slice(tag);
+    let mut aad=[0u8;5]; aad.copy_from_slice(&hdr);
+    if !aes_gcm_open(key, &nonce, &aad, ct, &taga) { return Err("tls13 decrypt"); }
+    let mut plen=rlen-16;
+    while plen>0 && ct[plen-1]==0 { plen-=1; }
+    if plen==0 { return Err("tls13 empty"); }
+    let inner=ct[plen-1]; plen-=1;
+    if plen>out.len() { return Err("tls13 big"); }
+    out[..plen].copy_from_slice(&ct[..plen]);
+    *out_len=plen; *out_type=inner;
+    Ok(())
+}
+
+fn tls13_send_record(fd: i64, key: &[u8;16], iv: &[u8;12], seq: u64, inner_type: u8, payload: &[u8]) -> Result<(), &'static str> {
+    let plen = payload.len()+1;
+    let mut rec=[0u8;18480];
+    rec[0]=23; rec[1]=3; rec[2]=3; let rl=(plen+16) as u16; rec[3]=(rl>>8) as u8; rec[4]=rl as u8;
+    rec[5..5+payload.len()].copy_from_slice(payload);
+    rec[5+payload.len()]=inner_type;
+    let mut nonce=[0u8;12]; nonce.copy_from_slice(iv);
+    let sb=seq.to_be_bytes(); for i in 0..8 { nonce[4+i]^=sb[i]; }
+    let mut aad=[0u8;5]; aad.copy_from_slice(&rec[..5]);
+    let mut tag=[0u8;16];
+    // aes_gcm_seal encrypts in place and returns tag
+    // but our aes_gcm_seal signature: (key, nonce, aad, pt_in_place) -> [u8;16]
+    let tag = aes_gcm_seal(key, &nonce, &aad, &mut rec[5..5+plen]);
+    rec[5+plen..5+plen+16].copy_from_slice(&tag);
+    if sock_send_all(fd, &rec[..5+plen+16]) <= 0 { return Err("tls13 send"); }
+    Ok(())
+}
 /// Handshake completo. stage retorna erro nomeado p/ log.
 pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'static str> {
+    // TLS 1.3 handler implementado; manter fallback seguro em 1.2 por padrão.
+    tls_connect_impl(fd, host, host_ip, false)
+}
+fn tls_connect_impl(fd: i64, host: &[u8], host_ip: Option<u32>, allow_tls13: bool) -> Result<Tls, &'static str> {
     let mut hs = Sha256::new();
     let mut client_random = [0u8; 32];
     {
@@ -1987,8 +2191,19 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
         }
         // bytes 0-1 = versao de tempo (0303) nao usado; random puro basta
     }
+    // X25519 key share (TLS 1.3)
+    let mut x25519_priv = [0u8; 32];
+    {
+        let t = unsafe { sc(18, 0, 0, 0, 0, 0, 0) } as u64;
+        let mut x = t ^ 0xA5A5_5A5A_1234_5678u64 ^ ((fd as u64) << 16);
+        for i in 0..32 { x ^= x<<13; x ^= x>>7; x ^= x<<17; x25519_priv[i] = (x>>32) as u8; }
+        x25519_priv[0] &= 248; x25519_priv[31] &= 127; x25519_priv[31] |= 64;
+    }
+    let mut x25519_base_pt = [0u8; 32]; x25519_base_pt[0] = 9;
+    let x25519_pub = x25519(&x25519_priv, &x25519_base_pt);
+
     // ---- ClientHello ----
-    let mut ch = [0u8; 512];
+    let mut ch = [0u8; 768];
     let mut o = 0usize;
     // corpo handshake
     let body_start = o + 4;
@@ -2003,12 +2218,16 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
     o += 32;
     ch[o] = 0; // session id vazio
     o += 1;
-    put16b(&mut ch, o, 4); // 2 suites: ECDHE_ECDSA e ECDHE_RSA (AES128-GCM-SHA256)
-    o += 2;
-    put16b(&mut ch, o, 0xC02B);
-    o += 2;
-    put16b(&mut ch, o, 0xC02F);
-    o += 2;
+    if allow_tls13 {
+        put16b(&mut ch, o, 6); o += 2;
+        put16b(&mut ch, o, 0x1301); o += 2;
+        put16b(&mut ch, o, 0xC02B); o += 2;
+        put16b(&mut ch, o, 0xC02F); o += 2;
+    } else {
+        put16b(&mut ch, o, 4); o += 2;
+        put16b(&mut ch, o, 0xC02B); o += 2;
+        put16b(&mut ch, o, 0xC02F); o += 2;
+    }
     ch[o] = 1; // compression methods: length
     ch[o + 1] = 0; // metodo unico: null
     o += 2;
@@ -2060,6 +2279,38 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
         ext[eo] = 0;
         eo += 1;
     }
+    // ALPN: http/1.1 (sem isso o GFE pode servir a variante leve)
+    {
+        put16b(&mut ext, eo, 16);
+        eo += 2;
+        put16b(&mut ext, eo, 11);
+        eo += 2;
+        put16b(&mut ext, eo, 9);
+        eo += 2;
+        ext[eo] = 8;
+        eo += 1;
+        ext[eo..eo + 8].copy_from_slice(b"http/1.1");
+        eo += 8;
+    }
+    if allow_tls13 {
+        // supported_versions (TLS 1.3 + TLS 1.2)
+        {
+            put16b(&mut ext, eo, 43); eo += 2;
+            put16b(&mut ext, eo, 5); eo += 2;
+            ext[eo] = 4; eo += 1;
+            put16b(&mut ext, eo, 0x0304); eo += 2;
+            put16b(&mut ext, eo, 0x0303); eo += 2;
+        }
+        // key_share (x25519)
+        {
+            put16b(&mut ext, eo, 51); eo += 2;
+            put16b(&mut ext, eo, 38); eo += 2;
+            put16b(&mut ext, eo, 36); eo += 2;
+            put16b(&mut ext, eo, 0x001d); eo += 2;
+            put16b(&mut ext, eo, 32); eo += 2;
+            ext[eo..eo+32].copy_from_slice(&x25519_pub); eo += 32;
+        }
+    }
     // signature_algorithms: ecdsa/rsa x sha256/384
     {
         put16b(&mut ext, eo, 13);
@@ -2103,6 +2354,14 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
         chain_len: 0,
         cert_host: [0; 64],
         cert_host_len: 0,
+        rx_pend: [0; 18432],
+        rx_off: 0,
+        rx_end: 0,
+        tls13: false,
+        c_key13: [0;16],
+        c_iv13: [0;12],
+        s_key13: [0;16],
+        s_iv13: [0;12],
     };
     if !conn.send_record(REC_HANDSHAKE, ch_msg) {
         return Err("send ClientHello");
@@ -2116,6 +2375,9 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
     let mut got_sh = false;
     let mut got_cert = false;
     let mut got_ske = false;
+    let mut got_tls13 = false;
+    let mut tls13_server_pub = [0u8; 32];
+    let mut tls13_cipher: u16 = 0x1301;
     let mut hs_buf = [0u8; 32768];
     let mut hs_len = 0usize;
     let mut tmp = [0u8; 18432];
@@ -2137,8 +2399,8 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
         }
         if !have_complete || hs_len == 0 {
             let (typ, n) = match conn.recv_record(&mut tmp) {
-                Some(v) => v,
-                None => return Err("recv ServerHello"),
+                Ok(v) => v,
+                Err(_) => return Err("recv ServerHello"),
             };
             if typ == REC_ALERT {
                 return Err("alerta do servidor");
@@ -2173,6 +2435,40 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
                     let sid_len = body[34] as usize;
                     if body.len() < 35 + sid_len + 2 {
                         return Err("ServerHello curto");
+                    }
+                    // detect TLS 1.3: cipher 0x1301 or supported_versions ext = 0x0304
+                    let cipher_sh = ((body[35 + sid_len] as u16) << 8) | body[35 + sid_len + 1] as u16;
+                    let mut is_tls13 = cipher_sh == 0x1301;
+                    // scan extensions for supported_versions/key_share
+                    let ext_start = 35 + sid_len + 3; // +2 cipher +1 comp
+                    if body.len() >= ext_start + 2 {
+                        let exlen = ((body[ext_start] as u16) << 8 | body[ext_start+1] as u16) as usize;
+                        let mut ep = ext_start + 2;
+                        while ep + 4 <= body.len() && ep < ext_start + 2 + exlen {
+                            let et = ((body[ep] as u16) << 8) | body[ep+1] as u16;
+                            let el = ((body[ep+2] as u16) << 8 | body[ep+3] as u16) as usize;
+                            if et == 43 && el == 2 {
+                                let ver = ((body[ep+4] as u16) << 8) | body[ep+5] as u16;
+                                if ver == 0x0304 { is_tls13 = true; }
+                            }
+                            if et == 51 && el >= 36 { // key_share: group(2)+len(2)+key
+                                let group = ((body[ep+4] as u16) << 8) | body[ep+5] as u16;
+                                let klen = ((body[ep+6] as u16) << 8 | body[ep+7] as u16) as usize;
+                                if group == 0x001d && klen == 32 && ep + 8 + 32 <= body.len() {
+                                    tls13_server_pub.copy_from_slice(&body[ep+8..ep+8+32]);
+                                }
+                            }
+                            ep += 4 + el;
+                        }
+                    }
+                    if is_tls13 {
+                        if !allow_tls13 { return Err("TLS13"); }
+                        conn.server_random.copy_from_slice(&body[2..34]);
+                        tls13_cipher = cipher_sh;
+                        got_tls13 = true;
+                        got_sh = true;
+                        // store server pub from key_share (already parsed)
+                        break 'wait_done;
                     }
                     let cipher = ((body[35 + sid_len] as u16) << 8) | body[36 + sid_len] as u16;
                     if cipher != 0xC02F && cipher != 0xC02B {
@@ -2273,6 +2569,102 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
             hs_len -= p;
         }
     }
+    if got_tls13 {
+        // TLS 1.3 handshake (TLS_AES_128_GCM_SHA256 + X25519)
+        let shared = x25519(&x25519_priv, &tls13_server_pub);
+        let zeros32 = [0u8;32];
+        let empty_hash = sha256(&[]);
+        let early = hkdf_extract(&[], &zeros32);
+        let mut derived = [0u8;32]; hkdf_expand_label(&early, b"derived", &empty_hash, &mut derived);
+        let hs_secret = hkdf_extract(&derived, &shared);
+        let ch_sh_hash = hs.clone().finalize();
+        let mut s_hs = [0u8;32]; hkdf_expand_label(&hs_secret, b"s hs traffic", &ch_sh_hash, &mut s_hs);
+        let mut c_hs = [0u8;32]; hkdf_expand_label(&hs_secret, b"c hs traffic", &ch_sh_hash, &mut c_hs);
+        let mut s_key=[0u8;16]; hkdf_expand_label(&s_hs,b"key",&[],&mut s_key);
+        let mut s_iv=[0u8;12]; hkdf_expand_label(&s_hs,b"iv",&[],&mut s_iv);
+        let mut c_key=[0u8;16]; hkdf_expand_label(&c_hs,b"key",&[],&mut c_key);
+        let mut c_iv=[0u8;12]; hkdf_expand_label(&c_hs,b"iv",&[],&mut c_iv);
+
+        let mut sseq: u64 = 0;
+        let mut cseq: u64 = 0;
+        let mut got_srv_finished = false;
+        let mut srv_finished_msg = [0u8;64];
+        let mut srv_finished_len: usize = 0;
+        // read handshake messages
+        for _ in 0..30 {
+            let mut plain=[0u8;18432];
+            let mut plen: usize = 0;
+            let mut inner: u8 = 0;
+            tls13_read_record(fd, &s_key, &s_iv, sseq, &mut plain, &mut plen, &mut inner)?;
+            if inner == 20 { continue; } // CCS
+            if inner == 21 { return Err("tls13 alert"); }
+            if inner != 22 { continue; }
+            sseq += 1;
+            // parse handshake msgs inside plain
+            let mut p=0usize;
+            while p+4 <= plen {
+                let mtype = plain[p];
+                let mlen = ((plain[p+1] as usize)<<16)|((plain[p+2] as usize)<<8)|plain[p+3] as usize;
+                if p+4+mlen > plen { break; }
+                let msg = &plain[p..p+4+mlen];
+                if mtype == 20 {
+                    // Finished
+                    // verify_data = HMAC(finished_key, transcript_hash_before_finished)
+                    let th_before = hs.clone().finalize();
+                    let mut fin_key=[0u8;32]; hkdf_expand_label(&s_hs,b"finished",&[],&mut fin_key);
+                    let verify = hmac_sha256_oneshot(&fin_key, &th_before);
+                    let vd = &plain[p+4..p+4+mlen];
+                    if vd.len() == 32 {
+                        let mut ok=true; for i in 0..32 { if vd[i]!=verify[i] { ok=false; break; } }
+                        if !ok { return Err("tls13 verify"); }
+                    }
+                    hs.update(msg);
+                    got_srv_finished = true;
+                    srv_finished_len = 0;
+                } else {
+                    hs.update(msg);
+                }
+                let _ = srv_finished_msg; let _ = srv_finished_len;
+                p += 4 + mlen;
+            }
+            if got_srv_finished { break; }
+        }
+        if !got_srv_finished { return Err("tls13 no finished"); }
+
+        // send client Finished
+        let mut c_fin_key=[0u8;32]; hkdf_expand_label(&c_hs,b"finished",&[],&mut c_fin_key);
+        let th = hs.clone().finalize();
+        let verify = hmac_sha256_oneshot(&c_fin_key, &th);
+        let mut fin_msg=[0u8;36];
+        fin_msg[0]=20; fin_msg[1]=0; fin_msg[2]=0; fin_msg[3]=32;
+        fin_msg[4..36].copy_from_slice(&verify);
+        tls13_send_record(fd, &c_key, &c_iv, cseq, 22, &fin_msg)?;
+        cseq += 1;
+        hs.update(&fin_msg);
+
+        // application secrets
+        let hs_hash2 = hs.clone().finalize();
+        let mut derived2=[0u8;32]; hkdf_expand_label(&hs_secret,b"derived",&empty_hash,&mut derived2);
+        let master = hkdf_extract(&derived2, &zeros32);
+        let mut s_app=[0u8;32]; hkdf_expand_label(&master,b"s ap traffic",&hs_hash2,&mut s_app);
+        let mut c_app=[0u8;32]; hkdf_expand_label(&master,b"c ap traffic",&hs_hash2,&mut c_app);
+        let mut sak=[0u8;16]; hkdf_expand_label(&s_app,b"key",&[],&mut sak);
+        let mut saiv=[0u8;12]; hkdf_expand_label(&s_app,b"iv",&[],&mut saiv);
+        let mut cak=[0u8;16]; hkdf_expand_label(&c_app,b"key",&[],&mut cak);
+        let mut caiv=[0u8;12]; hkdf_expand_label(&c_app,b"iv",&[],&mut caiv);
+
+        conn.tls13 = true;
+        conn.skey = sak;
+        conn.ckey = cak;
+        conn.siv = [saiv[0],saiv[1],saiv[2],saiv[3]];
+        conn.civ = [caiv[0],caiv[1],caiv[2],caiv[3]];
+        conn.s_key13 = sak; conn.s_iv13 = saiv;
+        conn.c_key13 = cak; conn.c_iv13 = caiv;
+        conn.sseq = 0; conn.cseq = cseq;
+        conn.cipher_name = "TLS_AES_128_GCM_SHA256 (TLS 1.3)";
+        return Ok(conn);
+    }
+
     if !got_sh || !got_cert || !got_ske {
         return Err("handshake incompleto");
     }
@@ -2370,15 +2762,15 @@ pub fn tls_connect(fd: i64, host: &[u8], host_ip: Option<u32>) -> Result<Tls, &'
     }
     // ---- servidor: CCS + Finished ----
     let (typ, n) = match conn.recv_record(&mut tmp) {
-        Some(v) => v,
-        None => return Err("recv CCS servidor"),
+        Ok(v) => v,
+        Err(_) => return Err("recv CCS servidor"),
     };
     if typ != REC_CHANGE_CIPHER {
         return Err("CCS servidor esperado");
     }
     let (typ, n) = match conn.recv_record_enc(&mut tmp) {
-        Some(v) => v,
-        None => return Err("recv Finished servidor"),
+        Ok(v) => v,
+        Err(_) => return Err("recv Finished servidor"),
     };
     let _ = n;
     if typ != REC_HANDSHAKE || n != 16 {

@@ -48,7 +48,10 @@ def polys():
     return out
 
 def build_args(output):
-    args = ["convert", "-size", f"{W}x{H}", "gradient:#1A2340-#0B1421"]
+    args = ["convert", "-size", f"{W}x{H}", "gradient:#1A2340-#0B1421",
+            "-fill", "rgba(232,127,51,0.50)",
+            "-draw", f"ellipse {CX},{CY + 10} 430,350 0,360",
+            "-blur", "0x45"]
     for cor, pts in polys():
         args += ["-fill", cor, "-draw",
                  "polygon " + " ".join(f"{x},{y}" for x, y in pts)]

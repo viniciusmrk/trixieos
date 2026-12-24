@@ -13,6 +13,7 @@ ROOT_SIZE=560968704
 
 mkdir -p "$STAGE" build/qemu
 rm -rf "$STAGE/system" "$STAGE/sistema"  # arvore limpa: so /sistema (unificado)
+rm -rf "$STAGE/aplicativos/Navegador"  # app antigo removido (substituido pelo Web)
 cp -a rootfs/. "$STAGE/"
 # Wallpaper do mascote gerado na build (sem IM, o servidor usa o gradiente)
 if command -v convert >/dev/null 2>&1; then
@@ -75,15 +76,10 @@ cp user/rust/gputest/target/x86_64-unknown-none/release/gputest "$STAGE/system/s
 (cd user/rust/nettest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/nettest falhou" >&2; exit 1; }
 cp user/rust/nettest/target/x86_64-unknown-none/release/nettest "$STAGE/system/servidor-grafico/bin/nettest"
-# navegador: HTTP/TLS sobre o servico TCP/IP (janela IronGFX).
-(cd user/rust/navegador && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
-  || { echo "ERRO: cargo build de user/rust/navegador falhou" >&2; exit 1; }
-cp user/rust/navegador/target/x86_64-unknown-none/release/navegador "$STAGE/system/servidor-grafico/bin/navegador"
-# App no dock: /aplicativos/Navegador (manifest + bin + icone)
-mkdir -p "$STAGE/aplicativos/Navegador/bin" "$STAGE/aplicativos/Navegador/resources"
-cp user/rust/navegador/target/x86_64-unknown-none/release/navegador "$STAGE/aplicativos/Navegador/bin/navegador"
-cp user/rust/navegador/resources/icon.bmp "$STAGE/aplicativos/Navegador/resources/icon.bmp"
-printf 'name=Navegador\nversion=1.0\nexec=bin/navegador\nicon=/aplicativos/Navegador/resources/icon.bmp\nauthor=TrixieOS\n' > "$STAGE/aplicativos/Navegador/manifest.txpk"
+# web: navegador GUI (HTML+CSS, HTTPS, downloads) — unico navegador, app em /aplicativos/Web
+# (manifest.txpk e resources/icon.bmp versionados em rootfs/aplicativos/Web).
+build_app_rs web web "$STAGE/aplicativos/Web/bin/web"
+
 
 mkdir -p "$STAGE/system/kernel"
 cp build/kernel.stripped.elf "$STAGE/system/kernel/kernel.elf"

@@ -1,0 +1,19 @@
+[package]
+name = "ironc"
+version = "0.1.0"
+edition = "2021"
+description = "IronC: biblioteca de compressao do TrixieOS (deflate/gzip/zlib, crc32/adler32) em Rust no_std, com ABI C"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+# Para gerar a staticlib p/ C: ative esta feature (panic_handler proprio)
+# e troque crate-type p/ ["staticlib", "rlib"] na hora de compilar.
+panic-handler = []
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
