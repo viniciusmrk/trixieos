@@ -54,8 +54,12 @@ kernel/rust/igpu/target-pic/
 /embed.cfg
 /grub.cfg
 kernel/rust/nete1000/target-mod/
+kernel/rust/nete1000/Cargo.lock
 kernel/rust/netrtl8168/target-mod/
+kernel/rust/netrtl8168/Cargo.lock
 kernel/rust/netath9k/target-mod/
+kernel/rust/netath9k/Cargo.lock
+kernel/rust/igpu/Cargo.lock
 sdk/drv-example/target/
 sdk/drv-example/drv-example.drv
 user/rust/web/target/
