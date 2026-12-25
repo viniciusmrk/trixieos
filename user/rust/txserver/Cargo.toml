@@ -1,15 +1,16 @@
 [package]
-name = "servidor-grafico"
+name = "txserver"
 version = "0.1.0"
 edition = "2021"
-description = "Servidor grafico do TrixieOS em Rust (compositor, porta 1:1 do C)"
+description = "TXServer - Compositor do TrixieOS (modelo Wayland: apenas composicao de superficies)"
 
 [[bin]]
-name = "servidor-grafico"
+name = "txserver"
 path = "src/main.rs"
 
 [dependencies]
 trixie-irongfx = { path = "../irongfx" }
+trixiesell = { path = "../trixiesell" }
 # trixie-serverlogic NAO e' dependencia cargo: o build.rs gera um
 # modulo a partir da fonte canonica dela (ver build.rs) — duas
 # crates staticlib com panic_handler proprio nao linkam num

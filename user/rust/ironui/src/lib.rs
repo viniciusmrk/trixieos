@@ -178,3 +178,194 @@ pub fn u2s(mut v: u32, b: &mut [u8]) {
     for k in 0..n { b[k]=t[i-1-k]; }
     b[n]=0;
 }
+
+// ========================================================================
+// Componentes modernos de UI para apps TrixieOS
+// ========================================================================
+
+use core::slice;
+
+/// Desenha um card moderno com sombra suave e borda sutil.
+pub unsafe fn draw_card(desk:*mut gfx::FxSurface, x:i32, y:i32, w:i32, h:i32, hover:bool) {
+    let shadow_col = 0x0A0C0Eu32;
+    let bg_col = if hover { 0x2E3440 } else { 0x252A33 };
+    let border_col = if hover { 0x4A5568 } else { 0x333A45 };
+
+    // Sombra suave (4 camadas)
+    for k in 1..=4 {
+        let a = (4 - k + 1) * 40; // alpha decrescente
+        let exp = k * 2;
+        let rx = x - exp / 2;
+        let ry = y + exp / 2;
+        let rw = w + exp;
+        let rh = h + exp;
+        let r = 8 + exp / 2;
+        fill_rounded_alpha(desk, rx, ry, rw, rh, r, shadow_col, a);
+    }
+    // Fundo do card
+    gfx::fx_fill_rounded(desk, x, y, w, h, 8, bg_col);
+    // Borda superior sutil
+    gfx::fx_fill(desk, x, y, w, 1, border_col);
+    gfx::fx_fill(desk, x, y + h - 1, w, 1, 0x141821);
+    gfx::fx_fill(desk, x, y, 1, h, border_col);
+    gfx::fx_fill(desk, x + w - 1, y, 1, h, border_col);
+}
+
+/// Painel de cabeçalho de janela/app com gradiente e titulo.
+pub unsafe fn draw_header(desk:*mut gfx::FxSurface, x:i32, y:i32, w:i32, h:i32, title:&[u8], active:bool) {
+    let (top, bottom) = if active {
+        (0x4A6FA5u32, 0x2E4A65u32)
+    } else {
+        (0x3A3F4Au32, 0x2A2E36u32)
+    };
+    gfx::fx_fill_gradient_v(desk, x, y, w, h, top, bottom);
+    gfx::fx_fill(desk, x, y + h - 1, w, 1, if active { 0x6AA0FF } else { 0x3A3F4A });
+    gfx::fx_text(desk, x + 14, y + (h - 16) / 2, title.as_ptr(), 0xF2F5F8, if active { 0x4A6FA5 } else { 0x3A3F4A });
+}
+
+/// Botão moderno com gradiente, borda e texto centralizado.
+pub unsafe fn draw_button_modern(
+    desk:*mut gfx::FxSurface, x:i32, y:i32, w:i32, h:i32,
+    label:&[u8], primary:bool, hover:bool,
+) {
+    let (top, bottom, fg) = if primary {
+        if hover { (0x6AA0FFu32, 0x4A90E2u32, 0xFFFFFFu32) }
+        else { (0x4A90E2u32, 0x2E6DA4u32, 0xFFFFFFu32) }
+    } else {
+        if hover { (0x3A3F4Au32, 0x2A2E36u32, 0xE8EEF7u32) }
+        else { (0x2A2E36u32, 0x1E222Au32, 0xB8C2CCu32) }
+    };
+    gfx::fx_fill_rounded(desk, x, y, w, h, 8, top);
+    gfx::fx_fill(desk, x, y, w, 1, lighten(top as i32, 30) as u32);
+    gfx::fx_fill(desk, x, y + h - 1, w, 1, gfx_darken(bottom, 40));
+    gfx::fx_fill(desk, x, y, 1, h, lighten(top as i32, 30) as u32);
+    gfx::fx_fill(desk, x + w - 1, y, 1, h, gfx_darken(bottom, 40));
+
+    let tw = slen(label) as i32 * 8;
+    let tx = x + (w - tw) / 2;
+    let ty = y + (h - 16) / 2;
+    gfx::fx_text(desk, tx, ty, label.as_ptr(), fg, top);
+}
+
+/// Campo de entrada (input) moderno com borda e placeholder.
+pub unsafe fn draw_input(
+    desk:*mut gfx::FxSurface, x:i32, y:i32, w:i32, h:i32,
+    text:&[u8], focused:bool, placeholder:&[u8],
+) {
+    let border = if focused { 0x6AA0FF } else { 0x3A3F4A };
+    let bg = 0x1A1E26;
+    gfx::fx_fill_rounded(desk, x, y, w, h, 6, bg);
+    gfx::fx_fill(desk, x, y, w, 1, border);
+    gfx::fx_fill(desk, x, y + h - 1, w, 1, 0x141821);
+    gfx::fx_fill(desk, x, y, 1, h, border);
+    gfx::fx_fill(desk, x + w - 1, y, 1, h, 0x141821);
+
+    let t = if slen(text) > 0 { text } else { placeholder };
+    let fg = if slen(text) > 0 { 0xE8EEF7 } else { 0x6B7280 };
+    gfx::fx_text(desk, x + 12, y + (h - 16) / 2, t.as_ptr(), fg, bg);
+}
+
+/// Label com texto e cor.
+pub unsafe fn draw_label_modern(
+    desk:*mut gfx::FxSurface, x:i32, y:i32, text:&[u8], fg:u32, muted:bool,
+) {
+    let col = if muted { 0x8A94A6 } else { fg };
+    gfx::fx_text(desk, x, y, text.as_ptr(), col, 0x000000);
+}
+
+/// Barra de progresso moderna.
+pub unsafe fn draw_progress_bar(
+    desk:*mut gfx::FxSurface, x:i32, y:i32, w:i32, h:i32, progress:u32, // 0..100
+) {
+    let bg = 0x1A1E26;
+    let fill_col = 0x4A90E2;
+    gfx::fx_fill_rounded(desk, x, y, w, h, h / 2, bg);
+    if progress > 0 {
+        let fw = (w as u32 * progress / 100) as i32;
+        if fw > 0 {
+            gfx::fx_fill_rounded(desk, x, y, fw.min(w - 2), h, h / 2, fill_col);
+            gfx::fx_fill(desk, x, y, fw.min(w - 2), 1, lighten(fill_col as i32, 30) as u32);
+        }
+    }
+    gfx::fx_fill(desk, x, y, w, 1, 0x2A3444);
+    gfx::fx_fill(desk, x, y + h - 1, w, 1, 0x0A0E14);
+}
+
+/// Escurece uma cor RGB.
+fn gfx_darken(c: u32, d: i32) -> u32 {
+    let r = (((c >> 16) & 0xFF) as i32 - d).clamp(0, 255) as u32;
+    let g = (((c >> 8) & 0xFF) as i32 - d).clamp(0, 255) as u32;
+    let b = ((c & 0xFF) as i32 - d).clamp(0, 255) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+/// Preenche retangulo arredondado com alpha (simulado por mistura de cor).
+unsafe fn fill_rounded_alpha(
+    desk:*mut gfx::FxSurface, x:i32, y:i32, w:i32, h:i32, r_in:i32, rgb:u32, alpha:i32,
+) {
+    if alpha <= 0 || w <= 0 || h <= 0 { return; }
+    let r = local_rounded_clamp(r_in, w, h);
+    let sr = ((rgb >> 16) & 0xFF) as u32;
+    let sg = ((rgb >> 8) & 0xFF) as u32;
+    let sb = (rgb & 0xFF) as u32;
+    if h - 2 * r > 0 {
+        let mut yy = y + r;
+        while yy < y + h - r {
+            gfx::fx_fill(desk, x, yy, w, 1, mix_alpha(sr, sg, sb, alpha));
+            yy += 1;
+        }
+    }
+    for row in 0..r {
+        let inset = local_rounded_inset(r, row);
+        if w - 2 * inset > 0 {
+            let yy1 = y + row;
+            let yy2 = y + h - 1 - row;
+            gfx::fx_fill(desk, x + inset, yy1, w - 2 * inset, 1, mix_alpha(sr, sg, sb, alpha));
+            gfx::fx_fill(desk, x + inset, yy2, w - 2 * inset, 1, mix_alpha(sr, sg, sb, alpha));
+        }
+    }
+}
+
+/// Clamp local para raio arredondado.
+fn local_rounded_clamp(r: i32, w: i32, h: i32) -> i32 {
+    let mut r = r;
+    if r > w / 2 { r = w / 2; }
+    if r > h / 2 { r = h / 2; }
+    r
+}
+
+/// Inset local do canto arredondado.
+fn local_rounded_inset(r: i32, row: i32) -> i32 {
+    let dy = (r - row) as i64;
+    let v = (r as i64) * (r as i64) - dy * dy;
+    let mut s: i64 = 0;
+    while (s + 1) * (s + 1) <= v { s += 1; }
+    r - s as i32
+}
+
+/// Mistura cor com alpha aproximado (sobre fundo escuro).
+fn mix_alpha(r: u32, g: u32, b: u32, alpha: i32) -> u32 {
+    let a = alpha.clamp(0, 255) as u32;
+    let fr = (r * a + 0x1A * (255 - a)) / 255;
+    let fg = (g * a + 0x1E * (255 - a)) / 255;
+    let fb = (b * a + 0x26 * (255 - a)) / 255;
+    (fr << 16) | (fg << 8) | fb
+}
+
+/// Retangulo com dados de estado para componentes.
+#[derive(Clone, Copy, Default)]
+pub struct StateRect { pub hovered: bool, pub pressed: bool, pub focused: bool }
+
+/// Obtém o tamanho de uma string NUL-terminada apontada por um ponteiro.
+pub unsafe fn cstr_len_ptr(p: *const u8) -> usize {
+    if p.is_null() { return 0; }
+    let s = slice::from_raw_parts(p, 4096);
+    slen(&s)
+}
+
+/// Converte um ponteiro NUL-terminado para slice (com limite de segurança).
+pub unsafe fn cstr_to_slice(p: *const u8, max: usize) -> &'static [u8] {
+    if p.is_null() { return &[]; }
+    let len = cstr_len_ptr(p).min(max);
+    slice::from_raw_parts(p, len)
+}

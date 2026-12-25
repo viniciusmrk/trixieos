@@ -57,25 +57,25 @@ build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador
 # Pacote de exemplo p/ testar o Instalador (TXPK da Calculadora)
 python3 scripts/mk-txpk.py "$STAGE/usuario/exemplo.txpk" "$STAGE/aplicativos/Calculadora/bin/calculadora" calculadora || echo "aviso: exemplo.txpk nao gerado"
 build_app_rs configuracoes configuracoes "$STAGE/aplicativos/Configuracoes/bin/configuracoes"
-# Servidor grafico: binario completo em Rust (user/rust/server).
-mkdir -p "$STAGE/system/servidor-grafico/bin"
-(cd user/rust/server && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
-  || { echo "ERRO: cargo build de user/rust/server falhou" >&2; exit 1; }
-cp user/rust/server/target/x86_64-unknown-none/release/servidor-grafico "$STAGE/system/servidor-grafico/bin/servidor-grafico"
+# TXServer (compositor): binario completo em Rust (user/rust/txserver).
+mkdir -p "$STAGE/system/txserver/bin"
+(cd user/rust/txserver && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
+  || { echo "ERRO: cargo build de user/rust/txserver falhou" >&2; exit 1; }
+cp user/rust/txserver/target/x86_64-unknown-none/release/txserver "$STAGE/system/txserver/bin/txserver"
 # logsvc em Rust (user/rust/logsvc, no_std).
 (cd user/rust/logsvc && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/logsvc falhou" >&2; exit 1; }
-cp user/rust/logsvc/target/x86_64-unknown-none/release/logsvc "$STAGE/system/servidor-grafico/bin/logsvc"
+cp user/rust/logsvc/target/x86_64-unknown-none/release/logsvc "$STAGE/system/txserver/bin/logsvc"
 # dhcp-client: cliente DHCP em userspace, roda como servico no boot.
-build_app_rs dhcpclient dhcp-client "$STAGE/system/servidor-grafico/bin/dhcp-client"
+build_app_rs dhcpclient dhcp-client "$STAGE/system/txserver/bin/dhcp-client"
 # gputest: bateria da API IronGFX (roda 1x/boot, veredito no boot.log).
 (cd user/rust/gputest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/gputest falhou" >&2; exit 1; }
-cp user/rust/gputest/target/x86_64-unknown-none/release/gputest "$STAGE/system/servidor-grafico/bin/gputest"
+cp user/rust/gputest/target/x86_64-unknown-none/release/gputest "$STAGE/system/txserver/bin/gputest"
 # nettest: bateria do servico TCP/IP (roda 1x/boot, veredito no boot.log).
 (cd user/rust/nettest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/nettest falhou" >&2; exit 1; }
-cp user/rust/nettest/target/x86_64-unknown-none/release/nettest "$STAGE/system/servidor-grafico/bin/nettest"
+cp user/rust/nettest/target/x86_64-unknown-none/release/nettest "$STAGE/system/txserver/bin/nettest"
 # web: navegador GUI (HTML+CSS, HTTPS, downloads) — unico navegador, app em /aplicativos/Web
 # (manifest.txpk e resources/icon.bmp versionados em rootfs/aplicativos/Web).
 build_app_rs web web "$STAGE/aplicativos/Web/bin/web"

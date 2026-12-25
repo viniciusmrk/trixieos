@@ -477,7 +477,7 @@ fn launch_graphics_server(wait_dead: bool) -> i32 {
         return -1;
     }
     if syscall::proc_exec(
-        b"/system/servidor-grafico/bin/servidor-grafico\0".as_ptr(),
+        b"/system/txserver/bin/txserver\0".as_ptr(),
         core::ptr::null(),
     ) != 0
     {
@@ -501,7 +501,7 @@ fn launch_graphics_server(wait_dead: bool) -> i32 {
 
 extern "C" fn logsvc_launcher() {
     sched::sched_sleep_ms(3000);
-    if syscall::proc_exec(b"/system/servidor-grafico/bin/logsvc\0".as_ptr(), core::ptr::null()) == 0 {
+    if syscall::proc_exec(b"/system/txserver/bin/logsvc\0".as_ptr(), core::ptr::null()) == 0 {
         serial::swrite(b"[KLOG] logsvc iniciado (disco)\n\0".as_ptr());
     }
     serial::log_service_start();
@@ -509,7 +509,7 @@ extern "C" fn logsvc_launcher() {
 
 extern "C" fn dhcpclient_launcher() {
     sched::sched_sleep_ms(4000);
-    if syscall::proc_exec(b"/system/servidor-grafico/bin/dhcp-client\0".as_ptr(), core::ptr::null()) == 0 {
+    if syscall::proc_exec(b"/system/txserver/bin/dhcp-client\0".as_ptr(), core::ptr::null()) == 0 {
         serial::swrite(b"[KLOG] dhcp-client iniciado (disco)\n\0".as_ptr());
     }
 }
@@ -517,7 +517,7 @@ extern "C" fn dhcpclient_launcher() {
 #[allow(dead_code)]
 extern "C" fn navegador_launcher() {
     sched::sched_sleep_ms(16000);
-    if syscall::proc_exec(b"/system/servidor-grafico/bin/navegador\0".as_ptr(), core::ptr::null()) == 0 {
+    if syscall::proc_exec(b"/system/txserver/bin/navegador\0".as_ptr(), core::ptr::null()) == 0 {
         serial::swrite(b"[KLOG] navegador iniciado (disco)\n\0".as_ptr());
     }
 }
@@ -525,7 +525,7 @@ extern "C" fn navegador_launcher() {
 extern "C" fn nettest_launcher() {
     sched::sched_sleep_ms(14000);
     if syscall::proc_exec(
-        b"/system/servidor-grafico/bin/nettest\0".as_ptr(),
+        b"/system/txserver/bin/nettest\0".as_ptr(),
         core::ptr::null(),
     ) == 0
     {

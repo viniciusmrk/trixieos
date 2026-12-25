@@ -1,0 +1,20 @@
+[package]
+name = "trixiesell"
+version = "0.1.0"
+edition = "2021"
+description = "TrixieSell - Shell do TrixieOS (decoracoes, dock, wallpaper, gerenciamento de janelas)"
+
+[lib]
+name = "trixiesell"
+crate-type = ["rlib"]
+
+[dependencies]
+trixie-irongfx = { path = "../irongfx" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+overflow-checks = false
+strip = true

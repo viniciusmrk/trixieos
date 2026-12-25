@@ -2200,7 +2200,7 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
             term.push(b"GPUTEST: abrindo... (veredito no boot.log)\0");
             let rc = sc(
                 47,
-                b"/system/servidor-grafico/bin/gputest\0".as_ptr() as i64,
+                b"/system/txserver/bin/gputest\0".as_ptr() as i64,
                 b"gputest\0".as_ptr() as i64,
                 0,
                 0,

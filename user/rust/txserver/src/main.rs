@@ -1,5 +1,7 @@
 //! Servidor grafico do TrixieOS em Rust — porta completa do
-//! compositor (servidor-grafico.c), binario no_std freestanding.
+//! TXServer - compositor do TrixieOS (modelo Wayland: composicao de
+//! superficies; o shell visual vive em trixiesell). Binario no_std
+//! freestanding. Portado do antigo servidor-grafico.c.
 //!
 //! Compositor simples estilo Wayland/X11 server-side decorations:
 //! papel de parede, barra superior, icones e dock; apps em JANELA
@@ -22,6 +24,7 @@ mod cursor_bitmap;
 use cursor_bitmap::{CURSOR_COV, CURSOR_OUTLINE};
 
 use trixie_irongfx::{FxOp, FxQueue, FxRect, FxSurface};
+use trixiesell as txsell;
 
 const SLOT_W: i32 = 60;
 const DOCK_H: i32 = 64;
@@ -324,24 +327,8 @@ fn scat_i2(d: &mut [u8], cap: usize, v_in: i32) {
 }
 
 // ---------- desenho ----------
-
-fn put_str(desk: &mut FxSurface, x: i32, y: i32, s: *const u8, fg: u32, bg: u32) {
-    unsafe { trixie_irongfx::fx_text(desk, x, y, s, fg, bg) }
-}
-
-fn fill_rounded(desk: &mut FxSurface, x: i32, y: i32, w: i32, h: i32, r_in: i32, col: u32) {
-    let r = srvlogic::rs_srv_rounded_clamp(r_in, w, h);
-    if h - 2 * r > 0 {
-        unsafe { trixie_irongfx::fx_fill(desk, x, y + r, w, h - 2 * r, col) };
-    }
-    for row in 0..r {
-        let inset = srvlogic::rs_srv_rounded_inset(r, row);
-        if w - 2 * inset > 0 {
-            unsafe { trixie_irongfx::fx_fill(desk, x + inset, y + row, w - 2 * inset, 1, col) };
-            unsafe { trixie_irongfx::fx_fill(desk, x + inset, y + h - 1 - row, w - 2 * inset, 1, col) };
-        }
-    }
-}
+// Helpers visuais (put_str, fill_rounded, cores, icones) mudaram para
+// o shell trixiesell; no servidor ficam o cursor e a gestao.
 
 fn cursor_save_under(desk: &FxSurface, x: i32, y: i32) {
     unsafe {
@@ -399,13 +386,11 @@ fn cursor_restore_under(desk: &mut FxSurface, x: i32, y: i32) {
         trixie_irongfx::fx_damage(desk, x - 2, y - 2, CUR_BOX_W as i32, CUR_BOX_H as i32);
     }
 }
-// ---------- sombra suave de janela (atlas RGBA 9-slice) ----------
-// Tile 24px com alpha em smoothstep; cantos radiais, bordas lineares.
-// Desenhada com o blitter RGBA (mistura sobre o fundo) antes do
-// conteudo da janela; o damage das janelas tem +30px de margem.
-static mut SHADOW_ATLAS: [u8; 96 * 48 * 4] = [0; 96 * 48 * 4];
-static mut SHADOW_READY: bool = false;
-static mut SHADOW_OFF: bool = false;
+// ---------- sombras ----------
+// O desenho (atlas RGBA 9-slice) vive no shell trixiesell; aqui fica
+// so' a leitura da config (theme.cfg), que o servidor repassa via
+// txsell::set_shadows_enabled. O damage das janelas tem +30px de
+// margem para caber a sombra.
 
 fn shadow_cfg_off() -> bool {
     // Padrao: DESLIGADO. So' liga com "sombra=1" explicito no theme.cfg.
@@ -425,85 +410,6 @@ fn shadow_cfg_off() -> bool {
             }
         }
         true
-    }
-}
-
-fn shadow_isqrt(n: i32) -> i32 {
-    let mut r = 0i32;
-    while (r + 1) * (r + 1) <= n { r += 1; }
-    r
-}
-fn shadow_smooth(num: i32, den: i32) -> u32 {
-    if num <= 0 { return 0; }
-    if num >= den { return 202; }
-    let t = num * 1000 / den; // 0..1000
-    let sm = t * t * (3000 - 2 * t) / 1000000; // smoothstep 0..1000
-    (sm * 202 / 1000) as u32
-}
-fn shadow_init() {
-    unsafe {
-        if SHADOW_READY { return; }
-        SHADOW_READY = true;
-        if shadow_cfg_off() {
-            SHADOW_OFF = true;
-            return;
-        }
-        for ty in 0..48i32 {
-            for tx in 0..96i32 {
-                let col = tx / 24;
-                let row = ty / 24;
-                let lx = tx % 24;
-                let ly = ty % 24;
-                let a: u32 = if row == 0 {
-                    // cantos: u=dist. pendente p/ fora na horizontal,
-                    // v=dist. pendente p/ fora na vertical
-                    let (u, v) = match col {
-                        0 => (24 - lx, 24 - ly),
-                        1 => (lx + 1, 24 - ly),
-                        2 => (24 - lx, ly + 1),
-                        _ => (lx + 1, ly + 1),
-                    };
-                    let d = shadow_isqrt(u * u + v * v);
-                    shadow_smooth(26 - d, 26)
-                } else {
-                    // bordas: degradê só na perpendicular
-                    let d = match col {
-                        0 => 24 - ly,
-                        1 => ly + 1,
-                        2 => 24 - lx,
-                        _ => lx + 1,
-                    };
-                    shadow_smooth(24 - d, 24)
-                };
-                let o = ((ty * 96 + tx) * 4) as usize;
-                SHADOW_ATLAS[o] = 0;
-                SHADOW_ATLAS[o + 1] = 0;
-                SHADOW_ATLAS[o + 2] = 0;
-                SHADOW_ATLAS[o + 3] = a as u8;
-            }
-        }
-    }
-}
-fn draw_win_shadow(desk: &mut FxSurface, bx: i32, by: i32, bw: i32, bh: i32) {
-    if bw < 16 || bh < 16 { return; }
-    unsafe {
-        shadow_init();
-        if SHADOW_OFF { return; }
-        let base = SHADOW_ATLAS.as_ptr();
-        let stride = 96 * 4;
-        let m = 24i32;
-        let (ox, oy) = (3i32, 5i32);
-        // cantos (tile 24x24)
-        trixie_irongfx::fx_blit_rgba_scaled(desk, bx - m + ox, by - m + oy, m, m, base, 24, 24, stride);
-        trixie_irongfx::fx_blit_rgba_scaled(desk, bx + bw - ox, by - m + oy, m, m, base.add(24 * 4), 24, 24, stride);
-        trixie_irongfx::fx_blit_rgba_scaled(desk, bx - m + ox, by + bh - oy, m, m, base.add(48 * 4), 24, 24, stride);
-        trixie_irongfx::fx_blit_rgba_scaled(desk, bx + bw - ox, by + bh - oy, m, m, base.add(72 * 4), 24, 24, stride);
-        // bordas (esticadas ao longo do comprimento)
-        let eoff = (24 * 96) * 4;
-        trixie_irongfx::fx_blit_rgba_scaled(desk, bx + ox, by - m + oy, bw, m, base.add(eoff), 24, 24, stride);
-        trixie_irongfx::fx_blit_rgba_scaled(desk, bx + ox, by + bh - oy, bw, m, base.add(eoff + 24 * 4), 24, 24, stride);
-        trixie_irongfx::fx_blit_rgba_scaled(desk, bx - m + ox, by + oy, m, bh, base.add(eoff + 48 * 4), 24, 24, stride);
-        trixie_irongfx::fx_blit_rgba_scaled(desk, bx + bw - ox, by + oy, m, bh, base.add(eoff + 72 * 4), 24, 24, stride);
     }
 }
 
@@ -581,10 +487,10 @@ fn drive_scan() {
     }
 }
 
-/// Icone de rede na topbar (ao lado do relogio): cabo RJ45 verde =
-/// online, ambar = DHCP em curso, cinza+risco = offline (sem NIC
-/// ou link down). Fonte: syscall 120 (net_info).
-fn draw_net_icon(desk: &mut FxSurface, w_scr: i32) {
+/// Consulta o status da rede (syscall 120): (online, conectando).
+/// O desenho do icone vive no shell (trixiesell); o servidor so' fornec
+/// os dados.
+fn query_net_status() -> (bool, bool) {
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct NetInfo {
@@ -604,112 +510,9 @@ fn draw_net_icon(desk: &mut FxSurface, w_scr: i32) {
     }
     let mut ni = NetInfo::default();
     unsafe { sc(120, &mut ni as *mut NetInfo as i64, 0, 0, 0, 0, 0) };
-    let x = w_scr - 62 - 30;
-    fill_rounded(desk, x, 3, 26, TOPBAR_H - 6, 6, 0x1A1E26);
-    let (cx, cy) = (x + 13, 3 + (TOPBAR_H - 6) / 2 + 5); // centro do ponto wifi
     let online = ni.drv != 0 && ni.link != 0 && ni.ip != 0;
     let connecting = ni.drv != 0 && ni.link != 0 && ni.ip == 0;
-    let col: u32 = if online {
-        0x34C759
-    } else if connecting {
-        0xF5A623
-    } else {
-        0x6B7280
-    };
-    // Icone estilo Windows 11 (wired): monitor com o cabo/plugue a
-    // direita. Online: branco com plugue verde; conectando: ambar;
-    // offline: cinza com risco vermelho. Monocromatico e fino.
-    let _ = (cx, cy);
-    let ix = x + 3;
-    let iy = 6;
-    let fg: u32 = if online || connecting { 0xD6DCE4 } else { 0x6B7280 };
-    let acc: u32 = if online {
-        0x34C759
-    } else if connecting {
-        0xF5A623
-    } else {
-        0x4A5361
-    };
-    unsafe {
-        // monitor: moldura rounded 11x8
-        fill_rounded(desk, ix, iy, 11, 8, 2, fg);
-        trixie_irongfx::fx_fill(desk, ix + 2, iy + 2, 7, 4, 0x101216);
-        // pe do monitor
-        trixie_irongfx::fx_fill(desk, ix + 3, iy + 8, 5, 1, fg);
-        trixie_irongfx::fx_fill(desk, ix + 2, iy + 9, 7, 1, fg);
-        // cabo saindo da direita
-        trixie_irongfx::fx_fill(desk, ix + 11, iy + 3, 3, 2, fg);
-        // plugue (RJ45 pequeno)
-        trixie_irongfx::fx_fill(desk, ix + 14, iy + 2, 2, 4, fg);
-        // pino/led de estado no plugue
-        trixie_irongfx::fx_fill(desk, ix + 15, iy + 3, 1, 2, acc);
-        if !online && !connecting {
-            // sem internet: risco sobre o monitor
-            let mut k = 0;
-            while k < 10 {
-                trixie_irongfx::fx_fill(desk, ix + 1 + k, iy + 8 - k, 2, 2, 0xE5484D);
-                k += 1;
-            }
-        }
-    }
-}
-
-fn draw_drive_icon(desk: &mut FxSurface, i: i32, w_scr: i32) {
-    let x = w_scr - 84;
-    let y = TOPBAR_H + 18 + i * 90;
-    fill_rounded(desk, x, y, 56, 38, 8, 0x3B4352);
-    fill_rounded(desk, x + 4, y + 4, 48, 24, 6, 0x2A3140);
-    fill_rounded(desk, x + 10, y + 9, 36, 7, 3, 0x1A1E26);
-    fill_rounded(desk, x + 42, y + 22, 6, 6, 3, 0x34C759);
-    let mut lb = [0u8; 24];
-    unsafe {
-        srvlogic::rs_srv_drv_size_str(DRV[i as usize].sectors, DRV[i as usize].sector_size, lb.as_mut_ptr());
-    }
-    let tw = slen2(&lb) as i32 * 8 + 8;
-    let lx = x + 28 - tw / 2;
-    fill_rounded(desk, lx, y + 44, tw, 16, 6, 0x1A1E26);
-    put_str(desk, lx + 4, y + 46, lb.as_ptr(), 0xE8EDF3, 0x1A1E26);
-}
-
-fn draw_app_icon(desk: &mut FxSurface, idx: i32, x: i32, y: i32, hov: bool) {
-    unsafe {
-        if idx >= 0 && idx < DYN_N && DYN[idx as usize].icon[0] != 0
-            && trixie_irongfx::fx_draw_bmp_scaled(desk, DYN[idx as usize].icon.as_ptr(), x, y, 44, 44, 10) == 0
-        {
-            return;
-        }
-        const TILE: [u32; 4] = [0x2B7FFF, 0x34C759, 0xFF6B4A, 0x1E1E24];
-        let base = if hov { 0x3A3F4A } else { TILE[(idx & 3) as usize] };
-        fill_rounded(desk, x, y, 44, 44, 11, base);
-        if idx == 0 {
-            trixie_irongfx::fx_fill(desk, x + 8, y + 13, 14, 5, 0xFFFFFF);
-            trixie_irongfx::fx_fill(desk, x + 7, y + 17, 30, 21, 0xFFFFFF);
-            trixie_irongfx::fx_fill(desk, x + 12, y + 22, 20, 11, 0xBFE0FF);
-        } else if idx == 1 {
-            trixie_irongfx::fx_fill(desk, x + 9, y + 8, 26, 10, 0xFFFFFF);
-            trixie_irongfx::fx_fill(desk, x + 12, y + 11, 17, 4, 0x1E1E24);
-            for r in 0..3 {
-                for c in 0..3 {
-                    trixie_irongfx::fx_fill(desk, x + 10 + c * 9, y + 23 + r * 7, 6, 5, 0xFFFFFF);
-                }
-            }
-        } else if idx == 2 {
-            fill_rounded(desk, x + 12, y + 6, 21, 33, 3, 0xFFFFFF);
-            trixie_irongfx::fx_fill(desk, x + 16, y + 6, 2, 33, 0xFF6B4A);
-            trixie_irongfx::fx_fill(desk, x + 20, y + 12, 10, 2, 0x9AA0A6);
-            trixie_irongfx::fx_fill(desk, x + 20, y + 18, 10, 2, 0x9AA0A6);
-            trixie_irongfx::fx_fill(desk, x + 20, y + 24, 10, 2, 0x9AA0A6);
-            trixie_irongfx::fx_fill(desk, x + 20, y + 30, 8, 2, 0x9AA0A6);
-        } else {
-            for k in 0..7 {
-                trixie_irongfx::fx_put_pixel(desk, x + 11 + k, y + 15 + k, 0x7EE787);
-                trixie_irongfx::fx_put_pixel(desk, x + 12 + k, y + 15 + k, 0x7EE787);
-                trixie_irongfx::fx_put_pixel(desk, x + 11 + k, y + 29 - k, 0x7EE787);
-                trixie_irongfx::fx_put_pixel(desk, x + 12 + k, y + 29 - k, 0x7EE787);
-            }
-            trixie_irongfx::fx_fill(desk, x + 22, y + 28, 13, 3, 0x7EE787);
-        }
-    }
+    (online, connecting)
 }
 
 fn fmt_clock_str(out: &mut [u8; 6], sec: u32) {
@@ -1008,6 +811,8 @@ pub extern "C" fn _start() -> ! {
             h_scr = 600;
         }
         scan_dock(w_scr);
+        /* Sombras: o servidor le o theme.cfg e o shell (trixiesell) obedece */
+        txsell::set_shadows_enabled(!shadow_cfg_off());
         let mut mx = w_scr / 2;
         let mut my = h_scr / 2;
         let mut mb: i32 = 0;
@@ -1022,6 +827,22 @@ pub extern "C" fn _start() -> ! {
         let mut drag_pw: i32 = 0;
         let mut drag_ph: i32 = 0;
         let mut drag_end_tid: i32 = 0;
+        /* resize por borda/canto */
+        let mut resize_tid: i32 = 0;
+        let mut resize_edge: i32 = 0; /* 10..17, veja rs_srv_border_hit */
+        let mut resize_ox: i32 = 0;
+        let mut resize_oy: i32 = 0;
+        let mut resize_ow: i32 = 0;
+        let mut resize_oh: i32 = 0;
+        let mut resize_px: i32 = 0;
+        let mut resize_py: i32 = 0;
+        let resize_g: i32 = 6; /* margem sensivel em px */
+        /* snap: side armado quando arrasta pra borda */
+        let mut snap_side: i32 = 0;
+        let mut snap_armed: bool = false;
+        /* Hover nos botoes da barra de titulo (janela sob o mouse) */
+        let mut win_hover_tid: i32 = 0;
+        let mut win_hover_btn: i32 = -1;
         let mut menu_open = false;
         let mut last_mx: i32 = -999;
         let mut last_my: i32 = -999;
@@ -1039,11 +860,15 @@ pub extern "C" fn _start() -> ! {
         let mut last_title_tid: i32 = 0;
         let mut last_title_tick: i64 = 0;
         let mut last_probe_tick: i64 = 0;
+        /* Alt-Tab */
+        let mut alt_pressed: bool = false;
+        let mut alt_tab_tid: i32 = 0;
+        let mut alt_tab_tick: i64 = 0;
         let mut prewarmed = false;
         let mut drawn_nwin: i32 = -1;
         let mut last_drag_tick: i64 = -1000;
         let mut last_frame_tick: i64 = -1000;
-        let mut last_hov_log: i32 = -2;
+
 
         loop {
             let mut dock_cmd = false;
@@ -1236,13 +1061,15 @@ pub extern "C" fn _start() -> ! {
             // rele o liga/desliga das sombras ~1x/s: aplica na hora
             {
                 static mut LAST_SHADOW_CHK: i64 = 0;
+                static mut SHADOW_STATE: i32 = -1;
                 let now_s = sys_ticks();
                 if now_s - LAST_SHADOW_CHK > 100 {
                     LAST_SHADOW_CHK = now_s;
                     let off = shadow_cfg_off();
-                    if off != SHADOW_OFF {
-                        SHADOW_OFF = off;
-                        SHADOW_READY = false;
+                    let state = off as i32;
+                    if state != SHADOW_STATE {
+                        SHADOW_STATE = state;
+                        txsell::set_shadows_enabled(!off);
                         DRV_CHANGED = true;
                     }
                 }
@@ -1381,6 +1208,25 @@ pub extern "C" fn _start() -> ! {
                             }
                             handled = true;
                         }
+                        /* Novo: resize por borda/canto (clique com Shift ou borda direta) */
+                        if hit == 4 && (mb & 4) != 0 {
+                            /* Shift+clique no interior = inicia resize no canto mais proximo */
+                            let edge = srvlogic::rs_srv_border_hit(
+                                mx, my, wn.wx, wn.wy, wn.ww, wn.wh, resize_g,
+                            );
+                            if edge != 0 && wn.maximized == 0 {
+                                resize_tid = wn.tid;
+                                resize_edge = edge;
+                                resize_ox = mx;
+                                resize_oy = my;
+                                resize_ow = wn.ww;
+                                resize_oh = wn.wh;
+                                resize_px = wn.wx;
+                                resize_py = wn.wy;
+                                drag_tid = 0;
+                                handled = true;
+                            }
+                        }
                     }
                 }
                 if handled {
@@ -1388,8 +1234,34 @@ pub extern "C" fn _start() -> ! {
                 }
             }
 
+            /* Arrastar janela (move) */
             if drag_tid > 0 {
                 if (mb & 1) == 0 {
+                    /* Soltou: aplicar snap se armado */
+                    if snap_armed && snap_side != 0 {
+                        let mut sr = [0i32; 4];
+                        if srvlogic::rs_srv_snap_rect(
+                            mx, my, wins.iter().find(|w| w.tid == drag_tid).map(|w| w.ww).unwrap_or(0),
+                            wins.iter().find(|w| w.tid == drag_tid).map(|w| w.wh).unwrap_or(0),
+                            w_scr, h_scr, dock_y, DOCK_H,
+                            snap_side, sr.as_mut_ptr()) != 0
+                        {
+                            sys_win_resize(drag_tid, sr[0], sr[1], sr[2], sr[3], if snap_side == 3 { 1 } else { 0 });
+                            for wi in 0..nwin as usize {
+                                if wins[wi].tid == drag_tid {
+                                    wins[wi].wx = sr[0];
+                                    wins[wi].wy = sr[1];
+                                    wins[wi].ww = sr[2];
+                                    wins[wi].wh = sr[3];
+                                    wins[wi].x = sr[0] + 1;
+                                    wins[wi].y = sr[1] + 34;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    snap_armed = false;
+                    snap_side = 0;
                     drag_end_tid = drag_tid;
                     drag_tid = 0;
                 } else {
@@ -1406,6 +1278,51 @@ pub extern "C" fn _start() -> ! {
                                 wins[wi].y = nwy + 34;
                                 sys_win_move(drag_tid, nwx, nwy);
                             }
+                            /* Arm snap: arrastou perto da borda */
+                            if nwx <= 8 { snap_side = 1; snap_armed = true; }
+                            else if nwx + wins[wi].ww >= w_scr - 8 { snap_side = 2; snap_armed = true; }
+                            else if nwy <= 8 { snap_side = 3; snap_armed = true; }
+                            else { snap_side = 0; snap_armed = false; }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            /* Redimensionar janela por borda/canto */
+            if resize_tid > 0 {
+                if (mb & 1) == 0 {
+                    resize_tid = 0;
+                    resize_edge = 0;
+                } else {
+                    for wi in 0..nwin as usize {
+                        if wins[wi].tid == resize_tid {
+                            let mut nw = resize_ow;
+                            let mut nh = resize_oh;
+                            let mut nx = resize_px;
+                            let mut ny = resize_py;
+                            let dx = mx - resize_ox;
+                            let dy = my - resize_oy;
+                            match resize_edge {
+                                10 => { nh = (resize_oh - dy).max(200); ny = (resize_py + dy).min(wins[wi].wy + wins[wi].wh - 200); }
+                                11 => { nh = (resize_oh + dy).max(200); }
+                                12 => { nw = (resize_ow - dx).max(200); nx = (resize_px + dx).min(wins[wi].wx + wins[wi].ww - 200); }
+                                13 => { nw = (resize_ow + dx).max(200); }
+                                14 => { nw = (resize_ow - dx).max(200); nx = (resize_px + dx).min(wins[wi].wx + wins[wi].ww - 200); nh = (resize_oh - dy).max(200); ny = (resize_py + dy).min(wins[wi].wy + wins[wi].wh - 200); }
+                                15 => { nw = (resize_ow + dx).max(200); nh = (resize_oh - dy).max(200); ny = (resize_py + dy).min(wins[wi].wy + wins[wi].wh - 200); }
+                                16 => { nw = (resize_ow - dx).max(200); nx = (resize_px + dx).min(wins[wi].wx + wins[wi].ww - 200); nh = (resize_oh + dy).max(200); }
+                                17 => { nw = (resize_ow + dx).max(200); nh = (resize_oh + dy).max(200); }
+                                _ => {}
+                            }
+                            if nw != wins[wi].ww || nh != wins[wi].wh || nx != wins[wi].wx || ny != wins[wi].wy {
+                                wins[wi].wx = nx;
+                                wins[wi].wy = ny;
+                                wins[wi].ww = nw;
+                                wins[wi].wh = nh;
+                                wins[wi].x = nx + 1;
+                                wins[wi].y = ny + 34;
+                                sys_win_resize(resize_tid, nx, ny, nw, nh, 0);
+                            }
                             break;
                         }
                     }
@@ -1414,7 +1331,24 @@ pub extern "C" fn _start() -> ! {
 
             for ki in 0..nkeys {
                 let key = keys[ki];
-                if focused_tid > 0 {
+                /* Alt (key 0xA0 = pressionado, 0xB0 = solto, convencao do kernel) */
+                if key == 0xA0 { alt_pressed = true; }
+                else if key == 0xB0 { alt_pressed = false; alt_tab_tid = 0; }
+                else if alt_pressed && key == 9 {
+                    /* Alt+Tab: ciclo entre janelas nao-minimizadas */
+                    let now = sys_ticks();
+                    if alt_tab_tid == 0 || now - alt_tab_tick > 400 {
+                        let nxt = srvlogic::rs_srv_alt_tab_next(
+                            wins.as_ptr() as *const srvlogic::WinInfo, nwin, alt_tab_tid);
+                        if nxt != 0 {
+                            alt_tab_tid = nxt;
+                            alt_tab_tick = now;
+                            focused_tid = nxt;
+                            sys_win_focus(nxt);
+                            sys_win_front(nxt);
+                        }
+                    }
+                } else if focused_tid > 0 {
                     let (mut relx, mut rely) = (mx, my);
                     for wi in 0..nwin as usize {
                         if wins[wi].tid == focused_tid {
@@ -1510,6 +1444,24 @@ pub extern "C" fn _start() -> ! {
                 }
                 let hov_old = hov_prev;
                 hov_prev = hov_now;
+                /* Hover nos botoes da barra de titulo da janela sob o mouse */
+                let mut new_win_hover_tid = 0;
+                let mut new_win_hover_btn = -1;
+                for wi in (0..nwin).rev() {
+                    let wn = &wins[wi as usize];
+                    if wn.minimized != 0 { continue; }
+                    let btn = srvlogic::rs_srv_btn_hit(mx, my, wn.wx, wn.wy);
+                    if btn >= 0 {
+                        new_win_hover_tid = wn.tid;
+                        new_win_hover_btn = btn;
+                        break;
+                    }
+                }
+                if new_win_hover_tid != win_hover_tid || new_win_hover_btn != win_hover_btn {
+                    win_hover_tid = new_win_hover_tid;
+                    win_hover_btn = new_win_hover_btn;
+                    hov_changed = true;
+                }
                 let mouse_changed = (mb != last_mb) || hov_changed
                     || (HW_CURSOR == 0 && (mx != last_mx || my != last_my));
                 let sec_changed = cur_sec != last_sec;
@@ -1747,37 +1699,21 @@ pub extern "C" fn _start() -> ! {
                         && drx + drw <= w.wx + w.ww + 1 - 12 && dry + drh <= w.wy + w.wh + 1 - 12
                 });
                 if !wall_covered {
-                if WALL_OK != 0 {
-                    trixie_irongfx::fx_draw_bmp_scaled(&mut desk, THEME_WALLPAPER.as_ptr(), 0, 0, w_scr, h_scr, 0);
-                } else {
-                    let mut y = 0i32;
-                    while y < h_scr {
-                        let t = if h_scr != 0 { y * 255 / h_scr } else { 0 };
-                        let r = (26 - (t >> 4)) as u32;
-                        let g = (35 - (t >> 4)) as u32;
-                        let b = (64 - (t >> 3)) as u32;
-                        let col = (r << 16) | (g << 8) | b;
-                        let bh = if h_scr - y < 8 { h_scr - y } else { 8 };
-                        if !(damage_only && (y + 8 <= dry || y >= dry + drh)) {
-                            trixie_irongfx::fx_fill(&mut desk, 0, y, w_scr, bh, col);
-                        }
-                        y += 8;
-                    }
-                }
+                    /* Wallpaper desenhado pelo shell (trixiesell) */
+                    let cull = txsell::Cull { on: damage_only, y0: dry, y1: dry + drh };
+                    txsell::draw_wallpaper(&mut desk, w_scr, h_scr, THEME_WALLPAPER.as_ptr(), WALL_OK != 0, cull);
                 } // !wall_covered
 
                 if !damage_only || dry < TOPBAR_H {
-                trixie_irongfx::fx_fill(&mut desk, 0, 0, w_scr, TOPBAR_H, 0x101216);
-                trixie_irongfx::fx_fill(&mut desk, 0, TOPBAR_H - 1, w_scr, 1, 0x2E3440);
-                put_str(&mut desk, 14, 4, b"TrixieOS\0".as_ptr(), 0xF2F5F8, 0x101216);
-                let mut clk = [0u8; 6];
-                {
-                    let ws = sys_wall_seconds();
-                    fmt_clock_str(&mut clk, if ws > 0 { ws as u32 } else { (sys_ticks() / 100) as u32 });
-                }
-                fill_rounded(&mut desk, w_scr - 62, 3, 54, TOPBAR_H - 6, 6, 0x1A1E26);
-                put_str(&mut desk, w_scr - 52, 4, clk.as_ptr(), 0xECECEC, 0x1A1E26);
-                draw_net_icon(&mut desk, w_scr);
+                    /* Topbar desenhada pelo shell (trixiesell); relogio e
+                     * status de rede chegam prontos (syscalls são do servidor) */
+                    let mut clk = [0u8; 6];
+                    {
+                        let ws = sys_wall_seconds();
+                        fmt_clock_str(&mut clk, if ws > 0 { ws as u32 } else { (sys_ticks() / 100) as u32 });
+                    }
+                    let (net_on, net_conn) = query_net_status();
+                    txsell::draw_topbar(&mut desk, w_scr, &clk, net_on, net_conn);
                 }
 
                 for di in 0..NDRV {
@@ -1788,7 +1724,12 @@ pub extern "C" fn _start() -> ! {
                             continue;
                         }
                     }
-                    draw_drive_icon(&mut desk, di, w_scr);
+                    /* Tamanho formatado pelo servidor (srvlogic); o shell desenha */
+                    let mut lb = [0u8; 24];
+                    unsafe {
+                        srvlogic::rs_srv_drv_size_str(DRV[di as usize].sectors, DRV[di as usize].sector_size, lb.as_mut_ptr());
+                    }
+                    txsell::draw_drive_icon(&mut desk, di, w_scr, &lb);
                 }
 
                 for pass in 0..2 {
@@ -1830,30 +1771,12 @@ pub extern "C" fn _start() -> ! {
                                 continue;
                             }
                         }
-                            if wn.maximized == 0 {
-                                draw_win_shadow(&mut desk, wn.wx - 1, wn.wy - 1, wn.ww + 2, wn.wh + 2);
-                            }
-                            // Decoracao vetorial: borda uniforme em qualquer
-                            // tamanho (BMP esticado deformava a borda no resize).
-                            {
-                                fill_rounded(&mut desk, wn.wx - 1, wn.wy - 1, wn.ww + 2, wn.wh + 2, 10,
-                                             if foc { 0x4A5565 } else { 0x2E3440 });
-                                fill_rounded(&mut desk, wn.wx, wn.wy, wn.ww, wn.wh, 9,
-                                             if foc { 0x1F2125 } else { 0x1A1D24 });
-                                fill_rounded(&mut desk, wn.wx, wn.wy, wn.ww, 34, 9,
-                                             if foc { 0x2B3444 } else { 0x20242C });
-                                trixie_irongfx::fx_fill(&mut desk, wn.wx, wn.wy + 9, wn.ww, 25,
-                                                        if foc { 0x2B3444 } else { 0x20242C });
-                                if foc {
-                                    trixie_irongfx::fx_fill(&mut desk, wn.wx, wn.wy + 33, wn.ww, 1, 0x4DA3FF);
-                                }
-                            }
-                            fill_rounded(&mut desk, wn.wx + 10, wn.wy + 9, 14, 14, 7, 0xFF5F57);
-                            fill_rounded(&mut desk, wn.wx + 28, wn.wy + 9, 14, 14, 7, 0xFEBC2E);
-                            fill_rounded(&mut desk, wn.wx + 46, wn.wy + 9, 14, 14, 7, 0x28C840);
-                            put_str(&mut desk, wn.wx + 68, wn.wy + 9, wn.title.as_ptr(),
-                                    if foc { 0xFFFFFF } else { 0x9AA6B5 },
-                                    if foc { 0x2B3444 } else { 0x20242C });
+                            /* Decoracao da janela desenhada pelo shell (trixiesell):
+                             * sombra, borda, fundo, titlebar, titulo e botoes */
+                            let hover_btn = if win_hover_tid == wn.tid { win_hover_btn } else { -1 };
+                            txsell::draw_window_chrome(
+                                &mut desk, wn.wx, wn.wy, wn.ww, wn.wh,
+                                wn.title.as_ptr(), foc, wn.maximized != 0, hover_btn);
                         if damage_only {
                             sys_fb_set_clip(drx, dry, drw, drh);
                         }
@@ -1866,8 +1789,8 @@ pub extern "C" fn _start() -> ! {
 
                 if !damage_only || (drx < dock_x - 1 + dock_w + 2 && drx + drw > dock_x - 1
                     && dry < dock_y - 1 + DOCK_H + 2 && dry + drh > dock_y - 1) {
-                fill_rounded(&mut desk, dock_x - 1, dock_y - 1, dock_w + 2, DOCK_H + 2, 15, 0x3A4352);
-                fill_rounded(&mut desk, dock_x, dock_y, dock_w, DOCK_H, 14, 0x141821);
+                /* Dock desenhado pelo shell (trixiesell) */
+                txsell::draw_dock_bg(&mut desk, dock_x, dock_y, dock_w);
                 for i in 0..DYN_N as usize {
                     let sx = dock_x + 6 + i as i32 * SLOT_W;
                     let scx = sx + SLOT_W / 2;
@@ -1876,23 +1799,12 @@ pub extern "C" fn _start() -> ! {
                     let iy = scy - 22;
                     let hov = mx >= sx && mx < sx + SLOT_W && my >= dock_y && my < dock_y + DOCK_H;
                     if hov {
-                        fill_rounded(&mut desk, scx - 28, scy - 28, 56, 56, 14, 0x232936);
-                        if last_hov_log != i as i32 {
-                            last_hov_log = i as i32;
-                            let mut nb = [0u8; 64];
-                            scat2(&mut nb, b"[fx] hover icone=");
-                            scat_i2(&mut nb, 64, i as i32);
-                            scat2(&mut nb, b" rect=");
-                            scat_i2(&mut nb, 64, scx - 28);
-                            scat2(&mut nb, b", ");
-                            scat_i2(&mut nb, 64, scy - 28);
-                            scat2(&mut nb, b"\n");
-                            sys_write(nb.as_ptr());
-                        }
+                        txsell::draw_dock_hover(&mut desk, scx, scy);
                     }
                     if !damage_only || (ix + 44 > drx && ix < drx + drw && iy + 44 > dry && iy < dry + drh) {
-                        draw_app_icon(&mut desk, i as i32, ix, iy, hov);
+                        txsell::draw_app_icon(&mut desk, i as i32, ix, iy, hov, DYN[i].icon.as_ptr(), DYN[i].icon[0] != 0);
                     }
+                    /* Indicador de app rodando: o servidor so' da o tick do blink */
                     let mut rodando = false;
                     for wi in 0..nwin as usize {
                         if seqs2(&wins[wi].title, &DYN[i].title) {
@@ -1900,39 +1812,27 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                     if rodando {
-                        fill_rounded(&mut desk, sx + SLOT_W / 2 - 3, dock_y + DOCK_H - 9, 6, 6, 3, 0xE8EDF3);
+                        txsell::draw_running_dot(&mut desk, sx, dock_y, (sys_ticks() / 200) % 2 == 0);
+                    }
+                    /* Separador sutil entre slots */
+                    if i < (DYN_N as usize).saturating_sub(1) {
+                        txsell::draw_dock_separator(&mut desk, sx, dock_y);
                     }
                 }
                 } // dock intersecta o rect
 
                 if menu_open {
-                    let mn = DYN_N + 2;
-                    let menu_h = mn * 34 + 14;
-                    fill_rounded(&mut desk, 7, TOPBAR_H + 3, 222, menu_h, 12, 0x3A4352);
-                    fill_rounded(&mut desk, 8, TOPBAR_H + 4, 220, menu_h - 2, 11, 0x141821);
-                    const MTILE: [u32; 4] = [0x2B7FFF, 0x34C759, 0xFF6B4A, 0x1E1E24];
-                    for i in 0..mn {
-                        let iy = TOPBAR_H + 10 + i * 34;
-                        let label: &[u8] = if i < DYN_N {
-                            &DYN[i as usize].title
-                        } else if i == DYN_N {
-                            b"Reiniciar\0"
-                        } else {
-                            b"Desligar\0"
+                    /* Menu desenhado pelo shell (trixiesell): itens do dock +
+                     * acoes de sistema (Reiniciar/Desligar) vivem la dentro */
+                    let n = DYN_N.min(10);
+                    let mut items: [txsell::MenuItem; 10] = [txsell::MenuItem { title: &[], icon: &[] }; 10];
+                    for i in 0..n {
+                        items[i as usize] = txsell::MenuItem {
+                            title: &DYN[i as usize].title,
+                            icon: &DYN[i as usize].icon,
                         };
-                        if mx >= 8 && mx < 228 && my >= iy && my < iy + 34 {
-                            fill_rounded(&mut desk, 12, iy + 2, 212, 30, 8, 0x232936);
-                        }
-                        if i < DYN_N {
-                            let ic = &DYN[i as usize].icon;
-                            if !(ic[0] != 0 && trixie_irongfx::fx_draw_bmp_scaled(&mut desk, ic.as_ptr(), 16, iy + 3, 28, 28, 7) == 0) {
-                                fill_rounded(&mut desk, 16, iy + 3, 28, 28, 8, MTILE[(i & 3) as usize]);
-                                let ini = [label[0], 0];
-                                put_str(&mut desk, 26, iy + 9, ini.as_ptr(), 0xFFFFFF, MTILE[(i & 3) as usize]);
-                            }
-                        }
-                        put_str(&mut desk, 56, iy + 9, label.as_ptr(), 0xE8EDF3, 0x141821);
                     }
+                    txsell::draw_menu(&mut desk, &items[..n as usize], mx, my);
                 }
 
                 if damage_only {

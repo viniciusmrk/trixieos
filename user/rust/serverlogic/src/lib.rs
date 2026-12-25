@@ -3,7 +3,8 @@
 //! damage (janela/arrastar/hover), cantos arredondados, relogio,
 //! formato de drives e parse de manifest.txpk — decisoes sem
 //! I/O, sem estado. O loop principal, syscalls e desenho seguem
-//! no C (servidor-grafico.c), que chama estas primitivas; sem a
+//! no TXServer (txserver, ex-servidor-grafico.c), que chama estas
+//! primitivas; sem a
 //! crate, o build cai para o C identico.
 #![no_std]
 
@@ -60,6 +61,152 @@ pub extern "C" fn rs_srv_title_hit(mx: i32, my: i32, wx: i32, wy: i32, ww: i32, 
         return 4;
     }
     0
+}
+
+/// Hit-test dos botoes da barra de titulo.
+/// Retorna: 0=fechar, 1=minimizar, 2=maximizar, -1=fora dos botoes.
+/// A area de cada boto: 14x14, y em [wy+8, wy+24),
+/// x em [wx+10, wx+24) / [wx+28, wx+42) / [wx+46, wx+60).
+#[no_mangle]
+pub extern "C" fn rs_srv_btn_hit(mx: i32, my: i32, wx: i32, wy: i32) -> i32 {
+    if my < wy + 8 || my >= wy + 24 {
+        return -1;
+    }
+    if mx >= wx + 10 && mx < wx + 24 { return 0; }
+    if mx >= wx + 28 && mx < wx + 42 { return 1; }
+    if mx >= wx + 46 && mx < wx + 60 { return 2; }
+    -1
+}
+
+/// Zona de hit-test para REDIMENSIONAR a janela por borda/canto.
+/// Retorna: 10=topo, 11=base, 12=esquerda, 13=direita,
+/// 14=topo-esquerdo, 15=topo-direito, 16=base-esquerdo, 17=base-direito,
+/// 0=fora ou area de movimento normal (interior/titulo).
+/// `g` = largura da margem sensível em px (padrao 6).
+#[no_mangle]
+pub extern "C" fn rs_srv_border_hit(
+    mx: i32, my: i32, wx: i32, wy: i32, ww: i32, wh: i32, g: i32,
+) -> i32 {
+    let g = if g < 2 { 2 } else { g };
+    let top = my >= wy && my < wy + g;
+    let bot = my >= wy + wh - g && my < wy + wh;
+    let lef = mx >= wx && mx < wx + g;
+    let rig = mx >= wx + ww - g && mx < wx + ww;
+    let hor = mx >= wx && mx < wx + ww;
+    let ver = my >= wy && my < wy + wh;
+
+    if top && lef { return 14; }
+    if top && rig { return 15; }
+    if bot && lef { return 16; }
+    if bot && rig { return 17; }
+    if top && hor { return 10; }
+    if bot && hor { return 11; }
+    if lef && ver { return 12; }
+    if rig && ver { return 13; }
+    0
+}
+
+/// Rect de SNAP ao arrastar a janela para uma borda da tela.
+/// Retorna 1 se houve snap, escreve {x,y,w,h} em out.
+///   side: 1=esquerda (metade), 2=direita (metade),
+///         3=topo (maximizar sem a dock).
+#[no_mangle]
+pub unsafe extern "C" fn rs_srv_snap_rect(
+    _mx: i32, _my: i32, _ww: i32, _wh: i32,
+    screen_w: i32, screen_h: i32, _dock_y: i32, dock_h: i32,
+    side: i32, out: *mut i32,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        match side {
+            1 => {
+                out.write(0);
+                out.add(1).write(0);
+                out.add(2).write(screen_w / 2);
+                out.add(3).write(screen_h);
+            }
+            2 => {
+                out.write(screen_w / 2);
+                out.add(1).write(0);
+                out.add(2).write(screen_w - screen_w / 2);
+                out.add(3).write(screen_h);
+            }
+            3 => {
+                out.write(8);
+                out.add(1).write(0);
+                out.add(2).write(screen_w - 16);
+                let mut h = screen_h - dock_h - 12;
+                if h < 220 { h = screen_h - 8; }
+                out.add(3).write(h);
+            }
+            _ => return 0,
+        }
+        1
+    }
+}
+
+/// Espelho do WinInfo do servidor (mesmo layout C) para uso em
+/// funcoes puras deste modulo.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinInfo {
+    pub tid: i32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub wx: i32,
+    pub wy: i32,
+    pub ww: i32,
+    pub wh: i32,
+    pub title: [u8; 48],
+    pub minimized: i32,
+    pub dirty: i32,
+    pub maximized: i32,
+    pub rx: i32,
+    pub ry: i32,
+    pub rw: i32,
+    pub rh: i32,
+}
+
+/// Proximo indice para Alt-Tab entre janelas nao-minimizadas.
+/// `wins` e' o array de WinInfo (tamanho `nwin`), `cur` e' o tid atual
+/// (ou 0 para comecar na primeira). Retorna o tid da proxima janela
+/// ou 0 se nao houver.
+#[no_mangle]
+pub extern "C" fn rs_srv_alt_tab_next(
+    wins: *const WinInfo, nwin: i32, cur: i32,
+) -> i32 {
+    if nwin <= 0 || wins.is_null() {
+        return 0;
+    }
+    unsafe {
+        let slice = core::slice::from_raw_parts(wins, nwin as usize);
+        let mut candidates: [i32; 16] = [0; 16];
+        let mut nc = 0usize;
+        for w in slice.iter() {
+            if w.minimized == 0 && nc < 16 {
+                candidates[nc] = w.tid;
+                nc += 1;
+            }
+        }
+        if nc == 0 {
+            return 0;
+        }
+        if cur == 0 {
+            return candidates[0];
+        }
+        let mut pos: usize = 0;
+        while pos < nc && candidates[pos] != cur {
+            pos += 1;
+        }
+        if pos == nc {
+            return candidates[0];
+        }
+        candidates[(pos + 1) % nc]
+    }
 }
 
 /// Slot da dock sob o mouse, ou -1 (clique e hover usam o mesmo teste).

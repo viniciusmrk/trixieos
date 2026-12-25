@@ -849,7 +849,7 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
         }
         PROC_LAST_TID = tid;
         {
-            let srv_path = b"/system/servidor-grafico/bin/servidor-grafico\0";
+            let srv_path = b"/system/txserver/bin/txserver\0";
             let mut issrv = true;
             let mut i = 0usize;
             while srv_path[i] != 0 {
