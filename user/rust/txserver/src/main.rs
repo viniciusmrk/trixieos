@@ -261,6 +261,11 @@ static DOCK_DEFAULT: [DockApp; DOCK_N] = [
 ];
 static mut DYN: [DockApp; 10] = [ZERO_DOCKAPP; 10];
 static mut DYN_N: i32 = 0;
+/* Fase 2 da migracao TrixieSell: dock publishado pelo shell via
+ * CMD_DOCK_SET/blob vale enquanto o shell vivo (heartbeat < 10s);
+ * senao o scan interno volta como fallback. DOCK_BLOB em BSS. */
+static mut SHELL_DOCK_OK: bool = false;
+static mut DOCK_BLOB: [u8; 4096] = [0; 4096];
 static mut FOCUS_NEWEST: bool = false;
 
 static mut DRV: [BlkInfo; DRV_MAX] = [ZERO_BLK; DRV_MAX];
@@ -824,7 +829,9 @@ pub extern "C" fn _start() -> ! {
             w_scr = 800;
             h_scr = 600;
         }
-        scan_dock(w_scr);
+        /* Migracao Wayland (fase 2 concluida): o desktop sobe SO com o
+         * TrixieSell — o compositor NAO escaneia o dock. A lista so'
+         * aparece quando o shell publica (CMD_DOCK_SET). */
         /* Sombras: o servidor le o theme.cfg e o shell (trixiesell) obedece */
         txsell::set_shadows_enabled(!shadow_cfg_off());
         let mut mx = w_scr / 2;
@@ -863,7 +870,6 @@ pub extern "C" fn _start() -> ! {
         let mut last_mb: i32 = -999;
         let mut last_sec: i32 = -999;
         let mut hov_prev: i32 = -2;
-        let mut last_scan_tick: i64 = 0;
         let mut dock_force_full = false; /* rescan mudou a dock: redesenhar tudo 1x */
         let mut wins = [ZERO_WIN; 16];
         let mut have_pos = false;
@@ -929,56 +935,79 @@ pub extern "C" fn _start() -> ! {
              * o proximo frame no buffer novo. */
             trixie_irongfx::fx_present_pending();
 
-            /* Migracao TrixieSell (fase 1): consome comandos do shell.
-             * Hoje so' heartbeat + handshake; nas fases 2-4 os comandos
-             * de UI (dock/menu/topbar/hints de janelas) vem do shell. */
+            /* Migracao TrixieSell: consome comandos do shell.
+             * Fase 1: heartbeat/handshake. Fase 2: CMD_DOCK_SET — o
+             * shell publica a lista do dock via blob e o scan interno
+             * vira fallback (shell ausente/mudo ha ~10s). */
             {
                 static mut SHELL_HB: i32 = 0;
                 static mut SHELL_WELC: bool = false;
+                static mut SHELL_LAST_HB: i64 = 0;
+                static mut SHELL_DOCK_LOGGED: i32 = 0;
                 let mut cmd = [0i32; 6];
-                if shell_recv_cmd(cmd.as_mut_ptr()) == 1 && cmd[0] == 1 /* CMD_HEARTBEAT */ {
-                    SHELL_HB += 1;
-                    if !SHELL_WELC {
-                        SHELL_WELC = true;
-                        sys_write(b"[fx] TrixieSell conectado (heartbeat) \xe2\x80\x94 IPC shell<->compositor ativo\n\0".as_ptr());
-                        /* handshake inverso: prova o anel compositor->shell */
-                        shell_push_ev(1 /* EV_HELLO */, 0, 0, 0, 0, 0);
-                    } else if SHELL_HB % 600 == 0 {
-                        let mut nb = [0u8; 48];
-                        scat2(&mut nb, b"[fx] trixiesell hb=");
-                        scat_i2(&mut nb, 48, SHELL_HB);
-                        scat2(&mut nb, b"\n");
-                        sys_write(nb.as_ptr());
+                if shell_recv_cmd(cmd.as_mut_ptr()) == 1 {
+                    SHELL_LAST_HB = sys_ticks();
+                    if cmd[0] == 1 /* CMD_HEARTBEAT */ {
+                        SHELL_HB += 1;
+                        if !SHELL_WELC {
+                            SHELL_WELC = true;
+                            sys_write(b"[fx] TrixieSell conectado (heartbeat) \xe2\x80\x94 IPC shell<->compositor ativo\n\0".as_ptr());
+                            /* handshake inverso: prova o anel compositor->shell */
+                            shell_push_ev(1 /* EV_HELLO */, 0, 0, 0, 0, 0);
+                        } else if SHELL_HB % 600 == 0 {
+                            let mut nb = [0u8; 48];
+                            scat2(&mut nb, b"[fx] trixiesell hb=");
+                            scat_i2(&mut nb, 48, SHELL_HB);
+                            scat2(&mut nb, b"\n");
+                            sys_write(nb.as_ptr());
+                        }
+                    } else if cmd[0] == 2 /* CMD_DOCK_SET */ {
+                        /* blob: [u32 seq][u32 n][n x title[48]|path[128]|icon[128]] */
+                        let seq = cmd[1] as u32;
+                        let bn = cmd[2];
+                        if bn >= 1 && bn <= 10 {
+                            let blob = &mut *core::ptr::addr_of_mut!(DOCK_BLOB);
+                            let got = shell_get_blob(blob.as_mut_ptr(), blob.len()) as usize;
+                            if got >= 8 {
+                                let bseq = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+                                let bblobn = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]) as i32;
+                                if bseq == seq && bblobn == bn && got >= 8 + bn as usize * 304 {
+                                    for i in 0..bn as usize {
+                                        let off = 8 + i * 304;
+                                        scpy2(&mut DYN[i].title, &blob[off..off + 48]);
+                                        scpy2(&mut DYN[i].path, &blob[off + 48..off + 176]);
+                                        scpy2(&mut DYN[i].icon, &blob[off + 176..off + 304]);
+                                    }
+                                    DYN_N = bn;
+                                    let g = srv_dock_geom(w_scr, h_scr, DYN_N);
+                                    dock_x = g.0;
+                                    dock_y = g.1;
+                                    dock_w = g.2;
+                                    SHELL_DOCK_OK = true;
+                                    dock_force_full = true;
+                                    DRV_CHANGED = true;
+                                    if SHELL_DOCK_LOGGED == 0 {
+                                        SHELL_DOCK_LOGGED = 1;
+                                        sys_write(b"[fx] dock sob controle do TrixieSell (shell -> compositor)\n\0".as_ptr());
+                                    }
+                                }
+                            }
+                        }
                     }
+                } else if SHELL_DOCK_OK && sys_ticks() - SHELL_LAST_HB > 1000 {
+                    /* shell mudo ha ~10s: log only. O dock continua sob
+                     * controle do TrixieSell — nao ha mais fallback interno. */
+                    SHELL_DOCK_OK = false;
+                    SHELL_DOCK_LOGGED = 0;
+                    sys_write(b"[fx] trixiesell mudo (10s) \xe2\x80\x94 aguardando reconexao do shell\n\0".as_ptr());
                 }
             }
 
             if dock_cmd {
-                /* pin/unpin imediato do Configuracoes (syscall 104) */
+                /* pin/unpin do Configuracoes (syscall 104): o rescan do
+                 * shell (~3s) cobre a mudanca do dock.cfg — o compositor
+                 * nao escaneia mais (dock sob controle do TrixieSell). */
                 dock_cmd = false;
-                last_scan_tick = sys_ticks();
-                let prev_dyn = DYN_N;
-                scan_dock(w_scr);
-                let g = srv_dock_geom(w_scr, h_scr, DYN_N);
-                dock_x = g.0;
-                dock_y = g.1;
-                dock_w = g.2;
-                if DYN_N != prev_dyn {
-                    dock_force_full = true;
-                }
-            }
-
-            if sys_ticks() - last_scan_tick >= 300 {
-                last_scan_tick = sys_ticks();
-                let prev_dyn = DYN_N;
-                scan_dock(w_scr);
-                let g = srv_dock_geom(w_scr, h_scr, DYN_N);
-                dock_x = g.0;
-                dock_y = g.1;
-                dock_w = g.2;
-                if DYN_N != prev_dyn {
-                    dock_force_full = true;
-                }
             }
 
             let poll_due = last_nwin > 0 || (win_poll_cnt & 15) == 0 || FOCUS_NEWEST;
