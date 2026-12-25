@@ -2356,7 +2356,7 @@ unsafe fn cookie_header_for(host: &[u8], out: &mut [u8]) -> usize {
 }
 
 unsafe fn cookies_save() {
-    let dir = b"/usuario/trixie/web ";
+    let dir = b"/usuario/trixie/web\x00";
     sc(34, dir.as_ptr() as i64, 0, 0, 0, 0, 0);
     let mut buf = [0u8; 4096];
     let mut n = 0usize;
@@ -2366,7 +2366,7 @@ unsafe fn cookies_save() {
 "];
         for part in line { for &ch in part { if n < buf.len() { buf[n]=ch; n+=1; } } }
     }
-    let path = b"/usuario/trixie/web/cookies.txt ";
+    let path = b"/usuario/trixie/web/cookies.txt\x00";
     let _ = sc(31, path.as_ptr() as i64, buf.as_ptr() as i64, n as i64, 0, 0, 0);
 }
 
@@ -3140,11 +3140,30 @@ unsafe fn dechunk_buf(buf: *mut u8, off: usize, len: usize) -> usize {
     }
 }
 
-// ---------- app ----------
-const TAB_H: i32 = 34;
-const TOOLBAR_H: i32 = 38;
-const TOP_H: i32 = TAB_H + TOOLBAR_H;
+// ---------- app (TXBrowser v2 - flat Win10) ----------
+const TAB_H: i32 = 38;
+const TOOLBAR_H: i32 = 44;
+const BOOKMARK_H: i32 = 28;
+const TOP_H: i32 = TAB_H + TOOLBAR_H + BOOKMARK_H;
 const STATUS_H: i32 = 22;
+
+static mut THEME_DARK: bool = true;
+static mut SHOW_BOOKMARKS: bool = true;
+static mut ECO_MODE: bool = false;
+
+// paleta (dark / light)
+fn th_bg() -> u32 { unsafe { if THEME_DARK { 0x1E1E1E } else { 0xF3F3F3 } } }
+fn th_chrome() -> u32 { unsafe { if THEME_DARK { 0x2D2D2D } else { 0xFFFFFF } } }
+fn th_chrome2() -> u32 { unsafe { if THEME_DARK { 0x252526 } else { 0xF7F7F7 } } }
+fn th_text() -> u32 { unsafe { if THEME_DARK { 0xF1F1F1 } else { 0x1F1F1F } } }
+fn th_muted() -> u32 { unsafe { if THEME_DARK { 0xA0A0A0 } else { 0x666666 } } }
+fn th_border() -> u32 { unsafe { if THEME_DARK { 0x3F3F3F } else { 0xD0D0D0 } } }
+fn th_accent() -> u32 { 0x0078D4 }
+fn th_input() -> u32 { unsafe { if THEME_DARK { 0x3C3C3C } else { 0xFFFFFF } } }
+fn th_tab_active() -> u32 { unsafe { if THEME_DARK { 0x1E1E1E } else { 0xFFFFFF } } }
+fn th_tab_inactive() -> u32 { unsafe { if THEME_DARK { 0x2D2D2D } else { 0xECECEC } } }
+fn th_btn_hover() -> u32 { unsafe { if THEME_DARK { 0x3E3E3E } else { 0xE5E5E5 } } }
+fn th_status() -> u32 { unsafe { if THEME_DARK { 0x007ACC } else { 0x0078D4 } } }
 
 struct Browser {
     addr: [u8; 256],
@@ -4351,139 +4370,222 @@ fn draw_sig(b: &Browser, w: i32, h: i32, mx: i32, my: i32) -> u64 {
 
 unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i32) {
     unsafe {
-        // fundo geral escuro (chrome moderno em volta do cartao)
-        trixie_irongfx::fx_fill(desk, 0, 0, w, h, 0x0E131D);
-        // ---- barra de abas (visual) ----
-        trixie_irongfx::fx_fill(desk, 0, 0, w, TAB_H, 0x131A28);
-        // aba ativa (pill arredondada escura)
-        let tab_w = (w - 20).min(260);
-        trixie_irongfx::fx_fill_rounded(desk, 6, 4, tab_w, TAB_H - 6, 10, 0x222D42);
-        trixie_irongfx::fx_fill(desk, 6, TAB_H - 4, tab_w, 2, 0x3D8BFF);
-        // icone da aba: globo redondo azul
-        trixie_irongfx::fx_disc(desk, 21, TAB_H / 2, 7, 0x2F7CFF);
-        trixie_irongfx::fx_disc(desk, 19, TAB_H / 2 - 2, 2, 0xFFFFFF);
-        // titulo da aba (do <title> da pagina)
+        let dark = THEME_DARK;
+        let bg = th_bg();
+        let chrome = th_chrome();
+        let chrome2 = th_chrome2();
+        let text = th_text();
+        let muted = th_muted();
+        let border = th_border();
+        let accent = th_accent();
+        let input_bg = th_input();
+        let tab_active = th_tab_active();
+        let tab_inactive = th_tab_inactive();
+        let btn_hover = th_btn_hover();
+        let compact = w < 1200;
+        let narrow = w < 1100;
+
+        // fundo geral
+        trixie_irongfx::fx_fill(desk, 0, 0, w, h, bg);
+
+        // ---- Title Bar + Tab Strip (38px) ----
+        trixie_irongfx::fx_fill(desk, 0, 0, w, TAB_H, chrome);
+        // emblema TX
+        trixie_irongfx::fx_fill_rounded(desk, 6, 7, 28, 24, 2, accent);
+        trixie_irongfx::fx_text_scaled(desk, 9, 10, b"TX\0".as_ptr(), 0xFFFFFF, accent, 1);
+        // aba ativa
+        let tab_x = 42;
+        let tab_w = ((w - 260).min(260)).max(140);
+        trixie_irongfx::fx_fill(desk, tab_x, 4, tab_w, TAB_H - 4, tab_active);
+        // linha de destaque da aba ativa (flat Win10)
+        trixie_irongfx::fx_fill(desk, tab_x, 4, tab_w, 2, accent);
+        // favicon (globo pequeno)
+        trixie_irongfx::fx_disc(desk, tab_x + 14, TAB_H / 2 + 1, 6, accent);
+        trixie_irongfx::fx_disc(desk, tab_x + 12, TAB_H / 2 - 1, 2, 0xFFFFFF);
+        // titulo da aba
         {
             let src: &[u8] = if b.title_len > 0 { &b.title[..b.title_len] } else { b"Nova aba" };
             let mut t = [0u8; 64];
-            let tn = src.len().min(63);
+            let maxc = ((tab_w - 56) / 8).max(4) as usize;
+            let tn = src.len().min(maxc).min(63);
             t[..tn].copy_from_slice(&src[..tn]);
             t[tn] = 0;
-            {
-                let t2 = &t[..22.min(tn)];
-                trixie_irongfx::fx_text(desk, 33, TAB_H / 2 - 8, t2.as_ptr(), 0xE9EFFA, 0x222D42);
-            }
+            trixie_irongfx::fx_text_scaled(desk, tab_x + 26, 13, t.as_ptr(), text, tab_active, 1);
         }
-        // botao + (nova aba) decorativo
-        trixie_irongfx::fx_text(desk, tab_w - 4, 10, b"+ ".as_ptr(), 0x7E93B5, 0x222D42);
-        // ---- toolbar ----
-        trixie_irongfx::fx_fill_gradient_v(desk, 0, TAB_H, w, TOOLBAR_H, 0x1D2940, 0x141E30);
-        trixie_irongfx::fx_fill(desk, 0, TAB_H + TOOLBAR_H - 1, w, 1, 0x2B3B57);
-        // botoes circulares 30px: voltar, avancar, reload, inicio, baixar
-        let mut bx = 10;
-        for ic in 0..5 {
-            let by = TAB_H + 4;
-            let cx = bx + 15;
-            let cy = by + 15;
-            let hov = mx >= bx && mx < bx + 30 && my >= by && my < by + 30;
-            trixie_irongfx::fx_disc(desk, cx, cy, 12, 0x26334D);
-            if hov {
-                trixie_irongfx::fx_disc(desk, cx, cy, 13, 0x33507F);
-            }
-            let fg = if ic == 1 && b.hist_pos + 1 >= b.hist_n as i32 { 0x54627C } else { 0xE8EEF8 };
+        // fechar aba (x)
+        trixie_irongfx::fx_text_scaled(desk, tab_x + tab_w - 18, 13, b"x\0".as_ptr(), muted, tab_active, 1);
+        // botao + nova aba
+        let plus_x = tab_x + tab_w + 8;
+        let plus_hov = mx >= plus_x && mx < plus_x + 24 && my >= 8 && my < 32;
+        if plus_hov { trixie_irongfx::fx_fill_rounded(desk, plus_x, 8, 24, 22, 2, btn_hover); }
+        trixie_irongfx::fx_text_scaled(desk, plus_x + 7, 12, b"+\0".as_ptr(), text, if plus_hov { btn_hover } else { chrome }, 1);
+        // controles de janela decorativos
+        let wc_x = w - 46 * 3;
+        for i in 0..3 {
+            let bx = wc_x + i * 46;
+            let label: &[u8] = match i { 0 => b"-\0", 1 => b"[]\0", _ => b"X\0" };
+            let bgc = if i == 2 && mx >= bx && mx < bx + 46 && my >= 0 && my < TAB_H { 0xC42B1C } else { chrome };
+            if i == 2 && mx >= bx && mx < bx + 46 && my >= 0 && my < TAB_H { trixie_irongfx::fx_fill(desk, bx, 0, 46, TAB_H, bgc); }
+            let fg = if i == 2 && mx >= bx && mx < bx + 46 && my >= 0 && my < TAB_H { 0xFFFFFF } else { text };
+            trixie_irongfx::fx_text_scaled(desk, bx + 16, 12, label.as_ptr(), fg, bgc, 1);
+        }
+        // separador inferior da tab strip
+        trixie_irongfx::fx_fill(desk, 0, TAB_H - 1, w, 1, border);
+
+        // ---- Navigation & Address Toolbar (44px) ----
+        let ty0 = TAB_H;
+        trixie_irongfx::fx_fill(desk, 0, ty0, w, TOOLBAR_H, chrome2);
+        // botoes de navegacao (planos, 32x32)
+        let mut bx = 8;
+        let by = ty0 + 6;
+        for ic in 0..4 {
+            let hov = mx >= bx && mx < bx + 32 && my >= by && my < by + 32;
+            if hov { trixie_irongfx::fx_fill_rounded(desk, bx, by, 32, 32, 2, btn_hover); }
+            let fg = if ic == 1 && b.hist_pos + 1 >= b.hist_n as i32 { muted } else { text };
             let icon_path: &[u8] = match ic {
                 0 => b"/aplicativos/Web/resources/icons/back.bmp\0",
                 1 => b"/aplicativos/Web/resources/icons/forward.bmp\0",
                 2 => b"/aplicativos/Web/resources/icons/reload.bmp\0",
-                3 => b"/aplicativos/Web/resources/icons/home.bmp\0",
-                _ => b"/aplicativos/Web/resources/icons/download.bmp\0",
+                _ => b"/aplicativos/Web/resources/icons/home.bmp\0",
             };
-            let drew = trixie_irongfx::fx_draw_bmp_scaled(desk, icon_path.as_ptr(), cx - 8, cy - 8, 16, 16, 4) == 0;
-            if ic == 1 && b.hist_pos + 1 >= b.hist_n as i32 {
-                trixie_irongfx::fx_fill_rounded_a(desk, bx, by, 30, 30, 15, 0x26334D, 110);
-            }
+            let drew = trixie_irongfx::fx_draw_bmp_scaled(desk, icon_path.as_ptr(), bx + 8, by + 8, 16, 16, 4) == 0;
             if !drew {
-            match ic {
-                0 => {
-                    trixie_irongfx::fx_line(desk, cx + 4, cy - 6, cx - 4, cy, 3, fg);
-                    trixie_irongfx::fx_line(desk, cx - 4, cy, cx + 4, cy + 6, 3, fg);
-                }
-                1 => {
-                    trixie_irongfx::fx_line(desk, cx - 4, cy - 6, cx + 4, cy, 3, fg);
-                    trixie_irongfx::fx_line(desk, cx + 4, cy, cx - 4, cy + 6, 3, fg);
-                }
-                2 => {
-                    trixie_irongfx::fx_arc_q(desk, cx, cy, 7, 2, 0b1110, fg);
-                    trixie_irongfx::fx_line(desk, cx + 1, cy - 10, cx + 8, cy - 8, 2, fg);
-                    trixie_irongfx::fx_line(desk, cx + 8, cy - 8, cx + 4, cy - 4, 2, fg);
-                }
-                3 => {
-                    trixie_irongfx::fx_line(desk, cx - 8, cy - 1, cx, cy - 8, 3, fg);
-                    trixie_irongfx::fx_line(desk, cx, cy - 8, cx + 8, cy - 1, 3, fg);
-                    trixie_irongfx::fx_line(desk, cx - 6, cy + 1, cx - 6, cy + 8, 2, fg);
-                    trixie_irongfx::fx_line(desk, cx + 6, cy + 1, cx + 6, cy + 8, 2, fg);
-                    trixie_irongfx::fx_line(desk, cx - 6, cy + 8, cx + 6, cy + 8, 2, fg);
-                    trixie_irongfx::fx_fill(desk, cx - 2, cy + 3, 4, 5, fg);
-                }
-                _ => {
-                    trixie_irongfx::fx_line(desk, cx, cy - 8, cx, cy + 2, 3, fg);
-                    trixie_irongfx::fx_line(desk, cx - 6, cy - 2, cx, cy + 4, 3, fg);
-                    trixie_irongfx::fx_line(desk, cx + 6, cy - 2, cx, cy + 4, 3, fg);
-                    trixie_irongfx::fx_line(desk, cx - 8, cy + 8, cx + 8, cy + 8, 3, fg);
+                let (cx, cy) = (bx + 16, by + 16);
+                match ic {
+                    0 => { trixie_irongfx::fx_line(desk, cx+4, cy-6, cx-4, cy, 2, fg); trixie_irongfx::fx_line(desk, cx-4, cy, cx+4, cy+6, 2, fg); }
+                    1 => { trixie_irongfx::fx_line(desk, cx-4, cy-6, cx+4, cy, 2, fg); trixie_irongfx::fx_line(desk, cx+4, cy, cx-4, cy+6, 2, fg); }
+                    2 => { trixie_irongfx::fx_arc_q(desk, cx, cy, 7, 2, 0b1110, fg); }
+                    _ => { trixie_irongfx::fx_line(desk, cx-7, cy, cx, cy-7, 2, fg); trixie_irongfx::fx_line(desk, cx, cy-7, cx+7, cy, 2, fg); trixie_irongfx::fx_fill(desk, cx-5, cy, 10, 7, fg); }
                 }
             }
-            }
-            bx += 38;
+            bx += 36;
         }
-        // barra de enderecos
-        let ax = 206;
-        let aw = (w - ax - 10).max(40);
-        let ay = TAB_H + 4;
-        let abord = if b.addr_focus { 0x4DA3FF } else { 0x3B4E73 };
-        trixie_irongfx::fx_fill_rounded_border(desk, ax, ay, aw, 30, 15, 0x232E45, abord);
-        // cadeado https (dentro da barra, a esquerda do texto)
+
+        // omnibox
+        let right_reserved = if narrow { 170 } else if compact { 260 } else { 360 };
+        let ax = bx + 8;
+        let aw = (w - ax - right_reserved).max(120);
+        let ay = ty0 + 7;
+        let ah = 30;
+        let abord = if b.addr_focus { accent } else { border };
+        trixie_irongfx::fx_fill_rounded_border(desk, ax, ay, aw, ah, 2, input_bg, abord);
+        // cadeado/protocolo
         let mut tx = ax + 10;
         if b.secure {
-            trixie_irongfx::fx_disc(desk, ax + 17, ay + 15, 9, 0x2C4A80);
-            let lx = ax + 12;
-            if trixie_irongfx::fx_draw_bmp_scaled(desk, b"/aplicativos/Web/resources/icons/lock.bmp\0".as_ptr(), ax + 11, ay + 9, 12, 12, 3) != 0 {
-                trixie_irongfx::fx_fill(desk, lx + 2, ay + 13, 10, 8, 0x7FB2FF);
-                trixie_irongfx::fx_fill(desk, lx + 4, ay + 10, 6, 3, 0x7FB2FF);
-                trixie_irongfx::fx_fill(desk, lx + 5, ay + 8, 1, 3, 0x7FB2FF);
-                trixie_irongfx::fx_fill(desk, lx + 8, ay + 8, 1, 3, 0x7FB2FF);
-                trixie_irongfx::fx_fill(desk, lx + 6, ay + 15, 2, 3, 0x2C4A80);
-            }
-            tx += 22;
+            trixie_irongfx::fx_disc(desk, ax + 16, ay + 15, 7, if dark { 0x2E5A3A } else { 0xDFF3E3 });
+            trixie_irongfx::fx_fill(desk, ax + 13, ay + 14, 6, 5, 0x4CAF50);
+            trixie_irongfx::fx_fill(desk, ax + 14, ay + 11, 4, 3, 0x4CAF50);
+            tx += 20;
+        } else {
+            // icone de pagina
+            trixie_irongfx::fx_fill(desk, ax + 12, ay + 10, 8, 10, muted);
+            trixie_irongfx::fx_fill(desk, ax + 13, ay + 11, 6, 8, input_bg);
+            tx += 18;
         }
+        // texto/url
         {
             let mut txt = [0u8; 257];
             let n = b.addr_len.min(255);
             txt[..n].copy_from_slice(&b.addr[..n]);
             txt[n] = 0;
-            // selecao: fundo azul sobre todo o texto
             if b.addr_focus && b.addr_sel && n > 0 {
                 trixie_irongfx::fx_fill(desk, tx, ay + 4, (n as i32) * 8, 22, 0x0078D7);
-                trixie_irongfx::fx_text(desk, tx, ay + 7, txt.as_ptr(), 0xFFFFFF, 0x0078D7);
+                trixie_irongfx::fx_text_scaled(desk, tx, ay + 7, txt.as_ptr(), 0xFFFFFF, 0x0078D7, 1);
+            } else if n == 0 && !b.addr_focus {
+                trixie_irongfx::fx_text_scaled(desk, tx, ay + 7, b"Pesquisar ou digitar URL\0".as_ptr(), muted, input_bg, 1);
             } else {
-                trixie_irongfx::fx_text(desk, tx, ay + 7, txt.as_ptr(), 0xEAF0FA, 0x232E45);
+                trixie_irongfx::fx_text_scaled(desk, tx, ay + 7, txt.as_ptr(), text, input_bg, 1);
             }
-            // caret piscando na posicao do cursor
             if b.addr_focus {
                 let cur = b.addr_cursor.min(n) as i32;
                 if tx + cur * 8 < ax + aw - 4 {
-                    trixie_irongfx::fx_fill(desk, tx + cur * 8, ay + 6, 2, 18, 0xEAF0FA);
+                    trixie_irongfx::fx_fill(desk, tx + cur * 8, ay + 6, 1, 18, text);
                 }
             }
         }
-        // ---- conteudo: cartao branco com margens ----
-        let card_x = 12;
-        let card_y = TOP_H + 10;
-        let card_w = w - 24;
-        let card_h = h - card_y - STATUS_H - 10;
-        let card_bg: u32 = if PAGE_BG >= 0 { PAGE_BG as u32 } else { 0xFFFFFF };
-        // card quadrado (sem raio/sombra cortando os cantos da pagina)
+        // estrela favorito
+        {
+            let sx = ax + aw - 26;
+            trixie_irongfx::fx_text_scaled(desk, sx, ay + 7, b"*\0".as_ptr(), muted, input_bg, 1);
+        }
+
+        // acoes a direita
+        let mut rx = w - 10;
+        // menu
+        rx -= 32;
+        let hov = mx >= rx && mx < rx + 32 && my >= by && my < by + 32;
+        if hov { trixie_irongfx::fx_fill_rounded(desk, rx, by, 32, 32, 2, btn_hover); }
+        trixie_irongfx::fx_text_scaled(desk, rx + 10, by + 8, b"...\0".as_ptr(), text, if hov { btn_hover } else { chrome2 }, 1);
+        // tema
+        rx -= 36;
+        let hov = mx >= rx && mx < rx + 32 && my >= by && my < by + 32;
+        if hov { trixie_irongfx::fx_fill_rounded(desk, rx, by, 32, 32, 2, btn_hover); }
+        let tlabel: &[u8] = if dark { b"Dk\0" } else { b"Lt\0" };
+        trixie_irongfx::fx_text_scaled(desk, rx + 6, by + 8, tlabel.as_ptr(), text, if hov { btn_hover } else { chrome2 }, 1);
+        // eco
+        rx -= if narrow { 36 } else { 72 };
+        let eco_w = if narrow { 32 } else { 68 };
+        let hov = mx >= rx && mx < rx + eco_w && my >= by && my < by + 32;
+        if hov { trixie_irongfx::fx_fill_rounded(desk, rx, by, eco_w, 32, 2, btn_hover); }
+        let eco_fg = if ECO_MODE { 0x4CAF50 } else { text };
+        if narrow {
+            trixie_irongfx::fx_text_scaled(desk, rx + 8, by + 8, b"E\0".as_ptr(), eco_fg, if hov { btn_hover } else { chrome2 }, 1);
+        } else {
+            trixie_irongfx::fx_text_scaled(desk, rx + 8, by + 8, b"Eco\0".as_ptr(), eco_fg, if hov { btn_hover } else { chrome2 }, 1);
+        }
+        // downloads
+        rx -= if narrow { 36 } else { 96 };
+        let dl_w = if narrow { 32 } else { 92 };
+        let hov = mx >= rx && mx < rx + dl_w && my >= by && my < by + 32;
+        if hov { trixie_irongfx::fx_fill_rounded(desk, rx, by, dl_w, 32, 2, btn_hover); }
+        // icone download
+        trixie_irongfx::fx_fill(desk, rx + 8, by + 9, 2, 10, text);
+        trixie_irongfx::fx_fill(desk, rx + 5, by + 17, 8, 2, text);
+        trixie_irongfx::fx_fill(desk, rx + 6, by + 15, 2, 2, text);
+        trixie_irongfx::fx_fill(desk, rx + 10, by + 15, 2, 2, text);
+        if !narrow {
+            trixie_irongfx::fx_text_scaled(desk, rx + 22, by + 8, b"Downloads\0".as_ptr(), text, if hov { btn_hover } else { chrome2 }, 1);
+        }
+        // badge de download (se houver download feito)
+        if b.download_len > 0 {
+            let badge_x = rx + dl_w - 18;
+            trixie_irongfx::fx_fill_rounded(desk, badge_x, by + 4, 14, 14, 7, accent);
+            trixie_irongfx::fx_text_scaled(desk, badge_x + 4, by + 5, b"1\0".as_ptr(), 0xFFFFFF, accent, 1);
+        }
+
+        // separador inferior toolbar
+        trixie_irongfx::fx_fill(desk, 0, ty0 + TOOLBAR_H - 1, w, 1, border);
+
+        // ---- Bookmarks Bar (28px) ----
+        let by0 = TAB_H + TOOLBAR_H;
+        trixie_irongfx::fx_fill(desk, 0, by0, w, BOOKMARK_H, chrome2);
+        let bookmarks: [(&[u8], &[u8]); 4] = [
+            (b"Inicio\0", b"tx://newtab\0"),
+            (b"Google\0", b"https://www.google.com/\0"),
+            (b"DuckDuckGo\0", b"https://html.duckduckgo.com/html/\0"),
+            (b"Exemplo\0", b"https://example.com/\0"),
+        ];
+        let mut bmx = 12;
+        for (label, _url) in bookmarks.iter() {
+            let lw = (label.len() as i32 - 1) * 8 + 16;
+            if bmx + lw > w - 20 { break; }
+            let hov = mx >= bmx && mx < bmx + lw && my >= by0 + 3 && my < by0 + BOOKMARK_H - 3;
+            if hov { trixie_irongfx::fx_fill_rounded(desk, bmx, by0 + 3, lw, BOOKMARK_H - 6, 2, btn_hover); }
+            // favicon ponto
+            trixie_irongfx::fx_fill(desk, bmx + 4, by0 + 11, 6, 6, accent);
+            trixie_irongfx::fx_text_scaled(desk, bmx + 14, by0 + 7, label.as_ptr(), text, if hov { btn_hover } else { chrome2 }, 1);
+            bmx += lw + 8;
+        }
+        trixie_irongfx::fx_fill(desk, 0, by0 + BOOKMARK_H - 1, w, 1, border);
+
+        // ---- conteudo ----
+        let card_x = 8;
+        let card_y = TOP_H + 8;
+        let card_w = w - 16;
+        let card_h = h - card_y - STATUS_H - 8;
+        let card_bg: u32 = if PAGE_BG >= 0 { PAGE_BG as u32 } else { if dark { 0x1E1E1E } else { 0xFFFFFF } };
         trixie_irongfx::fx_fill(desk, card_x, card_y, card_w, card_h, card_bg);
-        trixie_irongfx::fx_rect(desk, card_x, card_y, card_w, card_h, 0x2A3852);
+        trixie_irongfx::fx_rect(desk, card_x, card_y, card_w, card_h, border);
         let text_x = card_x + 16;
         let text_y0 = card_y + 14;
         let view_lines = (((card_h - 16) / 16).max(0)) as usize;
@@ -4784,19 +4886,43 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
             let pos = if max_scroll > 0 { (scroll as i32) * (sh - thumb_h) / max_scroll } else { 0 };
             trixie_irongfx::fx_fill_rounded(desk, sx, sy + pos, 6, thumb_h, 3, 0x5B7DB1);
         }
-        // ---- barra de status ----
-        trixie_irongfx::fx_fill_gradient_v(desk, 0, h - STATUS_H, w, STATUS_H, 0x1B2536, 0x111826);
+        // ---- Status & Telemetry Strip (22px) ----
+        let sbg = if THEME_DARK { 0x007ACC } else { 0x0078D4 };
+        trixie_irongfx::fx_fill(desk, 0, h - STATUS_H, w, STATUS_H, sbg);
         {
+            // esquerda: URL/status
             let mut txt = [0u8; 161];
-            txt[..b.status_len].copy_from_slice(&b.status[..b.status_len]);
-            let col = if show_err { 0xFF8A80 } else { 0xB9C6DA };
-            trixie_irongfx::fx_text(desk, 10, h - STATUS_H + 3, txt.as_ptr(), col, 0x161F30);
+            let mut tn = b.status_len.min(80);
+            txt[..tn].copy_from_slice(&b.status[..tn]);
+            txt[tn] = 0;
+            let col = if show_err { 0xFFD0D0 } else { 0xFFFFFF };
+            trixie_irongfx::fx_text_scaled(desk, 8, h - STATUS_H + 4, txt.as_ptr(), col, sbg, 1);
             if b.loading {
                 let masks: [u32; 4] = [0b0011, 0b0110, 0b1100, 0b1001];
                 let m = masks[(b.loading_phase % 4) as usize];
-                trixie_irongfx::fx_arc_q(desk, w - 52, h - STATUS_H / 2, 6, 2, m, 0x4DA3FF);
+                trixie_irongfx::fx_arc_q(desk, 10 + (tn as i32) * 8 + 14, h - STATUS_H / 2, 5, 2, m, 0xFFFFFF);
             }
-            trixie_irongfx::fx_text(desk, w - 38, h - STATUS_H + 3, b"Web\0".as_ptr(), 0x54627C, 0x161F30);
+            // direita: abas / RAM estimada / resolucao
+            let mut right = [0u8; 96];
+            let mut rn = 0usize;
+            // abas
+            let tabs_s = b"Abas: 1/0  ";
+            for &c in tabs_s { if rn < 90 { right[rn]=c; rn+=1; } }
+            // RAM
+            let ram_s = b"RAM: ~24MB  ";
+            for &c in ram_s { if rn < 90 { right[rn]=c; rn+=1; } }
+            // resolucao
+            let mut nbuf = [0u8; 12];
+            let mut nw = 0usize; let mut vw = w as u32;
+            if vw == 0 { nbuf[nw]=b'0'; nw+=1; } else { let mut t=[0u8;12]; let mut ti=0; while vw>0 { t[ti]=b'0'+(vw%10) as u8; vw/=10; ti+=1; } while ti>0 { ti-=1; nbuf[nw]=t[ti]; nw+=1; } }
+            for i in 0..nw { if rn < 90 { right[rn]=nbuf[i]; rn+=1; } }
+            if rn < 90 { right[rn]=b'x'; rn+=1; }
+            let mut nh2=0usize; let mut vh=h as u32;
+            if vh==0 { nbuf[nh2]=b'0'; nh2+=1; } else { let mut t=[0u8;12]; let mut ti=0; while vh>0 { t[ti]=b'0'+(vh%10) as u8; vh/=10; ti+=1; } while ti>0 { ti-=1; nbuf[nh2]=t[ti]; nh2+=1; } }
+            for i in 0..nh2 { if rn < 90 { right[rn]=nbuf[i]; rn+=1; } }
+            right[rn]=0;
+            let rw = (rn as i32) * 8;
+            trixie_irongfx::fx_text_scaled(desk, w - rw - 10, h - STATUS_H + 4, right.as_ptr(), 0xFFFFFF, sbg, 1);
         }
     }
 }
@@ -5049,82 +5175,120 @@ pub extern "C" fn _start() -> ! {
                     b.addr_focus = false;
                     b.addr_sel = false;
                     FOCUSED_INPUT = -1;
-                } else if (Rect{x:ax,y:TAB_H+4,w:(w-ax-10).max(40),h:30}).contains(mx,my) {
-                    // clicar posiciona o cursor no caractere clicado
-                    let tx = ax + 10 + if b.secure { 22 } else { 0 };
-                    let col = if mx > tx { ((mx - tx) / 8) as usize } else { 0 };
-                    b.addr_cursor = col.min(b.addr_len);
-                    FOCUSED_INPUT = -1;
-                    b.addr_focus = true;
-                    b.addr_sel = false;
-                    HOME_Q_FOCUS = false;
-                    HOME_Q_SEL = false;
-                } else if (Rect{x:10,y:TAB_H+4,w:30,h:30}).contains(mx,my) {
-                    // Voltar
-                    if b.hist_pos > 0 {
-                        b.hist_pos -= 1;
-                        let hp = b.hist_pos as usize;
-                        let u: [u8; 256] = b.hist[hp];
-                        let ul = b.hist_len[hp];
-                        navigate_follow(&mut b, &mut desk, &u[..ul], true);
-                        need_layout = true;
-                    }
-                } else if (Rect{x:48,y:TAB_H+4,w:30,h:30}).contains(mx,my) {
-                    // Avancar
-                    if b.hist_pos + 1 < b.hist_n as i32 {
-                        b.hist_pos += 1;
-                        let hp = b.hist_pos as usize;
-                        let u: [u8; 256] = b.hist[hp];
-                        let ul = b.hist_len[hp];
-                        navigate_follow(&mut b, &mut desk, &u[..ul], true);
-                        need_layout = true;
-                    }
-                } else if (Rect{x:86,y:TAB_H+4,w:30,h:30}).contains(mx,my) {
-                    // Reload
-                    if b.cur_len > 0 {
-                        let u: [u8; 256] = b.cur_url;
-                        let ul = b.cur_len;
-                        navigate_follow(&mut b, &mut desk, &u[..ul], true);
-                        need_layout = true;
-                    }
-                } else if (Rect{x:124,y:TAB_H+4,w:30,h:30}).contains(mx,my) {
-                    // Inicio: pagina padrao (Google)
-                    navigate_follow(&mut b, &mut desk, HOME_URL, false);
-                    need_layout = true;
-                } else if (Rect{x:162,y:TAB_H+4,w:30,h:30}).contains(mx,my) {
-                    // Download: salva o conteudo atual (ou avisa o caminho)
-                    if b.page_is_download {
-                        let mut msg3 = [0u8; 160];
-                        let mut mn3 = 0usize;
-                        for &c in b"Ja salvo: " { if mn3 < 159 { msg3[mn3] = c; mn3 += 1; } }
-                        for i in 0..b.download_path_len {
-                            if mn3 < 159 { msg3[mn3] = b.download_path[i]; mn3 += 1; }
+                } else {
+                    // layout chrome (deve bater com draw())
+                    let nav_y = TAB_H + 6;
+                    let back_r  = Rect{x:8,  y:nav_y, w:32, h:32};
+                    let fwd_r   = Rect{x:44, y:nav_y, w:32, h:32};
+                    let rel_r   = Rect{x:80, y:nav_y, w:32, h:32};
+                    let home_r  = Rect{x:116,y:nav_y, w:32, h:32};
+                    let compact = w < 1200;
+                    let narrow = w < 1100;
+                    let right_reserved = if narrow { 170 } else if compact { 260 } else { 360 };
+                    let ax2 = 116 + 36 + 8;
+                    let aw2 = (w - ax2 - right_reserved).max(120);
+                    let addr_r = Rect{x:ax2, y:TAB_H+7, w:aw2, h:30};
+                    // acoes direita
+                    let mut rx = w - 10;
+                    let menu_r = { rx -= 32; Rect{x:rx,y:nav_y,w:32,h:32} };
+                    let theme_r = { rx -= 36; Rect{x:rx,y:nav_y,w:32,h:32} };
+                    let eco_w = if narrow { 32 } else { 68 }; rx -= eco_w; let eco_r = Rect{x:rx,y:nav_y,w:eco_w,h:32};
+                    let dl_w = if narrow { 32 } else { 92 }; rx -= dl_w; let dl_r = Rect{x:rx,y:nav_y,w:dl_w,h:32};
+                    // bookmarks
+                    let by0 = TAB_H + TOOLBAR_H;
+                    let bm_y = by0 + 3;
+                    let bm_h = BOOKMARK_H - 6;
+                    let bm_home = Rect{x:12, y:bm_y, w:62, h:bm_h};
+                    let bm_google = Rect{x:82, y:bm_y, w:62, h:bm_h};
+                    let bm_ddg = Rect{x:152, y:bm_y, w:90, h:bm_h};
+                    let bm_ex = Rect{x:250, y:bm_y, w:70, h:bm_h};
+                    // aba +
+                    let tab_x = 42;
+                    let tab_w = ((w - 260).min(260)).max(140);
+                    let plus_r = Rect{x:tab_x + tab_w + 8, y:8, w:24, h:22};
+
+                    if addr_r.contains(mx,my) {
+                        let tx = ax2 + 10 + if b.secure { 20 } else { 18 };
+                        let col = if mx > tx { ((mx - tx) / 8) as usize } else { 0 };
+                        b.addr_cursor = col.min(b.addr_len);
+                        FOCUSED_INPUT = -1;
+                        b.addr_focus = true;
+                        b.addr_sel = false;
+                        HOME_Q_FOCUS = false;
+                        HOME_Q_SEL = false;
+                    } else if back_r.contains(mx,my) {
+                        if b.hist_pos > 0 {
+                            b.hist_pos -= 1;
+                            let hp = b.hist_pos as usize;
+                            let u: [u8; 256] = b.hist[hp];
+                            let ul = b.hist_len[hp];
+                            navigate_follow(&mut b, &mut desk, &u[..ul], true);
+                            need_layout = true;
                         }
-                        b.set_status(&msg3[..mn3]);
-                    } else if PAGE_LEN > 0 {
-                        match parse_url(&b.cur_url[..b.cur_len], None) {
-                            Some(u) => {
-                                let meta0 = FETCH_META_ZERO;
-                                let mut dpath = [0u8; 192];
-                                let dn = save_download(&PAGE[..PAGE_LEN], &u, &meta0, &mut dpath);
-                                if dn > 0 {
-                                    let mut msg3 = [0u8; 160];
-                                    let mut mn3 = 0usize;
-                                    for &c in b"Salvo: " { if mn3 < 159 { msg3[mn3] = c; mn3 += 1; } }
-                                    for i in 0..dn.min(150) {
-                                        if mn3 < 159 { msg3[mn3] = dpath[i]; mn3 += 1; }
-                                    }
-                                    b.set_status(&msg3[..mn3]);
-                                } else {
-                                    b.set_status(b"Erro ao salvar pagina");
+                    } else if fwd_r.contains(mx,my) {
+                        if b.hist_pos + 1 < b.hist_n as i32 {
+                            b.hist_pos += 1;
+                            let hp = b.hist_pos as usize;
+                            let u: [u8; 256] = b.hist[hp];
+                            let ul = b.hist_len[hp];
+                            navigate_follow(&mut b, &mut desk, &u[..ul], true);
+                            need_layout = true;
+                        }
+                    } else if rel_r.contains(mx,my) {
+                        if b.cur_len > 0 {
+                            let u: [u8; 256] = b.cur_url;
+                            let ul = b.cur_len;
+                            navigate_follow(&mut b, &mut desk, &u[..ul], true);
+                            need_layout = true;
+                        }
+                    } else if home_r.contains(mx,my) || bm_home.contains(mx,my) || plus_r.contains(mx,my) {
+                        // Inicio / Nova aba
+                        b.set_addr(b"");
+                        b.cur_url = [0;256]; b.cur_len = 0;
+                        N_LINES = 0; N_SEGS = 0; N_INPUTS = 0;
+                        b.page_is_download = false;
+                        b.set_title(b"Nova aba");
+                        b.set_status(b"Nova aba: digite um endereco ou pesquise abaixo");
+                        need_layout = true;
+                    } else if bm_google.contains(mx,my) {
+                        navigate_follow(&mut b, &mut desk, b"https://www.google.com/", false);
+                        need_layout = true;
+                    } else if bm_ddg.contains(mx,my) {
+                        navigate_follow(&mut b, &mut desk, b"https://html.duckduckgo.com/html/", false);
+                        need_layout = true;
+                    } else if bm_ex.contains(mx,my) {
+                        navigate_follow(&mut b, &mut desk, b"https://example.com/", false);
+                        need_layout = true;
+                    } else if theme_r.contains(mx,my) {
+                        THEME_DARK = !THEME_DARK;
+                    } else if eco_r.contains(mx,my) {
+                        ECO_MODE = !ECO_MODE;
+                    } else if dl_r.contains(mx,my) {
+                        // Download: salva o conteudo atual (ou avisa o caminho)
+                        if b.page_is_download {
+                            let mut msg3 = [0u8; 160];
+                            let mut mn3 = 0usize;
+                            for &c in b"Ja salvo: " { if mn3 < 159 { msg3[mn3] = c; mn3 += 1; } }
+                            for i in 0..b.download_path_len { if mn3 < 159 { msg3[mn3] = b.download_path[i]; mn3 += 1; } }
+                            b.set_status(&msg3[..mn3]);
+                        } else if PAGE_LEN > 0 {
+                            match parse_url(&b.cur_url[..b.cur_len], None) {
+                                Some(u) => {
+                                    let meta0 = FETCH_META_ZERO;
+                                    let mut dpath = [0u8; 192];
+                                    let dn = save_download(&PAGE[..PAGE_LEN], &u, &meta0, &mut dpath);
+                                    if dn > 0 {
+                                        let mut msg3 = [0u8; 160];
+                                        let mut mn3 = 0usize;
+                                        for &c in b"Salvo: " { if mn3 < 159 { msg3[mn3] = c; mn3 += 1; } }
+                                        for i in 0..dn.min(150) { if mn3 < 159 { msg3[mn3] = dpath[i]; mn3 += 1; } }
+                                        b.set_status(&msg3[..mn3]);
+                                    } else { b.set_status(b"Erro ao salvar pagina"); }
                                 }
+                                None => b.set_status(b"Nada para baixar"),
                             }
-                            None => b.set_status(b"Nada para baixar"),
-                        }
-                    } else {
-                        b.set_status(b"Nada para baixar");
-                    }
-                } else if my >= TOP_H + 24 {
+                        } else { b.set_status(b"Nada para baixar"); }
+                    } else if my >= TOP_H + 24 {
                     // link?
                     let li = b.scroll + (my - TOP_H - 24) / 16;
                     if li >= 0 && (li as usize) < N_LINES {
@@ -5173,6 +5337,7 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                     }
+                }
                 }
             }
             if need_layout && w > 0 && PAGE_LEN > 0 {
