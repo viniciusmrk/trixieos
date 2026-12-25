@@ -355,6 +355,75 @@ pub extern "C" fn syscall_wake_gfx_server() {
     }
 }
 
+// ---- IPC TrixieSell (shell) <-> TXServer (compositor) ----
+// Migracao Wayland-style (docs/MIGRACAO-TRIXIESELL.md): o shell e' um
+// processo proprio que toma decisoes de UI; o compositor continua dono
+// da tela (88/89/106 seguem gateadas ao GFX_SERVER_TID). Canais:
+//   129 shell_register (shell)        133 shell_get_blob (compositor)
+//   130 shell_send     (shell->comp)  134 shell_push_ev  (comp->shell)
+//   131 shell_recv     (comp consome) 135 shell_poll_ev  (shell consome)
+//   132 shell_set_blob (shell)
+// Anéis SPSC (1 produtor/1 consumidor) sem lock: publish com Release,
+// consumo com Acquire; contadores u32 com wraparound (mascara 63).
+// Msg = 6 x i32: [0]=tipo, [1..6]=argumentos.
+const SHELL_RING_SLOTS: usize = 64;
+const SHELL_BLOB_MAX: usize = 8192;
+static SHELL_TID: AtomicI32 = AtomicI32::new(0);
+static mut SHELL_CMD_RING: [i32; 6 * SHELL_RING_SLOTS] = [0; 6 * SHELL_RING_SLOTS];
+static SHELL_CMD_HEAD: AtomicU32 = AtomicU32::new(0); // produtor: shell
+static SHELL_CMD_TAIL: AtomicU32 = AtomicU32::new(0); // consumidor: compositor
+static mut SHELL_EV_RING: [i32; 6 * SHELL_RING_SLOTS] = [0; 6 * SHELL_RING_SLOTS];
+static SHELL_EV_HEAD: AtomicU32 = AtomicU32::new(0); // produtor: compositor
+static SHELL_EV_TAIL: AtomicU32 = AtomicU32::new(0); // consumidor: shell
+static mut SHELL_BLOB: [u8; SHELL_BLOB_MAX] = [0; SHELL_BLOB_MAX];
+static SHELL_BLOB_LEN: AtomicU32 = AtomicU32::new(0);
+static SHELL_REG_LOGGED: AtomicI32 = AtomicI32::new(0);
+
+/// Empilha 1 msg no anel SPSC; false se cheio.
+unsafe fn shell_ring_push(ring: *mut i32, head: &AtomicU32, tail: &AtomicU32, msg: &[i32; 6]) -> bool {
+    let h = head.load(Ordering::Relaxed);
+    let t = tail.load(Ordering::Acquire);
+    if h.wrapping_sub(t) >= SHELL_RING_SLOTS as u32 {
+        return false;
+    }
+    core::ptr::copy_nonoverlapping(msg.as_ptr(), ring.add(((h & (SHELL_RING_SLOTS as u32 - 1)) * 6) as usize), 6);
+    head.store(h.wrapping_add(1), Ordering::Release);
+    true
+}
+
+/// Desempilha 1 msg; false se vazio.
+unsafe fn shell_ring_pop(ring: *const i32, head: &AtomicU32, tail: &AtomicU32, out: &mut [i32; 6]) -> bool {
+    let t = tail.load(Ordering::Relaxed);
+    let h = head.load(Ordering::Acquire);
+    if h.wrapping_sub(t) == 0 {
+        return false;
+    }
+    core::ptr::copy_nonoverlapping(ring.add(((t & (SHELL_RING_SLOTS as u32 - 1)) * 6) as usize), out.as_mut_ptr(), 6);
+    tail.store(t.wrapping_add(1), Ordering::Release);
+    true
+}
+
+fn shell_dec(buf: *mut u8, mut v: u32) -> usize {
+    let mut t = [0u8; 12];
+    let mut k = 0usize;
+    if v == 0 {
+        t[k] = b'0';
+        k += 1;
+    }
+    while v > 0 {
+        t[k] = b'0' + (v % 10) as u8;
+        k += 1;
+        v /= 10;
+    }
+    let mut n = 0usize;
+    while k > 0 {
+        k -= 1;
+        unsafe { *buf.add(n) = t[k] };
+        n += 1;
+    }
+    n
+}
+
 fn gfx_damage_bump() {
     GFX_DMG_SEQ.fetch_add(1, Ordering::Relaxed);
     if GFX_SERVER_TID.load(Ordering::Relaxed) > 0 {
@@ -3287,6 +3356,164 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             128 => {
                 // time_get_tz() -> offset em segundos
                 crate::timer::timer_get_tz() as i64 as u64
+            }
+            // ---- IPC TrixieSell (shell) <-> TXServer (compositor) ----
+            129 => {
+                // shell_register(): TrixieSell se registra como shell do
+                // desktop. Quem executa este syscall vira SHELL_TID.
+                let me = sched::sched_current_id();
+                if me <= 0 {
+                    return u64::MAX;
+                }
+                SHELL_TID.store(me, Ordering::Relaxed);
+                if SHELL_REG_LOGGED.swap(1, Ordering::Relaxed) == 0 {
+                    let pre = b"[KLOG] TrixieSell registrado tid=";
+                    let mut nb = [0u8; 64];
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(pre.as_ptr(), nb.as_mut_ptr(), pre.len());
+                        let n = shell_dec(nb.as_mut_ptr().add(pre.len()), me as u32);
+                        *nb.as_mut_ptr().add(pre.len() + n) = b'\n';
+                        *nb.as_mut_ptr().add(pre.len() + n + 1) = 0;
+                        serial::swrite(nb.as_ptr());
+                    }
+                }
+                0
+            }
+            130 => {
+                // shell_send(ty, a1..a5): comando do shell ao compositor.
+                let me = sched::sched_current_id();
+                if me == 0 || me != SHELL_TID.load(Ordering::Relaxed) {
+                    return u64::MAX;
+                }
+                let msg = [
+                    (*f).rdi as i32, (*f).rsi as i32, (*f).rdx as i32,
+                    (*f).r10 as i32, (*f).r8 as i32, (*f).r9 as i32,
+                ];
+                if !unsafe {
+                    shell_ring_push(
+                        core::ptr::addr_of_mut!(SHELL_CMD_RING) as *mut i32,
+                        &SHELL_CMD_HEAD, &SHELL_CMD_TAIL, &msg,
+                    )
+                } {
+                    return u64::MAX; // anel cheio
+                }
+                syscall_wake_gfx_server();
+                0
+            }
+            131 => {
+                // shell_recv(out[6]): consome 1 comando; 1=pegou, 0=vazio.
+                if sched::sched_current_id() != GFX_SERVER_TID.load(Ordering::Relaxed) {
+                    return u64::MAX;
+                }
+                let out = (*f).rdi as *mut i32;
+                if out.is_null() {
+                    return u64::MAX;
+                }
+                touch_user_range(out as u64, 24);
+                let mut msg = [0i32; 6];
+                if !unsafe {
+                    shell_ring_pop(
+                        core::ptr::addr_of!(SHELL_CMD_RING) as *const i32,
+                        &SHELL_CMD_HEAD, &SHELL_CMD_TAIL, &mut msg,
+                    )
+                } {
+                    return 0;
+                }
+                unsafe { core::ptr::copy_nonoverlapping(msg.as_ptr(), out, 6) };
+                1
+            }
+            132 => {
+                // shell_set_blob(src, len): blob compartilhado shell->comp
+                // (lista do dock, titulos...; dados grandes ficam aqui,
+                // os anéis levam so' comandos pequenos).
+                let me = sched::sched_current_id();
+                if me == 0 || me != SHELL_TID.load(Ordering::Relaxed) {
+                    return u64::MAX;
+                }
+                let src = (*f).rdi as *const u8;
+                let len = (*f).rsi as usize;
+                if src.is_null() || len == 0 || len > SHELL_BLOB_MAX {
+                    return u64::MAX;
+                }
+                touch_user_range(src as u64, len as u64);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src,
+                        core::ptr::addr_of_mut!(SHELL_BLOB) as *mut u8,
+                        len,
+                    );
+                }
+                SHELL_BLOB_LEN.store(len as u32, Ordering::Release);
+                0
+            }
+            133 => {
+                // shell_get_blob(dst, max) -> bytes copiados (0 se vazio).
+                if sched::sched_current_id() != GFX_SERVER_TID.load(Ordering::Relaxed) {
+                    return u64::MAX;
+                }
+                let dst = (*f).rdi as *mut u8;
+                let max = (*f).rsi as usize;
+                if dst.is_null() || max == 0 {
+                    return u64::MAX;
+                }
+                touch_user_range(dst as u64, max as u64);
+                let stored = SHELL_BLOB_LEN.load(Ordering::Acquire) as usize;
+                let len = if stored > max { max } else { stored };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        core::ptr::addr_of!(SHELL_BLOB) as *const u8,
+                        dst,
+                        len,
+                    );
+                }
+                len as u64
+            }
+            134 => {
+                // shell_push_ev(ty, a1..a5): evento do compositor ao shell
+                // (input espelhado, handshake, estado de janelas...).
+                if sched::sched_current_id() != GFX_SERVER_TID.load(Ordering::Relaxed) {
+                    return u64::MAX;
+                }
+                let msg = [
+                    (*f).rdi as i32, (*f).rsi as i32, (*f).rdx as i32,
+                    (*f).r10 as i32, (*f).r8 as i32, (*f).r9 as i32,
+                ];
+                if !unsafe {
+                    shell_ring_push(
+                        core::ptr::addr_of_mut!(SHELL_EV_RING) as *mut i32,
+                        &SHELL_EV_HEAD, &SHELL_EV_TAIL, &msg,
+                    )
+                } {
+                    return u64::MAX;
+                }
+                let st = SHELL_TID.load(Ordering::Relaxed);
+                if st > 0 {
+                    sched::sched_wake(st);
+                }
+                0
+            }
+            135 => {
+                // shell_poll_ev(out[6]): consome 1 evento; 1=pegou, 0=vazio.
+                let me = sched::sched_current_id();
+                if me == 0 || me != SHELL_TID.load(Ordering::Relaxed) {
+                    return u64::MAX;
+                }
+                let out = (*f).rdi as *mut i32;
+                if out.is_null() {
+                    return u64::MAX;
+                }
+                touch_user_range(out as u64, 24);
+                let mut msg = [0i32; 6];
+                if !unsafe {
+                    shell_ring_pop(
+                        core::ptr::addr_of!(SHELL_EV_RING) as *const i32,
+                        &SHELL_EV_HEAD, &SHELL_EV_TAIL, &mut msg,
+                    )
+                } {
+                    return 0;
+                }
+                unsafe { core::ptr::copy_nonoverlapping(msg.as_ptr(), out, 6) };
+                1
             }
             _ => {
                 serial::swrite(b"[KLOG] unknown syscall\n\0".as_ptr());

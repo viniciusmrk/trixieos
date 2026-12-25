@@ -8,6 +8,10 @@ description = "TrixieSell - Shell do TrixieOS (decoracoes, dock, wallpaper, gere
 name = "trixiesell"
 crate-type = ["rlib"]
 
+[[bin]]
+name = "trixiesell"
+path = "src/main.rs"
+
 [dependencies]
 trixie-irongfx = { path = "../irongfx" }
 

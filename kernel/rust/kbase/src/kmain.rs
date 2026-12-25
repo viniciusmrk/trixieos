@@ -533,6 +533,17 @@ extern "C" fn nettest_launcher() {
     }
 }
 
+// TrixieSell: shell do desktop em processo proprio (migracao
+// Wayland-style, docs/MIGRACAO-TRIXIESELL.md). Sobe atras do TXServer
+// (que se registra como GFX_SERVER_TID no exec); sem ele o sistema
+// segue funcionando com o shell embutido no compositor.
+extern "C" fn trixiesell_launcher() {
+    sched::sched_sleep_ms(5000);
+    if syscall::proc_exec(b"/system/trixiesell/bin/trixiesell\0".as_ptr(), core::ptr::null()) == 0 {
+        serial::swrite(b"[KLOG] TrixieSell (shell) iniciado (disco)\n\0".as_ptr());
+    }
+}
+
 fn outb(port: u16, val: u8) {
     unsafe { asm!("out dx, al", in("dx") port, in("al") val, options(nostack, preserves_flags)) };
 }
@@ -1097,6 +1108,7 @@ pub extern "C" fn kmain(magic: u32, info_addr: u32) {
             }
             sched::sched_spawn(Some(logsvc_launcher), b"logsvc-launch\0".as_ptr());
             sched::sched_spawn(Some(dhcpclient_launcher), b"dhcp-client-launch\0".as_ptr());
+            sched::sched_spawn(Some(trixiesell_launcher), b"trixiesell-launch\0".as_ptr());
             // gputest e nettest sobem sozinhos; o navegador NAO sobe no
             // boot: abre pela dock/terminal sob demanda.
             sched::sched_spawn(Some(nettest_launcher), b"nettest-launch\0".as_ptr());

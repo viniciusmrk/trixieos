@@ -1469,13 +1469,19 @@ pub extern "C" fn sched_sleep_ms(ms: u32) {
                 true
             } else {
                 let cur = CURRENT_CPU[cpu as usize];
-                if cur.is_null()
-                    || cur == IDLE_TASK[cpu as usize]
-                    || timer::timer_get_ticks() >= target
-                    || (blocked_once && (*cur).wake_tick == 0)
-                {
+                if cur.is_null() || cur == IDLE_TASK[cpu as usize] {
                     true
-                } else if (*cur).wake_pending != 0 {
+                } else if timer::timer_get_ticks() >= target
+                    || (blocked_once && (*cur).wake_tick == 0)
+                    || (*cur).wake_pending != 0
+                {
+                    // Saindo do sleep: deadline alcancado, task acordada pelo
+                    // scheduler (wake_tick zerado) ou wake_pending consumido.
+                    // LIMPAR o pending aqui: um sched_wake externo (ex.:
+                    // EV_HELLO do servidor p/ o shell) deixa wake_pending=1
+                    // mesmo com a task ja' acordada; sem limpar, o proximo
+                    // sleep_ms retorna na hora e o processo gira sem dormir
+                    // (bug observado no TrixieSell: spin a 100% + flood serial).
                     (*cur).wake_pending = 0;
                     true
                 } else {

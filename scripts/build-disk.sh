@@ -62,6 +62,14 @@ mkdir -p "$STAGE/system/txserver/bin"
 (cd user/rust/txserver && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/txserver falhou" >&2; exit 1; }
 cp user/rust/txserver/target/x86_64-unknown-none/release/txserver "$STAGE/system/txserver/bin/txserver"
+# TrixieSell: shell do desktop em processo proprio (fase 1 da migracao
+# Wayland-style: IPC shell<->compositor via syscalls 129-135; ver
+# docs/MIGRACAO-TRIXIESELL.md). O binario tambem compila a lib rlib
+# trixiesell (desenho do shell) que o TXServer linka.
+mkdir -p "$STAGE/system/trixiesell/bin"
+(cd user/rust/trixiesell && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
+  || { echo "ERRO: cargo build de user/rust/trixiesell falhou" >&2; exit 1; }
+cp user/rust/trixiesell/target/x86_64-unknown-none/release/trixiesell "$STAGE/system/trixiesell/bin/trixiesell"
 # logsvc em Rust (user/rust/logsvc, no_std).
 (cd user/rust/logsvc && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/logsvc falhou" >&2; exit 1; }

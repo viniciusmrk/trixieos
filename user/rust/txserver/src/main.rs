@@ -127,6 +127,20 @@ unsafe fn sys_win_minimize(tid: i32, min: i32) -> i64 { unsafe { sc(65, tid as i
 unsafe fn sys_win_resize(tid: i32, x: i32, y: i32, w: i32, h: i32, maxim: i32) -> i64 {
     unsafe { sc(66, tid as i64, x as i64, y as i64, w as i64, h as i64, maxim as i64) }
 }
+// ---- IPC TrixieSell (migracao Wayland-style, fase 1) ----
+// Comandos do shell: 130 shell_send (shell), 131 shell_recv (comp consome),
+// 132/133 blob, 134 shell_push_ev (comp->shell), 135 shell_poll_ev (shell).
+// Hoje o servidor so consome heartbeat/eco; nas fases 2-4 os comandos de
+// UI (dock, menu, topbar, hints de janelas) vem do processo TrixieSell.
+unsafe fn shell_recv_cmd(out: *mut i32) -> i64 {
+    unsafe { sc(131, out as i64, 0, 0, 0, 0, 0) }
+}
+unsafe fn shell_push_ev(ty: i32, a1: i32, a2: i32, a3: i32, a4: i32, a5: i32) -> i64 {
+    unsafe { sc(134, ty as i64, a1 as i64, a2 as i64, a3 as i64, a4 as i64, a5 as i64) }
+}
+unsafe fn shell_get_blob(dst: *mut u8, max: usize) -> i64 {
+    unsafe { sc(133, dst as i64, max as i64, 0, 0, 0, 0) }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -914,6 +928,30 @@ pub extern "C" fn _start() -> ! {
              * meio da composicao): gira+precopia antes de desenhar
              * o proximo frame no buffer novo. */
             trixie_irongfx::fx_present_pending();
+
+            /* Migracao TrixieSell (fase 1): consome comandos do shell.
+             * Hoje so' heartbeat + handshake; nas fases 2-4 os comandos
+             * de UI (dock/menu/topbar/hints de janelas) vem do shell. */
+            {
+                static mut SHELL_HB: i32 = 0;
+                static mut SHELL_WELC: bool = false;
+                let mut cmd = [0i32; 6];
+                if shell_recv_cmd(cmd.as_mut_ptr()) == 1 && cmd[0] == 1 /* CMD_HEARTBEAT */ {
+                    SHELL_HB += 1;
+                    if !SHELL_WELC {
+                        SHELL_WELC = true;
+                        sys_write(b"[fx] TrixieSell conectado (heartbeat) \xe2\x80\x94 IPC shell<->compositor ativo\n\0".as_ptr());
+                        /* handshake inverso: prova o anel compositor->shell */
+                        shell_push_ev(1 /* EV_HELLO */, 0, 0, 0, 0, 0);
+                    } else if SHELL_HB % 600 == 0 {
+                        let mut nb = [0u8; 48];
+                        scat2(&mut nb, b"[fx] trixiesell hb=");
+                        scat_i2(&mut nb, 48, SHELL_HB);
+                        scat2(&mut nb, b"\n");
+                        sys_write(nb.as_ptr());
+                    }
+                }
+            }
 
             if dock_cmd {
                 /* pin/unpin imediato do Configuracoes (syscall 104) */
