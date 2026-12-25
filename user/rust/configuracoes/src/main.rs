@@ -190,6 +190,90 @@ static mut EDIT_SEL: i32 = -1;
 static mut EDIT_BUFS: [[u8; 18]; 5] = [[0; 18]; 5];
 static mut EDIT_LENS: [usize; 5] = [0; 5];
 
+static mut PICKER_PATH: [u8; 256] = [0; 256];
+static mut PICKER_N: i32 = 0;
+static mut PICKER_SCROLL: i32 = 0;
+static mut PICKER_ENTRIES: [VfsNode; 64] = [VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 }; 64];
+
+unsafe fn picker_set_path(p: &[u8]) {
+    let mut i = 0usize;
+    while i < p.len() && p[i] != 0 && i < 255 { PICKER_PATH[i] = p[i]; i += 1; }
+    PICKER_PATH[i] = 0;
+    PICKER_SCROLL = 0;
+    picker_refresh();
+}
+
+unsafe fn picker_refresh() {
+    PICKER_N = 0;
+    let mut raw: [VfsNode; 64] = [VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 }; 64];
+    let n = sys_vfs_list(&PICKER_PATH, &mut raw, 64);
+    if n > 0 {
+        let mut count = n as i32;
+        if count > 64 { count = 64; }
+        for i in 0..count as usize {
+            // pula "." e ".."
+            let nm = &raw[i].name;
+            if nm[0] == b'.' && (nm[1] == 0 || (nm[1] == b'.' && nm[2] == 0)) {
+                continue;
+            }
+            if (PICKER_N as usize) < 64 {
+                PICKER_ENTRIES[PICKER_N as usize] = raw[i];
+                PICKER_N += 1;
+            }
+        }
+    }
+}
+
+unsafe fn picker_go_up() {
+    // encontra ultimo '/'
+    let mut last = -1i32;
+    let mut i = 0i32;
+    while i < 255 && PICKER_PATH[i as usize] != 0 {
+        if PICKER_PATH[i as usize] == b'/' { last = i; }
+        i += 1;
+    }
+    if last <= 0 {
+        // volta pra raiz
+        PICKER_PATH[0] = b'/';
+        PICKER_PATH[1] = 0;
+    } else {
+        PICKER_PATH[last as usize] = 0;
+    }
+    PICKER_SCROLL = 0;
+    picker_refresh();
+}
+
+unsafe fn picker_enter_dir(name: &[u8]) {
+    // monta path + "/" + name
+    let mut tmp = [0u8; 256];
+    let mut n = 0usize;
+    // copia atual
+    let mut i = 0usize;
+    while i < 255 && PICKER_PATH[i] != 0 { tmp[n] = PICKER_PATH[i]; n += 1; i += 1; }
+    // adiciona '/' (evita // quando raiz)
+    if n == 0 || tmp[n-1] != b'/' { if n < 255 { tmp[n] = b'/'; n += 1; } }
+    // adiciona name
+    let mut j = 0usize;
+    while j < 64 && name[j] != 0 && n < 255 { tmp[n] = name[j]; n += 1; j += 1; }
+    tmp[n] = 0;
+    // normaliza: se comecou com //, remove um
+    if tmp[0] == b'/' && tmp[1] == b'/' {
+        let mut k = 0usize;
+        while k + 1 < 256 { tmp[k] = tmp[k+1]; k+=1; if tmp[k]==0 { break; } }
+    }
+    picker_set_path(&tmp);
+}
+
+unsafe fn picker_is_dir(idx: i32) -> bool {
+    if idx < 0 || idx >= PICKER_N { return false; }
+    PICKER_ENTRIES[idx as usize].ty == 2
+}
+
+unsafe fn picker_entry_name(idx: i32) -> *const u8 {
+    if idx < 0 || idx >= PICKER_N { return b"\x00".as_ptr(); }
+    PICKER_ENTRIES[idx as usize].name.as_ptr()
+}
+
 fn parse_ip_str(b: &[u8; 18], n: usize) -> u32 {
     let mut ip: u32 = 0;
     let mut part: u32 = 0;
@@ -1071,21 +1155,88 @@ pub extern "C" fn _start() -> ! {
                 }
             }
             if lclick {
+                let mut click_consumed = false;
                 if add_open && add_list_mode {
-                    // seletor: clicar numa linha escolhe o app
-                    let cx = (w - 380) / 2;
-                    let cy = (h - 200) / 2;
-                    for i in 0..dock_n as usize {
-                        if inr(mx, my, cx + 14, cy + 60 + (i as i32) * 20, 350, 20) {
-                            if !autostart_on[i] {
-                                autostart_on[i] = true;
-                                autostart_write(&dock_rows, dock_n, &autostart_on);
+                    click_consumed = true;
+                    // seletor de arquivos: navegar / escolher
+                    let mw = 520i32;
+                    let mh = 340i32;
+                    let cx = (w - mw) / 2;
+                    let cy = (h - mh) / 2;
+                    let cxbtn = cx + mw - 30;
+                    let cybtn = cy + 5;
+                    let up_x = cx + mw - 62;
+                    let up_y = cy + 40;
+                    if inr(mx, my, cxbtn, cybtn, 24, 20) {
+                        add_open = false;
+                    } else if inr(mx, my, up_x, up_y, 46, 20) {
+                        picker_go_up();
+                    } else if !inr(mx, my, cx, cy, mw, mh) {
+                        add_open = false;
+                    } else {
+                        let list_y = cy + 92;
+                        let row_h = 20i32;
+                        let max_rows = ((cy + mh - 16 - list_y) / row_h).max(0);
+                        let mut shown: i32 = 0;
+                        let mut idx = PICKER_SCROLL;
+                        while idx < PICKER_N && shown < max_rows {
+                            let ry = list_y + shown * row_h;
+                            if inr(mx, my, cx + 12, ry, mw - 24, row_h) {
+                                if picker_is_dir(idx) {
+                                    // entrar na pasta
+                                    let name_ptr = picker_entry_name(idx);
+                                    let mut namebuf = [0u8; 64];
+                                    let mut ni = 0usize;
+                                    let mut p = name_ptr;
+                                    while ni < 63 { let b = *p; if b == 0 { break; } namebuf[ni]=b; ni+=1; p=p.add(1); }
+                                    namebuf[ni]=0;
+                                    picker_enter_dir(&namebuf);
+                                } else {
+                                    // arquivo selecionado: monta caminho completo e adiciona ao autostart
+                                    let mut full = [0u8; 256];
+                                    let mut n = 0usize;
+                                    let mut i = 0usize;
+                                    while i < 255 && PICKER_PATH[i] != 0 { full[n]=PICKER_PATH[i]; n+=1; i+=1; }
+                                    if n == 0 || full[n-1] != b'/' { if n < 255 { full[n]=b'/'; n+=1; } }
+                                    let name_ptr = picker_entry_name(idx);
+                                    let mut p = name_ptr;
+                                    while n < 255 { let b=*p; if b==0 { break; } full[n]=b; n+=1; p=p.add(1); }
+                                    full[n]=0;
+                                    if full[0] == b'/' && full[1] == b'/' {
+                                        let mut k=0usize; while k+1<256 { full[k]=full[k+1]; k+=1; if full[k]==0 { break; } }
+                                    }
+                                    // adiciona ao autostart (ou ativa se ja existe)
+                                    let mut found = false;
+                                    let pl = slen(&full) as usize;
+                                    for k in 0..dock_n as usize {
+                                        let el = slen(&dock_rows[k].path) as usize;
+                                        if el == pl && el > 0 {
+                                            let mut same = true;
+                                            for t in 0..el { if dock_rows[k].path[t] != full[t] { same=false; break; } }
+                                            if same { autostart_on[k]=true; found=true; break; }
+                                        }
+                                    }
+                                    if !found && (dock_n as usize) < 16 {
+                                        let mut row = ZERO_ROW;
+                                        let mut j=0usize;
+                                        while j < pl && j < 159 { row.path[j]=full[j]; j+=1; }
+                                        row.path[j]=0;
+                                        row.title = path_basename(&row.path);
+                                        dock_rows[dock_n as usize] = row;
+                                        autostart_on[dock_n as usize] = true;
+                                        dock_n += 1;
+                                    }
+                                    autostart_write(&dock_rows, dock_n, &autostart_on);
+                                    add_open = false;
+                                }
+                                break;
                             }
-                            add_open = false;
-                            break;
+                            shown += 1;
+                            idx += 1;
                         }
                     }
                 }
+                if !click_consumed {
                 for i in 0..6 {
                     if inr(mx, my, 10, 56 + i * 44, 156, 38) {
                         tab = i as i32;
@@ -1176,9 +1327,13 @@ pub extern "C" fn _start() -> ! {
                         autostart_write(&dock_rows, dock_n, &autostart_on);
                     }
                 }
-                if tab == 4 && inr(mx, my, 196, 26 + (dock_n as i32) * 20 + 46, 210, 22) {
-                    add_open = true;
-                    add_list_mode = true;
+                if tab == 4 {
+                    let ay_click = 110 + (dock_n as i32) * 20 + 6 + 22 - scr_row * 20;
+                    if inr(mx, my, 196, ay_click, 210, 22) {
+                        add_open = true;
+                        add_list_mode = true;
+                        picker_set_path(b"/\0");
+                    }
                 }
                 if tab == 1 && mx >= 196 && mx < 214 {
                     let ri = scr_row + (my - 110) / 20;
@@ -1210,6 +1365,7 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
+                }
             }
             prev_mb = mb;
             // Teclado da edicao de rede FORA do bloco de clique:
@@ -1230,44 +1386,46 @@ pub extern "C" fn _start() -> ! {
             }
 
             let mut hov = -1i32;
-            for i in 0..6 {
-                if inr(mx, my, 10, 56 + i * 44, 156, 38) {
-                    hov = 100 + i as i32;
-                }
-            }
-            if inr(mx, my, track_x - 6, track_y - 8, track_w + 12, 36) {
-                hov = 200;
-            }
-            if inr(mx, my, track_x - 38, track_y - 6, 26, 22) {
-                hov = 210;
-            }
-            if inr(mx, my, track_x + track_w + 12, track_y - 6, 26, 22) {
-                hov = 211;
-            }
-            if tab == 0 && inr(mx, my, 192, track_y + 82, 300, 22) {
-                hov = 212;
-            }
-            if tab == 1 {
-                for i in 0..dock_n as usize {
-                    if inr(mx, my, 196, 110 + (i as i32 - scr_row) * 20, 18, 18) {
-                        hov = 300 + i as i32;
+            if !(add_open && add_list_mode) {
+                for i in 0..6 {
+                    if inr(mx, my, 10, 56 + i * 44, 156, 38) {
+                        hov = 100 + i as i32;
                     }
                 }
-            }
-            if tab == 4 {
-                for i in 0..dock_n as usize {
-                    if inr(mx, my, 196, 110 + (i as i32 - scr_row) * 20, 18, 18) {
-                        hov = 500 + i as i32;
+                if inr(mx, my, track_x - 6, track_y - 8, track_w + 12, 36) {
+                    hov = 200;
+                }
+                if inr(mx, my, track_x - 38, track_y - 6, 26, 22) {
+                    hov = 210;
+                }
+                if inr(mx, my, track_x + track_w + 12, track_y - 6, 26, 22) {
+                    hov = 211;
+                }
+                if tab == 0 && inr(mx, my, 192, track_y + 82, 300, 22) {
+                    hov = 212;
+                }
+                if tab == 1 {
+                    for i in 0..dock_n as usize {
+                        if inr(mx, my, 196, 110 + (i as i32 - scr_row) * 20, 18, 18) {
+                            hov = 300 + i as i32;
+                        }
                     }
                 }
-            }
-            if (tab == 1 || tab == 4 || tab == 5)
-                && max_row > 0
-                && mx >= w - 22
-                && my >= sb_track_y
-                && my < sb_track_y + sb_track_h
-            {
-                hov = 400;
+                if tab == 4 {
+                    for i in 0..dock_n as usize {
+                        if inr(mx, my, 196, 110 + (i as i32 - scr_row) * 20, 18, 18) {
+                            hov = 500 + i as i32;
+                        }
+                    }
+                }
+                if (tab == 1 || tab == 4 || tab == 5)
+                    && max_row > 0
+                    && mx >= w - 22
+                    && my >= sb_track_y
+                    && my < sb_track_y + sb_track_h
+                {
+                    hov = 400;
+                }
             }
             if tab == 4 {
                 let mut rs = RenderStats {
@@ -1723,9 +1881,9 @@ pub extern "C" fn _start() -> ! {
                 }
                 y += 6;
                 trixie_irongfx::fx_text_scaled(&mut fxs, 220, y, b"Marcados abrem sozinhos ao iniciar a sessao.\0".as_ptr(), COL_DIM, COL_BG, 1);
-                // botao Adicionar (seletor de apps)
-                let ay = 26 + (dock_n as i32) * 20 + 46;
-                let bcol = if inr(mx, my, 196, ay, 210, 22) { COL_ACCENT } else { COL_SURFACE2 };
+                // botao Adicionar (seletor de apps) - abaixo da lista, dentro do fluxo
+                let ay = y + 22;
+                let bcol = if !add_open && inr(mx, my, 196, ay, 210, 22) { COL_ACCENT } else { COL_SURFACE2 };
                 trixie_irongfx::fx_fill_rounded(&mut fxs, 196, ay, 210, 22, 5, bcol);
                 trixie_irongfx::fx_text_scaled(&mut fxs, 208, ay + 3, b"Adicionar caminho\0".as_ptr(), COL_TEXT, bcol, 1);
             } else {
@@ -1840,48 +1998,109 @@ pub extern "C" fn _start() -> ! {
                 );
             }
             if add_open && add_list_mode {
-                let mw = 380;
+                let mw = 520i32;
+                let mh = 340i32;
                 let x0 = (w - mw) / 2;
-                let y0 = (h - 200) / 2;
-                trixie_irongfx::fx_fill_rounded(&mut fxs, x0, y0, mw, 200, 8, COL_PANEL);
-                trixie_irongfx::fx_rect(&mut fxs, x0, y0, mw, 200, COL_ACCENT);
-                trixie_irongfx::fx_fill(&mut fxs, x0, y0, mw, 28, COL_ACCENT);
-                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 12, y0 + 8, b"Escolher executavel\0".as_ptr(), COL_TEXT, COL_ACCENT, 1);
-                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 14, y0 + 44, b"Selecione um app (clique para adicionar):\0".as_ptr(), COL_DIM, COL_PANEL, 1);
-                for i in 0..dock_n as usize {
-                    let ry = y0 + 60 + (i as i32) * 20;
-                    if ry + 20 > h - 2 {
-                        break;
+                let y0 = (h - mh) / 2;
+                // sombra simples (5 degraus) se habilitada
+                if shadows_on {
+                    let steps: [(i32, u32); 5] = [(10, 0x0A0C10), (8, 0x0C0F14), (6, 0x10131B), (4, 0x131822), (2, 0x161C26)];
+                    for (e, col) in steps {
+                        trixie_irongfx::fx_fill(&mut fxs, x0 - e, y0 - e + 3, mw + 2 * e, mh + 2 * e, col);
                     }
-                    // checkbox (mesmo padrão das listas: bx=196, by=y+1)
-                    {
-                        let (bx, by) = (x0 + 14, ry + 1);
-                        if autostart_on[i] {
-                            trixie_irongfx::fx_fill(&mut fxs, bx, by, 14, 14, COL_ACCENT);
-                            for d in 0..8 {
-                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 3 + d, 2, 2, COL_TEXT);
-                                trixie_irongfx::fx_fill(&mut fxs, bx + 3 + d, by + 10 - d, 2, 2, COL_TEXT);
-                            }
-                        } else {
-                            trixie_irongfx::fx_rect(&mut fxs, bx, by, 14, 14, COL_DIM);
-                        }
-                    }
-                    // titulo (x=220 nos lists => x0+24)
-                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 24, ry, dock_rows[i].title.as_ptr(), COL_TEXT, COL_PANEL, 1);
-                    // caminho (x=376 nos lists => x0+180)
-                    let mut pth = [0u8; 160];
-                    scpy(&mut pth, &dock_rows[i].path);
-                    let mut maxc = (350 - (180 - 14)) / 8;
-                    if maxc < 8 {
-                        maxc = 8;
-                    }
-                    if slen(&pth) > maxc {
-                        pth[(maxc - 2) as usize] = b'.';
-                        pth[(maxc - 1) as usize] = b'.';
-                        pth[maxc as usize] = 0;
-                    }
-                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 180, ry, pth.as_ptr(), COL_DIM, COL_PANEL, 1);
                 }
+                // janela (fundo arredondado)
+                trixie_irongfx::fx_fill_rounded(&mut fxs, x0, y0, mw, mh, 8, COL_PANEL);
+                trixie_irongfx::fx_rect(&mut fxs, x0, y0, mw, mh, COL_LINE);
+                // barra de titulo
+                trixie_irongfx::fx_fill(&mut fxs, x0 + 1, y0 + 1, mw - 2, 30, 0x2D3440);
+                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 14, y0 + 9, b"Escolher executavel\0".as_ptr(), COL_TEXT, 0x2D3440, 1);
+                // botao fechar (X)
+                let cxbtn = x0 + mw - 30;
+                let cybtn = y0 + 5;
+                let close_hov = inr(mx, my, cxbtn, cybtn, 24, 20);
+                trixie_irongfx::fx_fill_rounded(&mut fxs, cxbtn, cybtn, 24, 20, 4, if close_hov { 0xC42B1C } else { 0x3A3F4A });
+                trixie_irongfx::fx_text_scaled(&mut fxs, cxbtn + 7, cybtn + 4, b"X\0".as_ptr(), COL_TEXT, if close_hov { 0xC42B1C } else { 0x3A3F4A }, 1);
+
+                // barra de caminho
+                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 16, y0 + 44, b"Pasta:\0".as_ptr(), COL_DIM, COL_PANEL, 1);
+                trixie_irongfx::fx_fill_rounded(&mut fxs, x0 + 70, y0 + 40, mw - 140, 20, 4, COL_INPUT_BG);
+                // mostra path atual (truncado)
+                let mut pshow = [0u8; 256];
+                let mut pi = 0usize;
+                while pi < 255 && PICKER_PATH[pi] != 0 { pshow[pi] = PICKER_PATH[pi]; pi += 1; }
+                pshow[pi] = 0;
+                let maxp = ((mw - 150) / 8).max(8);
+                if slen(&pshow) > maxp {
+                    // mostra o final
+                    let lenp = slen(&pshow) as usize;
+                    let start = lenp.saturating_sub(maxp as usize);
+                    let mut tmp = [0u8; 256];
+                    let mut t = 0usize;
+                    tmp[t] = b'.'; t+=1; tmp[t]=b'.'; t+=1; tmp[t]=b'.'; t+=1;
+                    let mut k = start;
+                    while k < lenp && t < 255 { tmp[t] = pshow[k]; t+=1; k+=1; }
+                    tmp[t]=0;
+                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 76, y0 + 44, tmp.as_ptr(), COL_TEXT, COL_INPUT_BG, 1);
+                } else {
+                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 76, y0 + 44, pshow.as_ptr(), COL_TEXT, COL_INPUT_BG, 1);
+                }
+                // botao "Subir"
+                let up_x = x0 + mw - 62;
+                let up_y = y0 + 40;
+                let up_hov = inr(mx, my, up_x, up_y, 46, 20);
+                trixie_irongfx::fx_fill_rounded(&mut fxs, up_x, up_y, 46, 20, 4, if up_hov { COL_ACCENT } else { COL_SURFACE2 });
+                trixie_irongfx::fx_text_scaled(&mut fxs, up_x + 8, up_y + 4, b"Subir\0".as_ptr(), COL_TEXT, if up_hov { COL_ACCENT } else { COL_SURFACE2 }, 1);
+
+                // cabecalho
+                trixie_irongfx::fx_fill(&mut fxs, x0 + 12, y0 + 68, mw - 24, 20, COL_SURFACE2);
+                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 20, y0 + 72, b"Nome\0".as_ptr(), COL_DIM, COL_SURFACE2, 1);
+                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + mw - 120, y0 + 72, b"Tipo\0".as_ptr(), COL_DIM, COL_SURFACE2, 1);
+
+                // lista de entradas
+                let list_y = y0 + 92;
+                let row_h = 20i32;
+                let max_rows = ((y0 + mh - 16 - list_y) / row_h).max(0);
+                let mut shown: i32 = 0;
+                let mut idx = PICKER_SCROLL;
+                while idx < PICKER_N && shown < max_rows {
+                    let ry = list_y + shown * row_h;
+                    let rowbg = if inr(mx, my, x0 + 12, ry, mw - 24, row_h) { COL_HOVER } else { COL_PANEL };
+                    trixie_irongfx::fx_fill(&mut fxs, x0 + 12, ry, mw - 24, row_h, rowbg);
+                    let is_dir = picker_is_dir(idx);
+                    // icone simples: [D] ou [F]
+                    let icon = if is_dir { b"[D]\0".as_ptr() } else { b"[F]\0".as_ptr() };
+                    let icon_col = if is_dir { 0xE5C07B } else { COL_DIM };
+                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 20, ry + 4, icon, icon_col, rowbg, 1);
+                    // nome
+                    let name_ptr = picker_entry_name(idx);
+                    let mut namebuf = [0u8; 80];
+                    let mut ni = 0usize;
+                    let mut p = name_ptr;
+                    while ni < 79 {
+                        let b = *p;
+                        if b == 0 { break; }
+                        namebuf[ni] = b; ni += 1; p = p.add(1);
+                    }
+                    namebuf[ni] = 0;
+                    let maxn = ((mw - 160) / 8).max(6);
+                    if slen(&namebuf) > maxn {
+                        namebuf[(maxn - 2) as usize] = b'.';
+                        namebuf[(maxn - 1) as usize] = b'.';
+                        namebuf[maxn as usize] = 0;
+                    }
+                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 52, ry + 4, namebuf.as_ptr(), COL_TEXT, rowbg, 1);
+                    // tipo
+                    let kind = if is_dir { b"Pasta\0".as_ptr() } else { b"Arquivo\0".as_ptr() };
+                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + mw - 120, ry + 4, kind, COL_DIM, rowbg, 1);
+                    shown += 1;
+                    idx += 1;
+                }
+                if PICKER_N == 0 {
+                    trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 20, list_y + 6, b"(pasta vazia)\0".as_ptr(), COL_DIM, COL_PANEL, 1);
+                }
+                // rodape
+                trixie_irongfx::fx_text_scaled(&mut fxs, x0 + 16, y0 + mh - 20, b"Clique em pasta para abrir, em arquivo para adicionar.\0".as_ptr(), COL_DIM, COL_PANEL, 1);
             }
             trixie_irongfx::fx_present(&mut fxs);
             sys_sleep(33);
