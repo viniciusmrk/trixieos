@@ -37,6 +37,8 @@ cp build/ath9k.drv "$STAGE/system/driver/net/ath9k.drv"
 make build/audiohda.drv
 mkdir -p "$STAGE/system/driver/audio"
 cp build/audiohda.drv "$STAGE/system/driver/audio/audiohda.drv"
+make build/audioac97.drv
+cp build/audioac97.drv "$STAGE/system/driver/audio/audioac97.drv"
 # SDK de driver de terceiro (exemplo do contrato .drv): valida o
 # caminho externo a cada boot; removivel sem efeito.
 (cd sdk/drv-example && ./build.sh >/dev/null 2>&1) \

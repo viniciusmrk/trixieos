@@ -83,6 +83,12 @@ struct KernelApi {
      * aparece sozinha no menu de volume (syscalls 136-143). */
     audio_register: usize,
     audio_add_device: usize,
+    /* ABI 4 (append-only): I/O de portas (drivers de codec AC'97 falam
+     * com registros NAM/NABM por in/out — sem isto o .drv nao acessa
+     * o hardware). pio_in(port, size) -> valor; pio_out(port, size,
+     * val). size = 1, 2 ou 4. */
+    pio_in: usize,
+    pio_out: usize,
 }
 
 static mut G_API: KernelApi = KernelApi {
@@ -105,6 +111,8 @@ static mut G_API: KernelApi = KernelApi {
     abi_version: 0,
     audio_register: 0,
     audio_add_device: 0,
+    pio_in: 0,
+    pio_out: 0,
 };
 
 extern "C" {
@@ -186,6 +194,36 @@ extern "C" fn api_audio_register(t: *const usize) -> i32 {
 extern "C" fn api_audio_add_device(name: *const u8, len: i32) -> i32 {
     unsafe { crate::audio::api_audio_add_device(name, len) }
 }
+extern "C" fn api_pio_in(port: u32, size: u32) -> u32 {
+    unsafe {
+        match size {
+            1 => {
+                let mut v: u8 = 0;
+                core::arch::asm!("in al, dx", in("dx") port as u16, inout("al") v, options(nostack));
+                v as u32
+            }
+            2 => {
+                let mut v: u16 = 0;
+                core::arch::asm!("in ax, dx", in("dx") port as u16, inout("ax") v, options(nostack));
+                v as u32
+            }
+            _ => {
+                let mut v: u32 = 0;
+                core::arch::asm!("in eax, dx", in("dx") port as u16, inout("eax") v, options(nostack));
+                v
+            }
+        }
+    }
+}
+extern "C" fn api_pio_out(port: u32, size: u32, val: u32) {
+    unsafe {
+        match size {
+            1 => core::arch::asm!("out dx, al", in("dx") port as u16, in("al") val as u8, options(nostack)),
+            2 => core::arch::asm!("out dx, ax", in("dx") port as u16, in("ax") val as u16, options(nostack)),
+            _ => core::arch::asm!("out dx, eax", in("dx") port as u16, in("eax") val, options(nostack)),
+        }
+    }
+}
 
 fn kernel_api_init() {
     unsafe {
@@ -207,7 +245,9 @@ fn kernel_api_init() {
         G_API.net_register = api_net_register as usize;
         G_API.audio_register = api_audio_register as usize;
         G_API.audio_add_device = api_audio_add_device as usize;
-        G_API.abi_version = 3;
+        G_API.pio_in = api_pio_in as usize;
+        G_API.pio_out = api_pio_out as usize;
+        G_API.abi_version = 4;
     }
 }
 

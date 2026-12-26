@@ -222,6 +222,18 @@ $(BUILD)/audiohda.elf: $(RS_HDA_MOD_LIB)
 $(BUILD)/audiohda.drv: $(BUILD)/audiohda.elf scripts/mk_drv.py | dirs
 	python3 scripts/mk_drv.py $(BUILD)/audiohda.elf $@ audiohda-audio
 
+# Driver de audio AC'97 (class 04 sub 01): mesmo contrato .drv.
+RS_AC97_DIR := kernel/rust/audioac97
+RS_AC97_MOD_LIB := $(RS_AC97_DIR)/target-mod/x86_64-unknown-none/release/libtrixie_audioac97.a
+$(RS_AC97_MOD_LIB): $(RS_AC97_DIR)/src/lib.rs $(RS_AC97_DIR)/Cargo.toml
+	cd $(RS_AC97_DIR) && CARGO_TARGET_DIR="$(CURDIR)/$(RS_AC97_DIR)/target-mod" RUSTFLAGS="-C code-model=small -C lto=off" $(CARGO_BIN) build --release --target x86_64-unknown-none
+
+$(BUILD)/audioac97.elf: $(RS_AC97_MOD_LIB)
+	ld --emit-relocs -z noexecstack -Ttext=0x0 -e module_entry --undefined=module_entry -o $@ $(RS_AC97_MOD_LIB)
+
+$(BUILD)/audioac97.drv: $(BUILD)/audioac97.elf scripts/mk_drv.py | dirs
+	python3 scripts/mk_drv.py $(BUILD)/audioac97.elf $@ audioac97-audio
+
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) $(RS_LIBS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) --start-group $(RS_LIBS) --end-group -o $@
 	@echo "Kernel ELF: $(KERNEL)"

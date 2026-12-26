@@ -653,6 +653,25 @@ unsafe fn hda_ctrl_init(bus: u8, slot: u8, func: u8) -> i32 {
     0
 }
 
+/// Registra as ops no audio core. Chamado SO' apos reconhecer um
+/// dispositivo: os dois drivers de audio (.drv) sao sempre carregados
+/// juntos e o ultimo registro vence no core — registrar sem device
+/// (hardware ausente) roubaria as ops de quem reconheceu (ex.: HDA
+/// inerte sobrescrevendo o AC'97 numa maquina so-AC'97).
+unsafe fn register_ops() -> i32 {
+    OPS_TABLE[0] = op_init as usize;
+    OPS_TABLE[1] = op_set_volume as usize;
+    OPS_TABLE[2] = op_set_mute as usize;
+    OPS_TABLE[3] = op_set_device as usize;
+    let reg: unsafe extern "C" fn(*const usize) -> i32 =
+        core::mem::transmute(api().audio_register);
+    let rc = reg(core::ptr::addr_of!(OPS_TABLE).cast::<usize>());
+    if rc == 0 {
+        log_msg(b"ops registradas no audio core");
+    }
+    rc
+}
+
 // ---------- contrato attic ----------
 #[no_mangle]
 pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
@@ -661,19 +680,6 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
             return -1;
         }
         KAPI = api_in;
-        // 1) registra as ops no audio core (KernelApi ABI 3)
-        OPS_TABLE[0] = op_init as usize;
-        OPS_TABLE[1] = op_set_volume as usize;
-        OPS_TABLE[2] = op_set_mute as usize;
-        OPS_TABLE[3] = op_set_device as usize;
-        let reg: unsafe extern "C" fn(*const usize) -> i32 =
-            core::mem::transmute((*api_in).audio_register);
-        let rc = reg(core::ptr::addr_of!(OPS_TABLE).cast::<usize>());
-        if rc != 0 {
-            log_msg(b"audio_register falhou");
-            return -1;
-        }
-        log_msg(b"ops registradas no audio core");
         // 2) scan PCI por controlador HDA (class 04, subclass 03).
         // Buses 0..8 cobrem QEMU e desktops tipicos; o scan e barato
         // (1 config read por funcao inexistente).
@@ -694,6 +700,7 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
                         let n = hda_probe();
                         if n > 0 {
                             log_msg(b"saida de audio reconhecida");
+                            register_ops();
                         } else {
                             log_msg(b"sem saida de audio (sem codec ou pin)");
                         }

@@ -251,8 +251,42 @@ UI da topbar (ícone + menu com slider/mudo/saída): implementada —
 `CMD_TOPBAR_HINT=4` (a1: 0=fecha, 1=abre, 2=set volume a2=0..100,
 3=mudo, 4=próxima saída). Sem hardware/áudio/drivers no momento, o
 menu mostra "Nenhum dispositivo" — a lista se preenche conforme o
-reconhecimento. Próxima etapa: driver HDA (Fases 2/3: CORB/RIRB,
-codec, widgets, volume/mute via verbs; PCM/DMA depois) e AC'97
-(Fases 4/5).
+reconhecimento.
+
+## 12. Drivers implementados (milestone 1: reconhecimento + volume/mute)
+
+Ambos seguem o contrato .drv (module_entry + KernelApi) e registram
+dispositivos no audio core, que os expõe automaticamente no menu:
+
+- **audiohda.drv** (controller class 04 sub 03): GCAP/GCTL (reset
+  com polling de readback), CORB/RIRB 256 entradas (tamanhos por
+  capability; handshake de reset CORBRP/RIRBWP), verbs via CORB com
+  throttle RINTCNT=1 + limpeza RIRBSTS (W1C) em polling, enumeração
+  root → AFG → widgets (Node Count = `start_nid<<16 | count`),
+  pins de saída (line-out/speaker/HP) com caminho até DAC com amp →
+  power D0 + out-enable → `audio_add_device`. Volume/mudo via
+  `SET_AMP_GAIN_MUTE` (12b/4b verificados em bhyve, QEMU e
+  azalia/OpenBSD).
+- **audioac97.drv** (controller class 04 sub 01): BAR0 = NAM e
+  BAR1 = NABM por I/O de portas (**KernelApi ABI 4**:
+  `pio_in`/`pio_out` append-only), cold reset + poll `PCR`
+  (GLOB_STA bit8), semáforo `ACC_SEMA`, vendor ID `0x7C/0x7E`,
+  volume/mudo por atenuação de 5 bits/canal em Master `0x02` e
+  PCM Out `0x18` (sequência verificada no Linux `intel8x0.c` e no
+  modelo do QEMU).
+
+Regra de registro das ops: um driver só chama `audio_register`
+**depois** de reconhecer um dispositivo — os dois .drv carregam
+juntos e o último registro vence no core; registrar sem hardware
+roubaria as ops de quem reconheceu.
+
+Validado no QEMU: `-device intel-hda -device hda-duplex` →
+vendor `1AF40022`, "Saida de linha (HDA)"; `-device ac97` →
+vendor `83847600`, "Alto-falantes (AC'97)". Sem dispositivo, o
+menu mostra "Nenhum dispositivo".
+
+Pendente (fase 2): streaming PCM dos dois drivers (BDL/stream
+descriptors no HDA; buffer descriptors no AC'97) — hoje volume/mute
+agem nos registradores do codec, sem saída de som.
 
 Fim do documento.
