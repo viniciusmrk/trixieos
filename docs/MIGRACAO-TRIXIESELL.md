@@ -73,17 +73,23 @@ exigem `current == GFX_SERVER_TID`. Retorno `u64::MAX` (-1) viola gating.
 | 1 | shell→comp | `CMD_HEARTBEAT` | a1=ticks |
 | 1 | comp→shell | `EV_HELLO` | — (handshake de vuelta) |
 
-### Tipos planejados (fases 2–4)
+### Tipos de mensagem — implementados (fases 2–3)
+
+| Valor | Direção | Tipo | Args |
+|-------|---------|------|------|
+| 2 | shell→comp | `CMD_DOCK_SET` | a1=seq, a2=n_apps; lista via blob (132) |
+| 3 | shell→comp | `CMD_MENU` | a1: 0=fechar, 1=abrir menu iniciar |
+| 5 | shell→comp | `CMD_WIN_HINT` | a1=tid, a2: 1=fechar 2=min 3=max 4=foco |
+| 6 | shell→comp | `CMD_LAUNCH` | a1=índice do app no dock (DYN) |
+| 9 | comp→shell | `EV_DOCK_CMD` | dock.cfg mudou (Configuracoes) → shell varre o dock sob demanda |
+| 11 | comp→shell | `EV_INPUT` | a1=ty, a2=key, a3=mx, a4=my, a5=mb (input espelhado) |
+
+### Tipos planejados (fases 4+)
 
 | Valor | Direção | Tipo | Args (rascunho) |
 |-------|---------|------|-----------------|
-| 2 | shell→comp | `CMD_DOCK_SET` | n_apps; lista via blob (132) |
-| 3 | shell→comp | `CMD_MENU` | open, n_items, hover |
-| 4 | shell→comp | `CMD_TOPBAR_HINT` | net_online, net_connecting |
-| 5 | shell→comp | `CMD_WIN_HINT` | tid, flags(focado/max), hover_btn |
-| 6 | shell→comp | `CMD_LAUNCH` | app_idx ou path via blob |
+| 4 | shell→comp | `CMD_TOPBAR_HINT` | net_online, net_connecting, volume, mute |
 | 7 | shell→comp | `CMD_LOG` | texto packed (debug) |
-| 11 | comp→shell | `EV_INPUT` | ty, key/mx/my/mb (input espelhado) |
 | 12 | comp→shell | `EV_WINS` | nwin, focused_tid, snapshot p/ dots |
 | 13 | comp→shell | `EV_TICK` | ticks (relógio do shell) |
 
@@ -91,18 +97,25 @@ exigem `current == GFX_SERVER_TID`. Retorno `u64::MAX` (-1) viola gating.
 
 - [x] **Fase 0** — Renomeação: `servidor-grafico`→`txserver`, lib
   `trixiesell` extraída (desenho puro), paths `/system/txserver/`.
-- [ ] **Fase 1** — Fundação IPC: syscalls 129–135, launcher do shell no
+- [x] **Fase 1** — Fundação IPC: syscalls 129–135, launcher do shell no
   kernel, binário TrixieSell (registro + heartbeat + handshake),
   TXServer consome heartbeat e ecoa `EV_HELLO`. Zero mudança visual.
-- [ ] **Fase 2** — Shell assume o **scan do dock** (VFS + manifests):
-  publica blob + `CMD_DOCK_SET`; servidor desenha do estado recebido
-  (fallback interno enquanto o shell não está registrado).
-- [ ] **Fase 3** — Input espelhado (`EV_INPUT`): servidor repassa
-  mouse/tecla; shell faz **hit-tests** (trixiesell/serverlogic são
-  funções puras, disponíveis nos dois lados) e emite `CMD_WIN_HINT`,
-  `CMD_MENU`, launch/kill/focus direto (syscalls não-gateadas).
-  Teclado: servidor segue repassando ao app focado; Alt-Tab vira
-  decisão do shell.
+- [x] **Fase 2** — Shell assume o **scan do dock** (VFS + manifests):
+  publica blob + `CMD_DOCK_SET`; servidor desenha do estado recebido.
+  O fallback interno do servidor foi **removido** (decisão do usuário):
+  o desktop sobe **só com o TrixieSell**; watchdog de mudez (10s) é
+  log-only. Varredura do dock é **event-driven** (startup +
+  `EV_DOCK_CMD` do Configuracoes) — sem polling consumindo recursos.
+- [x] **Fase 3** — Input espelhado (`EV_INPUT`): o compositor repassa
+  mouse/tecla; o shell faz **hit-tests** (funções puras copiadas para
+  o bin do shell — ver "Lições") e decide: menu iniciar (`CMD_MENU`),
+  dock (`CMD_LAUNCH`), botões de janela (`CMD_WIN_HINT`: 1=fechar,
+  2=min, 3=max, 4=foco) — o compositor **executa** (estado de janelas/
+  foco permanece nele, sem estado stale). Reboot/shutdown (40/41) o
+  shell chama direto (não-gateadas). Drag/resize/teclado/Alt-Tab
+  seguem no compositor (fora do escopo da fase). Válido: cursor
+  movendo, apps abrindo pelo dock, fechar por botão, menu abrir e
+  Desligar por item.
 - [ ] **Fase 4** — Shell assume **autostart** e decisões de menu;
   cutover; remoção da lógica interna do servidor (mantido mínimo de
   fallback p/ robustez no boot).
@@ -114,6 +127,31 @@ exigem `current == GFX_SERVER_TID`. Retorno `u64::MAX` (-1) viola gating.
    nos dois sentidos, desktop no ar.
 3. Saída visual idêntica à fase anterior (dump/serial p/ conferência).
 4. Commit atômico por fase.
+
+## Lições de implementação (validadas na fase 3)
+
+- **Link não-PIE é obrigatório**: `user/rust/trixiesell/.cargo/config.toml`
+  (`relocation-model=static`). O loader do kernel NÃO aplica relocations;
+  com static-PIE as tabelas de ponteiros estáticos corrompem e calls via
+  GOT pulam para lixo (#GP `rip=0x02`). O txserver já tinha essa config;
+  o trixiesell não — foi a causa dos "dígitos sumindo" e dos restarts.
+- **syscall 16 (get_event)**: `timeout!=0` é o caminho CONSOME (marca
+  `SEEN_*` e retorna 1 p/ mouse do compositor); `timeout==0` é dreno/peek
+  e **não pode** retornar 1 p/ mouse (SEEN não é marcado → spin infinito
+  → compositor congela). Contadores de mouse só o `GFX_SERVER_TID`
+  consome (app chamando get_event não "rouba" o SEEN).
+- **Buffers persistentes em scan**: `scat()` é APPEND; buffer que persiste
+  entre scans (static `CUR_ENT`) precisa ser zerado antes de preencher
+  (`*e = ZERO_ENT`) — senão o path acumula a cada varredura (app não
+  abre + republish forever).
+- **Hit-tests no bin do shell**: o `serverlogic` tem `#[panic_handler]`
+  próprio (`hlt` — ilegal em ring 3) que conflita com o do shell
+  (`duplicate lang item panic_impl`); as 4 funções puras foram copiadas
+  para `trixiesell/src/main.rs` (`hit_title`, `hit_dock_slot`,
+  `hit_dock_geom`, `hit_menu_item`).
+- **Grace period de input**: o shell descarta EV_INPUT nos primeiros 5s
+  após o registro (`REG_TICK`/`INPUT_GRACE_TICKS`) — eventos espúrios de
+  boot não disparam hit-tests.
 
 ## Notas de segurança/confiança
 
