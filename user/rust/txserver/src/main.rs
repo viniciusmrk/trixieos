@@ -276,6 +276,7 @@ static mut DOCK_BLOB: [u8; 4096] = [0; 4096];
 static mut SHELL_DELEGATED: bool = false;
 /* Mensagens fase 3 (shell -> compositor) */
 const CMD_MENU: i32 = 3;    /* a1: 0=fechar, 1=abrir menu iniciar */
+const CMD_TOPBAR_HINT: i32 = 4; /* a1: 0=fecha 1=abre menu vol, 2=set vol (a2=0..100), 3=mudo, 4=proxima saida */
 const CMD_WIN_HINT: i32 = 5; /* a1=tid, a2: 1=fechar 2=min 3=max 4=foco */
 const CMD_LAUNCH: i32 = 6;  /* a1=indice do app no dock (DYN) */
 const EV_INPUT: i32 = 11;   /* compositor -> shell: a1=ty a2=key a3=mx a4=my a5=mb */
@@ -879,6 +880,14 @@ pub extern "C" fn _start() -> ! {
         let mut win_hover_tid: i32 = 0;
         let mut win_hover_btn: i32 = -1;
         let mut menu_open = false;
+        /* Topbar de volume: o shell decide (CMD_TOPBAR_HINT); o
+         * compositor executa e desenha. TODO audio: ligar em
+         * audio_set_volume/mute/set_device quando o audio core
+         * existir (drivers .drv: HDA/AC'97 podem ter duas saidas). */
+        let mut vol: i32 = 70;
+        let mut muted = false;
+        let mut vol_menu_open = false;
+        let mut vol_dev: i32 = 0;
         let mut last_mx: i32 = -999;
         let mut last_my: i32 = -999;
         let mut last_mb: i32 = -999;
@@ -1094,6 +1103,46 @@ pub extern "C" fn _start() -> ! {
                             } else {
                                 launch_app(li);
                             }
+                        }
+                    } else if cmd[0] == CMD_TOPBAR_HINT {
+                        /* Fase 3+: decisao da topbar (volume/saida de
+                         * audio) vem do shell; o compositor executa e
+                         * desenha — mesmo padrao de CMD_MENU/WIN_HINT. */
+                        let a1 = cmd[1];
+                        let a2 = cmd[2];
+                        if a1 == 0 {
+                            if vol_menu_open {
+                                vol_menu_open = false;
+                                last_mx = -999;
+                            }
+                        } else if a1 == 1 {
+                            let mut ch = false;
+                            if menu_open {
+                                menu_open = false; /* exclusividade com o iniciar */
+                                ch = true;
+                            }
+                            if !vol_menu_open {
+                                vol_menu_open = true;
+                                ch = true;
+                            }
+                            if ch {
+                                last_mx = -999;
+                            }
+                        } else if a1 == 2 {
+                            let v = if a2 < 0 { 0 } else if a2 > 100 { 100 } else { a2 };
+                            if v != vol {
+                                vol = v;
+                                last_mx = -999;
+                                /* TODO audio: audio_set_volume(v) */
+                            }
+                        } else if a1 == 3 {
+                            muted = !muted;
+                            last_mx = -999;
+                            /* TODO audio: audio_set_mute(muted) */
+                        } else if a1 == 4 {
+                            vol_dev = (vol_dev + 1) % txsell::VOL_NDEVS as i32;
+                            last_mx = -999;
+                            /* TODO audio: audio_set_device(vol_dev) */
                         }
                     }
                 } else if SHELL_DOCK_OK && sys_ticks() - SHELL_LAST_HB > 1000 {
@@ -1896,6 +1945,9 @@ pub extern "C" fn _start() -> ! {
                     }
                     let (net_on, net_conn) = query_net_status();
                     txsell::draw_topbar(&mut desk, w_scr, &clk, net_on, net_conn);
+                    /* Icone de volume (a esquerda do de rede); o menu
+                     * popup e desenhado no bloco do menu_open abaixo. */
+                    txsell::draw_volume_icon(&mut desk, w_scr, vol, muted);
                 }
 
                 for di in 0..NDRV {
@@ -2015,6 +2067,12 @@ pub extern "C" fn _start() -> ! {
                         };
                     }
                     txsell::draw_menu(&mut desk, &items[..n as usize], mx, my);
+                }
+
+                if vol_menu_open {
+                    /* Menu de volume (mesma semantica do menu iniciar:
+                     * desenhado enquanto aberto; estado vem do shell). */
+                    txsell::draw_volume_menu(&mut desk, w_scr, vol, muted, vol_dev, mx, my);
                 }
 
                 if damage_only {

@@ -52,6 +52,7 @@ const SC_SHELL_POLL_EV: i64 = 135;
 const CMD_HEARTBEAT: i32 = 1; // shell -> compositor
 const CMD_DOCK_SET: i32 = 2;  // shell -> compositor (blob: lista do dock)
 const CMD_MENU: i32 = 3;      // shell -> comp: a1=0 fecha, 1 abre menu iniciar
+const CMD_TOPBAR_HINT: i32 = 4; // shell -> comp (volume): a1=0 fecha 1 abre menu vol, 2=set(a2=0..100), 3=mudo
 const CMD_WIN_HINT: i32 = 5;  // shell -> comp: a1=tid, a2=1 fecha 2 min 3 max 4 foco
 const CMD_LAUNCH: i32 = 6;    // shell -> comp: a1=indice do app no dock
 const EV_HELLO: i32 = 1;      // compositor -> shell
@@ -557,6 +558,16 @@ fn hit_menu_item(mx: i32, my: i32, n: i32) -> i32 {
     }
 }
 
+// Geometria do volume — ESPELHA as constantes publicas da lib
+// (trixiesell/src/lib.rs draw_volume_icon/draw_volume_menu). O bin do
+// shell nao linka a lib (panic_handler do irongfx confliria), por isso
+// a copia local. Manter sincronizado!
+const VOL_ICON_DX: i32 = 122; // icone: x = w_scr-122, caixa 26x18
+const VOL_MENU_DX: i32 = 222; // menu: x0 = w_scr-222, y0 = TOPBAR_H+2
+const VOL_MENU_W: i32 = 200;
+const VOL_MENU_H: i32 = 122;
+const VOL_SLIDER_W: i32 = 168; // trilho: x0+16 .. x0+184
+
 /// (w, h) do framebuffer via syscall 10.
 unsafe fn fb_wh() -> (i32, i32) {
     #[repr(C)]
@@ -578,11 +589,68 @@ unsafe fn send_cmd(ty: i32, a1: i32, a2: i32) -> i64 {
 /// Clique (rising edge do botao esquerdo): decide o que fazer na
 /// posicao (mx, my) e emite o comando ao compositor.
 unsafe fn handle_click(mx: i32, my: i32) {
-    // 1. Topbar: menu iniciar (canto esquerdo, mesma zona historica).
+    let (w, _h) = fb_wh();
+    // 0. Menu de volume aberto: cliques nele (slider/mudo) ou fora
+    //    (fecha, consumindo o clique como flyout) passam por aqui.
+    if VOL_MENU_OPEN {
+        if my < TOPBAR_H {
+            // Topbar com menu de volume aberto: o icone o fecha; a
+            // zona do menu iniciar tambem fecha (e cai no tratamento
+            // de menu abaixo — exclusividade mutua).
+            let vx = w - VOL_ICON_DX;
+            if mx >= vx && mx < vx + 26 {
+                VOL_MENU_OPEN = false;
+                send_cmd(CMD_TOPBAR_HINT, 0, 0);
+                return;
+            }
+            if mx < 130 {
+                VOL_MENU_OPEN = false;
+                send_cmd(CMD_TOPBAR_HINT, 0, 0);
+                // segue para o tratamento do menu iniciar abaixo
+            } else {
+                VOL_MENU_OPEN = false;
+                send_cmd(CMD_TOPBAR_HINT, 0, 0);
+                return;
+            }
+        } else {
+            let x0 = w - VOL_MENU_DX;
+            let y0 = TOPBAR_H + 2;
+            if mx >= x0 && mx < x0 + VOL_MENU_W && my >= y0 && my < y0 + VOL_MENU_H {
+                if my >= y0 + 32 && my < y0 + 52 {
+                    // Slider: clique posiciona 0..100
+                    let v = ((mx - (x0 + 16)) * 100) / VOL_SLIDER_W;
+                    let v = if v < 0 { 0 } else if v > 100 { 100 } else { v };
+                    send_cmd(CMD_TOPBAR_HINT, 2, v);
+                } else if my >= y0 + 58 && my < y0 + 84 {
+                    send_cmd(CMD_TOPBAR_HINT, 3, 0); // toggle mudo
+                } else if my >= y0 + 88 && my < y0 + 114 {
+                    send_cmd(CMD_TOPBAR_HINT, 4, 0); // proxima saida de audio
+                }
+                return;
+            }
+            // Fora do menu: fecha (consome o clique, estilo flyout)
+            VOL_MENU_OPEN = false;
+            send_cmd(CMD_TOPBAR_HINT, 0, 0);
+            return;
+        }
+    }
+    // 1. Topbar: menu iniciar (esquerda) e icone de volume (direita).
     if my < TOPBAR_H {
-        if mx < 130 {
+        let vx = w - VOL_ICON_DX;
+        if mx >= vx && mx < vx + 26 {
+            VOL_MENU_OPEN = !VOL_MENU_OPEN;
+            send_cmd(CMD_TOPBAR_HINT, if VOL_MENU_OPEN { 1 } else { 0 }, 0);
+            if MENU_OPEN {
+                MENU_OPEN = false;
+                send_cmd(CMD_MENU, 0, 0); /* exclusividade: fecha o iniciar */
+            }
+        } else if mx < 130 {
             MENU_OPEN = !MENU_OPEN;
             send_cmd(CMD_MENU, MENU_OPEN as i32, 0);
+            if VOL_MENU_OPEN {
+                VOL_MENU_OPEN = false;
+                send_cmd(CMD_TOPBAR_HINT, 0, 0); /* exclusividade mutua */
+            }
         } else if MENU_OPEN {
             MENU_OPEN = false;
             send_cmd(CMD_MENU, 0, 0);
@@ -665,6 +733,7 @@ static mut IN_MX: i32 = 0;
 static mut IN_MY: i32 = 0;
 static mut IN_MB: i32 = 0;
 static mut MENU_OPEN: bool = false;
+static mut VOL_MENU_OPEN: bool = false;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {

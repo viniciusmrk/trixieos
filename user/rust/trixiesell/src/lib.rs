@@ -265,6 +265,159 @@ pub fn draw_net_icon(desk: &mut FxSurface, w_scr: i32, online: bool, connecting:
     }
 }
 
+// ===== Volume na topbar (icone + menu popup) =====
+// Geometria CONTRATO: o shell replica estas constantes em
+// trixiesell/src/main.rs para os hit-tests — manter sincronizado.
+
+pub const VOL_ICON_DX: i32 = 122; // icone: x = w_scr - 122, caixa 26x18
+pub const VOL_MENU_W: i32 = 200;
+pub const VOL_MENU_H: i32 = 122;
+pub const VOL_MENU_DX: i32 = 222; // menu: x0 = w_scr - 222, y0 = TOPBAR_H+2
+pub const VOL_SLIDER_W: i32 = VOL_MENU_W - 32; // trilho: x0+16 .. x0+184
+
+/// Dispositivos de saida de audio (nomes PROVISORIOS — TODO audio:
+/// a enumeracao vira do audio core quando os drivers .drv existirem;
+/// HDA e AC'97 podem expor cada um uma saida, como no Windows).
+pub static VOL_DEVS: [&[u8]; 2] = [b"Alto-falantes\0", b"Headset\0"];
+pub const VOL_NDEVS: usize = 2;
+
+/// Digitos como literais ESTATICOS (padrao provado neste crate: o
+/// otimizador eliminava montagem em buffer de pilha).
+static VD: [&[u8]; 10] = [
+    b"0\0", b"1\0", b"2\0", b"3\0", b"4\0", b"5\0", b"6\0", b"7\0", b"8\0", b"9\0",
+];
+
+/// Desenha u32 decimal em (x,y) digito a digito (avanço 8px, fonte
+/// 8x16), retorna o x final.
+unsafe fn put_num(desk: &mut FxSurface, mut x: i32, y: i32, v: u32, fg: u32, bg: u32) -> i32 {
+    if v >= 10 {
+        x = put_num(desk, x, y, v / 10, fg, bg);
+    }
+    put_str(desk, x, y, VD[(v % 10) as usize].as_ptr(), fg, bg);
+    x + 8
+}
+
+/// Icone de volume (estilo Win11): altifalante + ondas; mudo = cinza
+/// com X vermelho. A esquerda do icone de rede (mesma caixa 26x18).
+pub fn draw_volume_icon(desk: &mut FxSurface, w_scr: i32, volume: i32, muted: bool) {
+    let x = w_scr - VOL_ICON_DX;
+    let fg: u32 = if muted { 0x6B7280 } else { 0xE8EEF7 };
+    unsafe {
+        trixie_irongfx::fx_fill(desk, x, 3, 26, TOPBAR_H - 6, 0x1A1E26);
+        let by = 3 + (TOPBAR_H - 6) / 2; /* centro vertical = 12 */
+        /* Corpo: caixa + cone em 2 degraus */
+        trixie_irongfx::fx_fill(desk, x + 5, by - 2, 3, 5, fg);
+        trixie_irongfx::fx_fill(desk, x + 8, by - 4, 2, 9, fg);
+        trixie_irongfx::fx_fill(desk, x + 10, by - 6, 2, 13, fg);
+        if muted {
+            /* X vermelho sobre as ondas */
+            let ex = x + 15;
+            let ey = by - 4;
+            for k in 0..8 {
+                trixie_irongfx::fx_put_pixel(desk, ex + k, ey + k, 0xFF5A5A);
+                trixie_irongfx::fx_put_pixel(desk, ex + 7 - k, ey + k, 0xFF5A5A);
+            }
+        } else {
+            /* Onda 1 (sempre que ha som); onda 2 quando volume > 50 */
+            let wx = x + 14;
+            trixie_irongfx::fx_put_pixel(desk, wx + 1, by - 4, fg);
+            trixie_irongfx::fx_put_pixel(desk, wx + 2, by - 2, fg);
+            trixie_irongfx::fx_put_pixel(desk, wx + 2, by + 1, fg);
+            trixie_irongfx::fx_put_pixel(desk, wx + 1, by + 3, fg);
+            if volume > 50 {
+                let wx2 = x + 18;
+                trixie_irongfx::fx_put_pixel(desk, wx2 + 1, by - 6, fg);
+                trixie_irongfx::fx_put_pixel(desk, wx2 + 2, by - 3, fg);
+                trixie_irongfx::fx_put_pixel(desk, wx2 + 2, by + 2, fg);
+                trixie_irongfx::fx_put_pixel(desk, wx2 + 1, by + 5, fg);
+            }
+        }
+    }
+}
+
+/// Menu de volume (popup abaixo do icone): cabecalho "Volume" + valor
+/// (ou "Mudo"), slider 0-100 com knob, linha de mudo clicavel.
+/// Zonas de hit (o shell replica — manter sincronizado):
+///   x0 = w_scr - VOL_MENU_DX, y0 = TOPBAR_H + 2
+///   slider: my [y0+32, y0+52)  -> volume = (mx - (x0+16))*100/168
+///   mudo:   my [y0+58, y0+84)
+///   dispositivo: my [y0+88, y0+114) -> proxima saida de audio
+pub fn draw_volume_menu(
+    desk: &mut FxSurface,
+    w_scr: i32,
+    volume: i32,
+    muted: bool,
+    dev: i32,
+    mx: i32,
+    my: i32,
+) {
+    let x = w_scr - VOL_MENU_DX;
+    let y = TOPBAR_H + 2;
+    let sx = x + 16;
+    let sw = VOL_SLIDER_W;
+    let sy = y + 38;
+    unsafe {
+        draw_win_shadow(desk, x + 1, y + 2, VOL_MENU_W, VOL_MENU_H + 2);
+        trixie_irongfx::fx_fill_gradient_v(desk, x + 1, y + 1, VOL_MENU_W - 2, VOL_MENU_H, 0x2A3444, 0x141821);
+        fill_rounded(desk, x, y, VOL_MENU_W, VOL_MENU_H, 12, 0x0A0C10);
+        trixie_irongfx::fx_fill(desk, x, y, VOL_MENU_W, 1, 0x3A4A5A);
+        /* Cabecalho: "Volume" + valor ou "Mudo" */
+        put_str_shadow(desk, sx, y + 10, b"Volume\0".as_ptr(), 0xE8EEF7, 0x000000);
+        if muted {
+            put_str_shadow(desk, x + VOL_MENU_W - 56, y + 10, b"Mudo\0".as_ptr(), 0xFF5A5A, 0x000000);
+        } else {
+            let ex = put_num(desk, x + VOL_MENU_W - 56, y + 10, volume as u32, 0x6AA0FF, 0x000000);
+            put_str(desk, ex, y + 10, b"%\0".as_ptr(), 0x6AA0FF, 0x000000);
+        }
+        /* Slider: trilho escuro + preenchimento azul + knob claro */
+        fill_rounded(desk, sx, sy, sw, 8, 4, 0x0C0E14);
+        let fw = if muted { 0 } else { (sw * volume) / 100 };
+        if fw > 0 {
+            fill_rounded(desk, sx, sy, fw, 8, 4, 0x2B7FFF);
+        }
+        let kx = if fw < 6 { sx } else { sx + fw - 6 };
+        fill_rounded(desk, kx, sy - 3, 12, 14, 6, 0xE8EEF7);
+        /* Linha de mudo (clicavel, hover claro) */
+        let ry = y + 58;
+        let hov = mx >= sx - 4 && mx < sx + sw + 4 && my >= ry && my < ry + 26;
+        if hov {
+            fill_rounded(desk, sx - 4, ry, sw + 8, 26, 8, 0x1A2230);
+        }
+        let mfg: u32 = if muted { 0xFF5A5A } else { 0xE8EEF7 };
+        trixie_irongfx::fx_fill(desk, sx + 4, ry + 10, 3, 5, mfg);
+        trixie_irongfx::fx_fill(desk, sx + 7, ry + 8, 2, 9, mfg);
+        if muted {
+            put_str_shadow(desk, sx + 16, ry + 6, b"Ativar som\0".as_ptr(), 0xE8EEF7, 0x000000);
+        } else {
+            put_str_shadow(desk, sx + 16, ry + 6, b"Silenciar\0".as_ptr(), 0xE8EEF7, 0x000000);
+        }
+        /* Linha de saida (estilo Windows): clique alterna o dispositivo
+         * — TODO: lista popup quando o audio core enumerar endpoints. */
+        let dy = y + 88;
+        let hovd = mx >= sx - 4 && mx < sx + sw + 4 && my >= dy && my < dy + 26;
+        if hovd {
+            fill_rounded(desk, sx - 4, dy, sw + 8, 26, 8, 0x1A2230);
+        }
+        let dfg: u32 = 0x6AA0FF;
+        trixie_irongfx::fx_fill(desk, sx + 4, dy + 10, 3, 5, dfg);
+        trixie_irongfx::fx_fill(desk, sx + 7, dy + 8, 2, 9, dfg);
+        put_str_shadow(
+            desk,
+            sx + 16,
+            dy + 6,
+            VOL_DEVS[(dev as usize) % VOL_NDEVS].as_ptr(),
+            0xE8EEF7,
+            0x000000,
+        );
+        /* Seta (chevron) a direita */
+        let chx = x + VOL_MENU_W - 18;
+        let chy = dy + 9;
+        for (px, py) in [(0i32, 0i32), (1, 1), (2, 2), (1, 3), (0, 4)] {
+            trixie_irongfx::fx_put_pixel(desk, chx + px, chy + py, 0x9AA0A6);
+        }
+    }
+}
+
 /// Icone de drive na lateral da topbar. `size_str` (NUL-terminado,
 /// ex. "57.0 GiB") e' formatado pelo servidor via srvlogic.
 pub fn draw_drive_icon(desk: &mut FxSurface, i: i32, w_scr: i32, size_str: &[u8]) {
