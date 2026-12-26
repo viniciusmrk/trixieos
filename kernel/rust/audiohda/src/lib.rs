@@ -218,7 +218,13 @@ static mut BUSY: u8 = 0; // spinlock simples (ops podem vir de syscalls)
 const VERB_GET_PARAMETER: u32 = 0xF00; // 12b, payload 8b
 const VERB_GET_CONN_LIST: u32 = 0xF02; // 12b (ate 4 NIDs de 8b na resposta)
 const VERB_SET_POWER_STATE: u32 = 0x705; // 12b, payload 8b (0 = D0)
-const VERB_SET_CONV_STREAM_CHAN: u32 = 0x706; // 12b (fase 2: PCM)
+const VERB_SET_CONV_STREAM_CHAN: u32 = 0x706; // 12b (stream<<4 | canal)
+const VERB_SET_CONV_FMT: u32 = 0x2; // 4b, payload 16b (fase 2: PCM)
+// Stream descriptor de saida (offsets relativos, verificados em
+// hdac_reg.h/QEMU): byte0 ctrl (bit0 SRST, bit1 RUN), byte2 (tag<<4),
+// +0x04 SDLPIB, +0x08 SDCBL, +0x0C SDLVI(u16), +0x12 SDFMT(u16),
+// +0x18 SDBDPL, +0x1C SDBDPU.
+const SD_OFF: usize = 0x00;
 const VERB_SET_PIN_WIDGET_CTRL: u32 = 0x707; // 12b (bit6 = out enable)
 const VERB_GET_CONFIG_DEFAULT: u32 = 0xF1C; // 12b
 const VERB_GET_SUBSYSTEM_ID: u32 = 0xF20; // 12b
@@ -341,6 +347,19 @@ static mut PROBED: bool = false;
 static mut VOL_PCT: i32 = 70;
 static mut MUTED: bool = false;
 static mut CUR_DEV: i32 = 0;
+// Buffer DMA ciclico de saida (256KB em 64 entradas BDL de 4KB) e a
+// propia BDL (alinhada 128B). VA==phys no loader (identity map).
+const DMA_ENTRIES: usize = 64;
+const DMA_ENTRY_SIZE: usize = 4096;
+#[repr(align(128))]
+struct DmaBuf([u8; DMA_ENTRIES * DMA_ENTRY_SIZE]);
+#[repr(align(128))]
+struct BdlBuf([u32; DMA_ENTRIES * 4]);
+static mut DMA_BUF: DmaBuf = DmaBuf([0; DMA_ENTRIES * DMA_ENTRY_SIZE]);
+static mut BDL: BdlBuf = BdlBuf([0; DMA_ENTRIES * 4]);
+static mut SD_BASE: usize = 0x80;
+static mut STREAM_STARTED: bool = false;
+static mut DMA_WP: usize = 0;
 
 /// Aplica volume/mudo no DAC do dispositivo i (SET_AMP_GAIN_MUTE).
 unsafe fn apply_dev(i: i32) {
@@ -357,7 +376,75 @@ unsafe fn apply_dev(i: i32) {
     hda_verb(CAD, (*d).dac_nid, VERB_SET_AMP_GAIN_MUTE, payload);
 }
 
-// ---------- ops exportadas ao audio core (tabela de 4 usize) ----------
+/// Sobe o stream de saida 0: formato 48kHz/16b/estereo no DAC,
+/// BDL ciclica apontando o DMA_BUF e RUN no descriptor.
+unsafe fn stream_init() {
+    if STREAM_STARTED || CUR_DEV < 0 || CUR_DEV >= NDEVS {
+        return;
+    }
+    let dac = (*core::ptr::addr_of!(DEVS[CUR_DEV as usize])).dac_nid;
+    hda_verb(CAD, dac, VERB_SET_CONV_FMT, 0x11);
+    hda_verb(CAD, dac, VERB_SET_CONV_STREAM_CHAN, 1 << 4);
+    let bdlp = core::ptr::addr_of_mut!(BDL.0) as *mut u32;
+    let base = core::ptr::addr_of_mut!(DMA_BUF.0) as *mut u8 as u64;
+    let mut i = 0usize;
+    while i < DMA_ENTRIES {
+        let a = base + (i * DMA_ENTRY_SIZE) as u64;
+        bdlp.add(i * 4).write_volatile(a as u32);
+        bdlp.add(i * 4 + 1).write_volatile((a >> 32) as u32);
+        bdlp.add(i * 4 + 2).write_volatile(DMA_ENTRY_SIZE as u32);
+        bdlp.add(i * 4 + 3).write_volatile(0);
+        i += 1;
+    }
+    clflush_range(bdlp as *const u8, DMA_ENTRIES * 16);
+    let sd = SD_BASE;
+    wr8(sd + SD_OFF, 0x00); // RUN=0
+    wr8(sd + SD_OFF, 0x01); // SRST
+    sleep_ticks(1);
+    wr8(sd + SD_OFF, 0x00);
+    sleep_ticks(1);
+    wr32(sd + 0x18, bdlp as u32 as u32);
+    wr32(sd + 0x1C, (bdlp as u64 >> 32) as u32);
+    wr32(sd + 0x08, (DMA_ENTRIES * DMA_ENTRY_SIZE) as u32);
+    wr16(sd + 0x0C, (DMA_ENTRIES - 1) as u32);
+    wr16(sd + 0x12, 0x11);
+    wr8(sd + 0x02, 1 << 4); // stream tag 1
+    wr8(sd + SD_OFF, 0x02); // RUN
+    STREAM_STARTED = true;
+    DMA_WP = 0;
+    log_msg(b"pcm: stream de saida iniciado");
+}
+
+/// Copia amostras PCM para o buffer DMA ciclico (escreve na posicao
+/// de escrita, wrapando; pode sobrescrever o que o DMA ainda nao leu
+/// — o chamador dosifica pelo ritmo de reproducao).
+unsafe extern "C" fn op_write(ptr: *const u8, len: i32) -> i32 {
+    if ptr.is_null() || len <= 0 || NDEVS == 0 {
+        return 0;
+    }
+    stream_init();
+    if !STREAM_STARTED {
+        return 0;
+    }
+    let total = DMA_ENTRIES * DMA_ENTRY_SIZE;
+    let mut done = 0usize;
+    let dst0 = core::ptr::addr_of_mut!(DMA_BUF.0) as *mut u8;
+    while done < len as usize {
+        let off = DMA_WP % total;
+        let chunk = (total - off).min(len as usize - done);
+        let mut k = 0usize;
+        while k < chunk {
+            dst0.add(off + k).write_volatile(*ptr.add(done + k));
+            k += 1;
+        }
+        clflush_range(dst0.add(off) as *const u8, chunk);
+        DMA_WP += chunk;
+        done += chunk;
+    }
+    len
+}
+
+// ---------- ops exportadas ao audio core (tabela de 5 usize) ----------
 unsafe extern "C" fn op_init(_arg: i32) -> i32 {
     // o core NAO chama esta op (so 1/2/3); existe para re-probe manual.
     // Guarda contra re-registro duplicado de dispositivos no core.
@@ -386,7 +473,7 @@ unsafe extern "C" fn op_set_device(d: i32) -> i32 {
 // Tabela de ops preenchida em runtime (fn->usize nao e' permitido em
 // const eval; mesmo padrao do nete1000 que preenche NetExports no
 // module_entry).
-static mut OPS_TABLE: [usize; 4] = [0; 4];
+static mut OPS_TABLE: [usize; 5] = [0; 5];
 
 // ---------- reconhecimento ----------
 /// Percorre codecs (cad 0..15), enumera widgets e registra no audio
@@ -517,6 +604,7 @@ unsafe fn hda_ctrl_init(bus: u8, slot: u8, func: u8) -> i32 {
         return -1;
     }
     let gcap = rd16(R_GCAP);
+    SD_BASE = 0x80 + (((gcap >> 8) & 0xF) as usize) * 0x20; // 1o stream de saida
     log_msg(b"GCAP=");
     log_hex(gcap);
     // Reset do controlador (azalia/spec 4.2.2): CRST=0, poll do
@@ -663,6 +751,7 @@ unsafe fn register_ops() -> i32 {
     OPS_TABLE[1] = op_set_volume as usize;
     OPS_TABLE[2] = op_set_mute as usize;
     OPS_TABLE[3] = op_set_device as usize;
+    OPS_TABLE[4] = op_write as usize;
     let reg: unsafe extern "C" fn(*const usize) -> i32 =
         core::mem::transmute(api().audio_register);
     let rc = reg(core::ptr::addr_of!(OPS_TABLE).cast::<usize>());

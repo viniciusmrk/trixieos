@@ -3598,6 +3598,20 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 touch_user_range(out as u64, max as u64);
                 crate::audio::audio_get_devname(out, max) as u64
             }
+            144 => {
+                // audio_write(ptr, len): amostras PCM ao driver ativo;
+                // -> bytes aceitos (0 = sem driver/op de escrita).
+                let ptr = (*f).rdi as *const u8;
+                let mut len = (*f).rsi as i32;
+                if ptr.is_null() || len <= 0 {
+                    return u64::MAX;
+                }
+                if len > 1 << 20 {
+                    len = 1 << 20;
+                }
+                touch_user_range(ptr as u64, len as u64);
+                crate::audio::audio_write(ptr, len) as u64
+            }
             _ => {
                 serial::swrite(b"[KLOG] unknown syscall\n\0".as_ptr());
                 u64::MAX

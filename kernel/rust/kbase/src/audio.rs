@@ -21,9 +21,10 @@ static mut DEV_NAMES: [[u8; AUDIO_DEV_NAME_MAX]; AUDIO_MAX_DEVS] =
 
 /// Ops exportadas pelo .drv registrado (tabela de usize, mesmo
 /// contrato de exports do net): [0]=init [1]=set_volume [2]=set_mute
-/// [3]=set_device. Um driver ativo por enquanto; varios dispositivos
-/// podem vir do mesmo driver (ex.: HDA com saida analogica + HDMI).
-static mut AUDIO_OPS: [usize; 4] = [0; 4];
+/// [3]=set_device [4]=write(ptr,len)->bytes (PCM out, fase 2).
+/// Um driver ativo por enquanto; varios dispositivos podem vir do
+/// mesmo driver (ex.: HDA com saida analogica + HDMI).
+static mut AUDIO_OPS: [usize; 5] = [0; 5];
 static mut DRV_REGISTERED: bool = false;
 
 fn call_op(idx: usize, arg: i32) {
@@ -36,13 +37,13 @@ fn call_op(idx: usize, arg: i32) {
 }
 
 /// O .drv chama via KernelApi.audio_register: registra a tabela de
-/// ops (4 ponteiros de funcao C). Retorna 0 ok / -1 nulo.
+/// ops (5 ponteiros de funcao C). Retorna 0 ok / -1 nulo.
 pub fn api_audio_register(exports: *const usize) -> i32 {
     unsafe {
         if exports.is_null() {
             return -1;
         }
-        for i in 0..4 {
+        for i in 0..5 {
             AUDIO_OPS[i] = *exports.add(i);
         }
         DRV_REGISTERED = true;
@@ -126,6 +127,24 @@ pub unsafe fn audio_get_device() -> i32 {
 /// Quantos dispositivos de saida foram reconhecidos.
 pub unsafe fn audio_get_ndevices() -> i32 {
     NDEVS
+}
+
+/// Escreve amostras PCM no dispositivo atual via op[4] do driver.
+/// Retorna os bytes aceitos (0 = sem driver/op; o chamador deve
+/// tratar como "nada tocado"). O ponteiro ja vem validado pelo
+/// chamador (syscall faz touch_user_range).
+pub unsafe fn audio_write(ptr: *const u8, len: i32) -> i32 {
+    unsafe {
+        if ptr.is_null() || len <= 0 {
+            return 0;
+        }
+        if DRV_REGISTERED && AUDIO_OPS[4] != 0 {
+            let f: unsafe extern "C" fn(*const u8, i32) -> i32 =
+                core::mem::transmute(AUDIO_OPS[4]);
+            return f(ptr, len);
+        }
+        0
+    }
 }
 
 /// Copia o nome do dispositivo atual em out (NUL-terminado); retorna
