@@ -14,6 +14,11 @@ path = "src/main.rs"
 
 [dependencies]
 trixie-irongfx = { path = "../irongfx" }
+# Fase 3: os hit-tests do desktop (dock geom/slot, menu item, title
+# hit) sao COPIADOS localmente (main.rs) em vez de linkar serverlogic:
+# o serverlogic tem #[panic_handler] proprio (hlt — ilegal em ring 3)
+# que conflita com o do shell ("duplicate lang item panic_impl").
+# As 4 funcoes sao puras/estaticas; se mudarem la, copiar de novo.
 
 [profile.release]
 panic = "abort"

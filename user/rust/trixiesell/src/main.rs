@@ -36,10 +36,13 @@ const SC_WRITE: i64 = 1;
 const SC_FB_INFO: i64 = 10;
 const SC_SLEEP_MS: i64 = 17;
 const SC_TICKS: i64 = 18;
-const SC_WALL_SECONDS: i64 = 79;
+
 const SC_VFS_READ: i64 = 30;
 const SC_VFS_LIST: i64 = 32;
 const SC_VFS_STAT: i64 = 33;
+const SC_WIN_LIST: i64 = 60;
+const SC_REBOOT: i64 = 40;
+const SC_SHUTDOWN: i64 = 41;
 const SC_SHELL_REGISTER: i64 = 129;
 const SC_SHELL_SEND: i64 = 130;
 const SC_SHELL_SET_BLOB: i64 = 132;
@@ -48,7 +51,37 @@ const SC_SHELL_POLL_EV: i64 = 135;
 // ---- tipos de mensagem (campo [0] do anel) ----
 const CMD_HEARTBEAT: i32 = 1; // shell -> compositor
 const CMD_DOCK_SET: i32 = 2;  // shell -> compositor (blob: lista do dock)
+const CMD_MENU: i32 = 3;      // shell -> comp: a1=0 fecha, 1 abre menu iniciar
+const CMD_WIN_HINT: i32 = 5;  // shell -> comp: a1=tid, a2=1 fecha 2 min 3 max 4 foco
+const CMD_LAUNCH: i32 = 6;    // shell -> comp: a1=indice do app no dock
 const EV_HELLO: i32 = 1;      // compositor -> shell
+const EV_INPUT: i32 = 11;     // comp -> shell: a1=ty a2=key a3=mx a4=my a5=mb
+const EV_DOCK_CMD: i32 = 9;   // comp -> shell: dock.cfg mudou (varre sob demanda)
+
+const TOPBAR_H: i32 = 24;
+
+/// Janela (syscall 60 win_list) — layout #[repr(C] idêntico ao
+/// WinInfo do kernel (kernel/rust/kbase/src/syscall.rs).
+#[repr(C)]
+struct WinInfo {
+    tid: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    title: [u8; 48],
+    minimized: i32,
+    dirty: i32,
+    maximized: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+}
 
 // ---- formato do blob do dock ----
 // [u32 seq LE][u32 n LE][n x (title[48] path[128] icon[128])]
@@ -85,6 +118,12 @@ static mut DOCK_BLOB: [u8; BLOB_MAX] = [0; BLOB_MAX];
 static mut PREV_N: usize = 0;
 static mut PREV_VALID: bool = false;
 static mut DOCK_SEQ: u32 = 0;
+
+/* Grace period apos o registro: o kernel entrega eventos LIXO/espurios
+ * no boot (ring de input nao zerado); sem isto o hit-test processa
+ * "cliques fantasma" assim que o compositor comeca a espelhar. */
+static mut REG_TICK: i64 = 0;
+const INPUT_GRACE_TICKS: i64 = 500; /* ~5s (ticks de 10ms) */
 /* Log de erro de publicacao (one-shot): set_blob/send falhando. */
 static mut DIAG_PUB_RC: i64 = 0;
 static mut DIAG_PUB_LOGGED: bool = false;
@@ -342,7 +381,13 @@ unsafe fn scan_dock(out: &mut [DockEntry; DOCK_MAX], maxn: usize) -> i32 {
         if ex[0] == 0 {
             continue;
         }
+        // Reset da entrada antes de preencher: CUR_ENT persiste entre
+        // rescans e scat() e' APPEND — sem o reset o path acumula a
+        // cada scan (corrompendo o exec do app: "/app/bin/x" x4 em
+        // 128 bytes sem NUL) e o "changed" dispara republish a cada
+        // 3s. O scan original do compositor zerava a entrada.
         let e = &mut out[n];
+        *e = ZERO_ENT;
         scpy(&mut e.title, if nm[0] != 0 { &nm } else { dir });
         scat(&mut e.path, b"/aplicativos/");
         scat(&mut e.path, dir);
@@ -441,6 +486,186 @@ unsafe fn dock_scan_publish() {
     }
 }
 
+// ================= Fase 3: hit-tests do desktop =================
+// O compositor espelha o input bruto (EV_INPUT) e DELEGA ao shell os
+// cliques em menu iniciar, dock e botoes de janela. O shell decide
+// (hit-tests = funcoes puras do serverlogic, compartilhadas com o
+// compositor) e devolve a decisao: CMD_MENU / CMD_LAUNCH /
+// CMD_WIN_HINT. Reboot/shutdown (40/41) sao chamados direto (nao
+// gateados). Drag/resize/teclado continuam no compositor.
+
+const ZERO_WIN: WinInfo = WinInfo {
+    tid: 0, x: 0, y: 0, w: 0, h: 0, wx: 0, wy: 0, ww: 0, wh: 0,
+    title: [0; 48], minimized: 0, dirty: 0, maximized: 0,
+    rx: 0, ry: 0, rw: 0, rh: 0,
+};
+
+// ---- hit-tests (COPIA LOCAL de serverlogic; ver Cargo.toml) ----
+const SLOT_W: i32 = 60;
+const DOCK_H: i32 = 64;
+
+/// 1=fechar, 2=minimizar, 3=maximizar, 4=interior, 5=titulo, 0=fora.
+fn hit_title(mx: i32, my: i32, wx: i32, wy: i32, ww: i32, wh: i32) -> i32 {
+    let in_y_btn = my >= wy + 8 && my < wy + 24;
+    if in_y_btn && mx >= wx + 10 && mx < wx + 24 {
+        return 1;
+    }
+    if in_y_btn && mx >= wx + 28 && mx < wx + 42 {
+        return 2;
+    }
+    if in_y_btn && mx >= wx + 46 && mx < wx + 60 {
+        return 3;
+    }
+    if mx >= wx && mx < wx + ww && my >= wy && my < wy + wh {
+        if my >= wy && my < wy + 34 && mx >= wx + 64 {
+            return 5;
+        }
+        return 4;
+    }
+    0
+}
+
+/// Slot do dock clicado, ou -1.
+fn hit_dock_slot(mx: i32, my: i32, dock_x: i32, dock_y: i32, n: i32) -> i32 {
+    if n <= 0 {
+        return -1;
+    }
+    for i in 0..n {
+        let sx = dock_x + 6 + i * SLOT_W;
+        if mx >= sx && mx < sx + SLOT_W && my >= dock_y && my < dock_y + DOCK_H {
+            return i;
+        }
+    }
+    -1
+}
+
+/// Geometria da dock: x/y/largura (centro, 10px da base).
+fn hit_dock_geom(w: i32, h: i32, n: i32) -> (i32, i32, i32) {
+    let dw = n * SLOT_W + 12;
+    ((w - dw) / 2, h - DOCK_H - 10, dw)
+}
+
+/// Item do menu iniciar clicado (0..n apps, n=Reiniciar, n+1=Desligar)
+/// ou -1. Menu desenhado em x[8,228), itens de 34px a partir de
+/// TOPBAR_H+10.
+fn hit_menu_item(mx: i32, my: i32, n: i32) -> i32 {
+    let mi = (my - (TOPBAR_H + 10)) / 34;
+    if mx >= 8 && mx < 228 && mi >= 0 && mi < n + 2 {
+        mi
+    } else {
+        -1
+    }
+}
+
+/// (w, h) do framebuffer via syscall 10.
+unsafe fn fb_wh() -> (i32, i32) {
+    #[repr(C)]
+    struct FbInfo {
+        w: u32,
+        h: u32,
+        pitch: u32,
+        bpp: u32,
+    }
+    let mut fb = FbInfo { w: 0, h: 0, pitch: 0, bpp: 0 };
+    sc(SC_FB_INFO, &mut fb as *mut FbInfo as i64, 0, 0, 0, 0, 0);
+    (fb.w as i32, fb.h as i32)
+}
+
+unsafe fn send_cmd(ty: i32, a1: i32, a2: i32) -> i64 {
+    sc(SC_SHELL_SEND, ty as i64, a1 as i64, a2 as i64, 0, 0, 0)
+}
+
+/// Clique (rising edge do botao esquerdo): decide o que fazer na
+/// posicao (mx, my) e emite o comando ao compositor.
+unsafe fn handle_click(mx: i32, my: i32) {
+    // 1. Topbar: menu iniciar (canto esquerdo, mesma zona historica).
+    if my < TOPBAR_H {
+        if mx < 130 {
+            MENU_OPEN = !MENU_OPEN;
+            send_cmd(CMD_MENU, MENU_OPEN as i32, 0);
+        } else if MENU_OPEN {
+            MENU_OPEN = false;
+            send_cmd(CMD_MENU, 0, 0);
+        }
+        return;
+    }
+    // 2. Menu iniciar aberto: item clicado?
+    if MENU_OPEN {
+        MENU_OPEN = false;
+        send_cmd(CMD_MENU, 0, 0);
+        let n = PREV_N as i32;
+        let mi = hit_menu_item(mx, my, n);
+        if mi >= 0 {
+            if mi < n {
+                send_cmd(CMD_LAUNCH, mi, 0);
+            } else if mi == n {
+                sc(SC_REBOOT, 0, 0, 0, 0, 0, 0);
+            } else {
+                sc(SC_SHUTDOWN, 0, 0, 0, 0, 0, 0);
+            }
+        }
+        return;
+    }
+    // 3. Dock: slot clicado?
+    let n = PREV_N as i32;
+    if n > 0 {
+        let (w, h) = fb_wh();
+        let (dx, dy, _dw) = hit_dock_geom(w, h, n);
+        let slot = hit_dock_slot(mx, my, dx, dy, n);
+        if slot >= 0 {
+            send_cmd(CMD_LAUNCH, slot, 0);
+            return;
+        }
+    }
+    // 4. Botoes de janela (fechar/min/max/foco): varre do topo pra
+    //    baixo (ordem inversa da pilha), pulando minimizadas.
+    let mut wins = [ZERO_WIN; 16];
+    let nw = sc(SC_WIN_LIST, wins.as_mut_ptr() as i64, 16, 0, 0, 0, 0);
+    let mut i = nw - 1;
+    while i >= 0 {
+        let wn = &wins[i as usize];
+        if wn.minimized == 0 && wn.tid > 0 {
+            let hit = hit_title(mx, my, wn.wx, wn.wy, wn.ww, wn.wh);
+            if hit >= 1 && hit <= 3 {
+                send_cmd(CMD_WIN_HINT, wn.tid, hit);
+                return;
+            }
+            if hit == 4 || hit == 5 {
+                send_cmd(CMD_WIN_HINT, wn.tid, 4); /* foco */
+                return;
+            }
+        }
+        i -= 1;
+    }
+}
+
+/// Um evento espelhado (EV_INPUT): atualiza o estado do cursor e,
+/// no rising edge do clique, dispara o hit-test.
+unsafe fn handle_input(ty: i32, key: i32, emx: i32, emy: i32, emb: i32) {
+    let _ = (ty, key); /* teclado segue no compositor (app focado) */
+    /* Grace period: descarta eventos espurios do boot (ring de input
+     * nao zerado do kernel) — sem isto, "cliques fantasma" disparam
+     * hit-tests assim que o compositor comeca a espelhar. */
+    if sc(SC_TICKS, 0, 0, 0, 0, 0, 0) - REG_TICK < INPUT_GRACE_TICKS {
+        return;
+    }
+    if emx != 0 || emy != 0 {
+        IN_MX = emx;
+        IN_MY = emy;
+    }
+    let click = (emb & 1) != 0 && (IN_MB & 1) == 0;
+    IN_MB = emb;
+    if click {
+        handle_click(IN_MX, IN_MY);
+    }
+}
+
+// Estado de input do shell (persiste entre iteracoes do loop).
+static mut IN_MX: i32 = 0;
+static mut IN_MY: i32 = 0;
+static mut IN_MB: i32 = 0;
+static mut MENU_OPEN: bool = false;
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     unsafe {
@@ -470,6 +695,7 @@ pub extern "C" fn _start() -> ! {
             wnum(reg_try as i64);
             wlog(b" tentativas\n");
         }
+        REG_TICK = sc(SC_TICKS, 0, 0, 0, 0, 0, 0);
         wlog(b"[trixiesell] shell registrado; IPC com TXServer via syscalls 129-135\n");
         // RESTART SAFETY: os statics PERSISTEM quando o kernel ressuscita
         // a task do entry_rip (fix_frame) — sem reset, PREV_VALID=true
@@ -481,56 +707,47 @@ pub extern "C" fn _start() -> ! {
         }
         // Fase 2: primeiro scan do dock ja' no startup.
         dock_scan_publish();
-        let t0 = sc(SC_TICKS, 0, 0, 0, 0, 0, 0);
-        let mut hb: i32 = 0;
+        // Fase 3: o compositor delega os cliques (menu/dock/botoes de
+        // janela) — o shell drena o EV_INPUT rapido e decide.
+        wlog(b"[trixiesell] fase 3: hit-tests do desktop ativos (menu/dock/janelas)\n");
         let mut hello = false;
-        let mut alive = false;
-        let mut last_hb_s: i64 = -1000;
-        let mut iter: u32 = 0;
+        let mut last_hb_tick: i64 = sc(SC_TICKS, 0, 0, 0, 0, 0, 0);
         loop {
-            // Consome eventos do compositor (handshake EV_HELLO etc).
-            let mut ev = [0i32; 6];
-            if sc(SC_SHELL_POLL_EV, ev.as_mut_ptr() as i64, 0, 0, 0, 0, 0) == 1
-                && ev[0] == EV_HELLO
-                && !hello
-            {
-                hello = true;
-                wlog(b"[trixiesell] handshake ok (EV_HELLO do TXServer)\n");
-            }
-            // Heartbeat a 2 Hz: prova o anel shell -> compositor.
-            let ticks = sc(SC_TICKS, 0, 0, 0, 0, 0, 0);
-            let r = sc(SC_SHELL_SEND, CMD_HEARTBEAT as i64, ticks, 0, 0, 0, 0);
-            hb += 1;
-            sc(SC_SLEEP_MS, 500, 0, 0, 0, 0, 0);
-            if r == 0 {
-                if hb == 1 {
-                    // Diagnostica de sono: delta de ticks do 1o sleep.
-                    // ~50 = unidades de 10ms (sleep OK); ~0 = retorno imediato.
-                    // Se esta linha repetir no log, o processo reiniciou.
-                    let d = sc(SC_TICKS, 0, 0, 0, 0, 0, 0) - t0;
-                    wlog(b"[trixiesell] sleep#1 ticks delta=");
-                    wnum(d);
-                    wlog(b"\n");
-                } else if !alive && hb == 60 {
-                    // one-shot: o loop vive ha ~30s (se o sleep andar)
-                    alive = true;
-                    wlog(b"[trixiesell] loop vivo (hb=60)\n");
-                } else if hb % 600 == 0 {
-                    // Rate-limit por relogio de parede: no maximo 1 log/60s
-                    // mesmo que o sleep falhe (evita flood serial).
-                    let now_s = sc(SC_WALL_SECONDS, 0, 0, 0, 0, 0, 0);
-                    if now_s - last_hb_s >= 60 {
-                        last_hb_s = now_s;
-                        wlog(b"[trixiesell] heartbeat ok (anel shell->compositor vivo)\n");
+            // Drena TODOS os eventos pendentes do compositor (input
+            // espelhado + handshake + comando de dock). Sleep curto
+            // quando ha eventos (responsividade do hit-test), longo
+            // quando ocioso.
+            let mut drained: i32 = 0;
+            loop {
+                let mut ev = [0i32; 6];
+                if sc(SC_SHELL_POLL_EV, ev.as_mut_ptr() as i64, 0, 0, 0, 0, 0) == 1 {
+                    drained += 1;
+                    if ev[0] == EV_HELLO {
+                        if !hello {
+                            hello = true;
+                            wlog(b"[trixiesell] handshake ok (EV_HELLO do TXServer)\n");
+                        }
+                    } else if ev[0] == EV_INPUT {
+                        handle_input(ev[1], ev[2], ev[3], ev[4], ev[5]);
+                    } else if ev[0] == EV_DOCK_CMD {
+                        // dock.cfg mudou (Configuracoes): varre sob demanda.
+                        dock_scan_publish();
                     }
+                } else {
+                    break;
                 }
             }
-            // Fase 2: rescan do dock a cada ~3s (6 iteracoes de 500ms,
-            // mesma cadencia do scan periodico do compositor).
-            iter += 1;
-            if iter % 6 == 0 {
-                dock_scan_publish();
+            let now = sc(SC_TICKS, 0, 0, 0, 0, 0, 0);
+            // Heartbeat a 2 Hz (ticks em unidades de 10ms: 500ms = 50).
+            if now - last_hb_tick >= 50 {
+                sc(SC_SHELL_SEND, CMD_HEARTBEAT as i64, now, 0, 0, 0, 0);
+                last_hb_tick = now;
             }
+            /* Dock SEM polling: varre no startup (acima) e sob demanda
+             * via EV_DOCK_CMD (o compositor encaminha o dock_cmd do
+             * Configuracoes). Nenhuma varredura periodica consumindo
+             * recursos. Ocioso: 100ms (10 wakes/s, ~nulo). */
+            sc(SC_SLEEP_MS, if drained > 0 { 5 } else { 100 }, 0, 0, 0, 0, 0);
         }
     }
 }
