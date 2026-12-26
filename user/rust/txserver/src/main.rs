@@ -1695,7 +1695,39 @@ pub extern "C" fn _start() -> ! {
                         break;
                     }
                 }
+                // Rects de dano da titlebar quando o hover muda de botao/
+                // janela: sem isto, em modo damage_only (alguma janela
+                // suja no frame) so' os rects marcados repintam e o
+                // brilho do botao nunca aparece (falha intermitente:
+                // sem janela suja caia no full redraw e funcionava).
+                let mut win_hov_rects = [[0i32; 4]; 2];
+                let mut win_hov_nrects = 0i32;
                 if new_win_hover_tid != win_hover_tid || new_win_hover_btn != win_hover_btn {
+                    let htids = [win_hover_tid, new_win_hover_tid];
+                    for hi in 0..2 {
+                        if htids[hi] == 0 || win_hov_nrects >= 2 {
+                            continue;
+                        }
+                        if hi == 1 && htids[1] == htids[0] {
+                            continue; // mesma janela: um rect basta
+                        }
+                        for wi in 0..nwin as usize {
+                            let wn = &wins[wi];
+                            if wn.tid == htids[hi] {
+                                let x0 = if wn.wx - 1 < 0 { 0 } else { wn.wx - 1 };
+                                let y0 = if wn.wy - 1 < 0 { 0 } else { wn.wy - 1 };
+                                let mut rw = wn.ww + 2;
+                                if x0 + rw > w_scr { rw = w_scr - x0; }
+                                let mut rh = 34;
+                                if y0 + rh > h_scr { rh = h_scr - y0; }
+                                if rw > 0 && rh > 0 {
+                                    win_hov_rects[win_hov_nrects as usize] = [x0, y0, rw, rh];
+                                    win_hov_nrects += 1;
+                                }
+                                break;
+                            }
+                        }
+                    }
                     win_hover_tid = new_win_hover_tid;
                     win_hover_btn = new_win_hover_btn;
                     hov_changed = true;
@@ -1859,6 +1891,15 @@ pub extern "C" fn _start() -> ! {
                                 dmg_rects[ndmg] = o;
                                 ndmg += 1;
                             }
+                        }
+                        // Hover de botao de janela: a titlebar inteira
+                        // (janela antiga e a nova) entra no dano.
+                        for ri in 0..win_hov_nrects as usize {
+                            if ndmg >= 20 {
+                                break;
+                            }
+                            dmg_rects[ndmg] = win_hov_rects[ri];
+                            ndmg += 1;
                         }
                     }
                     if ndmg == 0 {
