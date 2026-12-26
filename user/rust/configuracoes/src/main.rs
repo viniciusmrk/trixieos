@@ -1138,7 +1138,7 @@ pub extern "C" fn _start() -> ! {
                 tab = key - '1' as i32;
                 scr_row = 0;
             }
-            if tab == 1 || tab == 4 || tab == 5 {
+            if tab == 1 || tab == 2 || tab == 4 || tab == 5 {
                 if key == 0x81 {
                     scr_row += 1;
                 }
@@ -1164,16 +1164,31 @@ pub extern "C" fn _start() -> ! {
             // ---- geometria compartilhada (cliques e desenho usam o MESMO
             // calculo — hit-zones nunca dessincronizam do desenho) ----
             let rows_y = CARD_Y + 8;
-            let rowh = if tab == 1 || tab == 4 { ROW_L } else if tab == 5 { ROW_KV } else { 20 };
-            let scrollable = tab == 1 || tab == 4 || tab == 5;
+            // aba 2 (Rede): cards Propriedades / Placas / Edicao IP (a
+            // geometria vem antes do calculo de scroll porque a contagem
+            // de linhas rolaveis depende da altura total do conteudo)
+            let t2_props_h = 8 + ROW_KV * 2 + 8;
+            let t2_placas_h = 8 + (if n_nets == 0 { 1 } else { n_nets }) * ROW_KV + 8;
+            let t2_edit_y = CARD_Y + t2_props_h + 8 + t2_placas_h + 8;
+            let t2_mode_y = t2_edit_y + 8;
+            let t2_fields_y = t2_mode_y + ROW_C;
+            let t2_apply_y = t2_fields_y + ROW_KV * 5 + 10;
+            let t2_bottom = t2_apply_y + 42;
+            let net_man_x = CX0 + cw - 110;
+            let net_dhcp_x = net_man_x - 98;
+            let rowh = if tab == 1 || tab == 4 { ROW_L } else { ROW_KV };
+            let scrollable = tab == 1 || tab == 2 || tab == 4 || tab == 5;
             let n_scroll_rows = if tab == 1 || tab == 4 {
                 dock_n
             } else if tab == 5 {
                 12
+            } else if tab == 2 {
+                // altura total do conteudo em unidades de ROW_KV (ceil)
+                (t2_bottom - CARD_Y + ROW_KV - 1) / ROW_KV
             } else {
                 0
             };
-            let view_h = h - rows_y - 16;
+            let view_h = if tab == 2 { h - CARD_Y - 16 } else { h - rows_y - 16 };
             let mut vis_rows = if view_h > 0 { view_h / rowh } else { 1 };
             if vis_rows < 1 {
                 vis_rows = 1;
@@ -1214,17 +1229,11 @@ pub extern "C" fn _start() -> ! {
             let t0_c2y = CARD_Y + ROW_KV * 2 + ROW_C + 8;
             let t0_tog_x = CX0 + cw - 60;
             let t0_tog_y = t0_c2y + 22;
-            // aba 2 (Rede): cards Propriedades / Placas / Edicao IP
-            let t2_props_h = 8 + ROW_KV * 2 + 8;
-            let t2_placas_h = 8 + (if n_nets == 0 { 1 } else { n_nets }) * ROW_KV + 8;
-            let t2_edit_y = CARD_Y + t2_props_h + 8 + t2_placas_h + 8;
-            let t2_mode_y = t2_edit_y + 8;
-            let t2_fields_y = t2_mode_y + ROW_C;
-            let t2_apply_y = t2_fields_y + ROW_KV * 5 + 10;
-            let net_man_x = CX0 + cw - 110;
-            let net_dhcp_x = net_man_x - 98;
-            NET_BTN_Y = t2_mode_y + 17;
-            NET_FIELD_Y = t2_fields_y;
+            // offset de scroll da aba Rede (o conteudo rola em unidades de
+            // ROW_KV; hit-zones e desenho usam o MESMO offset deslocado)
+            let t2_off = if tab == 2 { scr_row * ROW_KV } else { 0 };
+            NET_BTN_Y = t2_mode_y + 17 - t2_off;
+            NET_FIELD_Y = t2_fields_y - t2_off;
             // aba 3 (Data e Hora): linhas do card do relogio
             let d_aj_y = CARD_Y + 8 + ROW_KV * 2;
             let d_ntp_y = d_aj_y + ROW_C;
@@ -1395,7 +1404,7 @@ pub extern "C" fn _start() -> ! {
                                     }
                                 }
                             }
-                            if inr(mx, my, CX0 + cw - 120, t2_apply_y, 100, 32) && EDIT_SEL >= 0 {
+                            if inr(mx, my, CX0 + cw - 120, t2_apply_y - t2_off, 100, 32) && EDIT_SEL >= 0 {
                                 let ip = parse_ip_str(&EDIT_BUFS[0], EDIT_LENS[0]);
                                 let mask = parse_ip_str(&EDIT_BUFS[1], EDIT_LENS[1]);
                                 let gw = parse_ip_str(&EDIT_BUFS[2], EDIT_LENS[2]);
@@ -1522,7 +1531,7 @@ pub extern "C" fn _start() -> ! {
                     if inr(mx, my, net_man_x, NET_BTN_Y, 90, 30) {
                         hov = 601;
                     }
-                    if inr(mx, my, CX0 + cw - 120, t2_apply_y, 100, 32) {
+                    if inr(mx, my, CX0 + cw - 120, t2_apply_y - t2_off, 100, 32) {
                         hov = 602;
                     }
                     for fi in 0..5usize {
@@ -1893,9 +1902,13 @@ pub extern "C" fn _start() -> ! {
                 }
                 trixie_irongfx::fx_reset_clip(&mut fxs);
             } else if tab == 2 {
-                // Rede: Propriedades / Placas / Edicao IP
-                ui_card(&mut fxs, CX0, CARD_Y, cw, t2_props_h);
-                let mut ry = CARD_Y + 8;
+                // Rede: Propriedades / Placas / Edicao IP — ROLAVEL: todo o
+                // conteudo desloca por t2_off (unidades de ROW_KV) e o clip
+                // impede pintar fora da area do conteudo.
+                let po = t2_off;
+                trixie_irongfx::fx_set_clip(&mut fxs, CX0 + 1, CARD_Y + 1, cw - 2, h - CARD_Y - 17);
+                ui_card(&mut fxs, CX0, CARD_Y - po, cw, t2_props_h);
+                let mut ry = CARD_Y + 8 - po;
                 trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, ry + 14, b"Endereco IP\0".as_ptr(), COL_TEXT, COL_CARD, 1);
                 let ni = sys_net_ip_info();
                 ln = [0u8; 200];
@@ -1915,7 +1928,7 @@ pub extern "C" fn _start() -> ! {
                     if ni.link != 0 { COL_GREEN } else { COL_DIM },
                     COL_CARD,
                 );
-                let py = CARD_Y + t2_props_h + 8;
+                let py = CARD_Y + t2_props_h + 8 - po;
                 ui_card(&mut fxs, CX0, py, cw, t2_placas_h);
                 ry = py + 8;
                 if n_nets == 0 {
@@ -1959,12 +1972,12 @@ pub extern "C" fn _start() -> ! {
                         ry += ROW_KV;
                     }
                 }
-                ui_card(&mut fxs, CX0, t2_edit_y, cw, t2_apply_y + 42 - t2_edit_y);
-                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, t2_mode_y + 12, b"Modo de conexao\0".as_ptr(), COL_TEXT, COL_CARD, 1);
+                ui_card(&mut fxs, CX0, t2_edit_y - po, cw, t2_apply_y + 42 - t2_edit_y);
+                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, t2_mode_y + 12 - po, b"Modo de conexao\0".as_ptr(), COL_TEXT, COL_CARD, 1);
                 trixie_irongfx::fx_text_scaled(
                     &mut fxs,
                     CX0 + 20,
-                    t2_mode_y + 34,
+                    t2_mode_y + 34 - po,
                     b"DHCP atribui IP automaticamente\0".as_ptr(),
                     COL_DIM,
                     COL_CARD,
@@ -1973,11 +1986,11 @@ pub extern "C" fn _start() -> ! {
                 let is_dhcp = ni.dhcp != 0;
                 ui_btn(&mut fxs, net_dhcp_x, NET_BTN_Y, 90, 30, b"DHCP\0", is_dhcp, hov == 600);
                 ui_btn(&mut fxs, net_man_x, NET_BTN_Y, 90, 30, b"Manual\0", !is_dhcp, hov == 601);
-                ui_sep(&mut fxs, CX0 + 16, t2_fields_y - 1, cw - 32);
+                ui_sep(&mut fxs, CX0 + 16, t2_fields_y - 1 - po, cw - 32);
                 let labels: [&[u8]; 5] = [b"IP\0", b"Mascara\0", b"Gateway\0", b"DNS 1\0", b"DNS 2\0"];
                 let vals = [ni.ip, ni.mask, ni.gw, ni.dns, ni.dns2];
                 for fi in 0..5usize {
-                    let fy = t2_fields_y + (fi as i32) * ROW_KV;
+                    let fy = t2_fields_y + (fi as i32) * ROW_KV - po;
                     trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, fy + 14, labels[fi].as_ptr(), COL_TEXT, COL_CARD, 1);
                     let ix = CX0 + cw - 220;
                     trixie_irongfx::fx_fill_rounded(&mut fxs, ix, fy + 9, 200, 26, 4, COL_INPUT_BG);
@@ -2007,7 +2020,8 @@ pub extern "C" fn _start() -> ! {
                         ui_sep(&mut fxs, CX0 + 16, fy + ROW_KV - 1, cw - 32);
                     }
                 }
-                ui_btn(&mut fxs, CX0 + cw - 120, t2_apply_y, 100, 32, b"Aplicar\0", true, hov == 602);
+                ui_btn(&mut fxs, CX0 + cw - 120, t2_apply_y - po, 100, 32, b"Aplicar\0", true, hov == 602);
+                trixie_irongfx::fx_reset_clip(&mut fxs);
             } else if tab == 3 {
                 // Data e Hora: card do relogio
                 let tot_h = d_fuso_y + ROW_C + 8 - CARD_Y;
