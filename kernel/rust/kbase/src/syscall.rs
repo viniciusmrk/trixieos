@@ -1244,13 +1244,26 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 let me = sched::sched_current_id();
                 let t0 = timer::timer_get_ticks();
                 let tout_ticks = ((timeout_ms as u64) + 9) / 10;
+                /* Fase 3 (migracao TrixieSell): o wakeup foi por input
+                 * de mouse? A syscall monta o evento de mouse no buffer
+                 * mas sempre retornava 0 — o compositor, que so' espelha
+                 * EV_INPUT quando eret==1, nunca recebia o mouse e os
+                 * cliques delegados ao shell morriam. Flag isolada para
+                 * corrigir o retorno sem mudar o comportamento de apps. */
+                let mut input_evt = false;
                 loop {
                     let w0 = win_current();
                     let mut has = !w0.is_null() && (*w0).qc > 0;
+                    /* Contadores de mouse SO para o compositor: se um
+                     * app chamasse get_event, ele marcava SEEN e o
+                     * compositor perdia o evento (race de swallow). */
                     if !has
-                        && (usb_mouse_report_count() != SEEN_USB || ps2mouse_packet_count() != SEEN_PS2)
+                        && me == GFX_SERVER_TID.load(Ordering::Relaxed)
+                        && (usb_mouse_report_count() != SEEN_USB
+                            || ps2mouse_packet_count() != SEEN_PS2)
                     {
                         has = true;
+                        input_evt = true;
                     }
                     if !has && me == GFX_SERVER_TID.load(Ordering::Relaxed) && GFX_DMG_SEQ.load(Ordering::Relaxed) != SEEN_DMG {
                         has = true;
@@ -1285,13 +1298,28 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     }
                     input_waitqueue_add(me);
                     let w1 = win_current();
-                    if (!w1.is_null() && (*w1).qc > 0)
-                        || usb_mouse_report_count() != SEEN_USB
-                        || ps2mouse_packet_count() != SEEN_PS2
-                        || (me == GFX_SERVER_TID.load(Ordering::Relaxed)
-                            && GFX_DMG_SEQ.load(Ordering::Relaxed) != SEEN_DMG)
-                        || (me == GFX_SERVER_TID.load(Ordering::Relaxed) && irongfx_flip_pending() != 0)
+                    let mut re_has = !w1.is_null() && (*w1).qc > 0;
+                    if !re_has
+                        && me == GFX_SERVER_TID.load(Ordering::Relaxed)
+                        && (usb_mouse_report_count() != SEEN_USB
+                            || ps2mouse_packet_count() != SEEN_PS2)
                     {
+                        re_has = true;
+                        input_evt = true;
+                    }
+                    if !re_has
+                        && me == GFX_SERVER_TID.load(Ordering::Relaxed)
+                        && GFX_DMG_SEQ.load(Ordering::Relaxed) != SEEN_DMG
+                    {
+                        re_has = true;
+                    }
+                    if !re_has
+                        && me == GFX_SERVER_TID.load(Ordering::Relaxed)
+                        && irongfx_flip_pending() != 0
+                    {
+                        re_has = true;
+                    }
+                    if re_has {
                         if timeout_ms != 0 {
                             SEEN_USB = usb_mouse_report_count();
                             SEEN_PS2 = ps2mouse_packet_count();
@@ -1351,6 +1379,18 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     (*e).mb = q.mb;
                     (*wn).qh = ((*wn).qh + 1) % 32;
                     (*wn).qc -= 1;
+                    return 1;
+                }
+                /* Fase 3: wakeup por input de mouse = evento real
+                 * (eret=1) para o compositor espelhar ao shell. Demais
+                 * callers mantem o retorno antigo (0). Antes do
+                 * teclado: o buffer ja' tem o mouse montado; o teclado
+                 * fica para a proxima chamada (nao perde evento). */
+                /* input_evt so' no caminho BLOQUEANTE (timeout!=0): o
+                 * dreno do compositor usa timeout=0 e nao marca SEEN —
+                 * se retornasse 1 aqui, giraria em loop infinito (o
+                 * count nunca seria consumido) e o compositor congelaria. */
+                if input_evt && timeout_ms != 0 {
                     return 1;
                 }
                 if wn.is_null() {

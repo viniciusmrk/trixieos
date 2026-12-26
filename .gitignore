@@ -67,6 +67,7 @@ user/rust/web/Cargo.lock
 kernel/rust/irongfx/target/
 kernel/rust/irongfx/Cargo.lock
 kernel/rust/kbase/Cargo.lock
+kernel/rust/ps2mouse/Cargo.lock
 user/rust/dhcpclient/target/
 user/rust/dhcpclient/Cargo.lock
 user/rust/gputest/target/
