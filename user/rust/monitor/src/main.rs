@@ -448,8 +448,8 @@ const COL_HOVER: u32 = 0x383838;
 const NAV_X: i32 = 12;
 const NAV_W: i32 = 240;
 const NAV_Y0: i32 = 76;
-const NAV_H: i32 = 40;
-const NAV_P: i32 = 46;
+const NAV_H: i32 = 48;
+const NAV_P: i32 = 54;
 const CX0: i32 = 280;
 const CMARG: i32 = 24;
 const HEAD_Y: i32 = 14;
@@ -497,6 +497,8 @@ pub extern "C" fn _start() -> ! {
         let mut hist_n = 0i32;
         let mut hist_core = [[0i32; HIST_N]; 16];
         let mut hist_gpu = [0i32; HIST_N];
+        let mut hist_ggtt = [0i32; HIST_N];
+        let mut hist_shared = [0i32; HIST_N];
         let mut prev_ticks = [0u64; 16];
         let mut prev_idle = [0u64; 16];
         let mut pcts = [0i32; 16];
@@ -632,10 +634,10 @@ pub extern "C" fn _start() -> ! {
                             }
                             drawn_valid = false;
                         }
-                    } else if inr(mmx, mmy, CX0 + cw3 - 360, CARD_Y + 6, 96, 24) {
+                    } else if inr(mmx, mmy, (CX0 + 72 + 104).max(CX0 + cw3 - 300), CARD_Y + 6, 64, 24) {
                         sort_mem = false;
                         drawn_valid = false;
-                    } else if inr(mmx, mmy, CX0 + cw3 - 264, CARD_Y + 6, 112, 24) {
+                    } else if inr(mmx, mmy, (CX0 + 72 + 104).max(CX0 + cw3 - 300) + 64, CARD_Y + 6, 104, 24) {
                         sort_mem = true;
                         drawn_valid = false;
                     } else if mmx >= CX0 && mmy >= CARD_Y + 36 {
@@ -851,6 +853,8 @@ pub extern "C" fn _start() -> ! {
                             }
                             for i in 1..HIST_N {
                                 hist_gpu[i - 1] = hist_gpu[i];
+                                hist_ggtt[i - 1] = hist_ggtt[i];
+                                hist_shared[i - 1] = hist_shared[i];
                             }
                             HIST_N as i32 - 1
                         };
@@ -859,6 +863,17 @@ pub extern "C" fn _start() -> ! {
                                 if (c as i32) < ncpus { pcts[c] } else { 0 };
                         }
                         hist_gpu[idx as usize] = gpu_pct;
+                        {
+                            let tot_slots = r_ggtt_total;
+                            let used_slots = if tot_slots > r_ggtt_free { tot_slots - r_ggtt_free } else { 0 };
+                            hist_ggtt[idx as usize] = if tot_slots != 0 {
+                                (used_slots * 100 / tot_slots) as i32
+                            } else { 0 };
+                            let denom = tot_slots + r_stolen_mb * 256;
+                            hist_shared[idx as usize] = if denom != 0 {
+                                ((r_stolen_mb * 256) * 100 / denom) as i32
+                            } else { 0 };
+                        }
                     }
                 }
                 have_prev = true;
@@ -938,32 +953,69 @@ pub extern "C" fn _start() -> ! {
                     trixie_irongfx::fx_fill_rounded(&mut fxs, NAV_X, ny, NAV_W, NAV_H, 6, bgc);
                 }
                 if sel {
-                    trixie_irongfx::fx_fill(&mut fxs, 4, ny + 12, 3, 16, COL_ACCENT);
+                    trixie_irongfx::fx_fill(&mut fxs, 4, ny + 16, 3, 16, COL_ACCENT);
                 }
-                let ic = if sel { COL_TEXT } else { COL_DIM };
+                // Lista de recursos estilo Windows: sparkline ao vivo +
+                // nome e resumo (uso/capacidade) em duas linhas.
+                let hist_ref: &[i32; HIST_N] = match ti {
+                    0 => &hist_cpu,
+                    1 => &hist_mem,
+                    2 => &hist_gpu,
+                    _ => &hist_cpu,
+                };
+                graph(&mut fxs, NAV_X + 8, ny + 7, 60, 34, hist_ref, hist_n, COL_ACCENT);
+                trixie_irongfx::fx_text_scaled(
+                    &mut fxs, NAV_X + 78, ny + 6, tabs_n[ti as usize].as_ptr(),
+                    if sel { COL_TEXT } else { COL_TEXT2 }, bgc, 1,
+                );
+                let mut sum = [0u8; 64];
+                let mut nb3 = [0u8; 16];
                 match ti {
                     0 => {
-                        trixie_irongfx::fx_rect(&mut fxs, 27, ny + 12, 18, 13, ic);
-                        trixie_irongfx::fx_fill(&mut fxs, 34, ny + 25, 4, 4, ic);
+                        u2s(total_pct as u32, &mut nb3);
+                        scat(&mut sum, &nb3);
+                        scat(&mut sum, b"% \0");
+                        u2s(if ncpus > 0 { ncpus as u32 } else { 0 }, &mut nb3);
+                        scat(&mut sum, &nb3);
+                        scat(&mut sum, b" nucleo(s)\0");
                     }
                     1 => {
-                        trixie_irongfx::fx_fill(&mut fxs, 28, ny + 13, 4, 12, ic);
-                        trixie_irongfx::fx_fill(&mut fxs, 34, ny + 19, 4, 6, ic);
-                        trixie_irongfx::fx_fill(&mut fxs, 40, ny + 9, 4, 16, ic);
+                        let tm = (mem_total_p * 4096) / (1024 * 1024);
+                        let fm = (mem_free_p * 4096) / (1024 * 1024);
+                        let um = if tm > fm { tm - fm } else { 0 };
+                        let pt = if tm != 0 { um * 100 / tm } else { 0 };
+                        u2s(pt as u32, &mut nb3);
+                        scat(&mut sum, &nb3);
+                        scat(&mut sum, b"% \0");
+                        u2s(um as u32, &mut nb3);
+                        scat(&mut sum, &nb3);
+                        scat(&mut sum, b"/\0");
+                        u2s(tm as u32, &mut nb3);
+                        scat(&mut sum, &nb3);
+                        scat(&mut sum, b" MiB\0");
                     }
                     2 => {
-                        trixie_irongfx::fx_rect(&mut fxs, 27, ny + 11, 18, 11, ic);
-                        trixie_irongfx::fx_fill(&mut fxs, 33, ny + 22, 6, 3, ic);
+                        u2s(gpu_pct as u32, &mut nb3);
+                        scat(&mut sum, &nb3);
+                        scat(&mut sum, b"% \0");
+                        scat(&mut sum, &gpu_model);
                     }
                     _ => {
-                        trixie_irongfx::fx_fill(&mut fxs, 27, ny + 13, 18, 2, ic);
-                        trixie_irongfx::fx_fill(&mut fxs, 27, ny + 18, 14, 2, ic);
-                        trixie_irongfx::fx_fill(&mut fxs, 27, ny + 23, 16, 2, ic);
+                        u2s(nproc as u32, &mut nb3);
+                        scat(&mut sum, &nb3);
+                        scat(&mut sum, b" tarefa(s)\0");
+                    }
+                }
+                {
+                    let maxc = 20i32;
+                    if slen(&sum) > maxc {
+                        sum[(maxc - 2) as usize] = b'.';
+                        sum[(maxc - 1) as usize] = b'.';
+                        sum[maxc as usize] = 0;
                     }
                 }
                 trixie_irongfx::fx_text_scaled(
-                    &mut fxs, NAV_X + 48, ny + 12, tabs_n[ti as usize].as_ptr(),
-                    if sel { COL_TEXT } else { COL_TEXT2 }, bgc, 1,
+                    &mut fxs, NAV_X + 78, ny + 25, sum.as_ptr(), COL_DIM, bgc, 1,
                 );
             }
             let cx = CX0;
@@ -1027,69 +1079,127 @@ pub extern "C" fn _start() -> ! {
                 scat(&mut lv, b" MiB\0");
                 ui_kv(&mut fxs, CX0, cw, dy0 + 52, &ln, &lv, 24);
             } else if tab == 2 {
-                ui_card(&mut fxs, CX0, CARD_Y, cw, 150);
-                let mut lb = [0u8; 48];
-                scat(&mut lb, b"GPU \0");
-                u2s(gpu_pct as u32, &mut nb);
-                scat(&mut lb, &nb);
-                scat(&mut lb, b"%\0");
-                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, CARD_Y + 14, lb.as_ptr(), COL_TEXT, COL_CARD, 2);
-                graph(&mut fxs, CX0 + 20, CARD_Y + 52, cw - 40, 86, &hist_gpu, hist_n, COL_ACCENT);
-                let dy0 = CARD_Y + 150 + 12;
-                ui_card(&mut fxs, CX0, dy0, cw, 226);
+                // GPU (referencia: pagina de desempenho do Windows):
+                // nome do dispositivo a direita, engines em grade,
+                // graficos de memoria dedicada/compartilhada e detalhes
+                // em duas colunas — tema escuro Win11 do TrixieOS.
+                ui_val(&mut fxs, CX0 + cw, HEAD_Y + 10, &gpu_model, COL_DIM, bg);
                 let caps = trixie_irongfx::fx_caps(&fxs);
                 let rt_gpu = r_gpub + r_wb_gpu + r_bmp_gpu > 0;
-                let mut ry = dy0 + 8;
-                ui_kv(&mut fxs, CX0, cw, ry, b"Nome\0", &gpu_model, 24);
-                ry += 21;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
-                let mut lv = [0u8; 96];
-                u2s(gpu_pct as u32, &mut nb);
-                scat(&mut lv, &nb);
-                scat(&mut lv, b"%\0");
-                ui_kv(&mut fxs, CX0, cw, ry, b"Uso\0", &lv, 24);
-                ry += 21;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
-                lv = [0u8; 96];
-                if r_ggtt_total != 0 {
-                    let totm = (r_ggtt_total * 4096 / (1024 * 1024)) as u32;
-                    let usedm = ((r_ggtt_total - r_ggtt_free) * 4096 / (1024 * 1024)) as u32;
-                    u2s(usedm, &mut nb);
-                    scat(&mut lv, &nb);
-                    scat(&mut lv, b" MiB\0");
-                    ui_kv(&mut fxs, CX0, cw, ry, b"Memoria em uso\0", &lv, 24);
-                    ry += 21;
-                    ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
-                    lv = [0u8; 96];
-                    u2s(totm, &mut nb);
-                    scat(&mut lv, &nb);
-                    scat(&mut lv, b" MiB\0");
-                    ui_kv(&mut fxs, CX0, cw, ry, b"Memoria dedicada\0", &lv, 24);
-                } else {
-                    scat(&mut lv, b"- (sem iGPU)\0");
-                    ui_kv(&mut fxs, CX0, cw, ry, b"Memoria dedicada\0", &lv, 24);
+                let hist_zero = [0i32; HIST_N];
+                let totm = (r_ggtt_total * 4096 / (1024 * 1024)) as u32;
+                let usedm = ((r_ggtt_total - r_ggtt_free) * 4096 / (1024 * 1024)) as u32;
+                // grade de engines (3D tem o uso real; demais sem motor)
+                let engines: [(&[u8], i32, &[i32; HIST_N]); 4] = [
+                    (b"3D\0", gpu_pct, &hist_gpu),
+                    (b"Copy\0", 0, &hist_zero),
+                    (b"Compute 0\0", 0, &hist_zero),
+                    (b"High Priority Compute\0", 0, &hist_zero),
+                ];
+                let ebw = (cw - 10) / 2;
+                for (ei, (elab, epct, ehist)) in engines.iter().enumerate() {
+                    let ex = CX0 + (ei as i32 % 2) * (ebw + 10);
+                    let ey = CARD_Y + (ei as i32 / 2) * 70;
+                    ui_card(&mut fxs, ex, ey, ebw, 62);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, ex + 12, ey + 6, elab.as_ptr(), COL_DIM, COL_CARD, 1);
+                    let mut pb = [0u8; 16];
+                    let mut nb3 = [0u8; 12];
+                    u2s(*epct as u32, &mut nb3);
+                    scat(&mut pb, &nb3);
+                    scat(&mut pb, b"%\0");
+                    ui_val(&mut fxs, ex + ebw - 12, ey + 6, &pb, COL_DIM, COL_CARD);
+                    graph(&mut fxs, ex + 12, ey + 24, ebw - 24, 32, *ehist, hist_n, COL_ACCENT);
                 }
-                ry += 21;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
-                lv = [0u8; 96];
-                if r_stolen_mb != 0 {
-                    u2s(r_stolen_mb as u32, &mut nb);
-                    scat(&mut lv, &nb);
+                // graficos de memoria (dedicada e compartilhada)
+                let my0 = CARD_Y + 140 + 8;
+                ui_card(&mut fxs, CX0, my0, cw, 58);
+                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 12, my0 + 5, b"Memoria dedicada\0".as_ptr(), COL_DIM, COL_CARD, 1);
+                {
+                    let mut rv = [0u8; 32];
+                    let mut nb3 = [0u8; 16];
+                    if r_ggtt_total != 0 {
+                        u2s(totm, &mut nb3);
+                        scat(&mut rv, &nb3);
+                        scat(&mut rv, b" MiB\0");
+                    } else {
+                        scat(&mut rv, b"-\0");
+                    }
+                    ui_val(&mut fxs, CX0 + cw - 12, my0 + 5, &rv, COL_DIM, COL_CARD);
+                }
+                graph(&mut fxs, CX0 + 12, my0 + 22, cw - 24, 32, &hist_ggtt, hist_n, COL_ACCENT);
+                ui_card(&mut fxs, CX0, my0 + 64, cw, 58);
+                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 12, my0 + 69, b"Memoria compartilhada\0".as_ptr(), COL_DIM, COL_CARD, 1);
+                {
+                    let mut rv = [0u8; 32];
+                    let mut nb3 = [0u8; 16];
+                    if r_stolen_mb != 0 {
+                        u2s(r_stolen_mb as u32, &mut nb3);
+                        scat(&mut rv, &nb3);
+                        scat(&mut rv, b" MiB\0");
+                    } else {
+                        scat(&mut rv, b"-\0");
+                    }
+                    ui_val(&mut fxs, CX0 + cw - 12, my0 + 69, &rv, COL_DIM, COL_CARD);
+                }
+                graph(&mut fxs, CX0 + 12, my0 + 86, cw - 24, 32, &hist_shared, hist_n, COL_ACCENT);
+                // detalhes em duas colunas (referencia do Windows)
+                let dyy = my0 + 128 + 6;
+                let colw = (cw - 24) / 2;
+                let lx = CX0 + 4;
+                let rx = CX0 + cw / 2 + 16;
+                let mut nb3 = [0u8; 16];
+                let mut lv = [0u8; 64];
+                let mut ry = dyy;
+                // esquerda: Uso / Memoria da GPU / dedicada / compartilhada
+                u2s(gpu_pct as u32, &mut nb3);
+                scat(&mut lv, &nb3);
+                scat(&mut lv, b"%\0");
+                {
+                    let mut lb = [0u8; 48];
+                    u2s(gpu_pct as u32, &mut nb3);
+                    scat(&mut lb, &nb3);
+                    scat(&mut lb, b"%\0");
+                    trixie_irongfx::fx_text_scaled(&mut fxs, lx, ry, b"Utilizacao\0".as_ptr(), COL_DIM, bg, 1);
+                    ui_val(&mut fxs, lx + colw, ry, &lb, COL_TEXT, bg);
+                }
+                ry += 20;
+                lv = [0u8; 64];
+                if r_ggtt_total != 0 {
+                    u2s(usedm, &mut nb3);
+                    scat(&mut lv, &nb3);
+                    scat(&mut lv, b"/\0");
+                    u2s(totm, &mut nb3);
+                    scat(&mut lv, &nb3);
                     scat(&mut lv, b" MiB\0");
                 } else {
                     scat(&mut lv, b"-\0");
                 }
-                ui_kv(&mut fxs, CX0, cw, ry, b"Memoria compartilhada\0", &lv, 24);
-                ry += 21;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
-                let mut ln = [0u8; 160];
-                scat(&mut ln, b"IronGFX \0");
-                u2s(caps.abi_major as u32, &mut nb); scat(&mut ln, &nb);
-                scat(&mut ln, b".\0");
-                u2s(caps.abi_minor as u32, &mut nb); scat(&mut ln, &nb);
-                ui_kv(&mut fxs, CX0, cw, ry, b"API grafica\0", &ln, 24);
-                ry += 21;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
+                trixie_irongfx::fx_text_scaled(&mut fxs, lx, ry, b"Memoria da GPU\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, lx + colw, ry, &lv, COL_TEXT, bg);
+                ry += 20;
+                lv = [0u8; 64];
+                if r_ggtt_total != 0 {
+                    u2s(totm, &mut nb3);
+                    scat(&mut lv, &nb3);
+                    scat(&mut lv, b" MiB\0");
+                } else {
+                    scat(&mut lv, b"- (sem iGPU)\0");
+                }
+                trixie_irongfx::fx_text_scaled(&mut fxs, lx, ry, b"Memoria dedicada\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, lx + colw, ry, &lv, COL_TEXT, bg);
+                ry += 20;
+                lv = [0u8; 64];
+                if r_stolen_mb != 0 {
+                    u2s(r_stolen_mb as u32, &mut nb3);
+                    scat(&mut lv, &nb3);
+                    scat(&mut lv, b" MiB\0");
+                } else {
+                    scat(&mut lv, b"-\0");
+                }
+                trixie_irongfx::fx_text_scaled(&mut fxs, lx, ry, b"Memoria compartilhada\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, lx + colw, ry, &lv, COL_TEXT, bg);
+                // direita: Driver / API / Aceleracao 2D+3D / Filas
+                let mut ry2 = dyy;
                 let drv: &[u8] = if caps.engines & 1 != 0 {
                     b"igpu (Intel, BCS)\0"
                 } else if gpu_model.windows(5).any(|w| w == b"Bochs") {
@@ -1097,30 +1207,34 @@ pub extern "C" fn _start() -> ! {
                 } else {
                     b"software (CPU)\0"
                 };
-                ui_kv(&mut fxs, CX0, cw, ry, b"Driver\0", drv, 24);
-                ry += 21;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
-                let (a2d_label, a2d_col): (&[u8], u32) =
-                    if caps.engines & 1 != 0 {
-                        if rt_gpu { (b"ativa (BCS+fence)\0", COL_GREEN) }
-                        else { (b"disponivel (BCS+fence)\0", COL_GREEN) }
-                    } else {
-                        (b"nao disponivel (CPU)\0", COL_DIM)
-                    };
-                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, ry + 3, b"Aceleracao 2D\0".as_ptr(), COL_TEXT, COL_CARD, 1);
-                ui_val(&mut fxs, CX0 + cw - 20, ry + 3, a2d_label, a2d_col, COL_CARD);
-                ry += 21;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
-                let (a3d_label, a3d_col): (&[u8], u32) =
-                    if caps.engines & 2 != 0 {
-                        (b"ativa (RCS)\0", COL_GREEN)
-                    } else {
-                        (b"reservado (RCS futuro)\0", COL_DIM)
-                    };
-                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, ry + 3, b"Aceleracao 3D\0".as_ptr(), COL_TEXT, COL_CARD, 1);
-                ui_val(&mut fxs, CX0 + cw - 20, ry + 3, a3d_label, a3d_col, COL_CARD);
-                ry += 21;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
+                trixie_irongfx::fx_text_scaled(&mut fxs, rx, ry2, b"Driver\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, rx + colw, ry2, drv, COL_TEXT, bg);
+                ry2 += 20;
+                let mut ln = [0u8; 64];
+                scat(&mut ln, b"IronGFX \0");
+                u2s(caps.abi_major as u32, &mut nb3); scat(&mut ln, &nb3);
+                scat(&mut ln, b".\0");
+                u2s(caps.abi_minor as u32, &mut nb3); scat(&mut ln, &nb3);
+                trixie_irongfx::fx_text_scaled(&mut fxs, rx, ry2, b"API grafica\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, rx + colw, ry2, &ln, COL_TEXT, bg);
+                ry2 += 20;
+                let (a2d_label, a2d_col): (&[u8], u32) = if caps.engines & 1 != 0 {
+                    if rt_gpu { (b"ativa (BCS+fence)\0", COL_GREEN) }
+                    else { (b"disponivel (BCS+fence)\0", COL_GREEN) }
+                } else {
+                    (b"nao disponivel (CPU)\0", COL_DIM)
+                };
+                trixie_irongfx::fx_text_scaled(&mut fxs, rx, ry2, b"Aceleracao 2D\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, rx + colw, ry2, a2d_label, a2d_col, bg);
+                ry2 += 20;
+                let (a3d_label, a3d_col): (&[u8], u32) = if caps.engines & 2 != 0 {
+                    (b"ativa (RCS)\0", COL_GREEN)
+                } else {
+                    (b"reservado (RCS futuro)\0", COL_DIM)
+                };
+                trixie_irongfx::fx_text_scaled(&mut fxs, rx, ry2, b"Aceleracao 3D\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, rx + colw, ry2, a3d_label, a3d_col, bg);
+                ry2 += 20;
                 let fmts: &[u8] = if caps.formats & 4 != 0 {
                     b"ARGB/RGB/DEPTH24\0"
                 } else if caps.formats & 2 != 0 {
@@ -1128,81 +1242,97 @@ pub extern "C" fn _start() -> ! {
                 } else {
                     b"-\0"
                 };
-                lv = [0u8; 96];
-                u2s(caps.max_queues as u32, &mut nb);
-                scat(&mut lv, &nb);
+                lv = [0u8; 64];
+                u2s(caps.max_queues as u32, &mut nb3);
+                scat(&mut lv, &nb3);
                 scat(&mut lv, b" - \0");
                 scat(&mut lv, fmts);
-                ui_kv(&mut fxs, CX0, cw, ry, b"Filas / formatos\0", &lv, 24);
+                trixie_irongfx::fx_text_scaled(&mut fxs, rx, ry2, b"Filas / formatos\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, rx + colw, ry2, &lv, COL_TEXT, bg);
             }
 
             if tab == 0 {
-                trixie_irongfx::fx_text_scaled(&mut fxs, CX0, 52, cpu_model.as_ptr(), COL_DIM, bg, 1);
-                // Card geral (padrao Win11): % total + grafico de utilizacao
-                ui_card(&mut fxs, CX0, CARD_Y, cw, 124);
+                // CPU (referencia: Desempenho do Windows 11): modelo no
+                // canto superior direito, rotulos de utilizacao, grade
+                // de graficos por processador logico como area principal
+                // e resumo (utilizacao/processos/uptime) embaixo.
+                ui_val(&mut fxs, CX0 + cw, HEAD_Y + 10, &cpu_model, COL_DIM, bg);
+                trixie_irongfx::fx_text_scaled(&mut fxs, CX0, 56, b"% Utilizacao\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, CX0 + cw, 56, b"100%\0", COL_DIM, bg);
+                let show_cores = if ncpus < 16 { ncpus } else { 16 };
+                let cells = if show_cores < 1 { 1 } else { show_cores };
+                let mut cols = if cells < 4 { cells } else { 4 };
+                let mut bw = (cw - (cols - 1) * 8) / cols;
+                while cols > 1 && bw < 90 {
+                    cols -= 1;
+                    bw = (cw - (cols - 1) * 8) / cols;
+                }
+                let rows = (cells + cols - 1) / cols;
+                let grid_y = 76i32;
+                let grid_bottom = h - 96;
+                let avail_h = grid_bottom - grid_y;
+                let mut box_h = if rows > 0 { avail_h / rows - 8 } else { 72 };
+                if box_h > 104 { box_h = 104; }
+                if box_h < 48 { box_h = 48; }
+                for i in 0..cells {
+                    let bx = CX0 + (i % cols) * (bw + 8);
+                    let by = grid_y + (i / cols) * (box_h + 8);
+                    if by + box_h > grid_bottom + 8 {
+                        break;
+                    }
+                    // Caixa sem rotulo (como no Windows 11): o grafico
+                    // preenche o quadro; a informacao de nucleo fica no
+                    // resumo inferior e na sidebar.
+                    ui_card(&mut fxs, bx, by, bw, box_h);
+                    graph(&mut fxs, bx + 6, by + 6, bw - 12, box_h - 12, &hist_core[i as usize], hist_n, COL_ACCENT);
+                }
+                // resumo inferior estilo Windows: utilizacao/processos/uptime
+                let sy = grid_bottom + 10;
                 let mut lb = [0u8; 48];
+                trixie_irongfx::fx_text_scaled(&mut fxs, CX0, sy, b"Utilizacao\0".as_ptr(), COL_DIM, bg, 1);
                 u2s(total_pct as u32, &mut nb);
                 scat(&mut lb, &nb);
                 scat(&mut lb, b"%\0");
-                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, CARD_Y + 14, lb.as_ptr(), COL_TEXT, COL_CARD, 2);
-                graph(&mut fxs, CX0 + 20, CARD_Y + 48, cw - 40, 64, &hist_cpu, hist_n, COL_ACCENT);
-                // Card de detalhes da CPU
-                let dy0 = CARD_Y + 124 + 10;
-                ui_card(&mut fxs, CX0, dy0, cw, 106);
-                let mut ry = dy0 + 8;
-                ui_kv(&mut fxs, CX0, cw, ry, b"Modelo\0", &cpu_model, 24);
-                ry += 36;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
-                let mut lv = [0u8; 48];
-                u2s(if ncpus > 0 { ncpus as u32 } else { 0 }, &mut nb);
-                scat(&mut lv, &nb);
-                ui_kv(&mut fxs, CX0, cw, ry, b"Nucleos logicos\0", &lv, 24);
-                ry += 36;
-                ui_sep(&mut fxs, CX0 + 16, ry - 1, cw - 32);
-                let mut tb2 = [0u8; 16];
-                fmt_time((sys_ticks() as u64).wrapping_mul(2), &mut tb2);
-                ui_kv(&mut fxs, CX0, cw, ry, b"Tempo de atividade\0", &tb2, 24);
-                // Utilizacao por nucleo: um mini-grafico por CPU (grid
-                // de 4 colunas, como antes do redesenho — comportamento
-                // preservado; em hardware real com 4 CPUs sao 4 graficos).
-                let show_cores = if ncpus < 16 { ncpus } else { 16 };
-                let mut y = dy0 + 106 + 10;
-                trixie_irongfx::fx_text_scaled(&mut fxs, CX0, y, b"Por nucleo\0".as_ptr(), COL_TEXT2, bg, 1);
-                y += 18;
+                trixie_irongfx::fx_text_scaled(&mut fxs, CX0, sy + 18, lb.as_ptr(), COL_TEXT, bg, 2);
+                let px2 = CX0 + 130;
+                trixie_irongfx::fx_text_scaled(&mut fxs, px2, sy, b"Processos\0".as_ptr(), COL_DIM, bg, 1);
+                lb = [0u8; 48];
+                u2s(nproc as u32, &mut nb);
+                scat(&mut lb, &nb);
+                trixie_irongfx::fx_text_scaled(&mut fxs, px2, sy + 18, lb.as_ptr(), COL_TEXT, bg, 2);
+                let px3 = CX0 + 260;
+                trixie_irongfx::fx_text_scaled(&mut fxs, px3, sy, b"Tempo de atividade\0".as_ptr(), COL_DIM, bg, 1);
                 {
-                    let cells = show_cores;
-                    let mut cols = if cells < 4 { cells } else { 4 };
-                    if cols < 1 { cols = 1; }
-                    let avail = cw;
-                    let mut bw = (avail - (cols - 1) * 8) / cols;
-                    if bw < 90 { bw = 90; }
-                    while cols > 1 && bw < 90 {
-                        cols -= 1;
-                        bw = (avail - (cols - 1) * 8) / cols;
-                        if bw < 90 { bw = 90; }
-                    }
-                    for i in 0..cells {
-                        let bx = CX0 + (i % cols) * (bw + 8);
-                        let by = y + (i / cols) * 92;
-                        if by + 84 > h - 4 {
-                            break;
-                        }
-                        ui_card(&mut fxs, bx, by, bw, 84);
-                        let mut lb2 = [0u8; 32];
-                        let mut nb2 = [0u8; 12];
-                        scat(&mut lb2, b"CPU \0");
-                        u2s(i as u32, &mut nb2);
-                        scat(&mut lb2, &nb2);
-                        scat(&mut lb2, b"  \0");
-                        u2s(pcts[i as usize] as u32, &mut nb2);
-                        scat(&mut lb2, &nb2);
-                        scat(&mut lb2, b"%\0");
-                        trixie_irongfx::fx_text_scaled(&mut fxs, bx + 12, by + 8, lb2.as_ptr(), COL_TEXT, COL_CARD, 1);
-                        graph(&mut fxs, bx + 12, by + 26, bw - 24, 50, &hist_core[i as usize], hist_n, COL_ACCENT);
-                    }
+                    let sec = (sys_ticks() / 100) as u64;
+                    let hh = sec / 3600;
+                    let mm = (sec % 3600) / 60;
+                    let ss = sec % 60;
+                    let mut up = [0u8; 24];
+                    let mut nb4 = [0u8; 12];
+                    u2s(hh as u32, &mut nb4);
+                    scat(&mut up, &nb4);
+                    scat(&mut up, b":\0");
+                    let mut p2 = [0u8; 4];
+                    pad2(mm as u32, &mut p2);
+                    scat(&mut up, &p2);
+                    scat(&mut up, b":\0");
+                    pad2(ss as u32, &mut p2);
+                    scat(&mut up, &p2);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, px3, sy + 18, up.as_ptr(), COL_TEXT, bg, 2);
+                }
+                // detalhes a direita (uma linha, abaixo dos valores grandes)
+                {
+                    let mut dv = [0u8; 64];
+                    let mut nb5 = [0u8; 12];
+                    u2s(if ncpus > 0 { ncpus as u32 } else { 0 }, &mut nb5);
+                    scat(&mut dv, &nb5);
+                    scat(&mut dv, b" nucleo(s) - \0");
+                    u2s(if ncpus > 0 { ncpus as u32 } else { 0 }, &mut nb5);
+                    scat(&mut dv, &nb5);
+                    scat(&mut dv, b" proc. logicos\0");
+                    ui_val(&mut fxs, CX0 + cw, sy + 52, &dv, COL_DIM, bg);
                 }
             }
-
             if tab == 3 {
                 let (mut nuser, mut nkern) = (0i32, 0i32);
                 for i in 0..nproc as usize {
@@ -1228,6 +1358,14 @@ pub extern "C" fn _start() -> ! {
                 scat(&mut lb, if sort_mem { b"Tarefas por memoria\0" } else { b"Tarefas por CPU\0" });
                 scat(&mut lb, b"  [m]ordem [k]kernel: \0");
                 scat(&mut lb, if show_kernel { b"mostrando\0" } else { b"oculto\0" });
+                {
+                    let maxc = ((cw - 166) / 8).max(10);
+                    if slen(&lb) > maxc {
+                        lb[(maxc - 2) as usize] = b'.';
+                        lb[(maxc - 1) as usize] = b'.';
+                        lb[maxc as usize] = 0;
+                    }
+                }
                 trixie_irongfx::fx_text_scaled(&mut fxs, CX0, 52, lb.as_ptr(), COL_DIM, bg, 1);
                 // Botao "Finalizar tarefa": primario quando ha selecao
                 // valida (tarefa de usuario), desabilitado caso contrario.
@@ -1265,10 +1403,10 @@ pub extern "C" fn _start() -> ! {
                 ui_card(&mut fxs, CX0, CARD_Y, cw, cardh);
                 let pid_x = CX0 + 20;
                 let name_x = CX0 + 72;
-                let cpu_x = CX0 + cw - 360;
-                let mem_x = CX0 + cw - 264;
-                let state_x = CX0 + cw - 152;
-                let time_x = CX0 + cw - 92;
+                let cpu_x = (name_x + 104).max(CX0 + cw - 300);
+                let mem_x = cpu_x + 64;
+                let state_x = mem_x + 104;
+                let time_x = state_x + 64;
                 let name_maxc = ((cpu_x - name_x) / 8).max(8);
                 let mut y = CARD_Y + 10;
                 trixie_irongfx::fx_text_scaled(&mut fxs, pid_x, y, b"PID\0".as_ptr(), COL_DIM, COL_CARD, 1);
