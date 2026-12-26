@@ -1875,6 +1875,22 @@ pub extern "C" fn _start() -> ! {
                             ndmg += 1;
                         }
                     }
+                    if vol_menu_open && ndmg < 20 {
+                        // Menu de volume inteiro no dano: sem isto a
+                        // faixa de hover das linhas so' e' repintada sob
+                        // o caminho do cursor — sobrava borrao ao tirar
+                        // o mouse (mesma classe do bug da titlebar).
+                        let x0 = w_scr - txsell::VOL_MENU_DX;
+                        let y0 = TOPBAR_H + 2;
+                        let mut x1 = x0 + txsell::VOL_MENU_W;
+                        let mut y1 = y0 + txsell::VOL_MENU_H;
+                        if x1 > w_scr { x1 = w_scr; }
+                        if y1 > h_scr { y1 = h_scr; }
+                        if x1 > x0 && y1 > y0 && x0 >= 0 {
+                            dmg_rects[ndmg] = [x0, y0, x1 - x0, y1 - y0];
+                            ndmg += 1;
+                        }
+                    }
                     if sec_changed && ndmg < 20 {
                         dmg_rects[ndmg] = [w_scr - 96, 0, 96, TOPBAR_H + 2];
                         ndmg += 1;

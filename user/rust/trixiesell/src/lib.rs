@@ -237,9 +237,9 @@ pub fn draw_topbar(desk: &mut FxSurface, w_scr: i32, clk: &[u8; 6], net_online: 
         trixie_irongfx::fx_fill_gradient_v(desk, 0, 0, w_scr, TOPBAR_H, 0x181C26, 0x0F121A);
         trixie_irongfx::fx_fill(desk, 0, 0, w_scr, 1, 0x3A4A5A);
         trixie_irongfx::fx_fill(desk, 0, TOPBAR_H - 1, w_scr, 1, 0x2A3444);
-        put_str_shadow(desk, 14, 4, b"TrixieOS\0".as_ptr(), 0xF2F5F8, 0x000000);
+        put_str_shadow(desk, 14, 4, b"TrixieOS\0".as_ptr(), 0xF2F5F8, 0x151922);
         fill_rounded(desk, w_scr - 74, 3, 66, TOPBAR_H - 6, 6, 0x0C0E14);
-        put_str_shadow(desk, w_scr - 62, 4, clk.as_ptr(), 0xE8EEF7, 0x000000);
+        put_str_shadow(desk, w_scr - 62, 4, clk.as_ptr(), 0xE8EEF7, 0x0C0E14);
         draw_net_icon(desk, w_scr, net_online, net_connecting);
     }
 }
@@ -360,13 +360,14 @@ pub fn draw_volume_menu(
         trixie_irongfx::fx_fill_gradient_v(desk, x + 1, y + 1, VOL_MENU_W - 2, VOL_MENU_H, 0x2A3444, 0x141821);
         fill_rounded(desk, x, y, VOL_MENU_W, VOL_MENU_H, 12, 0x0A0C10);
         trixie_irongfx::fx_fill(desk, x, y, VOL_MENU_W, 1, 0x3A4A5A);
-        /* Cabecalho: "Volume" + valor ou "Mudo" */
-        put_str_shadow(desk, sx, y + 10, b"Volume\0".as_ptr(), 0xE8EEF7, 0x000000);
+        /* Cabecalho: "Volume" + valor ou "Mudo" (bg = fundo real do
+         * menu — passar preto pintava caixas atras de cada glifo) */
+        put_str_shadow(desk, sx, y + 10, b"Volume\0".as_ptr(), 0xE8EEF7, 0x0A0C10);
         if muted {
-            put_str_shadow(desk, x + VOL_MENU_W - 56, y + 10, b"Mudo\0".as_ptr(), 0xFF5A5A, 0x000000);
+            put_str_shadow(desk, x + VOL_MENU_W - 56, y + 10, b"Mudo\0".as_ptr(), 0xFF5A5A, 0x0A0C10);
         } else {
-            let ex = put_num(desk, x + VOL_MENU_W - 56, y + 10, volume as u32, 0x6AA0FF, 0x000000);
-            put_str(desk, ex, y + 10, b"%\0".as_ptr(), 0x6AA0FF, 0x000000);
+            let ex = put_num(desk, x + VOL_MENU_W - 56, y + 10, volume as u32, 0x6AA0FF, 0x0A0C10);
+            put_str(desk, ex, y + 10, b"%\0".as_ptr(), 0x6AA0FF, 0x0A0C10);
         }
         /* Slider: trilho escuro + preenchimento azul + knob claro */
         fill_rounded(desk, sx, sy, sw, 8, 4, 0x0C0E14);
@@ -385,10 +386,11 @@ pub fn draw_volume_menu(
         let mfg: u32 = if muted { 0xFF5A5A } else { 0xE8EEF7 };
         trixie_irongfx::fx_fill(desk, sx + 4, ry + 10, 3, 5, mfg);
         trixie_irongfx::fx_fill(desk, sx + 7, ry + 8, 2, 9, mfg);
+        let mbg: u32 = if hov { 0x1A2230 } else { 0x0A0C10 };
         if muted {
-            put_str_shadow(desk, sx + 16, ry + 6, b"Ativar som\0".as_ptr(), 0xE8EEF7, 0x000000);
+            put_str_shadow(desk, sx + 16, ry + 6, b"Ativar som\0".as_ptr(), 0xE8EEF7, mbg);
         } else {
-            put_str_shadow(desk, sx + 16, ry + 6, b"Silenciar\0".as_ptr(), 0xE8EEF7, 0x000000);
+            put_str_shadow(desk, sx + 16, ry + 6, b"Silenciar\0".as_ptr(), 0xE8EEF7, mbg);
         }
         /* Linha de saida (estilo Windows): clique alterna o dispositivo
          * — TODO: lista popup quando o audio core enumerar endpoints. */
@@ -405,7 +407,7 @@ pub fn draw_volume_menu(
         } else {
             dev_name
         };
-        put_str_shadow(desk, sx + 16, dy + 6, nm.as_ptr(), 0xE8EEF7, 0x000000);
+        put_str_shadow(desk, sx + 16, dy + 6, nm.as_ptr(), 0xE8EEF7, if hovd { 0x1A2230 } else { 0x0A0C10 });
         /* Seta (chevron) a direita */
         let chx = x + VOL_MENU_W - 18;
         let chy = dy + 9;
@@ -428,7 +430,7 @@ pub fn draw_drive_icon(desk: &mut FxSurface, i: i32, w_scr: i32, size_str: &[u8]
         trixie_irongfx::fx_fill(desk, x + 12, y + 16, 6, 2, 0x2A3444);
         fill_rounded(desk, x + 28, y + 10, 22, 6, 3, 0x0C0E14);
         trixie_irongfx::fx_fill(desk, x + 28, y + 10, 16, 6, 0x34C759);
-        put_str_shadow(desk, x + 28, y + 20, size_str.as_ptr(), 0xE8EEF7, 0x000000);
+        put_str_shadow(desk, x + 28, y + 20, size_str.as_ptr(), 0xE8EEF7, 0x161A22);
         fill_rounded(desk, x + 44, y + 10, 6, 6, 3, 0x34C759);
         trixie_irongfx::fx_fill(desk, x + 45, y + 11, 4, 1, 0xFFFFFF);
     }
@@ -509,7 +511,7 @@ pub fn draw_window_chrome(
         trixie_irongfx::fx_fill(desk, wx, wy, ww, 32, tb);
         trixie_irongfx::fx_fill(desk, wx, wy + 31, ww, 1, if focused { 0x3A3A44 } else { 0x2E2E35 });
         let tfg = if focused { 0xF2F5F8 } else { 0x8A8F98 };
-        put_str_shadow(desk, wx + 68, wy + 8, title, tfg, 0x000000);
+        put_str_shadow(desk, wx + 68, wy + 8, title, tfg, tb);
         // Botoes (canto esquerdo): fechar, minimizar, maximizar
         let btn_y = wy + 9;
         let bg = if hover_btn == 0 { 0xFF6B6B } else { 0xFF5F57 };
@@ -616,7 +618,7 @@ pub fn draw_menu(desk: &mut FxSurface, apps: &[MenuItem], mx: i32, my: i32) {
                     put_str(desk, 26, iy + 9, ini.as_ptr(), 0xFFFFFF, MTILE[(i & 3) as usize]);
                 }
             }
-            put_str_shadow(desk, 56, iy + 9, label.as_ptr(), if item_hover { 0xFFFFFF } else { 0xE8EEF7 }, 0x000000);
+            put_str_shadow(desk, 56, iy + 9, label.as_ptr(), if item_hover { 0xFFFFFF } else { 0xE8EEF7 }, if item_hover { 0x141821 } else { 0x0A0C10 });
         }
     }
 }
