@@ -16,6 +16,7 @@ fn panic_handler(_info: &PanicInfo) -> ! {
 
 mod acpi;
 mod app;
+mod audio;
 mod blk;
 mod console;
 mod driver;

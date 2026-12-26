@@ -1,0 +1,145 @@
+//! Audio core: estado de volume/mudo + registro de dispositivos de
+//! saida RECONHECIDOS. Drivers .drv (HDA/AC'97/HDMI...) se registram
+//! via KernelApi (audio_register/audio_add_device, ABI 3) e os
+//! dispositivos aparecem AUTOMATICAMENTE no menu de volume da topbar
+//! conforme o reconhecimento (ex.: "Alto-falantes (HDA)", "HDMI
+//! Audio") — o userland nao hardcode nada, so' consulta (syscalls
+//! 136-143). Sem driver: core de estado (UI funciona, ops no-op).
+//! Spec completa: docs/DriverAudio.md.
+
+use crate::console;
+
+pub const AUDIO_MAX_DEVS: usize = 8;
+pub const AUDIO_DEV_NAME_MAX: usize = 40;
+
+static mut VOL: i32 = 70;
+static mut MUTED: bool = false;
+static mut CUR_DEV: i32 = 0;
+static mut NDEVS: i32 = 0;
+static mut DEV_NAMES: [[u8; AUDIO_DEV_NAME_MAX]; AUDIO_MAX_DEVS] =
+    [[0u8; AUDIO_DEV_NAME_MAX]; AUDIO_MAX_DEVS];
+
+/// Ops exportadas pelo .drv registrado (tabela de usize, mesmo
+/// contrato de exports do net): [0]=init [1]=set_volume [2]=set_mute
+/// [3]=set_device. Um driver ativo por enquanto; varios dispositivos
+/// podem vir do mesmo driver (ex.: HDA com saida analogica + HDMI).
+static mut AUDIO_OPS: [usize; 4] = [0; 4];
+static mut DRV_REGISTERED: bool = false;
+
+fn call_op(idx: usize, arg: i32) {
+    unsafe {
+        if DRV_REGISTERED && AUDIO_OPS[idx] != 0 {
+            let f: unsafe extern "C" fn(i32) -> i32 = core::mem::transmute(AUDIO_OPS[idx]);
+            f(arg);
+        }
+    }
+}
+
+/// O .drv chama via KernelApi.audio_register: registra a tabela de
+/// ops (4 ponteiros de funcao C). Retorna 0 ok / -1 nulo.
+pub fn api_audio_register(exports: *const usize) -> i32 {
+    unsafe {
+        if exports.is_null() {
+            return -1;
+        }
+        for i in 0..4 {
+            AUDIO_OPS[i] = *exports.add(i);
+        }
+        DRV_REGISTERED = true;
+        console::write_cstr(b"[KLOG] audio: driver registrado\n\0".as_ptr());
+        0
+    }
+}
+
+/// O .drv chama via KernelApi.audio_add_device ao RECONHECER uma saida
+/// no hardware (nome NUL-terminado, len = sem o NUL). O dispositivo
+/// entra na lista dinâmica que o menu de volume consulta — aparece
+/// automaticamente, como no Windows. Retorna o indice ou -1.
+pub fn api_audio_add_device(name: *const u8, len: i32) -> i32 {
+    unsafe {
+        if name.is_null() || len <= 0 || len >= AUDIO_DEV_NAME_MAX as i32 {
+            return -1;
+        }
+        if NDEVS >= AUDIO_MAX_DEVS as i32 {
+            return -1;
+        }
+        let i = NDEVS;
+        NDEVS += 1;
+        let mut k = 0i32;
+        while k < len {
+            DEV_NAMES[i as usize][k as usize] = *name.add(k as usize);
+            k += 1;
+        }
+        DEV_NAMES[i as usize][k as usize] = 0;
+        console::write_cstr(b"[KLOG] audio: dispositivo ".as_ptr());
+        console::write_cstr(DEV_NAMES[i as usize].as_ptr());
+        console::write_cstr(b"\n\0".as_ptr());
+        i
+    }
+}
+
+/// Define o volume (0-100, clamp) e repassa ao driver .drv.
+pub unsafe fn audio_set_volume(v: i32) -> i32 {
+    let vv = if v < 0 { 0 } else if v > 100 { 100 } else { v };
+    VOL = vv;
+    call_op(1, vv);
+    0
+}
+
+pub unsafe fn audio_get_volume() -> i32 {
+    VOL
+}
+
+/// m != 0 silencia; repassa ao driver.
+pub unsafe fn audio_set_mute(m: bool) -> i32 {
+    MUTED = m;
+    call_op(2, m as i32);
+    0
+}
+
+pub unsafe fn audio_get_mute() -> i32 {
+    if MUTED {
+        1
+    } else {
+        0
+    }
+}
+
+/// Seleciona a saida de audio (indice 0..ndevices-1); repassa ao driver.
+pub unsafe fn audio_set_device(d: i32) -> i32 {
+    if d < 0 || d >= NDEVS {
+        return -1;
+    }
+    CUR_DEV = d;
+    call_op(3, d);
+    0
+}
+
+pub unsafe fn audio_get_device() -> i32 {
+    if NDEVS == 0 {
+        0
+    } else {
+        CUR_DEV
+    }
+}
+
+/// Quantos dispositivos de saida foram reconhecidos.
+pub unsafe fn audio_get_ndevices() -> i32 {
+    NDEVS
+}
+
+/// Copia o nome do dispositivo atual em out (NUL-terminado); retorna
+/// os bytes copiados (0 = sem dispositivos).
+pub unsafe fn audio_get_devname(out: *mut u8, max: i32) -> i32 {
+    if out.is_null() || max <= 0 || CUR_DEV < 0 || CUR_DEV >= NDEVS {
+        return 0;
+    }
+    let src = &DEV_NAMES[CUR_DEV as usize];
+    let mut n = 0i32;
+    while n < max - 1 && src[n as usize] != 0 {
+        *out.add(n as usize) = src[n as usize];
+        n += 1;
+    }
+    *out.add(n as usize) = 0;
+    n
+}

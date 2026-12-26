@@ -76,6 +76,13 @@ struct KernelApi {
     igpu_report_blt: usize,
     net_register: usize,
     abi_version: usize,
+    /* ABI 3 (append-only — campos novos no FIM, offsets antigos
+     * intactos p/ modulos existentes): audio core. O .drv registra
+     * a tabela de ops (audio_register) e adiciona dispositivos de
+     * saida reconhecidos (audio_add_device) — a lista e dinâmica e
+     * aparece sozinha no menu de volume (syscalls 136-143). */
+    audio_register: usize,
+    audio_add_device: usize,
 }
 
 static mut G_API: KernelApi = KernelApi {
@@ -96,6 +103,8 @@ static mut G_API: KernelApi = KernelApi {
     igpu_report_blt: 0,
     net_register: 0,
     abi_version: 0,
+    audio_register: 0,
+    audio_add_device: 0,
 };
 
 extern "C" {
@@ -171,6 +180,12 @@ extern "C" fn api_igpu_report_blt(ok: i32) {
 extern "C" fn api_net_register(t: *const u8) {
     unsafe { net_module_register(t) }
 }
+extern "C" fn api_audio_register(t: *const usize) -> i32 {
+    unsafe { crate::audio::api_audio_register(t) }
+}
+extern "C" fn api_audio_add_device(name: *const u8, len: i32) -> i32 {
+    unsafe { crate::audio::api_audio_add_device(name, len) }
+}
 
 fn kernel_api_init() {
     unsafe {
@@ -190,7 +205,9 @@ fn kernel_api_init() {
         G_API.igpu_register = api_igpu_register as usize;
         G_API.igpu_report_blt = api_igpu_report_blt as usize;
         G_API.net_register = api_net_register as usize;
-        G_API.abi_version = 2;
+        G_API.audio_register = api_audio_register as usize;
+        G_API.audio_add_device = api_audio_add_device as usize;
+        G_API.abi_version = 3;
     }
 }
 

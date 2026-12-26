@@ -3555,6 +3555,49 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 unsafe { core::ptr::copy_nonoverlapping(msg.as_ptr(), out, 6) };
                 1
             }
+            // ---- Audio core (docs/DriverAudio.md) ----
+            // Dispositivos de saida sao dinamicos: drivers .drv os
+            // registram via KernelApi.audio_add_device ao reconhecer
+            // hardware e aparecem sozinhos no menu de volume.
+            136 => {
+                // audio_set_volume(v): 0-100 (clamp); repassa ao .drv.
+                crate::audio::audio_set_volume((*f).rdi as i32) as u64
+            }
+            137 => {
+                // audio_get_volume() -> 0-100 (default 70)
+                crate::audio::audio_get_volume() as u64
+            }
+            138 => {
+                // audio_set_mute(m): m != 0 silencia; repassa ao .drv.
+                crate::audio::audio_set_mute((*f).rdi as i32 != 0) as u64
+            }
+            139 => {
+                // audio_get_mute() -> 0/1
+                crate::audio::audio_get_mute() as u64
+            }
+            140 => {
+                // audio_set_device(idx): seleciona saida (0..ndev-1).
+                crate::audio::audio_set_device((*f).rdi as i32) as u64
+            }
+            141 => {
+                // audio_get_device() -> idx atual
+                crate::audio::audio_get_device() as u64
+            }
+            142 => {
+                // audio_get_ndevices() -> dispositivos reconhecidos
+                crate::audio::audio_get_ndevices() as u64
+            }
+            143 => {
+                // audio_get_devname(out, max): copia o nome atual
+                // (NUL-terminado); -> bytes copiados (0 = nenhum).
+                let out = (*f).rdi as *mut u8;
+                let max = (*f).rsi as i32;
+                if out.is_null() {
+                    return u64::MAX;
+                }
+                touch_user_range(out as u64, max as u64);
+                crate::audio::audio_get_devname(out, max) as u64
+            }
             _ => {
                 serial::swrite(b"[KLOG] unknown syscall\n\0".as_ptr());
                 u64::MAX
