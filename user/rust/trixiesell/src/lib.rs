@@ -275,11 +275,10 @@ pub const VOL_MENU_H: i32 = 122;
 pub const VOL_MENU_DX: i32 = 222; // menu: x0 = w_scr - 222, y0 = TOPBAR_H+2
 pub const VOL_SLIDER_W: i32 = VOL_MENU_W - 32; // trilho: x0+16 .. x0+184
 
-/// Dispositivos de saida de audio (nomes PROVISORIOS — TODO audio:
-/// a enumeracao vira do audio core quando os drivers .drv existirem;
-/// HDA e AC'97 podem expor cada um uma saida, como no Windows).
-pub static VOL_DEVS: [&[u8]; 2] = [b"Alto-falantes\0", b"Headset\0"];
-pub const VOL_NDEVS: usize = 2;
+/* Nomes dos dispositivos de saida vem do AUDIO CORE (kernel, syscall
+ * 143): a lista e DINAMICA — drivers .drv (HDA/AC'97/HDMI...)
+ * reconhecem o hardware e os dispositivos aparecem sozinhos no menu,
+ * como no Windows ("Alto-falantes (HDA)", "HDMI Audio", etc.). */
 
 /// Digitos como literais ESTATICOS (padrao provado neste crate: o
 /// otimizador eliminava montagem em buffer de pilha).
@@ -347,7 +346,7 @@ pub fn draw_volume_menu(
     w_scr: i32,
     volume: i32,
     muted: bool,
-    dev: i32,
+    dev_name: &[u8],
     mx: i32,
     my: i32,
 ) {
@@ -401,14 +400,12 @@ pub fn draw_volume_menu(
         let dfg: u32 = 0x6AA0FF;
         trixie_irongfx::fx_fill(desk, sx + 4, dy + 10, 3, 5, dfg);
         trixie_irongfx::fx_fill(desk, sx + 7, dy + 8, 2, 9, dfg);
-        put_str_shadow(
-            desk,
-            sx + 16,
-            dy + 6,
-            VOL_DEVS[(dev as usize) % VOL_NDEVS].as_ptr(),
-            0xE8EEF7,
-            0x000000,
-        );
+        let nm: &[u8] = if dev_name.is_empty() {
+            b"Nenhum dispositivo\0"
+        } else {
+            dev_name
+        };
+        put_str_shadow(desk, sx + 16, dy + 6, nm.as_ptr(), 0xE8EEF7, 0x000000);
         /* Seta (chevron) a direita */
         let chx = x + VOL_MENU_W - 18;
         let chy = dy + 9;

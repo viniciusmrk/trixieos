@@ -1133,16 +1133,23 @@ pub extern "C" fn _start() -> ! {
                             if v != vol {
                                 vol = v;
                                 last_mx = -999;
-                                /* TODO audio: audio_set_volume(v) */
+                                sc(136, v as i64, 0, 0, 0, 0, 0); /* audio core */
                             }
                         } else if a1 == 3 {
                             muted = !muted;
                             last_mx = -999;
-                            /* TODO audio: audio_set_mute(muted) */
+                            sc(138, muted as i64, 0, 0, 0, 0, 0); /* audio core */
                         } else if a1 == 4 {
-                            vol_dev = (vol_dev + 1) % txsell::VOL_NDEVS as i32;
-                            last_mx = -999;
-                            /* TODO audio: audio_set_device(vol_dev) */
+                            /* Alterna as saidas RECONHECIDAS — lista
+                             * dinamica do audio core (syscalls 140/142):
+                             * dispositivos aparecem sozinhos conforme os
+                             * drivers .drv reconhecem o hardware. */
+                            let nd = sc(142, 0, 0, 0, 0, 0, 0);
+                            if nd > 0 {
+                                vol_dev = (vol_dev + 1) % nd as i32;
+                                sc(140, vol_dev as i64, 0, 0, 0, 0, 0);
+                                last_mx = -999;
+                            }
                         }
                     }
                 } else if SHELL_DOCK_OK && sys_ticks() - SHELL_LAST_HB > 1000 {
@@ -2071,8 +2078,14 @@ pub extern "C" fn _start() -> ! {
 
                 if vol_menu_open {
                     /* Menu de volume (mesma semantica do menu iniciar:
-                     * desenhado enquanto aberto; estado vem do shell). */
-                    txsell::draw_volume_menu(&mut desk, w_scr, vol, muted, vol_dev, mx, my);
+                     * desenhado enquanto aberto; estado vem do shell).
+                     * Nome do dispositivo vem do audio core (syscall
+                     * 143 — lista dinamica: dispositivos aparecem
+                     * conforme os drivers .drv reconhecem hardware). */
+                    let mut nm = [0u8; 48];
+                    let nl = sc(143, nm.as_mut_ptr() as i64, 47, 0, 0, 0, 0);
+                    let name: &[u8] = if nl > 0 { &nm[..nl as usize] } else { &[] };
+                    txsell::draw_volume_menu(&mut desk, w_scr, vol, muted, name, mx, my);
                 }
 
                 if damage_only {

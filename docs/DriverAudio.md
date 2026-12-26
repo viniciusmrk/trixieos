@@ -217,4 +217,42 @@ Fase 1: áudio core (audio_open, audio_write, audio_close). Fase 2: driver HDA (
 
 AUDIO-1: dois drivers de áudio (High-Definition-Audio.drv e AC'97-universal.drv). AUDIO-2: detecção via PCI (class 0x04, subclass 0x01 ou 0x03). AUDIO-3: interface de áudio core comum. AUDIO-4: HDA implementado primeiro (padrão bem documentado). AUDIO-5: AC'97 implementado depois, com quirks por controlador. AUDIO-6: DMA (BDL) para tocar PCM. AUDIO-7: volume/mute via codec. AUDIO-8: driver manager faz o match PCI e carrega o driver correto. AUDIO-9: userland usa o áudio core sem saber qual driver está por baixo. AUDIO-10: interrupções (ou polling na primeira versão).
 
+## 11. Status da implementação (áudio core — Fase 1 concluída)
+
+O áudio core vive no kernel (`kernel/rust/kbase/src/audio.rs`): estado
+de volume/mudo + registro **dinâmico** de dispositivos de saída
+reconhecidos (até 8, nomes de até 39 bytes + NUL). **Os dispositivos
+aparecem automaticamente conforme o reconhecimento**: cada driver .drv
+registra o que identifica no hardware (ex.: DAC de codec →
+"Alto-falantes (HDA)", pin HDMI → "HDMI Audio") e o menu de volume da
+topbar consulta a lista via syscalls — nada hardcoded no userland,
+como no Windows.
+
+Syscalls (não-gateadas, userspace de confiança):
+
+| # | Syscall | Semântica |
+|---|---------|-----------|
+| 136 | audio_set_volume(v) | 0-100 (clamp); repassa ao .drv registrado |
+| 137 | audio_get_volume() | valor atual (default 70) |
+| 138 | audio_set_mute(m) | m != 0 silencia; repassa ao .drv |
+| 139 | audio_get_mute() | 0/1 |
+| 140 | audio_set_device(idx) | seleciona saída; repassa ao .drv |
+| 141 | audio_get_device() | idx atual |
+| 142 | audio_get_ndevices() | dispositivos reconhecidos |
+| 143 | audio_get_devname(out, max) | copia o nome atual (NUL); -> n bytes |
+
+Integração de drivers (.drv) via KernelApi — **ABI 3 (append-only)**:
+- `audio_register(exports)` — tabela de ops C [init, set_volume,
+  set_mute, set_device]; o core repassa as chamadas ao driver ativo;
+- `audio_add_device(name, len)` — registra uma saída reconhecida e
+  retorna o idx. O dispositivo aparece sozinho no menu de volume.
+
+UI da topbar (ícone + menu com slider/mudo/saída): implementada —
+`CMD_TOPBAR_HINT=4` (a1: 0=fecha, 1=abre, 2=set volume a2=0..100,
+3=mudo, 4=próxima saída). Sem hardware/áudio/drivers no momento, o
+menu mostra "Nenhum dispositivo" — a lista se preenche conforme o
+reconhecimento. Próxima etapa: driver HDA (Fases 2/3: CORB/RIRB,
+codec, widgets, volume/mute via verbs; PCM/DMA depois) e AC'97
+(Fases 4/5).
+
 Fim do documento.
