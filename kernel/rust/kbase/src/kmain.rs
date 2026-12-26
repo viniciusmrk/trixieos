@@ -1049,6 +1049,10 @@ pub extern "C" fn kmain(magic: u32, info_addr: u32) {
         }
         module::module_register_loader(driver::SUB_GPU, Some(igpu_load_module));
         module::module_register_loader(driver::SUB_NET, Some(net_load_module));
+        // audio: loader generico — o .drv (ex.: audiohda) faz o scan PCI
+        // e o registro no audio core dentro do proprio module_entry
+        // (nao ha gerenciador de slots como no net).
+        module::module_register_loader(driver::SUB_AUDIO, Some(module::module_load_path));
         module::module_load_scan(b"/system/driver\0".as_ptr());
         igpu_init(if cmdline_has_token(find_cmdline(info_addr as *const u8), b"igpu_blt=0\0".as_ptr()) { 0 } else { 1 });
         net_init();

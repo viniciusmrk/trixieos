@@ -79,3 +79,4 @@ user/rust/ironui/Cargo.lock
 sdk/drv-example/Cargo.lock
 user/rust/nettest/target/
 user/rust/nettest/Cargo.lock
+kernel/rust/audiohda/target-mod/

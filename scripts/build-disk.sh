@@ -34,6 +34,9 @@ make build/rtl8168.drv
 cp build/rtl8168.drv "$STAGE/system/driver/net/rtl8168.drv"
 make build/ath9k.drv
 cp build/ath9k.drv "$STAGE/system/driver/net/ath9k.drv"
+make build/audiohda.drv
+mkdir -p "$STAGE/system/driver/audio"
+cp build/audiohda.drv "$STAGE/system/driver/audio/audiohda.drv"
 # SDK de driver de terceiro (exemplo do contrato .drv): valida o
 # caminho externo a cada boot; removivel sem efeito.
 (cd sdk/drv-example && ./build.sh >/dev/null 2>&1) \

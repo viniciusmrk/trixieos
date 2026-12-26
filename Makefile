@@ -210,6 +210,18 @@ $(BUILD)/ath9k.elf: $(RS_ATH9K_MOD_LIB)
 $(BUILD)/ath9k.drv: $(BUILD)/ath9k.elf scripts/mk_drv.py | dirs
 	python3 scripts/mk_drv.py $(BUILD)/ath9k.elf $@ ath9k-net
 
+# Driver de audio Intel HD Audio (class 04 sub 03): mesmo contrato .drv.
+RS_HDA_DIR := kernel/rust/audiohda
+RS_HDA_MOD_LIB := $(RS_HDA_DIR)/target-mod/x86_64-unknown-none/release/libtrixie_audiohda.a
+$(RS_HDA_MOD_LIB): $(RS_HDA_DIR)/src/lib.rs $(RS_HDA_DIR)/Cargo.toml
+	cd $(RS_HDA_DIR) && CARGO_TARGET_DIR="$(CURDIR)/$(RS_HDA_DIR)/target-mod" RUSTFLAGS="-C code-model=small -C lto=off" $(CARGO_BIN) build --release --target x86_64-unknown-none
+
+$(BUILD)/audiohda.elf: $(RS_HDA_MOD_LIB)
+	ld --emit-relocs -z noexecstack -Ttext=0x0 -e module_entry --undefined=module_entry -o $@ $(RS_HDA_MOD_LIB)
+
+$(BUILD)/audiohda.drv: $(BUILD)/audiohda.elf scripts/mk_drv.py | dirs
+	python3 scripts/mk_drv.py $(BUILD)/audiohda.elf $@ audiohda-audio
+
 $(KERNEL): $(BUILD)/buildnum.h $(OBJS) $(RS_LIBS) kernel/linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) --start-group $(RS_LIBS) --end-group -o $@
 	@echo "Kernel ELF: $(KERNEL)"

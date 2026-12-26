@@ -1,0 +1,14 @@
+[package]
+name = "trixie-audiohda"
+version = "0.1.0"
+edition = "2021"
+description = "Driver de audio Intel HD Audio (HDA) do TrixieOS em Rust, modulo .drv"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

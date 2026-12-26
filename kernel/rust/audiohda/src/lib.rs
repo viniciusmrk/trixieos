@@ -1,0 +1,709 @@
+//! audiohda.drv — driver de audio Intel HD Audio (HDA) do TrixieOS.
+//!
+//! Milestone 1: RECONHECIMENTO + VOLUME/MUTE (sem streaming PCM ainda —
+//! o dispositivo aparece no menu de volume e os verbs de amp agem no
+//! codec; o som em si vem na fase 2 com BDL/stream descriptors).
+//!
+//! Referencia VERIFICADA em fontes primarias (ver docs/DriverAudio.md):
+//!   - Intel HDA spec via bhyve (usr.sbin/bhyve: pci_hda.c, hdac_reg.h,
+//!     hda_reg.h) e QEMU (hw/audio: intel-hda.c, hda-codec.c,
+//!     intel-hda-defs.h, hda-codec-common.h) + OSDev wiki.
+//!   - CORB (entrada 4B): 31:28 CAD | 27:20 NID | 19:8 verb(12b)+payload
+//!     (7:0)  — ou, para verb 4b (quando (verb & 0x700) != 0x700):
+//!     31:28 CAD | 27:20 NID | 19:16 verb | 15:0 payload(16b).
+//!   - RIRB (entrada 8B): dword+0 = payload da resposta; dword+4 =
+//!     CAD | (nao-solicitado << 4). (QEMU e bhyve identicos.)
+//!   - QEMU processa o CORB SINCRONO no write do CORBWP (intel_hda_
+//!     set_corb_wp -> corb_run), entao o polling do RIRBWP responde na
+//!     hora; ainda assim ha timeout via pit_ticks.
+//!
+//! Contrato .drv: identico ao nete1000 (module_entry(api), BSS com
+//! identity-map VA==phys para os rings, polling puro sem IRQ).
+//! Registra no audio core via KernelApi ABI 3 (audio_register +
+//! audio_add_device): os dispositivos reconhecidos aparecem
+//! AUTOMATICAMENTE no menu de volume da topbar.
+
+#![no_std]
+
+use core::panic::PanicInfo;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        unsafe { core::arch::asm!("hlt", options(nostack)) }
+    }
+}
+
+// KernelApi: copia exata do kernel (module.rs), campo novo no fim.
+// ABI 3: audio_register/audio_add_device vieram DEPOIS de abi_version
+// (append-only — offsets antigos intactos para .drv existentes).
+#[repr(C)]
+pub struct KernelApi {
+    pub serial_puts: usize,
+    pub kmalloc: usize,
+    pub kfree: usize,
+    pub pci_config_read: usize,
+    pub pci_config_write: usize,
+    pub memcpy: usize,
+    pub memset: usize,
+    pub memcmp: usize,
+    pub strlen: usize,
+    pub strcmp: usize,
+    pub pit_ticks: usize,
+    pub mmio_map: usize,
+    pub mmio_unmap: usize,
+    pub igpu_register: usize,
+    pub igpu_report_blt: usize,
+    pub net_register: usize,
+    /// versao da ABI (append-only; 3 = atual)
+    pub abi_version: usize,
+    pub audio_register: usize,
+    pub audio_add_device: usize,
+}
+static mut KAPI: *const KernelApi = core::ptr::null();
+
+fn api() -> &'static KernelApi {
+    unsafe { &*KAPI }
+}
+fn sl(s: *const u8) {
+    unsafe {
+        let f: unsafe extern "C" fn(*const u8) = core::mem::transmute(api().serial_puts);
+        f(s);
+    }
+}
+fn pci_rd(b: u8, d: u8, f: u8, reg: u32) -> u32 {
+    unsafe {
+        let fc: unsafe extern "C" fn(u8, u8, u8, u32) -> u32 =
+            core::mem::transmute(api().pci_config_read);
+        fc(b, d, f, reg)
+    }
+}
+fn pci_wr(b: u8, d: u8, f: u8, reg: u32, v: u32) {
+    unsafe {
+        let fc: unsafe extern "C" fn(u8, u8, u8, u32, u32) =
+            core::mem::transmute(api().pci_config_write);
+        fc(b, d, f, reg, v);
+    }
+}
+fn k_mmio_map(phys: u64, size: u32) -> *mut u8 {
+    unsafe {
+        let fc: unsafe extern "C" fn(u64, u32) -> *mut u8 =
+            core::mem::transmute(api().mmio_map);
+        fc(phys, size)
+    }
+}
+fn pit_ticks() -> u64 {
+    unsafe {
+        let fc: unsafe extern "C" fn() -> u64 = core::mem::transmute(api().pit_ticks);
+        fc()
+    }
+}
+fn clflush_range(p: *const u8, len: usize) {
+    unsafe {
+        let mut a = (p as u64) & !63u64;
+        let e = (p as u64) + len as u64;
+        while a < e {
+            core::arch::asm!("clflush [{a}]", a = in(reg) a, options(nostack));
+            a += 64;
+        }
+        core::arch::asm!("sfence", options(nostack));
+    }
+}
+fn pause() {
+    unsafe { core::arch::asm!("pause", options(nostack)) }
+}
+fn sleep_ticks(n: u64) {
+    let t0 = pit_ticks();
+    while pit_ticks().wrapping_sub(t0) < n {
+        pause();
+    }
+}
+
+/// Log atomico de escrita unica (prova confiavel no serial — linhas
+/// entrelacadas de multiplos writers nao sao): "[KLOG] HDA: <msg>".
+fn log_msg(msg: &[u8]) {
+    let mut b = [0u8; 96];
+    let mut n = 0usize;
+    let pre = b"[KLOG] HDA: ";
+    let mut i = 0usize;
+    while i < pre.len() && n < b.len() - 1 {
+        b[n] = pre[i];
+        n += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < msg.len() && n < b.len() - 2 {
+        b[n] = msg[i];
+        n += 1;
+        i += 1;
+    }
+    b[n] = b'\n';
+    b[n + 1] = 0;
+    sl(b.as_ptr());
+}
+fn log_hex(v: u32) {
+    let mut b = [0u8; 16];
+    const H: &[u8] = b"0123456789ABCDEF";
+    let mut i = 0usize;
+    while i < 8 {
+        b[i] = H[(((v >> ((7 - i) * 4)) & 15)) as usize];
+        i += 1;
+    }
+    b[8] = 0;
+    sl(b.as_ptr());
+}
+
+// ---------- registradores do controlador (verificados) ----------
+const R_GCAP: usize = 0x00; // 16b
+const R_GCTL: usize = 0x08; // 32b: bit0 CRST, bit1 FCNTRL, bit8 UNSOL
+const R_STATESTS: usize = 0x0E; // 16b: bit por codec presente
+const R_CORBLBASE: usize = 0x40; // 32b: bits 31:7 (1KB aligned)
+const R_CORBUBASE: usize = 0x44;
+const R_CORBWP: usize = 0x48; // 16b: indice da ultima entrada valida
+const R_CORBRP: usize = 0x4A; // 16b: bit15 = reset do read pointer
+const R_CORBCTL: usize = 0x4C; // 8b: bit1 RUN, bit0 CMEIE
+const R_CORBSTS: usize = 0x4D; // 8b
+const R_CORBSIZE: usize = 0x4E; // 8b: 1:0 = 0b10 -> 256 entradas
+const R_RIRBLBASE: usize = 0x50;
+const R_RIRBUBASE: usize = 0x54;
+const R_RIRBWP: usize = 0x58; // 16b: ultima entrada escrita (bit15 rst)
+const R_RINTCNT: usize = 0x5A; // 16b: contagem p/ IRQ e throttle do corb_run
+const R_RIRBCTL: usize = 0x5C; // 8b: bit1 DMAEN, bit0 IRQ, bit2 OIC
+const R_RIRBSTS: usize = 0x5D; // 8b
+const R_RIRBSIZE: usize = 0x5E; // 8b: 1:0 = 0b10 -> 256 entradas
+
+const GCTL_CRST: u32 = 1 << 0;
+
+static mut MMIO: *mut u8 = core::ptr::null_mut();
+unsafe fn rd8(off: usize) -> u32 {
+    unsafe { (MMIO.add(off) as *const u8).read_volatile() as u32 }
+}
+unsafe fn rd16(off: usize) -> u32 {
+    unsafe { (MMIO.add(off) as *const u16).read_volatile() as u32 }
+}
+unsafe fn rd32(off: usize) -> u32 {
+    unsafe { (MMIO.add(off) as *const u32).read_volatile() }
+}
+unsafe fn wr8(off: usize, v: u32) {
+    unsafe { (MMIO.add(off) as *mut u8).write_volatile(v as u8) }
+}
+unsafe fn wr16(off: usize, v: u32) {
+    unsafe { (MMIO.add(off) as *mut u16).write_volatile(v as u16) }
+}
+unsafe fn wr32(off: usize, v: u32) {
+    unsafe { (MMIO.add(off) as *mut u32).write_volatile(v) }
+}
+
+// ---------- CORB/RIRB: buffers estaticos no BSS (identity map
+// VA==phys, mesmo modelo dos rings do nete1000). CORB: 256 x 4B =
+// 1KB alinhado 1KB. RIRB: 256 x 8B = 2KB alinhado 1KB.
+// (repr(align) so' em tipos — newtype struct c/ 1 campo.) ----------
+#[repr(align(1024))]
+struct CorbBuf([u32; 256]);
+#[repr(align(1024))]
+struct RirbBuf([u32; 512]);
+static mut CORB: CorbBuf = CorbBuf([0; 256]);
+static mut RIRB: RirbBuf = RirbBuf([0; 512]);
+// CORBWP: "ultima entrada VALIDA" — o controlador processa as entradas
+// RP+1..WP (RP=0 apos reset), entao a PRIMEIRA comando vai no indice 1
+// (verificado em QEMU intel_hda_corb_run e bhyve hda_corb_run: ambos
+// leem CORB[rp+1] primeiro; a entrada 0 nao e' usada).
+static mut CORB_WP: u32 = 1;
+// entradas de CORB em uso (capability do CORBSIZE; o buffer tem 256
+// mas o hardware pode suportar menos — o WP wrapa neste valor)
+static mut CORB_ENTRIES: u32 = 256;
+static mut BUSY: u8 = 0; // spinlock simples (ops podem vir de syscalls)
+
+// ---------- verbs (verificados: bhyve hda_reg.h + QEMU hda-codec.c) ----------
+const VERB_GET_PARAMETER: u32 = 0xF00; // 12b, payload 8b
+const VERB_GET_CONN_LIST: u32 = 0xF02; // 12b (ate 4 NIDs de 8b na resposta)
+const VERB_SET_POWER_STATE: u32 = 0x705; // 12b, payload 8b (0 = D0)
+const VERB_SET_CONV_STREAM_CHAN: u32 = 0x706; // 12b (fase 2: PCM)
+const VERB_SET_PIN_WIDGET_CTRL: u32 = 0x707; // 12b (bit6 = out enable)
+const VERB_GET_CONFIG_DEFAULT: u32 = 0xF1C; // 12b
+const VERB_GET_SUBSYSTEM_ID: u32 = 0xF20; // 12b
+const VERB_GET_AMP_GAIN_MUTE: u32 = 0x00B; // 4b, payload 16b
+const VERB_SET_AMP_GAIN_MUTE: u32 = 0x003; // 4b, payload 16b
+const PIN_CTRL_OUT_ENABLE: u32 = 0x40;
+// payload 16b do SET_AMP_GAIN_MUTE (QEMU AC_AMP_* == bhyve HDA_CMD_SET_*)
+const AMP_SET_OUTPUT: u32 = 0x8000;
+const AMP_SET_INPUT: u32 = 0x4000;
+const AMP_SET_LEFT: u32 = 0x2000;
+const AMP_SET_RIGHT: u32 = 0x1000;
+const AMP_SET_MUTE: u32 = 0x0080;
+const AMP_GAIN_MASK: u32 = 0x007F;
+
+// ---------- parametros de widget (GET_PARAMETER) ----------
+const PAR_VENDOR_ID: u32 = 0x00;
+const PAR_NODE_COUNT: u32 = 0x04; // (start_nid << 16) | count — azalia
+                                // COP_START_NID/COP_NSUBNODES, confirmado
+const PAR_FCT_GRP_TYPE: u32 = 0x05; // 1 = audio function group (AFG)
+const PAR_WCAP: u32 = 0x09; // tipo do widget em 23:20
+const PAR_PIN_CAP: u32 = 0x0C;
+const PAR_AMP_OUT_CAP: u32 = 0x12; // mute 31, stepsize 23:16, steps 15:8, offset 6:0
+const WID_AUD_OUT: u32 = 0x0; // DAC (converter de saida)
+const WID_AUD_IN: u32 = 0x1; // ADC
+const WID_PIN: u32 = 0x4; // pin complex
+const WCAP_OUT_AMP: u32 = 0x4; // bit 2 do WCAP
+
+// config default do pin (bits, verificados): connectivity 31:30
+// (0=jack, 1=none/integrado-desconectado, 2=fixed, 3=both), device
+// 23:20 (0=line-out, 1=speaker, 2=HP-out, 8=line-in, 10=mic).
+const DEFCFG_CONN_MASK: u32 = 3 << 30;
+const DEFCFG_DEV_MASK: u32 = 0xF << 20;
+
+/// Envia um verb via CORB e espera a resposta no RIRB (polling).
+/// QEMU/bhyve processam o CORB de forma SINCRONA no write do CORBWP,
+/// entao a resposta ja esta no RIRB quando rd16(R_RIRBWP) e lido de
+/// novo; o timeout (2s em ticks de ~10ms) cobre hardware real lento.
+unsafe fn hda_verb(cad: u32, nid: u32, verb: u32, payload: u32) -> u32 {
+    // encoding verificado: 12b quando (verb & 0x700) == 0x700
+    let entry = if (verb & 0x700) == 0x700 {
+        (cad << 28) | ((nid & 0xFF) << 20) | ((verb & 0xFFF) << 8) | (payload & 0xFF)
+    } else {
+        (cad << 28) | ((nid & 0xFF) << 20) | ((verb & 0xF) << 16) | (payload & 0xFFFF)
+    };
+    // spinlock simples (ops podem ser chamadas por syscall de tarefas)
+    let ts = pit_ticks();
+    while BUSY != 0 {
+        pause();
+        if pit_ticks().wrapping_sub(ts) > 100 {
+            return 0;
+        }
+    }
+    BUSY = 1;
+    // LE o RIRBWP antes do CORBWP: controladores synchronous (QEMU/
+    // bhyve processam o comando dentro do write do CORBWP) ja' terem
+    // a resposta no RIRB quando lermos "old" — leria o valor novo e
+    // esperaria uma mudanca' que nunca vem (timeout em todo verb).
+    let old = rd16(R_RIRBWP) & 0xFF;
+    let wp = CORB_WP;
+    (core::ptr::addr_of_mut!(CORB.0) as *mut u32)
+        .add(wp as usize)
+        .write_volatile(entry);
+    CORB_WP = (wp + 1) % CORB_ENTRIES;
+    wr16(R_CORBWP, wp); // WP = indice da ultima entrada valida (a que
+                        // acabamos de escrever; RP+1..WP e' o intervalo
+                        // processado pelo controlador)
+    // espera o write pointer do RIRB andar (resposta chegou)
+    let t0 = pit_ticks();
+    let mut now;
+    loop {
+        now = rd16(R_RIRBWP) & 0xFF;
+        if now != old {
+            break;
+        }
+        if pit_ticks().wrapping_sub(t0) > 10 {
+            // timeout (~100ms; QEMU/bhyve respondem sincrono): nao ha
+            // codec neste cad. Limpa RIRBSTS.IRQ (W1C) para nao deixar
+            // contagem velha travando o corb_run do proximo comando.
+            wr8(R_RIRBSTS, 0x01);
+            BUSY = 0;
+            return 0;
+        }
+        pause();
+    }
+    // entrada RIRB (8B = 2 u32): dword+0 = payload; dword+4 =
+    // cad|unsol<<4 (ignorado: sem respostas unsolicited — GCTL.UNSOL
+    // fica desligado). Em punteiros u32: indice da entrada = now*2.
+    let resp = (core::ptr::addr_of!(RIRB.0) as *const u32)
+        .add((now as usize) * 2)
+        .read_volatile();
+    // limpa RIRBSTS.IRQ (W1C, wclear=0x05 no QEMU): zera o rirb_count
+    // e destrava o corb_run para o proximo comando (polling).
+    wr8(R_RIRBSTS, 0x01);
+    BUSY = 0;
+    resp
+}
+
+// ---------- estado dos dispositivos de saida ----------
+#[derive(Clone, Copy)]
+struct OutDev {
+    dac_nid: u32,
+    numsteps: u32,
+    has_amp: bool,
+    name: [u8; 40],
+    name_len: i32,
+}
+const ZERO_DEV: OutDev = OutDev {
+    dac_nid: 0,
+    numsteps: 0,
+    has_amp: false,
+    name: [0; 40],
+    name_len: 0,
+};
+static mut DEVS: [OutDev; 4] = [ZERO_DEV; 4];
+static mut NDEVS: i32 = 0;
+static mut CAD: u32 = 0;
+static mut PROBED: bool = false;
+// estado local espelhando o audio core (VOL=70, MUTED=false): as ops
+// recebem os valores do core quando o usuario muda no menu de volume.
+static mut VOL_PCT: i32 = 70;
+static mut MUTED: bool = false;
+static mut CUR_DEV: i32 = 0;
+
+/// Aplica volume/mudo no DAC do dispositivo i (SET_AMP_GAIN_MUTE).
+unsafe fn apply_dev(i: i32) {
+    if i < 0 || i >= NDEVS {
+        return;
+    }
+    let d = core::ptr::addr_of!(DEVS[i as usize]);
+    if !(*d).has_amp || (*d).numsteps == 0 {
+        return; // sem amp: fase 2 usa volume knob / mixer
+    }
+    let gain = (((VOL_PCT as u32) * (*d).numsteps) / 100) & AMP_GAIN_MASK;
+    let payload = AMP_SET_OUTPUT | AMP_SET_LEFT | AMP_SET_RIGHT | gain
+        | if MUTED { AMP_SET_MUTE } else { 0 };
+    hda_verb(CAD, (*d).dac_nid, VERB_SET_AMP_GAIN_MUTE, payload);
+}
+
+// ---------- ops exportadas ao audio core (tabela de 4 usize) ----------
+unsafe extern "C" fn op_init(_arg: i32) -> i32 {
+    // o core NAO chama esta op (so 1/2/3); existe para re-probe manual.
+    // Guarda contra re-registro duplicado de dispositivos no core.
+    if PROBED {
+        return NDEVS;
+    }
+    hda_probe()
+}
+unsafe extern "C" fn op_set_volume(v: i32) -> i32 {
+    VOL_PCT = if v < 0 { 0 } else if v > 100 { 100 } else { v };
+    unsafe { apply_dev(CUR_DEV) };
+    0
+}
+unsafe extern "C" fn op_set_mute(m: i32) -> i32 {
+    MUTED = m != 0;
+    unsafe { apply_dev(CUR_DEV) };
+    0
+}
+unsafe extern "C" fn op_set_device(d: i32) -> i32 {
+    if d >= 0 && d < NDEVS {
+        CUR_DEV = d;
+        unsafe { apply_dev(CUR_DEV) };
+    }
+    0
+}
+// Tabela de ops preenchida em runtime (fn->usize nao e' permitido em
+// const eval; mesmo padrao do nete1000 que preenche NetExports no
+// module_entry).
+static mut OPS_TABLE: [usize; 4] = [0; 4];
+
+// ---------- reconhecimento ----------
+/// Percorre codecs (cad 0..15), enumera widgets e registra no audio
+/// core cada pin de saida (speaker/line-out/HP) com caminho ate' um
+/// DAC com amp. Retorna quantos dispositivos reconheceu.
+unsafe fn hda_probe() -> i32 {
+    PROBED = true;
+    NDEVS = 0;
+    let mut added = 0i32;
+    // STATESTS: hardware real seta 1 bit por codec presente (o azalia
+    // o usa para acha-los); o QEMU nao seta (sempre 0) -> fallback:
+    // scan cego dos 16 cad (cada ausente paga so' o timeout curto).
+    let sts = rd16(R_STATESTS);
+    log_msg(b"STATESTS=");
+    log_hex(sts);
+    for cad in 0..16u32 {
+        if sts != 0 && (sts >> cad) & 1 == 0 {
+            continue; // bit limpo no STATESTS: codec ausente neste cad
+        }
+        // codec presente? vendor id != 0 (root node, param 0)
+        let vid = hda_verb(cad, 0, VERB_GET_PARAMETER, PAR_VENDOR_ID);
+        if vid == 0 {
+            continue;
+        }
+        CAD = cad;
+        log_msg(b"codec encontrado, vendor=");
+        log_hex(vid);
+        let subsys = hda_verb(cad, 0, VERB_GET_SUBSYSTEM_ID, 0);
+        log_msg(b"subsys=");
+        log_hex(subsys);
+        let nc = hda_verb(cad, 0, VERB_GET_PARAMETER, PAR_NODE_COUNT);
+        // Encoding verificado (azalia COP_START_NID=(x>>16)&0xFF,
+        // COP_NSUBNODES=x&0xFF; QEMU duplex 0x00020004 = start 2,
+        // 4 widgets): root conta FUNCTION GROUPS; dentro de cada AFG
+        // (tipo 1) o mesmo parametro conta os WIDGETS. (Ler o root como
+        // widgets foi o bug que deixava o pin de saida invisivel.)
+        let fg_start = (nc >> 16) & 0xFF;
+        let fg_count = (nc & 0xFF).min(16);
+        let mut fg = fg_start;
+        while fg < fg_start + fg_count {
+            let ftype = hda_verb(cad, fg, VERB_GET_PARAMETER, PAR_FCT_GRP_TYPE);
+            if (ftype & 0xFF) != 1 {
+                fg += 1;
+                continue; // so' audio function group interessa
+            }
+            hda_verb(cad, fg, VERB_SET_POWER_STATE, 0); // D0 (azalia)
+            let wnc = hda_verb(cad, fg, VERB_GET_PARAMETER, PAR_NODE_COUNT);
+            let start = (wnc >> 16) & 0xFF;
+            let count = (wnc & 0xFF).min(64);
+            let mut nid = start;
+            while nid < start + count {
+            let wcap = hda_verb(cad, nid, VERB_GET_PARAMETER, PAR_WCAP);
+            let wtype = (wcap >> 20) & 0xF;
+            if wtype == WID_PIN {
+                let cfg = hda_verb(cad, nid, VERB_GET_CONFIG_DEFAULT, 0);
+                let conn = (cfg & DEFCFG_CONN_MASK) >> 30;
+                let dev = (cfg & DEFCFG_DEV_MASK) >> 20;
+                // pin de saida: device line-out/speaker/HP e conexao
+                // que nao seja "none" (1)
+                if conn != 1 && (dev == 0 || dev == 1 || dev == 2) && added < 4 {
+                    let cl = hda_verb(cad, nid, VERB_GET_CONN_LIST, 0);
+                    let first = cl & 0x7F; // bit7 = range flag; NID em 6:0
+                    if first != 0 {
+                        let ccap = hda_verb(cad, first, VERB_GET_PARAMETER, PAR_WCAP);
+                        let ctype = (ccap >> 20) & 0xF;
+                        // caminho util: DAC (converter de saida) com amp
+                        if ctype == WID_AUD_OUT && (ccap & WCAP_OUT_AMP) != 0 {
+                            let acap = hda_verb(cad, first, VERB_GET_PARAMETER, PAR_AMP_OUT_CAP);
+                            let numsteps = (acap >> 8) & 0x7F;
+                            // power D0 (DAC + pin) e saida do pin ligada
+                            hda_verb(cad, first, VERB_SET_POWER_STATE, 0);
+                            hda_verb(cad, nid, VERB_SET_POWER_STATE, 0);
+                            hda_verb(cad, nid, VERB_SET_PIN_WIDGET_CTRL, PIN_CTRL_OUT_ENABLE);
+                            let nm: &[u8] = match dev {
+                                1 => b"Alto-falantes (HDA)\0",
+                                2 => b"Headset (HDA)\0",
+                                _ => b"Saida de linha (HDA)\0",
+                            };
+                            let d = (core::ptr::addr_of_mut!(DEVS) as *mut OutDev)
+                                .add(added as usize);
+                            (*d).dac_nid = first;
+                            (*d).numsteps = numsteps;
+                            (*d).has_amp = numsteps > 0;
+                            // nome: copia + zera o resto (re-probe limpo)
+                            let mut i = 0usize;
+                            while i < 40 {
+                                (*d).name[i] = if i < nm.len() { nm[i] } else { 0 };
+                                i += 1;
+                            }
+                            (*d).name_len = (nm.len() - 1) as i32;
+                            // registra no audio core: o dispositivo
+                            // aparece SOZINHO no menu de volume
+                            let add: unsafe extern "C" fn(*const u8, i32) -> i32 =
+                                core::mem::transmute(api().audio_add_device);
+                            add(nm.as_ptr(), (nm.len() - 1) as i32);
+                            added += 1;
+                            NDEVS += 1;
+                        }
+                    }
+                }
+            }
+                nid += 1;
+            }
+            fg += 1;
+        }
+    }
+    if added > 0 {
+        CUR_DEV = 0;
+        apply_dev(0); // estado inicial (VOL=70, sem mudo)
+    }
+    added
+}
+
+// ---------- init do controlador ----------
+unsafe fn hda_ctrl_init(bus: u8, slot: u8, func: u8) -> i32 {
+    // PCI: Memory Space + Bus Master
+    let cmd = pci_rd(bus, slot, func, 0x04);
+    pci_wr(bus, slot, func, 0x04, cmd | 0x06);
+    let bar0 = pci_rd(bus, slot, func, 0x10) & !0xFu32;
+    if bar0 == 0 {
+        log_msg(b"BAR0 invalido");
+        return -1;
+    }
+    // QEMU intel-hda: container de BAR0 = 0x4000 (mmio 0x2000 + alias)
+    MMIO = k_mmio_map(bar0 as u64, 0x4000);
+    if MMIO.is_null() {
+        log_msg(b"mmio_map falhou");
+        return -1;
+    }
+    let gcap = rd16(R_GCAP);
+    log_msg(b"GCAP=");
+    log_hex(gcap);
+    // Reset do controlador (azalia/spec 4.2.2): CRST=0, poll do
+    // readback, ~1ms, CRST=1, poll do readback, ~1ms. UNSOL desligado
+    // (so' respostas solicitadas).
+    wr32(R_GCTL, 0);
+    {
+        let t0 = pit_ticks();
+        loop {
+            if rd32(R_GCTL) & GCTL_CRST == 0 {
+                break;
+            }
+            if pit_ticks().wrapping_sub(t0) > 50 {
+                log_msg(b"reset falhou: CRST nao caiu");
+                return -1;
+            }
+            pause();
+        }
+    }
+    sleep_ticks(1); // ~10ms (spec: >= 1ms)
+    wr32(R_GCTL, GCTL_CRST);
+    {
+        let t0 = pit_ticks();
+        loop {
+            if rd32(R_GCTL) & GCTL_CRST != 0 {
+                break;
+            }
+            if pit_ticks().wrapping_sub(t0) > 50 {
+                log_msg(b"reset falhou: CRST nao subiu");
+                return -1;
+            }
+            pause();
+        }
+    }
+    sleep_ticks(1);
+    // zera + limpa cache dos rings (DMA le da RAM)
+    let cbase = core::ptr::addr_of_mut!(CORB.0) as *mut u32;
+    let mut i = 0usize;
+    while i < 256 {
+        cbase.add(i).write_volatile(0);
+        i += 1;
+    }
+    let rbase = core::ptr::addr_of_mut!(RIRB.0) as *mut u32;
+    i = 0;
+    while i < 512 {
+        rbase.add(i).write_volatile(0);
+        i += 1;
+    }
+    clflush_range(cbase as *const u8, 1024);
+    clflush_range(rbase as *const u8, 2048);
+    // CORB: base (1KB aligned). Tamanho pela capability (bit6=256,
+    // bit5=16, bit4=2 — o buffer tem 256 entradas; se o hardware
+    // suportar menos, o WP wrapa em CORB_ENTRIES). Reset do CORBRP com
+    // handshake (bit15 + confirmacao do readback): o BIOS/firmware pode
+    // ter deixado o ponteiro em posicao arbitraria (sequencia azalia).
+    let cphys = cbase as u64;
+    wr32(R_CORBLBASE, cphys as u32);
+    wr32(R_CORBUBASE, (cphys >> 32) as u32);
+    let csz = rd8(R_CORBSIZE);
+    let entries = if csz & 0x40 != 0 {
+        256u32
+    } else if csz & 0x20 != 0 {
+        16
+    } else {
+        2
+    };
+    let sel = match entries {
+        256 => 2u32,
+        16 => 1,
+        _ => 0,
+    };
+    wr8(R_CORBSIZE, (csz & !3) | sel);
+    CORB_ENTRIES = entries;
+    let corbrp = rd16(R_CORBRP);
+    wr16(R_CORBRP, corbrp | 0x8000);
+    wr16(R_CORBRP, corbrp & !0x8000);
+    {
+        let t0 = pit_ticks();
+        loop {
+            if rd16(R_CORBRP) & 0x8000 == 0 {
+                break;
+            }
+            if pit_ticks().wrapping_sub(t0) > 50 {
+                log_msg(b"CORBRP reset falhou");
+                return -1;
+            }
+            pause();
+        }
+    }
+    wr16(R_CORBWP, 0); // limpa o write pointer
+    wr8(R_CORBCTL, rd8(R_CORBCTL) | 0x02); // RUN (RMW, como azalia)
+    // RIRB: base (1KB aligned), tamanho pela capability. Reset do
+    // RIRBWP (bit15; o registro le sempre 0). RINTCNT=1 + IRQ
+    // habilitado — EXATAMENTE a config do azalia em hardware real e
+    // necessaria no QEMU: sem isto o corb_run bloqueia quando
+    // rirb_count==RINTCNT (default 0 bloqueia para sempre — nenhuma
+    // resposta sai). Com RINTCNT=1 cada resposta marca RIRBSTS.IRQ e
+    // o driver limpa (W1C), zerando o rirb_count — polling, sem IRQ.
+    let rphys = rbase as u64;
+    wr32(R_RIRBLBASE, rphys as u32);
+    wr32(R_RIRBUBASE, (rphys >> 32) as u32);
+    let rsz = rd8(R_RIRBSIZE);
+    let rentries = if rsz & 0x40 != 0 {
+        256u32
+    } else if rsz & 0x20 != 0 {
+        16
+    } else {
+        2
+    };
+    let rsel = match rentries {
+        256 => 2u32,
+        16 => 1,
+        _ => 0,
+    };
+    wr8(R_RIRBSIZE, (rsz & !3) | rsel);
+    wr16(R_RIRBWP, 0x8000); // reset do write pointer (bit15)
+    wr16(R_RINTCNT, 1);
+    wr8(R_RIRBCTL, (rd8(R_RIRBCTL) & !0x03) | 0x03); // DMAEN | IRQ_EN (RMW)
+    {
+        let t0 = pit_ticks();
+        loop {
+            if rd8(R_RIRBCTL) & 0x02 != 0 {
+                break;
+            }
+            if pit_ticks().wrapping_sub(t0) > 50 {
+                log_msg(b"RIRB nao ligou (DMAEN)");
+                return -1;
+            }
+            pause();
+        }
+    }
+    CORB_WP = 1; // primeiro comando no indice 1 (semantica RP+1..WP)
+    log_msg(b"controlador ok");
+    0
+}
+
+// ---------- contrato attic ----------
+#[no_mangle]
+pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
+    unsafe {
+        if api_in.is_null() {
+            return -1;
+        }
+        KAPI = api_in;
+        // 1) registra as ops no audio core (KernelApi ABI 3)
+        OPS_TABLE[0] = op_init as usize;
+        OPS_TABLE[1] = op_set_volume as usize;
+        OPS_TABLE[2] = op_set_mute as usize;
+        OPS_TABLE[3] = op_set_device as usize;
+        let reg: unsafe extern "C" fn(*const usize) -> i32 =
+            core::mem::transmute((*api_in).audio_register);
+        let rc = reg(core::ptr::addr_of!(OPS_TABLE).cast::<usize>());
+        if rc != 0 {
+            log_msg(b"audio_register falhou");
+            return -1;
+        }
+        log_msg(b"ops registradas no audio core");
+        // 2) scan PCI por controlador HDA (class 04, subclass 03).
+        // Buses 0..8 cobrem QEMU e desktops tipicos; o scan e barato
+        // (1 config read por funcao inexistente).
+        for bus in 0..8u8 {
+            for slot in 0..32u8 {
+                for func in 0..8u8 {
+                    let ven = pci_rd(bus, slot, func, 0x00);
+                    if ven == 0xFFFF {
+                        continue;
+                    }
+                    // reg 0x08 (u32 LE): class<<24 | subclass<<16 | progif<<8 | rev
+                    let cls = pci_rd(bus, slot, func, 0x08);
+                    if (cls >> 24) & 0xFF != 0x04 || (cls >> 16) & 0xFF != 0x03 {
+                        continue;
+                    }
+                    log_msg(b"controlador HDA encontrado, iniciando");
+                    if hda_ctrl_init(bus, slot, func) == 0 {
+                        let n = hda_probe();
+                        if n > 0 {
+                            log_msg(b"saida de audio reconhecida");
+                        } else {
+                            log_msg(b"sem saida de audio (sem codec ou pin)");
+                        }
+                        return 0;
+                    }
+                    log_msg(b"ctrl_init falhou");
+                }
+            }
+        }
+        log_msg(b"nenhum controlador HDA (class 04 sub 03)");
+        0 // modulo valido mesmo sem hardware: ops ficam inertes
+    }
+}
