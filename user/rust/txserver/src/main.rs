@@ -266,6 +266,20 @@ static mut DYN_N: i32 = 0;
  * senao o scan interno volta como fallback. DOCK_BLOB em BSS. */
 static mut SHELL_DOCK_OK: bool = false;
 static mut DOCK_BLOB: [u8; 4096] = [0; 4096];
+
+/* Fase 3: hit-tests do desktop decididos pelo shell. Enquanto o shell
+ * esta vivo (publicou o dock), o compositor DELEGA a ele os cliques em
+ * menu iniciar, slots do dock e botoes de janela; o shell devolve as
+ * decisoes via CMD_MENU/CMD_LAUNCH/CMD_WIN_HINT e o compositor executa
+ * (estado de janelas/foco continua no compositor — sem estado stale).
+ * Drag/resize/teclado continuam locais (fora do escopo da fase). */
+static mut SHELL_DELEGATED: bool = false;
+/* Mensagens fase 3 (shell -> compositor) */
+const CMD_MENU: i32 = 3;    /* a1: 0=fechar, 1=abrir menu iniciar */
+const CMD_WIN_HINT: i32 = 5; /* a1=tid, a2: 1=fechar 2=min 3=max 4=foco */
+const CMD_LAUNCH: i32 = 6;  /* a1=indice do app no dock (DYN) */
+const EV_INPUT: i32 = 11;   /* compositor -> shell: a1=ty a2=key a3=mx a4=my a5=mb */
+const EV_DOCK_CMD: i32 = 9; /* comp -> shell: dock.cfg mudou (varredura sob demanda) */
 static mut FOCUS_NEWEST: bool = false;
 
 static mut DRV: [BlkInfo; DRV_MAX] = [ZERO_BLK; DRV_MAX];
@@ -896,6 +910,14 @@ pub extern "C" fn _start() -> ! {
             let mut keys = [0i32; 32];
             let mut nkeys: usize = 0;
             let mut eret = sys_get_event_to(&mut ev, 1000);
+            if eret == 1 {
+                /* Fase 3: espelha o evento bruto ao shell (hit-tests
+                 * do desktop decididos la). Anel de 64 slots: o shell
+                 * drena rapido; overflow descarta (so' perde hover). */
+                if SHELL_DELEGATED {
+                    shell_push_ev(EV_INPUT, ev.ty, ev.key, ev.mx, ev.my, ev.mb);
+                }
+            }
             if have_pos || ev.mx != 0 || ev.my != 0 {
                 mx = ev.mx;
                 my = ev.my;
@@ -911,6 +933,9 @@ pub extern "C" fn _start() -> ! {
             }
             loop {
                 eret = sys_get_event(&mut ev);
+                if eret == 1 && SHELL_DELEGATED {
+                    shell_push_ev(EV_INPUT, ev.ty, ev.key, ev.mx, ev.my, ev.mb);
+                }
                 if have_pos || ev.mx != 0 || ev.my != 0 {
                     mx = ev.mx;
                     my = ev.my;
@@ -984,6 +1009,7 @@ pub extern "C" fn _start() -> ! {
                                     dock_y = g.1;
                                     dock_w = g.2;
                                     SHELL_DOCK_OK = true;
+                                    SHELL_DELEGATED = true;
                                     dock_force_full = true;
                                     DRV_CHANGED = true;
                                     if SHELL_DOCK_LOGGED == 0 {
@@ -993,21 +1019,102 @@ pub extern "C" fn _start() -> ! {
                                 }
                             }
                         }
+                    } else if cmd[0] == CMD_MENU {
+                        /* Fase 3: decisao de menu do shell. */
+                        let open = cmd[1] != 0;
+                        if open != menu_open {
+                            menu_open = open;
+                            last_mx = -999; /* frame completo p/ abrir/fechar */
+                        }
+                    } else if cmd[0] == CMD_WIN_HINT {
+                        /* Fase 3: acao sobre janela decidida pelo shell.
+                         * O compositor executa (estado de janelas/foco
+                         * continua aqui — sem estado stale). */
+                        let ht = cmd[1];
+                        let act = cmd[2];
+                        if ht > 0 {
+                            let mut wi = -1i32;
+                            for k in 0..last_nwin {
+                                if wins[k as usize].tid == ht {
+                                    wi = k;
+                                    break;
+                                }
+                            }
+                            if act == 4 /* foco */ {
+                                focused_tid = ht;
+                                sys_win_focus(ht);
+                                sys_win_front(ht);
+                            } else if wi >= 0 {
+                                let wn = &wins[wi as usize];
+                                if act == 1 /* fechar */ {
+                                    sys_kill(ht);
+                                    if focused_tid == ht {
+                                        focused_tid = 0;
+                                    }
+                                } else if act == 2 /* minimizar */ {
+                                    sys_win_minimize(ht, 1);
+                                    if focused_tid == ht {
+                                        focused_tid = 0;
+                                    }
+                                } else if act == 3 /* maximizar/restore */ {
+                                    if wn.maximized != 0 {
+                                        sys_win_resize(ht, wn.rx, wn.ry, wn.rw, wn.rh, 0);
+                                    } else {
+                                        let (mxx, myy, mw2, mh2) = srv_maximize_rect(w_scr, h_scr);
+                                        sys_win_resize(ht, mxx, myy, mw2, mh2, 1);
+                                    }
+                                    focused_tid = ht;
+                                    sys_win_focus(ht);
+                                    sys_win_front(ht);
+                                }
+                            }
+                        }
+                    } else if cmd[0] == CMD_LAUNCH {
+                        /* Fase 3: clique em app do dock decidido pelo
+                         * shell — mesma logica do clique local: se o app
+                         * ja tem janela, foca/restaura; senao lanc-a. */
+                        let li = cmd[1];
+                        if li >= 0 && li < DYN_N {
+                            let mut found_tid: i32 = 0;
+                            let mut was_min: i32 = 0;
+                            for k in 0..last_nwin as usize {
+                                if seqs2(&wins[k].title, &DYN[li as usize].title) {
+                                    found_tid = wins[k].tid;
+                                    was_min = wins[k].minimized;
+                                    break;
+                                }
+                            }
+                            if found_tid != 0 {
+                                if was_min != 0 {
+                                    sys_win_minimize(found_tid, 0);
+                                }
+                                focused_tid = found_tid;
+                                sys_win_focus(found_tid);
+                                sys_win_front(found_tid);
+                            } else {
+                                launch_app(li);
+                            }
+                        }
                     }
                 } else if SHELL_DOCK_OK && sys_ticks() - SHELL_LAST_HB > 1000 {
                     /* shell mudo ha ~10s: log only. O dock continua sob
                      * controle do TrixieSell — nao ha mais fallback interno. */
                     SHELL_DOCK_OK = false;
+                    SHELL_DELEGATED = false;
                     SHELL_DOCK_LOGGED = 0;
                     sys_write(b"[fx] trixiesell mudo (10s) \xe2\x80\x94 aguardando reconexao do shell\n\0".as_ptr());
                 }
             }
 
             if dock_cmd {
-                /* pin/unpin do Configuracoes (syscall 104): o rescan do
-                 * shell (~3s) cobre a mudanca do dock.cfg — o compositor
-                 * nao escaneia mais (dock sob controle do TrixieSell). */
+                /* pin/unpin do Configuracoes (syscall 104): encaminha ao
+                 * shell (EV_DOCK_CMD) para varrer o dock sob demanda —
+                 * sem polling periodico consumindo recursos (dock sob
+                 * controle do TrixieSell). */
                 dock_cmd = false;
+                if SHELL_DELEGATED {
+                    shell_push_ev(EV_DOCK_CMD, 0, 0, 0, 0, 0);
+                }
             }
 
             let poll_due = last_nwin > 0 || (win_poll_cnt & 15) == 0 || FOCUS_NEWEST;
@@ -1147,7 +1254,10 @@ pub extern "C" fn _start() -> ! {
             if click {
                 let mut handled = false;
                 if my < TOPBAR_H {
-                    if mx < 130 {
+                    /* Fase 3: com o shell vivo, o clique em menu iniciar
+                     * e' decidido por ele (CMD_MENU). O compositor so'
+                     * trata localmente quando o shell nao esta delegado. */
+                    if !SHELL_DELEGATED && mx < 130 {
                         menu_open = !menu_open;
                         handled = true;
                         last_mx = -999;
@@ -1172,8 +1282,10 @@ pub extern "C" fn _start() -> ! {
                     last_mx = -999;
                 }
                 {
+                    /* Fase 3: clique em app do dock decidido pelo shell
+                     * (CMD_LAUNCH); local so' quando nao delegado. */
                     let dslot = srvlogic::rs_srv_dock_slot(mx, my, dock_x, dock_y, DYN_N);
-                    if !handled && dslot >= 0 {
+                    if !handled && !SHELL_DELEGATED && dslot >= 0 {
                         let i = dslot;
                         let mut found_tid: i32 = 0;
                         let mut was_min: i32 = 0;
@@ -1214,7 +1326,10 @@ pub extern "C" fn _start() -> ! {
                             continue;
                         }
                         let hit = srvlogic::rs_srv_title_hit(mx, my, wn.wx, wn.wy, wn.ww, wn.wh);
-                        if hit == 1 {
+                        /* Fase 3: fechar/min/max decididos pelo shell
+                         * (CMD_WIN_HINT); local so' quando nao delegado.
+                         * Drag (hit 5) e resize continuam locais. */
+                        if hit == 1 && !SHELL_DELEGATED {
                             sys_kill(wn.tid);
                             if focused_tid == wn.tid {
                                 focused_tid = 0;
@@ -1222,7 +1337,7 @@ pub extern "C" fn _start() -> ! {
                             handled = true;
                             break;
                         }
-                        if hit == 2 {
+                        if hit == 2 && !SHELL_DELEGATED {
                             sys_win_minimize(wn.tid, 1);
                             if focused_tid == wn.tid {
                                 focused_tid = 0;
@@ -1230,7 +1345,7 @@ pub extern "C" fn _start() -> ! {
                             handled = true;
                             break;
                         }
-                        if hit == 3 {
+                        if hit == 3 && !SHELL_DELEGATED {
                             if wn.maximized != 0 {
                                 sys_win_resize(wn.tid, wn.rx, wn.ry, wn.rw, wn.rh, 0);
                             } else {
