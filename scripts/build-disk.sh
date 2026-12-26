@@ -62,6 +62,7 @@ build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador
 # Pacote de exemplo p/ testar o Instalador (TXPK da Calculadora)
 python3 scripts/mk-txpk.py "$STAGE/usuario/exemplo.txpk" "$STAGE/aplicativos/Calculadora/bin/calculadora" calculadora || echo "aviso: exemplo.txpk nao gerado"
 build_app_rs configuracoes configuracoes "$STAGE/aplicativos/Configuracoes/bin/configuracoes"
+build_app_rs player player "$STAGE/aplicativos/Player/bin/player"
 # TXServer (compositor): binario completo em Rust (user/rust/txserver).
 mkdir -p "$STAGE/system/txserver/bin"
 (cd user/rust/txserver && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \

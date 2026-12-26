@@ -1,0 +1,5 @@
+name=Player
+version=1.0
+exec=bin/player
+icon=/system/icons/player.bmp
+author=TrixieOS
