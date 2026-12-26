@@ -499,18 +499,20 @@ pub fn draw_window_chrome(
         if !maximized {
             draw_win_shadow(desk, wx - 1, wy - 1, ww + 2, wh + 2);
         }
-        let border_col = if focused { 0x4A6FA5 } else { 0x2A2E36 };
+        /* Estilo Windows 11 (escuro/neutro/flat — ver
+         * docs/COMPORTAMENTO-JANELAS.md): titlebar Mica sem
+         * gradiente, borda 1px sutil, titulo escurecido quando
+         * inativo. Botoes A esquerda com cores originais (restricao
+         * do usuario) e geometria inalterada (titlebar 32px). */
+        let border_col = if focused { 0x4B4B55 } else { 0x35353C };
         trixie_irongfx::fx_fill(desk, wx - 1, wy - 1, ww + 2, wh + 2, border_col);
-        let bg = if focused { 0x1A1D24 } else { 0x141821 };
+        let bg = if focused { 0x202026 } else { 0x1B1B20 };
         trixie_irongfx::fx_fill(desk, wx, wy, ww, wh, bg);
-        let (top, bottom) = if focused {
-            (0x3A4A5A, 0x2A2E36)
-        } else {
-            (0x2A2E36, 0x1A1E26)
-        };
-        trixie_irongfx::fx_fill_gradient_v(desk, wx, wy, ww, 32, top, bottom);
-        trixie_irongfx::fx_fill(desk, wx, wy + 31, ww, 1, if focused { 0x6AA0FF } else { 0x2A2E36 });
-        put_str_shadow(desk, wx + 68, wy + 8, title, 0xF2F5F8, 0x000000);
+        let tb = if focused { 0x2A2A31 } else { 0x232329 };
+        trixie_irongfx::fx_fill(desk, wx, wy, ww, 32, tb);
+        trixie_irongfx::fx_fill(desk, wx, wy + 31, ww, 1, if focused { 0x3A3A44 } else { 0x2E2E35 });
+        let tfg = if focused { 0xF2F5F8 } else { 0x8A8F98 };
+        put_str_shadow(desk, wx + 68, wy + 8, title, tfg, 0x000000);
         // Botoes (canto esquerdo): fechar, minimizar, maximizar
         let btn_y = wy + 9;
         let bg = if hover_btn == 0 { 0xFF6B6B } else { 0xFF5F57 };
