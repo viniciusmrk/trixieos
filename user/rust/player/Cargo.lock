@@ -3,9 +3,22 @@
 version = 4
 
 [[package]]
+name = "ironc"
+version = "0.1.0"
+
+[[package]]
+name = "ironui"
+version = "0.1.0"
+dependencies = [
+ "ironc",
+ "trixie-irongfx",
+]
+
+[[package]]
 name = "player"
 version = "0.1.0"
 dependencies = [
+ "ironui",
  "trixie-irongfx",
 ]
 

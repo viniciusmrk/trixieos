@@ -25,3 +25,47 @@ pub const TEXT_SOFT: u32 = 0xDCE3EC; // texto secundario claro
 pub const TEXT_DIM: u32 = 0xAAB4C2; // texto descrido/esmaecido
 pub const SCROLL_THUMB: u32 = 0x4A5565;
 pub const WHITE: u32 = 0xFFFFFF;
+
+// ---------- aliases com prefixo COL_ (compatibilidade com apps existentes) ----------
+pub const COL_BG: u32 = BG;
+pub const COL_PANEL: u32 = PANEL;
+pub const COL_TEXT: u32 = TEXT;
+pub const COL_TEXT2: u32 = TEXT_SOFT;
+pub const COL_DIM: u32 = TEXT_DIM;
+pub const COL_ACCENT: u32 = ACCENT;
+pub const COL_ACCENT_D: u32 = 0x2B7CD3;
+pub const COL_BORDER: u32 = BORDER;
+pub const COL_HOVER: u32 = HOVER;
+pub const COL_TRACK: u32 = SLIDER_TRACK;
+pub const COL_MUTED: u32 = MUTED;
+pub const COL_OK: u32 = OK;
+pub const COL_DANGER: u32 = DANGER;
+
+// ---------- cores estilo Windows 11 ----------
+// Acrilico/Mica (fundo translúcido simulado)
+pub const ACRYLIC_BG: u32 = 0x20232B; // fundo acrilico escuro
+pub const ACRYLIC_BORDER: u32 = 0x3A4150; // borda acrilica
+// Barra de título Win11
+pub const TITLEBAR_ACTIVE: u32 = 0x2E3A4A; // ativa
+pub const TITLEBAR_INACTIVE: u32 = 0x222833; // inativa
+// Botões de janela (padrão Win11: fechar/min/max à ESQUERDA com cores originais)
+pub const WINBTN_CLOSE: u32 = 0xC42B1C; // vermelho
+pub const WINBTN_CLOSE_HOV: u32 = 0xE84545;
+pub const WINBTN_MIN: u32 = 0xF2C14E; // amarelo
+pub const WINBTN_MIN_HOV: u32 = 0xF6D56E;
+pub const WINBTN_MAX: u32 = 0x4CAF50; // verde
+pub const WINBTN_MAX_HOV: u32 = 0x6FBB6F;
+// Controles
+pub const TOGGLE_ON: u32 = 0x0078D7; // azul Win11 ligado
+pub const TOGGLE_OFF: u32 = 0x4A4A4A;
+pub const TOGGLE_KNOB: u32 = 0xFFFFFF;
+pub const SLIDER_TRACK: u32 = 0x3A3F4A;
+pub const SLIDER_FILL: u32 = 0x0078D7;
+pub const SLIDER_THUMB: u32 = 0xFFFFFF;
+// Lista/seleção
+pub const LIST_SELECTED: u32 = 0x0078D7;
+pub const LIST_SELECTED_TEXT: u32 = 0xFFFFFF;
+pub const LIST_HOVER: u32 = 0x2F333A;
+// Scrollbar
+pub const SCROLL_TRACK: u32 = 0x1E222A;
+pub const SCROLL_THUMB_WIN11: u32 = 0x4A5565;

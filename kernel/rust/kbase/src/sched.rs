@@ -2283,30 +2283,6 @@ pub extern "C" fn sched_sbrk(inc: i64) -> u64 {
         sched_lock_release(fl);
         return u64::MAX;
     }
-    // mapeia imediatamente as novas páginas do heap (eager mapping),
-    // para que o usuário possa escrever no buffer alocado sem depender
-    // de page fault sob demanda para cada página.
-    let mut va = old & !0xFFFu64;
-    while va < new_brk {
-        let pg = pmm::alloc_page_rust();
-        if pg.is_null() {
-            sched_lock_release(fl);
-            return u64::MAX;
-        }
-        kstring::memset(pg, 0, 4096);
-        if vmm::vmm_map_page_in(
-            unsafe { (*cur).cr3 as *mut u64 },
-            va,
-            pg as u64,
-            vmm::FLAG_PRESENT | vmm::FLAG_WRITE | vmm::FLAG_USER,
-        ) != 0
-        {
-            pmm::free_page_rust(pg);
-            sched_lock_release(fl);
-            return u64::MAX;
-        }
-        va += 0x1000;
-    }
     unsafe { (*cur).heap_brk = new_brk };
     sched_lock_release(fl);
     old

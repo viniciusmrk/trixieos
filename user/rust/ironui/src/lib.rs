@@ -6,6 +6,22 @@ extern crate alloc;
 pub use trixie_irongfx as gfx;
 pub use ironc; // compressao (deflate/gzip/zlib) reexportada p/ os apps
 pub use gfx::{FxSurface, FxRect, FxCaps};
+pub use theme::{
+    COL_BG, COL_PANEL, COL_TEXT, COL_TEXT2, COL_DIM, COL_ACCENT, COL_ACCENT_D, COL_BORDER,
+    COL_HOVER, COL_TRACK, COL_MUTED, COL_OK, COL_DANGER,
+    // Win11
+    ACRYLIC_BG, ACRYLIC_BORDER, TITLEBAR_ACTIVE, TITLEBAR_INACTIVE,
+    WINBTN_CLOSE, WINBTN_CLOSE_HOV, WINBTN_MIN, WINBTN_MIN_HOV, WINBTN_MAX, WINBTN_MAX_HOV,
+    TOGGLE_ON, TOGGLE_OFF, TOGGLE_KNOB, SLIDER_TRACK, SLIDER_FILL, SLIDER_THUMB,
+    LIST_SELECTED, LIST_SELECTED_TEXT, LIST_HOVER,
+    SCROLL_TRACK, SCROLL_THUMB_WIN11,
+};
+pub use win11::{
+    draw_titlebar, draw_window_buttons, draw_toggle_switch, draw_slider,
+    draw_sidebar_item, draw_tooltip, draw_acrylic_panel, draw_progress_bar_win11,
+    draw_input_win11, draw_button_win11,
+    ToggleSwitch, Slider,
+};
 
 pub mod heap;
 pub mod widgets;
@@ -13,6 +29,7 @@ pub mod theme;
 pub mod net;
 pub mod url;
 pub mod tls;
+pub mod win11;
 
 use core::arch::asm;
 
@@ -90,15 +107,6 @@ pub unsafe fn draw_label(desk:&mut FxSurface, x:i32,y:i32,text:*const u8,fg:i32,
     gfx::fx_text(desk,x,y,text,fg as u32,bg as u32);
 }
 
-// ---------- cores comuns ----------
-pub const COL_BG: u32 = 0x1E1E2E;
-pub const COL_PANEL: u32 = 0x2A2D3A;
-pub const COL_TEXT: u32 = 0xEAF0FA;
-pub const COL_ACCENT: u32 = 0x4DA3FF;
-pub const COL_MUTED: u32 = 0x8A94A6;
-pub const COL_OK: u32 = 0x4CAF50;
-pub const COL_DANGER: u32 = 0xE06C75;
-
 pub fn rgba_hex(c: u32) -> u32 { c }
 
 #[derive(Clone, Copy, Default)]
@@ -134,6 +142,17 @@ pub unsafe fn sys_vfs_read(path: &[u8], buf: &mut [u8]) -> i64 { unsafe { sc(30,
 pub unsafe fn sys_vfs_read_at(path: &[u8], buf: &mut [u8], off: u64) -> i64 { unsafe { sc(75, path.as_ptr() as i64, buf.as_mut_ptr() as i64, buf.len() as i64, off as i64, 0, 0) } }
 pub unsafe fn sys_vfs_write(path: &[u8], buf: &[u8]) -> i64 { unsafe { sc(31, path.as_ptr() as i64, buf.as_ptr() as i64, buf.len() as i64, 0, 0, 0) } }
 pub unsafe fn sys_vfs_stat(path: &[u8], size_out: &mut u32, ty_out: &mut u32) -> i64 { unsafe { sc(33, path.as_ptr() as i64, size_out as *mut u32 as i64, ty_out as *mut u32 as i64, 0, 0, 0) } }
+
+// Audio (syscalls 136-144)
+pub unsafe fn sys_audio_write(ptr: *const u8, len: i32) -> i64 { unsafe { sc(144, ptr as i64, len as i64, 0, 0, 0, 0) } }
+pub unsafe fn sys_audio_setvol(v: i32) -> i64 { unsafe { sc(136, v as i64, 0, 0, 0, 0, 0) } }
+pub unsafe fn sys_audio_getvol() -> i64 { unsafe { sc(137, 0, 0, 0, 0, 0, 0) } }
+pub unsafe fn sys_audio_setmute(m: i32) -> i64 { unsafe { sc(138, m as i64, 0, 0, 0, 0, 0) } }
+pub unsafe fn sys_audio_getmute() -> i64 { unsafe { sc(139, 0, 0, 0, 0, 0, 0) } }
+
+// Fullscreen real (syscall 145/146)
+pub unsafe fn sys_win_fullscreen_req() -> i64 { unsafe { sc(145, 0, 0, 0, 0, 0, 0) } }
+pub unsafe fn sys_win_fullscreen_poll() -> i64 { unsafe { sc(146, 0, 0, 0, 0, 0, 0) } }
 pub unsafe fn sys_open(path: &[u8], flags: i32) -> i64 { unsafe { sc(50, path.as_ptr() as i64, flags as i64, 0, 0, 0, 0) } }
 pub unsafe fn sys_close(fd: i32) -> i64 { unsafe { sc(51, fd as i64, 0, 0, 0, 0, 0) } }
 pub unsafe fn sys_read(fd: i32, buf: &mut [u8]) -> i64 { unsafe { sc(52, fd as i64, buf.as_mut_ptr() as i64, buf.len() as i64, 0, 0, 0) } }
