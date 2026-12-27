@@ -60,6 +60,7 @@ unsafe fn sys_vfs_read(path: &[u8], buf: &mut [u8]) -> i64 {
 unsafe fn sys_vfs_read_at(path: &[u8], buf: &mut [u8], off: usize) -> i64 {
     unsafe { sc(75, path.as_ptr() as i64, buf.as_mut_ptr() as i64, buf.len() as i64, off as i64, 0, 0) }
 }
+unsafe fn sys_sbrk(inc: i64) -> i64 { unsafe { sc(48, inc, 0, 0, 0, 0, 0) } }
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct VfsNode { name: [u8; 64], inode: u32, ty: u8, size: u32 }
@@ -162,10 +163,34 @@ const COL_TRACK: u32 = 0x464646;
 const QPANEL_W: i32 = 300;
 const QMAX: usize = 64;
 
-// buffer do arquivo carregado (WAV/MP3 fonte ate 8 MiB)
-static mut DATA: [u8; 8 * 1024 * 1024] = [0; 8 * 1024 * 1024];
-// buffer PCM decodificado (MP3 -> PCM16). 2 MiB = ~20s stereo 48kHz.
-static mut PCM_BUF: [u8; 2 * 1024 * 1024] = [0; 2 * 1024 * 1024];
+// buffers alocados dinamicamente via sbrk (sem heap de usuario no TrixieOS,
+// o sbrk do kernel mapeia paginas eager). Inicializados em 0; setados no
+// inicio de _start() com alocacoes grandes para fonte e PCM decodificado.
+static mut HEAP_DATA: *mut u8 = core::ptr::null_mut();
+static mut HEAP_DATA_CAP: usize = 0;
+static mut HEAP_PCM: *mut u8 = core::ptr::null_mut();
+static mut HEAP_PCM_CAP: usize = 0;
+
+fn heap_alloc(size: usize) -> *mut u8 {
+    unsafe {
+        let ptr = sys_sbrk(size as i64);
+        if ptr == u64::MAX as i64 {
+            core::ptr::null_mut()
+        } else {
+            ptr as *mut u8
+        }
+    }
+}
+
+/// Slice mutável sobre o buffer de fonte alocado no heap (32 MB).
+fn data_slice() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(HEAP_DATA, HEAP_DATA_CAP) }
+}
+
+/// Slice mutável sobre o buffer de PCM decodificado alocado no heap (8 MB).
+fn pcm_slice() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(HEAP_PCM, HEAP_PCM_CAP) }
+}
 
 const ZERO_SURFACE: FxSurface = FxSurface {
     base: core::ptr::null_mut(), w: 0, h: 0, pitch: 0, bpp: 4, gen: 0, mapped: 0,
@@ -198,13 +223,26 @@ pub extern "C" fn _start() -> ! {
         sys_fb_info(&mut fb);
         trixie_irongfx::fx_check(&mut fxs);
 
+        let mut status = [0u8; 80];
+        scpy(&mut status, b"Escolha uma pasta para montar a fila\0");
+
+        // aloca buffers de heap dinamicamente via sbrk (kernel mapeia paginas eager)
+        const DATA_CAP: usize = 32 * 1024 * 1024; // 32 MB para fonte de audio/video
+        const PCM_CAP: usize = 8 * 1024 * 1024;   // 8 MB para PCM decodificado
+        HEAP_DATA = heap_alloc(DATA_CAP);
+        HEAP_DATA_CAP = DATA_CAP;
+        HEAP_PCM = heap_alloc(PCM_CAP);
+        HEAP_PCM_CAP = PCM_CAP;
+        if HEAP_DATA.is_null() || HEAP_PCM.is_null() {
+            scpy(&mut status, b"Falha ao alocar memoria\0");
+            sys_exit();
+        }
+
         // fila de midia
         let mut q_names = [[0u8; 64]; QMAX];
         let mut q_paths = [[0u8; 160]; QMAX];
         let mut q_n = 0i32;
         let mut sel = -1i32;
-        let mut status = [0u8; 80];
-        scpy(&mut status, b"Escolha uma pasta para montar a fila\0");
         // reproducao
         let mut playing = false;
         let mut fmt_ok = false;
@@ -213,7 +251,7 @@ pub extern "C" fn _start() -> ! {
         let mut pos = 0usize;
         let mut channels = 2i32;
         let mut rate = 48000i32;
-        let mut play_pcm: bool = false; // true => toca de PCM_BUF
+        let mut play_pcm: bool = false; // true => toca do heap de PCM
         let mut last_tick = sys_ticks();
         let mut repeat = 0i32; // 0 off, 1 all, 2 one
         let mut vol = { let v = sys_audio_getvol(); if v < 0 || v > 100 { 70 } else { v as i32 } };
@@ -370,24 +408,25 @@ pub extern "C" fn _start() -> ! {
                         sel = ri;
                         // carrega e toca (WAV) ou marca nao suportado
                         let idx = sel as usize;
-                        let nread = sys_vfs_read(&q_paths[idx], &mut DATA);
+                        let nread = sys_vfs_read(&q_paths[idx], data_slice());
                         fmt_ok = false;
                         playing = false;
                         play_pcm = false;
                         pos = 0;
                         if nread > 44 && ends_ext(&q_names[idx], b".wav") {
+                            let d = data_slice();
                             let rd32 = |o: usize| -> u32 {
-                                (DATA[o] as u32) | ((DATA[o + 1] as u32) << 8)
-                                    | ((DATA[o + 2] as u32) << 16) | ((DATA[o + 3] as u32) << 24)
+                                (d[o] as u32) | ((d[o + 1] as u32) << 8)
+                                    | ((d[o + 2] as u32) << 16) | ((d[o + 3] as u32) << 24)
                             };
                             let rd16 = |o: usize| -> u32 {
-                                (DATA[o] as u32) | ((DATA[o + 1] as u32) << 8)
+                                (d[o] as u32) | ((d[o + 1] as u32) << 8)
                             };
-                            if &DATA[0..4] == b"RIFF" && &DATA[8..12] == b"WAVE" {
-                                let total = (nread as usize).min(DATA.len());
+                            if &d[0..4] == b"RIFF" && &d[8..12] == b"WAVE" {
+                                let total = (nread as usize).min(HEAP_DATA_CAP);
                                 let mut off = 12usize;
                                 while off + 8 <= total {
-                                    let cid = &DATA[off..off + 4];
+                                    let cid = &d[off..off + 4];
                                     let csz = rd32(off + 4) as usize;
                                     if cid == b"fmt " && csz >= 16 && off + 24 <= total {
                                         let bits = rd16(off + 22) as i32;
@@ -410,13 +449,15 @@ pub extern "C" fn _start() -> ! {
                                 }
                             }
                         } else if nread > 4 && ends_ext(&q_names[idx], b".mp3") {
-                            // decode MP3 -> PCM_BUF (PCM16)
+                            // decode MP3 -> PCM heap (PCM16)
                             let mut orate: i32 = 0;
                             let mut och: i32 = 0;
-                            let max_samples = (PCM_BUF.len() / 2) as i32;
+                            let max_samples = (HEAP_PCM_CAP / 2) as i32;
+                            let d = data_slice();
+                            let pcm = pcm_slice();
                             let samples = mp3_decode_all(
-                                DATA.as_ptr(), nread as i32,
-                                PCM_BUF.as_mut_ptr() as *mut i16, max_samples,
+                                d.as_ptr(), nread as i32,
+                                pcm.as_mut_ptr() as *mut i16, max_samples,
                                 &mut orate, &mut och,
                             );
                             if samples > 0 && orate > 0 && och > 0 {
@@ -437,8 +478,9 @@ pub extern "C" fn _start() -> ! {
                             // metadados. Decoder AAC/H.264 ainda pendente.
                             mp4_file = mp4::Mp4File::new();
                             let nr = if nread < 0 { 0 } else { nread as usize };
-                            let buflen = nr.min(DATA.len());
-                            if mp4_file.parse(&DATA, buflen) {
+                            let buflen = nr.min(HEAP_DATA_CAP);
+                            let d = data_slice();
+                            if mp4_file.parse(d, buflen) {
                                 if let Some(at) = mp4_file.audio_track() {
                                     let mut s = [0u8; 80];
                                     scpy(&mut s, b"MP4: audio ");
@@ -535,8 +577,7 @@ pub extern "C" fn _start() -> ! {
                     let remain = data_len.saturating_sub(pos);
                     if want > remain { want = remain; }
                     if want > 0 {
-                        let base = if play_pcm { core::ptr::addr_of!(PCM_BUF) as *const u8 }
-                                   else { core::ptr::addr_of!(DATA) as *const u8 };
+                        let base = if play_pcm { HEAP_PCM } else { HEAP_DATA };
                         let ptr = base.add(data_off + pos);
                         let _ = sys_audio_write(ptr, want as i32);
                         pos += want;
