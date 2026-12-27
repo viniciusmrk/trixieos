@@ -82,10 +82,13 @@ unsafe impl core::alloc::GlobalAlloc for SbrkAlloc {
         if pad > 0 {
             let r = sc(48, pad as i64, 0, 0, 0, 0, 0);
             if r == -1 { alloc_unlock(); return core::ptr::null_mut(); }
-            // guarda padding como bloco livre
-            let pblk = cur_brk as *mut FreeBlk;
-            (*pblk).size = pad;
-            free_insert_sorted(pblk);
+            // so guarda o padding como bloco livre se couber o header;
+            // pad < 16 invadiria os bytes da alocacao seguinte
+            if pad >= core::mem::size_of::<FreeBlk>() {
+                let pblk = cur_brk as *mut FreeBlk;
+                (*pblk).size = pad;
+                free_insert_sorted(pblk);
+            }
         }
         let r = sc(48, need as i64, 0, 0, 0, 0, 0);
         if r == -1 { alloc_unlock(); return core::ptr::null_mut(); }

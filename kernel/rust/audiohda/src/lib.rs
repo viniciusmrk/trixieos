@@ -114,8 +114,11 @@ fn pause() {
 }
 fn sleep_ticks(n: u64) {
     let t0 = pit_ticks();
+    let mut guard: u64 = 0;
     while pit_ticks().wrapping_sub(t0) < n {
         pause();
+        guard += 1;
+        if guard > 4_000_000 { break; } // tick parado: nao gira para sempre
     }
 }
 
@@ -273,9 +276,11 @@ unsafe fn hda_verb(cad: u32, nid: u32, verb: u32, payload: u32) -> u32 {
     };
     // spinlock simples (ops podem ser chamadas por syscall de tarefas)
     let ts = pit_ticks();
+    let mut busy_guard: u64 = 0;
     while BUSY != 0 {
         pause();
-        if pit_ticks().wrapping_sub(ts) > 100 {
+        busy_guard += 1;
+        if pit_ticks().wrapping_sub(ts) > 100 || busy_guard > 4_000_000 {
             return 0;
         }
     }
@@ -296,12 +301,14 @@ unsafe fn hda_verb(cad: u32, nid: u32, verb: u32, payload: u32) -> u32 {
     // espera o write pointer do RIRB andar (resposta chegou)
     let t0 = pit_ticks();
     let mut now;
+    let mut resp_guard: u64 = 0;
     loop {
         now = rd16(R_RIRBWP) & 0xFF;
         if now != old {
             break;
         }
-        if pit_ticks().wrapping_sub(t0) > 10 {
+        resp_guard += 1;
+        if pit_ticks().wrapping_sub(t0) > 10 || resp_guard > 2_000_000 {
             // timeout (~100ms; QEMU/bhyve respondem sincrono): nao ha
             // codec neste cad. Limpa RIRBSTS.IRQ (W1C) para nao deixar
             // contagem velha travando o corb_run do proximo comando.
@@ -452,11 +459,17 @@ unsafe fn stream_init() {
     wr32(sd + 0x1C, (bdlp as u64 >> 32) as u32);
     wr32(sd + 0x08, (DMA_ENTRIES * DMA_ENTRY_SIZE) as u32);
     wr16(sd + 0x0C, (DMA_ENTRIES - 1) as u32);
-    wr16(sd + 0x0E, 0x11); // SD_SDFMT: 48kHz/16b/estereo
+    wr16(sd + 0x12, 0x11); // SD_SDFMT: 48kHz/16b/estereo
+    // stream tag 1 no byte 2 do SD_CTL (bits 23:20), apos o SRST
+    let ctl2 = rd8(sd + 0x02);
+    wr8(sd + 0x02, (ctl2 & 0x0F) | (1 << 4));
     wr8(sd + SD_OFF, 0x02); // RUN
     CTRLS[ci].stream_started = true;
     CTRLS[ci].dma_wp = 0;
-    log_msg(b"pcm: stream de saida iniciado");
+    log_msg(b"pcm: stream de saida iniciado SD_CTL2=");
+    log_hex(rd8(sd + 0x02));
+    log_msg(b"pcm: SDFMT=");
+    log_hex(rd16(sd + 0x12));
 }
 
 /// Copia amostras PCM para o buffer DMA ciclico (escreve na posicao
@@ -512,7 +525,11 @@ unsafe extern "C" fn op_set_device(d: i32) -> i32 {
 // Tabela de ops preenchida em runtime (fn->usize nao e' permitido em
 // const eval; mesmo padrao do nete1000 que preenche NetExports no
 // module_entry).
-static mut OPS_TABLE: [usize; 5] = [0; 5];
+unsafe extern "C" fn op_stop(_arg: i32) -> i32 {
+    stream_stop_ctrl(CUR_CTRL as usize);
+    0
+}
+static mut OPS_TABLE: [usize; 6] = [0; 6];
 
 // ---------- reconhecimento ----------
 /// Percorre codecs (cad 0..15), enumera widgets e registra no audio
@@ -824,6 +841,7 @@ unsafe fn register_ops() -> i32 {
     OPS_TABLE[2] = op_set_mute as usize;
     OPS_TABLE[3] = op_set_device as usize;
     OPS_TABLE[4] = op_write as usize;
+    OPS_TABLE[5] = op_stop as usize;
     let reg: unsafe extern "C" fn(*const usize) -> i32 =
         core::mem::transmute(api().audio_register);
     let rc = reg(core::ptr::addr_of!(OPS_TABLE).cast::<usize>());

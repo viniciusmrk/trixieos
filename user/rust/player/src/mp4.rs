@@ -3,12 +3,13 @@
 //! Não é decodificador: AAC/H.264 ainda precisam de decoder separado.
 
 fn rd_u32(buf: &[u8], off: usize) -> u32 {
-    (buf[off] as u32) | ((buf[off + 1] as u32) << 8)
-        | ((buf[off + 2] as u32) << 16) | ((buf[off + 3] as u32) << 24)
+    // ISO BMFF e big-endian
+    ((buf[off] as u32) << 24) | ((buf[off + 1] as u32) << 16)
+        | ((buf[off + 2] as u32) << 8) | (buf[off + 3] as u32)
 }
 
 fn rd_u16(buf: &[u8], off: usize) -> u16 {
-    (buf[off] as u16) | ((buf[off + 1] as u16) << 8)
+    ((buf[off] as u16) << 8) | (buf[off + 1] as u16)
 }
 
 fn rd_u8(buf: &[u8], off: usize) -> u8 {
@@ -118,9 +119,11 @@ impl Mp4File {
             }
             match &typ {
                 b"mdhd" => {
-                    if md + 20 <= end {
-                        timescale = rd_u32(buf, md + 12);
-                        duration = rd_u32(buf, md + 16);
+                    // v0: +8 ver/flags, +12 creation, +16 modification,
+                    //     +20 timescale, +24 duration
+                    if md + 28 <= end {
+                        timescale = rd_u32(buf, md + 20);
+                        duration = rd_u32(buf, md + 24);
                     }
                 }
                 b"hdlr" => {
@@ -185,20 +188,19 @@ impl Mp4File {
             }
             match &typ {
                 b"stsd" => {
-                    // stsd: version(1) + flags(3) + entry_count(4) = 8 bytes header
-                    // cada entry: size(4) + type(4) + ...
-                    if st + 20 <= end {
-                        let entry_count = rd_u32(buf, st + 8);
+                    // stsd: box header(8) + version/flags(4) + entry_count(4)
+                    // entry: size(4) + fourcc(4) em st+16/st+20
+                    if st + 24 <= end {
+                        let entry_count = rd_u32(buf, st + 12);
                         if entry_count > 0 {
-                            // primeira entry: size em st+12, type em st+16
-                            let entry_type = [buf[st + 16], buf[st + 17], buf[st + 18], buf[st + 19]];
+                            let entry_type = [buf[st + 20], buf[st + 21], buf[st + 22], buf[st + 23]];
                             *codec = entry_type;
                         }
                     }
                 }
                 b"stts" => {
-                    if st + 12 <= end {
-                        let entry_count = rd_u32(buf, st + 8);
+                    if st + 16 <= end {
+                        let entry_count = rd_u32(buf, st + 12);
                         *sample_count = entry_count;
                     }
                 }

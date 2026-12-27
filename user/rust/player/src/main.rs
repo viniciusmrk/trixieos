@@ -16,9 +16,16 @@ use core::alloc::{GlobalAlloc, Layout};
 struct SimpleAlloc;
 unsafe impl GlobalAlloc for SimpleAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let size = layout.size().max(1);
-        let ret = sc(48, size as i64, 0, 0, 0, 0, 0);
-        if ret == i64::MAX { return core::ptr::null_mut(); }
+        // kernel devolve u64::MAX em falha => -1 como i64 (nunca i64::MAX)
+        let align = layout.align().max(16);
+        let need = (layout.size().max(1) + align - 1) & !(align - 1);
+        let cur = sc(48, 0, 0, 0, 0, 0, 0);
+        if cur < 0 { return core::ptr::null_mut(); }
+        let aligned = (cur + align as i64 - 1) & !(align as i64 - 1);
+        let pad = aligned - cur;
+        if pad > 0 && sc(48, pad, 0, 0, 0, 0, 0) < 0 { return core::ptr::null_mut(); }
+        let ret = sc(48, need as i64, 0, 0, 0, 0, 0);
+        if ret < 0 { return core::ptr::null_mut(); }
         ret as *mut u8
     }
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
@@ -35,7 +42,7 @@ pub use ironui::{
     COL_HOVER, COL_TRACK, COL_MUTED,
     slen, scpy, scat, u2s,
 };
-pub use ironui::win11::{draw_titlebar, draw_window_buttons, ToggleSwitch, Slider};
+// Nota: titlebar/botoes da janela sao do compositor (txserver), nao do app.
 pub use trixie_irongfx::{FxSurface, FxRect};
 
 /// FbInfo local (espelha a estrutura do kernel).
@@ -54,6 +61,7 @@ unsafe fn sys_audio_setvol(v: i32) -> i64 { unsafe { ironui::sys_audio_setvol(v)
 unsafe fn sys_audio_getvol() -> i64 { unsafe { ironui::sys_audio_getvol() } }
 unsafe fn sys_audio_setmute(m: i32) -> i64 { unsafe { ironui::sys_audio_setmute(m) } }
 unsafe fn sys_audio_getmute() -> i64 { unsafe { ironui::sys_audio_getmute() } }
+unsafe fn sys_audio_stop() -> i64 { unsafe { ironui::sys_audio_stop() } }
 
 // Fullscreen real (syscall 145/146)
 unsafe fn sys_win_fullscreen_req() -> i64 { unsafe { ironui::sys_win_fullscreen_req() } }
@@ -187,6 +195,7 @@ pub extern "C" fn _start() -> ! {
         let mut data_off = 0usize;
         let mut data_len = 0usize;
         let mut pos = 0usize;
+        let mut audio_fails = 0i32;
         let mut channels = 2i32;
         let mut rate = 48000i32;
         let mut play_pcm: bool = false;
@@ -345,8 +354,9 @@ pub extern "C" fn _start() -> ! {
                     if ri >= 0 && ri < q_n {
                         sel = ri;
                         let idx = sel as usize;
+                        sys_audio_stop(); // para o stream anterior antes de trocar de faixa
                         let nread = sys_vfs_read(&q_paths[idx], &mut DATA);
-                        fmt_ok = false; playing = false; play_pcm = false; pos = 0;
+                        fmt_ok = false; playing = false; play_pcm = false; pos = 0; audio_fails = 0;
                         if nread > 44 && ends_ext(&q_names[idx], b".wav") {
                             let d = &DATA;
                             let rd32 = |o: usize| -> u32 {
@@ -434,7 +444,7 @@ pub extern "C" fn _start() -> ! {
                     if inr(mx, my, ccx - 60, cy, 32, 32) {
                         if sel > 0 { sel -= 1; playing = false; fmt_ok = false; }
                     } else if inr(mx, my, ccx - 20, cy - 4, 40, 40) {
-                        if fmt_ok { playing = !playing; last_tick = sys_ticks(); }
+                        if fmt_ok { if playing { sys_audio_stop(); } playing = !playing; last_tick = sys_ticks(); }
                     } else if inr(mx, my, ccx + 28, cy, 32, 32) {
                         if sel + 1 < q_n { sel += 1; playing = false; fmt_ok = false; }
                     } else if inr(mx, my, cx0 + 16, cy, 32, 32) {
@@ -473,34 +483,50 @@ pub extern "C" fn _start() -> ! {
             if key == 27 {
                 if fullscreen { fullscreen = false; sys_win_fullscreen_req(); }
                 else if pick_open { pick_open = false; }
-                else { sys_exit(); }
+                else { sys_audio_stop(); sys_exit(); }
             }
-            if key == 32 && fmt_ok { playing = !playing; last_tick = sys_ticks(); }
+            if key == 32 && fmt_ok { if playing { sys_audio_stop(); } playing = !playing; last_tick = sys_ticks(); }
             if key == 0x80 && sel > 0 { sel -= 1; }
             if key == 0x81 && sel + 1 < q_n { sel += 1; }
 
             // ---------- motor de reproducao WAV ----------
             if playing && fmt_ok {
                 let now = sys_ticks();
-                let el = (now - last_tick).max(0) as usize;
+                // descarta backlog apos stall: no maximo 3 ticks (~30 ms) por vez
+                let el = (now - last_tick).max(0).min(3) as usize;
                 if el > 0 {
                     let bpt = ((rate * channels * 2) / 100).max(1) as usize;
                     let frame = (channels * 2) as usize;
                     let mut want = (el * bpt / frame.max(1)) * frame.max(1);
                     let remain = data_len.saturating_sub(pos);
                     if want > remain { want = remain; }
+                    if want > 64 * 1024 { want = 64 * 1024; }
                     if want > 0 {
                         let base = if play_pcm { PCM_BUF.as_ptr() } else { DATA.as_ptr() };
                         let ptr = base.add(data_off + pos);
-                        let _ = sys_audio_write(ptr, want as i32);
-                        pos += want;
+                        let n = sys_audio_write(ptr, want as i32);
+                        if n > 0 {
+                            pos += (n as usize).min(want);
+                            audio_fails = 0;
+                        } else {
+                            audio_fails += 1;
+                            if audio_fails >= 50 {
+                                sys_audio_stop();
+                                playing = false;
+                                fmt_ok = false;
+                                scpy(&mut status, b"Sem dispositivo de audio\0");
+                            }
+                        }
                     }
                     last_tick = now;
                     if pos >= data_len {
                         if repeat == 2 { pos = 0; last_tick = sys_ticks(); }
-                        else if sel + 1 < q_n { sel += 1; playing = false; fmt_ok = false; pos = 0; }
-                        else if repeat == 1 && q_n > 0 { sel = 0; playing = false; fmt_ok = false; pos = 0; }
-                        else { playing = false; pos = 0; }
+                        else {
+                            sys_audio_stop(); // sem isto o DMA ciclico repete o fim da faixa
+                            if sel + 1 < q_n { sel += 1; playing = false; fmt_ok = false; pos = 0; }
+                            else if repeat == 1 && q_n > 0 { sel = 0; playing = false; fmt_ok = false; pos = 0; }
+                            else { playing = false; pos = 0; }
+                        }
                     }
                 }
             }
@@ -738,7 +764,7 @@ pub extern "C" fn _start() -> ! {
                 txt(&mut fxs, px0 + 16, py0 + mh - 28, b"Clique numa pasta para entrar\0", COL_DIM, 0x2B2B2B);
             }
             trixie_irongfx::fx_present(&mut fxs);
-            sys_sleep(if playing { 10 } else { 33 });
+            sys_sleep(33); // playback: redraw em ~30fps; 10ms faminto de CPU e travava o mouse
         }
     }
 }

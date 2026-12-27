@@ -2224,7 +2224,7 @@ pub extern "C" fn sched_user_demand_grow(addr: u64) -> i32 {
         }
         if !is_stack && !is_heap {
             for i in 0..(*cur).demand_bss_n {
-                if i >= 4 {
+                if i >= 16 {
                     break;
                 }
                 if page >= (*cur).demand_bss[i as usize][0] && page < (*cur).demand_bss[i as usize][1] {
@@ -2283,31 +2283,46 @@ pub extern "C" fn sched_sbrk(inc: i64) -> u64 {
         sched_lock_release(fl);
         return u64::MAX;
     }
-    // mapeia imediatamente as novas páginas do heap (eager mapping),
-    // para que o usuário possa escrever no buffer alocado sem depender
-    // de page fault sob demanda para cada página.
-    let mut va = old & !0xFFFu64;
-    while va < new_brk {
-        let pg = pmm::alloc_page_rust();
-        if pg.is_null() {
-            sched_lock_release(fl);
-            return u64::MAX;
-        }
-        kstring::memset(pg, 0, 4096);
-        if vmm::vmm_map_page_in(
-            unsafe { (*cur).cr3 as *mut u64 },
-            va,
-            pg as u64,
-            vmm::FLAG_PRESENT | vmm::FLAG_WRITE | vmm::FLAG_USER,
-        ) != 0
-        {
-            pmm::free_page_rust(pg);
-            sched_lock_release(fl);
-            return u64::MAX;
+    // Atualiza o brk sob lock e solta o lock antes de mapear: mapear sob
+    // sched_lock+cli congela ticks/sleep de todo o sistema (shootdowns).
+    let cr3 = unsafe { (*cur).cr3 };
+    unsafe { (*cur).heap_brk = new_brk };
+    sched_lock_release(fl);
+    // Eager mapping apenas das paginas novas e ausentes (a pagina do antigo
+    // brk, quando desalinhado, ja esta presente e e pulada acima).
+    let mut va = (old + 0xFFF) & !0xFFFu64;
+    let end = (new_brk + 0xFFF) & !0xFFFu64;
+    while va < end {
+        if vmm::vmm_virt_to_phys_in(cr3 as *mut u64, va) == 0 {
+            let pg = pmm::alloc_page_rust();
+            if pg.is_null() {
+                // falha: reverte o brk (paginas ja mapeadas ficam reservadas
+                // e sao reusadas pelo proximo sbrk via teste de presenca)
+                let fl2 = sched_lock_acquire();
+                if unsafe { (*cur).heap_brk } == new_brk {
+                    unsafe { (*cur).heap_brk = old; }
+                }
+                sched_lock_release(fl2);
+                return u64::MAX;
+            }
+            kstring::memset(pg, 0, 4096);
+            if vmm::vmm_map_page_in(
+                cr3 as *mut u64,
+                va,
+                pg as u64,
+                vmm::FLAG_PRESENT | vmm::FLAG_WRITE | vmm::FLAG_USER,
+            ) != 0
+            {
+                pmm::free_page_rust(pg);
+                let fl2 = sched_lock_acquire();
+                if unsafe { (*cur).heap_brk } == new_brk {
+                    unsafe { (*cur).heap_brk = old; }
+                }
+                sched_lock_release(fl2);
+                return u64::MAX;
+            }
         }
         va += 0x1000;
     }
-    unsafe { (*cur).heap_brk = new_brk };
-    sched_lock_release(fl);
     old
 }

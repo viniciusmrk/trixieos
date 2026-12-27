@@ -323,23 +323,35 @@ static mut FOCUSED_APP_TID: i32 = 0;
 static mut PENDING_WIN_SLOT: i32 = -1;
 static mut PROC_LAST_TID: i32 = 0;
 
-fn touch_user_range(addr: u64, len: u64) {
-    if addr == 0 || len == 0 {
-        return;
+fn touch_user_range(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true; // read/write de 0 bytes: sucesso trivial (POSIX)
+    }
+    if addr == 0 {
+        return false;
     }
     let cr3 = sched::sched_current_cr3();
     if cr3 == 0 {
-        return;
+        return false;
     }
     let a0 = addr & !0xFFFu64;
-    let a1 = (addr + len + 0xFFF) & !0xFFFu64;
+    let a1 = match addr.checked_add(len).and_then(|e| e.checked_add(0xFFF)) {
+        Some(e) => e & !0xFFFu64,
+        None => return false,
+    };
+    if a1 <= a0 {
+        return false;
+    }
     let mut va = a0;
     while va < a1 {
-        if vmm::vmm_virt_to_phys_in(cr3 as *mut u64, va) == 0 {
-            sched::sched_user_demand_grow(va);
+        if vmm::vmm_virt_to_phys_in(cr3 as *mut u64, va) == 0
+            && sched::sched_user_demand_grow(va) == 0
+        {
+            return false; // nao mapeou: chamador nao deve dereferenciar
         }
         va += 0x1000;
     }
+    true
 }
 
 #[no_mangle]
@@ -1482,14 +1494,18 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if (*f).rdi == 0 || (*f).rsi == 0 {
                     return u64::MAX;
                 }
-                touch_user_range((*f).rsi, (*f).rdx);
+                if !touch_user_range((*f).rsi, (*f).rdx) {
+                    return u64::MAX;
+                }
                 ext2::vfs_read((*f).rdi as *const u8, (*f).rsi as *mut u8, (*f).rdx as usize) as i64 as u64
             }
             75 => {
                 if (*f).rdi == 0 || (*f).rsi == 0 {
                     return u64::MAX;
                 }
-                touch_user_range((*f).rsi, (*f).rdx);
+                if !touch_user_range((*f).rsi, (*f).rdx) {
+                    return u64::MAX;
+                }
                 ext2::vfs_read_at(
                     (*f).rdi as *const u8,
                     (*f).rsi as *mut u8,
@@ -1501,7 +1517,7 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if (*f).rdi == 0 || (*f).rsi == 0 {
                     return u64::MAX;
                 }
-                touch_user_range((*f).rsi, (*f).rdx);
+                if !touch_user_range((*f).rsi, (*f).rdx) { return u64::MAX; }
                 ext2::vfs_write((*f).rdi as *const u8, (*f).rsi as *const u8, (*f).rdx as usize) as i64 as u64
             }
             32 => {
@@ -3613,7 +3629,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if len > 1 << 20 {
                     len = 1 << 20;
                 }
-                touch_user_range(ptr as u64, len as u64);
+                if !touch_user_range(ptr as u64, len as u64) {
+                    return u64::MAX;
+                }
                 crate::audio::audio_write(ptr, len) as u64
             }
             145 => {
@@ -3628,6 +3646,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 let v = unsafe { FULLSCREEN_REQ };
                 unsafe { FULLSCREEN_REQ = 0; }
                 v as u64
+            }
+            147 => {
+                // audio_stop(): para o stream DMA do driver ativo (op 5).
+                crate::audio::audio_stop() as u64
             }
             _ => {
                 serial::swrite(b"[KLOG] unknown syscall\n\0".as_ptr());

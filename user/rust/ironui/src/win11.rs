@@ -39,17 +39,45 @@ pub unsafe fn draw_window_buttons(
     gfx::fx_fill_rounded(desk, cx, y, bw, bh, 6, min_col);
     gfx::fx_fill(desk, cx + bw / 2 - 6, y + bh / 2 - 1, 12, 2, 0xFFFFFF);
     cx += bw + gap;
-    // Maximizar (verde)
+    // Maximizar (verde): contorno de quadrado
     let max_col = if hover_max { theme::WINBTN_MAX_HOV } else { theme::WINBTN_MAX };
     gfx::fx_fill_rounded(desk, cx, y, bw, bh, 6, max_col);
-    gfx::fx_fill(desk, cx + 8, y + 6, 10, 6, 0xFFFFFF);
-    gfx::fx_fill(desk, cx + 14, y + 12, 10, 6, 0xFFFFFF);
+    gfx::fx_fill(desk, cx + 13, y + 6, 10, 2, 0xFFFFFF);
+    gfx::fx_fill(desk, cx + 13, y + 16, 10, 2, 0xFFFFFF);
+    gfx::fx_fill(desk, cx + 13, y + 6, 2, 12, 0xFFFFFF);
+    gfx::fx_fill(desk, cx + 21, y + 6, 2, 12, 0xFFFFFF);
     cx += bw + gap;
-    // Fechar (vermelho)
+    // Fechar (vermelho): "x" diagonal em degraus de 2px
     let close_col = if hover_close { theme::WINBTN_CLOSE_HOV } else { theme::WINBTN_CLOSE };
     gfx::fx_fill_rounded(desk, cx, y, bw, bh, 6, close_col);
-    gfx::fx_fill(desk, cx + 12, y + 7, 4, 10, 0xFFFFFF);
-    gfx::fx_fill(desk, cx + 7, y + 12, 10, 4, 0xFFFFFF);
+    let mut i = 0i32;
+    while i < 5 {
+        gfx::fx_fill(desk, cx + 13 + i * 2, y + 7 + i * 2, 2, 2, 0xFFFFFF);
+        gfx::fx_fill(desk, cx + 21 - i * 2, y + 7 + i * 2, 2, 2, 0xFFFFFF);
+        i += 1;
+    }
+}
+
+/// Largura ocupada pelos 3 botões de janela (`draw_window_buttons`).
+pub const WINDOW_BUTTONS_W: i32 = 3 * 36 + 2 * 4;
+
+/// Titlebar Win11 ja com botoes a esquerda e titulo deslocado (sem colisao).
+pub unsafe fn draw_titlebar_with_window_buttons(
+    desk: *mut FxSurface,
+    x: i32, y: i32, w: i32, h: i32,
+    title: &[u8], active: bool,
+    hover_close: bool, hover_min: bool, hover_max: bool,
+) {
+    let (top, bottom) = if active {
+        (theme::TITLEBAR_ACTIVE, 0x24303D)
+    } else {
+        (theme::TITLEBAR_INACTIVE, 0x1C2029)
+    };
+    gfx::fx_fill_gradient_v(desk, x, y, w, h, top, bottom);
+    gfx::fx_fill(desk, x, y + h - 1, w, 1, if active { 0x5A6B7C } else { 0x3A414E });
+    draw_window_buttons(desk, x + 8, y + (h - 24) / 2, hover_close, hover_min, hover_max);
+    let tx = x + 8 + WINDOW_BUTTONS_W + 10;
+    gfx::fx_text(desk, tx, y + (h - 16) / 2, title.as_ptr(), 0xF2F5F8, top);
 }
 
 /// Estado do toggle switch.

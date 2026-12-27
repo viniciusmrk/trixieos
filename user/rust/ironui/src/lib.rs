@@ -17,10 +17,11 @@ pub use theme::{
     SCROLL_TRACK, SCROLL_THUMB_WIN11,
 };
 pub use win11::{
-    draw_titlebar, draw_window_buttons, draw_toggle_switch, draw_slider,
+    draw_titlebar, draw_titlebar_with_window_buttons, draw_window_buttons,
+    draw_toggle_switch, draw_slider,
     draw_sidebar_item, draw_tooltip, draw_acrylic_panel, draw_progress_bar_win11,
     draw_input_win11, draw_button_win11,
-    ToggleSwitch, Slider,
+    ToggleSwitch, Slider, WINDOW_BUTTONS_W,
 };
 
 pub mod heap;
@@ -149,6 +150,7 @@ pub unsafe fn sys_audio_setvol(v: i32) -> i64 { unsafe { sc(136, v as i64, 0, 0,
 pub unsafe fn sys_audio_getvol() -> i64 { unsafe { sc(137, 0, 0, 0, 0, 0, 0) } }
 pub unsafe fn sys_audio_setmute(m: i32) -> i64 { unsafe { sc(138, m as i64, 0, 0, 0, 0, 0) } }
 pub unsafe fn sys_audio_getmute() -> i64 { unsafe { sc(139, 0, 0, 0, 0, 0, 0) } }
+pub unsafe fn sys_audio_stop() -> i64 { unsafe { sc(147, 0, 0, 0, 0, 0, 0) } }
 
 // Fullscreen real (syscall 145/146)
 pub unsafe fn sys_win_fullscreen_req() -> i64 { unsafe { sc(145, 0, 0, 0, 0, 0, 0) } }

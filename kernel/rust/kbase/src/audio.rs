@@ -21,10 +21,11 @@ static mut DEV_NAMES: [[u8; AUDIO_DEV_NAME_MAX]; AUDIO_MAX_DEVS] =
 
 /// Ops exportadas pelo .drv registrado (tabela de usize, mesmo
 /// contrato de exports do net): [0]=init [1]=set_volume [2]=set_mute
-/// [3]=set_device [4]=write(ptr,len)->bytes (PCM out, fase 2).
+/// [3]=set_device [4]=write(ptr,len)->bytes (PCM out, fase 2)
+/// [5]=stop (para o stream DMA; append-only).
 /// Um driver ativo por enquanto; varios dispositivos podem vir do
 /// mesmo driver (ex.: HDA com saida analogica + HDMI).
-static mut AUDIO_OPS: [usize; 5] = [0; 5];
+static mut AUDIO_OPS: [usize; 6] = [0; 6];
 static mut DRV_REGISTERED: bool = false;
 
 fn call_op(idx: usize, arg: i32) {
@@ -37,13 +38,13 @@ fn call_op(idx: usize, arg: i32) {
 }
 
 /// O .drv chama via KernelApi.audio_register: registra a tabela de
-/// ops (5 ponteiros de funcao C). Retorna 0 ok / -1 nulo.
+/// ops (6 ponteiros de funcao C). Retorna 0 ok / -1 nulo.
 pub fn api_audio_register(exports: *const usize) -> i32 {
     unsafe {
         if exports.is_null() {
             return -1;
         }
-        for i in 0..5 {
+        for i in 0..6 {
             AUDIO_OPS[i] = *exports.add(i);
         }
         DRV_REGISTERED = true;
@@ -145,6 +146,12 @@ pub unsafe fn audio_write(ptr: *const u8, len: i32) -> i32 {
         }
         0
     }
+}
+
+/// Para o stream de saida do driver ativo (op 5); sem driver/op = no-op.
+pub unsafe fn audio_stop() -> i32 {
+    call_op(5, 0);
+    0
 }
 
 /// Copia o nome do dispositivo atual em out (NUL-terminado); retorna
