@@ -223,6 +223,8 @@ const VERB_GET_CONN_LIST: u32 = 0xF02; // 12b (ate 4 NIDs de 8b na resposta)
 const VERB_SET_POWER_STATE: u32 = 0x705; // 12b, payload 8b (0 = D0)
 const VERB_SET_CONV_STREAM_CHAN: u32 = 0x706; // 12b (stream<<4 | canal)
 const VERB_SET_CONV_FMT: u32 = 0x2; // 4b, payload 16b (fase 2: PCM)
+const VERB_GET_CONV_FMT: u32 = 0xA; // 4b, payload 16b (readback do formato)
+const VERB_GET_CONV: u32 = 0xF06; // 12b (readback stream<<4 | canal)
 // Stream descriptor de saida (offsets relativos, verificados em
 // hdac_reg.h/QEMU): byte0 ctrl (bit0 SRST, bit1 RUN), byte2 (tag<<4),
 // +0x04 SDLPIB, +0x08 SDCBL, +0x0C SDLVI(u16), +0x12 SDFMT(u16),
@@ -425,8 +427,30 @@ unsafe fn stream_stop_ctrl(ci: usize) {
     c.stream_started = false;
 }
 
+/// Polling do bit SRST (bit0 do byte0 do SD_CTL) ate' alcancar o
+/// estado pedido: want=1 confirma a ASsercao do reset (spec 4.3.3,
+/// passo 2), want=0 confirma a SAIDA do reset ("ate limpar"). Guarda
+/// DUPLA — contagem de pause e ticks do PIT (~100ms) — sem loop
+/// infinito. Retorna false no timeout (o chamador decide seguir).
+unsafe fn sd_srst_wait(sd: usize, want: u32) -> bool {
+    let t0 = pit_ticks();
+    let mut g: u64 = 0;
+    loop {
+        if rd8(sd + SD_OFF) & 0x01 == want {
+            return true;
+        }
+        g += 1;
+        if g > 2_000_000 || pit_ticks().wrapping_sub(t0) > 10 {
+            return false;
+        }
+        pause();
+    }
+}
+
 /// Sobe o stream de saida 0: formato 48kHz/16b/estereo no DAC,
-/// BDL ciclica apontando o DMA_BUF e RUN no descriptor.
+/// BDL ciclica apontando o DMA_BUF e RUN no descriptor. So' marca
+/// stream_started com o DAC configurado (readback) e o SD rodando
+/// (RUN=1 e tag=1 no readback do controlador).
 unsafe fn stream_init() {
     let ci = CUR_CTRL as usize;
     if ci >= NCTRLS as usize { return; }
@@ -435,8 +459,32 @@ unsafe fn stream_init() {
     MMIO = c.mmio; CAD = c.cad;
     let dac = c.devs[CUR_DEV as usize].dac_nid;
     if dac == 0 { return; } // sem DAC valido
+    // D0 no DAC ANTES de configurar formato (o probe acorda o DAC, mas
+    // o estado pode ter caido desde entao; converter em D3 ignora o
+    // write de formato).
+    hda_verb(c.cad, dac, VERB_SET_POWER_STATE, 0);
+    // SET_CONV_FMT com PROVA por readback: verb SET responde payload 0
+    // tanto em sucesso quanto em timeout (QEMU hda-codec.c faz
+    // hda_codec_response(hda, true, 0) nos dois casos), entao o retorno
+    // 0 de hda_verb nao prova nada — o que prova e' o GET voltar igual
+    // ao que foi escrito (timeout -> readback 0 -> mismatch -> aborta
+    // SEM marcar stream_started).
     hda_verb(c.cad, dac, VERB_SET_CONV_FMT, 0x11);
+    let fmt_rb = hda_verb(c.cad, dac, VERB_GET_CONV_FMT, 0);
+    if fmt_rb != 0x11 {
+        log_msg(b"pcm: SET_CONV_FMT nao confirmado, readback=");
+        log_hex(fmt_rb);
+        log_msg(b"pcm: stream abortado, stream_started nao marcado");
+        return;
+    }
     hda_verb(c.cad, dac, VERB_SET_CONV_STREAM_CHAN, 1 << 4);
+    let conv_rb = hda_verb(c.cad, dac, VERB_GET_CONV, 0);
+    if ((conv_rb >> 4) & 0xF) != 1 {
+        log_msg(b"pcm: SET_CONV_STREAM_CHAN nao confirmado, readback=");
+        log_hex(conv_rb);
+        log_msg(b"pcm: stream abortado, stream_started nao marcado");
+        return;
+    }
     let bdlp = core::ptr::addr_of_mut!(BDL.0) as *mut u32;
     let base = core::ptr::addr_of_mut!(DMA_BUF.0) as *mut u8 as u64;
     let mut i = 0usize;
@@ -452,9 +500,19 @@ unsafe fn stream_init() {
     let sd = CTRLS[ci].sd_base;
     wr8(sd + SD_OFF, 0x00); // RUN=0
     wr8(sd + SD_OFF, 0x01); // SRST
-    sleep_ticks(1);
+    // polling: espera o bit SRST ler 1 (reset aceito pelo controlador,
+    // spec 4.3.3) — guarda dupla em sd_srst_wait, sem loop infinito.
+    if !sd_srst_wait(sd, 1) {
+        log_msg(b"pcm: SRST nao subiu (seguindo)");
+    }
+    sleep_ticks(1); // sleep curto minimo em reset (spec: >= alguns us)
     wr8(sd + SD_OFF, 0x00);
-    sleep_ticks(1);
+    // polling do bit SRST ate LIMPAR (readback 0 = reset do SD
+    // completo) — substitui o sleep fixo; guarda por contagem de pause
+    // e ticks; no timeout loga e segue (o gate RUN/tag abaixo decide).
+    if !sd_srst_wait(sd, 0) {
+        log_msg(b"pcm: SRST nao limpou (seguindo)");
+    }
     wr32(sd + 0x18, bdlp as u32 as u32);
     wr32(sd + 0x1C, (bdlp as u64 >> 32) as u32);
     wr32(sd + 0x08, (DMA_ENTRIES * DMA_ENTRY_SIZE) as u32);
@@ -464,6 +522,18 @@ unsafe fn stream_init() {
     let ctl2 = rd8(sd + 0x02);
     wr8(sd + 0x02, (ctl2 & 0x0F) | (1 << 4));
     wr8(sd + SD_OFF, 0x02); // RUN
+    // leitura de confirmacao apos RUN: so' marca stream_started se o
+    // readback do controlador mostrar RUN=1 (byte0 bit1) e tag=1
+    // (byte2 bits 7:4) — do contrario loga e retorna sem marcar.
+    let ctl0 = rd8(sd + SD_OFF);
+    let ctl2b = rd8(sd + 0x02);
+    if (ctl0 & 0x02) == 0 || ((ctl2b >> 4) & 0xF) != 1 {
+        log_msg(b"pcm: RUN/tag nao confirmados ctl0=");
+        log_hex(ctl0);
+        log_msg(b"pcm: ctl2=");
+        log_hex(ctl2b);
+        return;
+    }
     CTRLS[ci].stream_started = true;
     CTRLS[ci].dma_wp = 0;
     log_msg(b"pcm: stream de saida iniciado SD_CTL2=");

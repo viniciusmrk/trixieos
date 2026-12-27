@@ -52,7 +52,10 @@ unsafe impl core::alloc::GlobalAlloc for SbrkAlloc {
         let mut best: *mut FreeBlk = core::ptr::null_mut();
         let mut best_prev: *mut FreeBlk = core::ptr::null_mut();
         while !cur.is_null() {
-            if (*cur).size >= need {
+            // o bloco (header+dados) e devolvido no proprio endereco do bloco;
+            // so e valido se o endereco respeitar o alinhamento pedido.
+            let aligned_ok = ((cur as usize) & (align - 1)) == 0;
+            if aligned_ok && (*cur).size >= need {
                 if best.is_null() || (*cur).size < (*best).size {
                     best = cur; best_prev = prev;
                     if (*cur).size == need { break; }

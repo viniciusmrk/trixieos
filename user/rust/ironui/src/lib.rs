@@ -235,13 +235,13 @@ pub unsafe fn draw_card(desk:*mut gfx::FxSurface, x:i32, y:i32, w:i32, h:i32, ho
 /// Painel de cabeçalho de janela/app com gradiente e titulo.
 pub unsafe fn draw_header(desk:*mut gfx::FxSurface, x:i32, y:i32, w:i32, h:i32, title:&[u8], active:bool) {
     let (top, bottom) = if active {
-        (0x4A6FA5u32, 0x2E4A65u32)
+        (lighten(theme::TOGGLE_ON as i32, 20) as u32, gfx_darken(theme::TOGGLE_ON, 30))
     } else {
         (0x3A3F4Au32, 0x2A2E36u32)
     };
     gfx::fx_fill_gradient_v(desk, x, y, w, h, top, bottom);
-    gfx::fx_fill(desk, x, y + h - 1, w, 1, if active { 0x6AA0FF } else { 0x3A3F4A });
-    gfx::fx_text(desk, x + 14, y + (h - 16) / 2, title.as_ptr(), 0xF2F5F8, if active { 0x4A6FA5 } else { 0x3A3F4A });
+    gfx::fx_fill(desk, x, y + h - 1, w, 1, if active { lighten(theme::TOGGLE_ON as i32, 35) as u32 } else { 0x3A3F4A });
+    gfx::fx_text(desk, x + 14, y + (h - 16) / 2, title.as_ptr(), 0xF2F5F8, if active { top } else { 0x3A3F4A });
 }
 
 /// Botão moderno com gradiente, borda e texto centralizado.
@@ -250,8 +250,9 @@ pub unsafe fn draw_button_modern(
     label:&[u8], primary:bool, hover:bool,
 ) {
     let (top, bottom, fg) = if primary {
-        if hover { (0x6AA0FFu32, 0x4A90E2u32, 0xFFFFFFu32) }
-        else { (0x4A90E2u32, 0x2E6DA4u32, 0xFFFFFFu32) }
+        let accent = theme::TOGGLE_ON; // Win11 accent 0x0078D7
+        if hover { (lighten(accent as i32, 25) as u32, accent, 0xFFFFFFu32) }
+        else { (accent, gfx_darken(accent, 35), 0xFFFFFFu32) }
     } else {
         if hover { (0x3A3F4Au32, 0x2A2E36u32, 0xE8EEF7u32) }
         else { (0x2A2E36u32, 0x1E222Au32, 0xB8C2CCu32) }

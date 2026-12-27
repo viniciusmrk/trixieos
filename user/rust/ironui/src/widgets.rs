@@ -1,5 +1,6 @@
 use crate::gfx::{self, FxSurface};
 use crate::{Rect, lighten};
+use crate::theme;
 
 pub struct Button<'a> {
     pub rect: Rect,
@@ -10,12 +11,12 @@ pub struct Button<'a> {
 
 impl<'a> Button<'a> {
     pub fn new(x:i32,y:i32,w:i32,h:i32,label:&'a [u8]) -> Self {
-        Self{rect:Rect{x,y,w,h}, label, bg:0x2E3A52, fg:0xEAF0FA}
+        Self{rect:Rect{x,y,w,h}, label, bg:theme::SURFACE2, fg:theme::TEXT}
     }
     pub unsafe fn draw(&self, desk:&mut FxSurface, hover:bool, pressed:bool) {
         let mut bg = if hover { lighten(self.bg as i32, 18) as u32 } else { self.bg };
         if pressed { bg = lighten(self.bg as i32, -10) as u32; }
-        let border = if hover { 0x6AA0FF } else { 0x3A4A66 };
+        let border = if hover { theme::TOGGLE_ON } else { theme::BORDER };
         gfx::fx_fill_rounded_border(desk, self.rect.x, self.rect.y, self.rect.w, self.rect.h, 8, bg, border);
         let mut buf=[0u8;64];
         let n=self.label.len().min(63);

@@ -2134,7 +2134,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if o.is_null() {
                     return u64::MAX;
                 }
-                touch_user_range(o as u64, core::mem::size_of::<FxInfo>() as u64);
+                if !touch_user_range(o as u64, core::mem::size_of::<FxInfo>() as u64) {
+                    return u64::MAX;
+                }
                 let cr3 = sched::sched_current_cr3();
                 if cr3 == 0 {
                     return u64::MAX;
@@ -2262,7 +2264,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if ud.is_null() {
                     return u64::MAX;
                 }
-                touch_user_range(ud as u64, core::mem::size_of::<FxCopy>() as u64);
+                if !touch_user_range(ud as u64, core::mem::size_of::<FxCopy>() as u64) {
+                    return u64::MAX;
+                }
                 let d = *ud;
                 let resolve_one = |tid: i32| -> (*mut u8, u32, u32, i32, i32) {
                     if tid == 0 {
@@ -2356,7 +2360,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if ctx_gen == 0 {
                     return u64::MAX;
                 }
-                touch_user_range(o as u64, core::mem::size_of::<FxInfo>() as u64);
+                if !touch_user_range(o as u64, core::mem::size_of::<FxInfo>() as u64) {
+                    return u64::MAX;
+                }
                 let cr3 = sched::sched_current_cr3();
                 if cr3 == 0 {
                     return u64::MAX;
@@ -2445,7 +2451,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if o.is_null() || w == 0 || h == 0 || w > 8192 || h > 8192 {
                     return u64::MAX;
                 }
-                touch_user_range(o as u64, core::mem::size_of::<FxInfo>() as u64);
+                if !touch_user_range(o as u64, core::mem::size_of::<FxInfo>() as u64) {
+                    return u64::MAX;
+                }
                 let mut bpp = if irongfx_width() != 0 && irongfx_back_pitch() / irongfx_width() == 3 {
                     3u32
                 } else {
@@ -2477,8 +2485,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if ud.is_null() || o.is_null() {
                     return u64::MAX.wrapping_neg();
                 }
-                touch_user_range(ud as u64, core::mem::size_of::<FxSurfDesc>() as u64);
-                touch_user_range(o as u64, core::mem::size_of::<FxInfo>() as u64);
+                if !touch_user_range(ud as u64, core::mem::size_of::<FxSurfDesc>() as u64) {
+                    return u64::MAX.wrapping_neg();
+                }
+                if !touch_user_range(o as u64, core::mem::size_of::<FxInfo>() as u64) {
+                    return u64::MAX.wrapping_neg();
+                }
                 let d = *ud;
                 if d.w == 0 || d.h == 0 || d.w > 8192 || d.h > 8192 {
                     return u64::MAX.wrapping_neg();
@@ -2502,7 +2514,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if buf.is_null() || len == 0 {
                     return (-1i64) as u64;
                 }
-                touch_user_range(buf as u64, len as u64);
+                if !touch_user_range(buf as u64, len as u64) {
+                    return u64::MAX;
+                }
                 let mut nm = igpu_model_name();
                 static mut GEN_NAME: [u8; 48] = [0; 48];
                 if nm.is_null() {
@@ -2735,7 +2749,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if (*f).rdi == 0 || (*f).rsi == 0 {
                     return u64::MAX;
                 }
-                touch_user_range((*f).rsi, (*f).rdx);
+                if !touch_user_range((*f).rsi, (*f).rdx) {
+                    return u64::MAX;
+                }
                 ext2::vfs_write_at(
                     (*f).rdi as *const u8,
                     (*f).rsi as *const u8,
@@ -2751,7 +2767,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if buf.is_null() || len == 0 {
                     return u64::MAX;
                 }
-                touch_user_range(buf as u64, len as u64);
+                if !touch_user_range(buf as u64, len as u64) {
+                    return u64::MAX;
+                }
                 if !tot.is_null() {
                     touch_user_range(tot as u64, 4);
                 }
@@ -3227,7 +3245,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if a.is_null() {
                     return (-1i64) as u64;
                 }
-                touch_user_range(a as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                if !touch_user_range(a as u64, core::mem::size_of::<NetSockAddr>() as u64) {
+                    return u64::MAX;
+                }
                 let sa = unsafe { *a };
                 let r = crate::net::net_bind(fd, sa.ip, sa.port);
                 if r != 0 { (-1i64) as u64 } else { 0 }
@@ -3239,7 +3259,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if a.is_null() {
                     return (-1i64) as u64;
                 }
-                touch_user_range(a as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                if !touch_user_range(a as u64, core::mem::size_of::<NetSockAddr>() as u64) {
+                    return u64::MAX;
+                }
                 let sa = unsafe { *a };
                 let r = crate::net::net_connect(fd, sa.ip, sa.port, (*f).rdx as u32);
                 if r != 0 { (-1i64) as u64 } else { 0 }
@@ -3252,7 +3274,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if buf.is_null() || len == 0 || len > 65536 {
                     return (-1i64) as u64;
                 }
-                touch_user_range(buf as u64, len as u64);
+                if !touch_user_range(buf as u64, len as u64) {
+                    return u64::MAX;
+                }
                 let kb = heap::kmalloc(len) as *mut u8;
                 if kb.is_null() {
                     return (-1i64) as u64;
@@ -3271,7 +3295,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if buf.is_null() || len == 0 || len > 65536 {
                     return (-1i64) as u64;
                 }
-                touch_user_range(buf as u64, len as u64);
+                if !touch_user_range(buf as u64, len as u64) {
+                    return u64::MAX;
+                }
                 let kb = heap::kmalloc(len) as *mut u8;
                 if kb.is_null() {
                     return (-1i64) as u64;
@@ -3292,8 +3318,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if buf.is_null() || a.is_null() || len > 65536 {
                     return (-1i64) as u64;
                 }
-                touch_user_range(buf as u64, len as u64);
-                touch_user_range(a as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                if !touch_user_range(buf as u64, len as u64) {
+                    return u64::MAX;
+                }
+                if !touch_user_range(a as u64, core::mem::size_of::<NetSockAddr>() as u64) {
+                    return u64::MAX;
+                }
                 let sa = unsafe { *a };
                 let kb = heap::kmalloc(if len == 0 { 1 } else { len }) as *mut u8;
                 if kb.is_null() {
@@ -3316,9 +3346,13 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if buf.is_null() || len == 0 || len > 65536 {
                     return (-1i64) as u64;
                 }
-                touch_user_range(buf as u64, len as u64);
+                if !touch_user_range(buf as u64, len as u64) {
+                    return u64::MAX;
+                }
                 if !aout.is_null() {
-                    touch_user_range(aout as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                    if !touch_user_range(aout as u64, core::mem::size_of::<NetSockAddr>() as u64) {
+                        return u64::MAX;
+                    }
                 }
                 let kb = heap::kmalloc(len) as *mut u8;
                 if kb.is_null() {
@@ -3377,7 +3411,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if o.is_null() {
                     return (-1i64) as u64;
                 }
-                touch_user_range(o as u64, core::mem::size_of::<crate::net::NetInfo>() as u64);
+                if !touch_user_range(o as u64, core::mem::size_of::<crate::net::NetInfo>() as u64) {
+                    return u64::MAX;
+                }
                 crate::net::net_info(o);
                 0
             }
