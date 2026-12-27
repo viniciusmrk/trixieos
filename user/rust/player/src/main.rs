@@ -1,5 +1,6 @@
 //! Player do TrixieOS — fila de midia por pasta, tema Windows 11.
-//! Usa IronUI (SbrkAlloc para heap dinamico via syscall 48).
+//! Usa IronUI para syscalls e componentes UI; buffers estaticos seguros
+//! (sem global_allocator para evitar page faults no sbrk).
 //!
 //! Seleciona uma pasta (seletor proprio), varre os arquivos de midia
 //! dela para a fila e reproduz: WAV (PCM 16 bits) via syscall 144
@@ -9,16 +10,26 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
+use core::alloc::{GlobalAlloc, Layout};
 
-use core::arch::asm;
-use alloc::vec::Vec;
-use alloc::string::String;
+/// Global allocator simples estático: aloca linearmente via sbrk (syscall 48).
+struct SimpleAlloc;
+unsafe impl GlobalAlloc for SimpleAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let size = layout.size().max(1);
+        let ret = sc(48, size as i64, 0, 0, 0, 0, 0);
+        if ret == i64::MAX { return core::ptr::null_mut(); }
+        ret as *mut u8
+    }
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+#[global_allocator]
+static ALLOC: SimpleAlloc = SimpleAlloc;
 
 // ---------- IronUI ----------
 pub use ironui::sc;
 pub use ironui::Event as AppEvent;
-pub use ironui::heap::SbrkAlloc;
 pub use ironui::{
     COL_BG, COL_PANEL, COL_TEXT, COL_TEXT2, COL_DIM, COL_ACCENT, COL_ACCENT_D, COL_BORDER,
     COL_HOVER, COL_TRACK, COL_MUTED,
@@ -27,14 +38,11 @@ pub use ironui::{
 pub use ironui::win11::{draw_titlebar, draw_window_buttons, ToggleSwitch, Slider};
 pub use trixie_irongfx::{FxSurface, FxRect};
 
-#[global_allocator]
-static GLOBAL_ALLOC: SbrkAlloc = SbrkAlloc;
-
-unsafe fn sys_exit() -> ! { ironui::sys_exit() }
-
-// FbInfo local (ironui tem FbInfo, mas usamos local para simplicidade)
+/// FbInfo local (espelha a estrutura do kernel).
 #[repr(C)]
 struct FbInfo { w: u32, h: u32, pitch: u32, bpp: u32 }
+
+unsafe fn sys_exit() -> ! { ironui::sys_exit() }
 unsafe fn sys_fb_info(o: &mut FbInfo) -> i64 { unsafe { sc(10, o as *mut FbInfo as i64, 0, 0, 0, 0, 0) } }
 unsafe fn sys_get_event(e: &mut AppEvent) -> i64 { unsafe { sc(16, e as *mut AppEvent as i64, 0, 0, 0, 0, 0) } }
 unsafe fn sys_sleep(ms: i64) { unsafe { sc(17, ms, 0, 0, 0, 0, 0) }; }
@@ -67,7 +75,13 @@ extern "C" {
 
 mod mp4;
 
-// ---------- ZERO_SURFACE (mesmo padrao do irongfx) ----------
+// ---------- buffers estaticos seguros (sem global_allocator) ----------
+const DATA_CAP: usize = 4 * 1024 * 1024; // 4 MB para fonte de audio/video
+const PCM_CAP: usize = 1 * 1024 * 1024;  // 1 MB para PCM decodificado
+static mut DATA: [u8; DATA_CAP] = [0; DATA_CAP];
+static mut PCM_BUF: [u8; PCM_CAP] = [0; PCM_CAP];
+
+// ---------- ZERO_SURFACE ----------
 const ZERO_SURFACE: FxSurface = FxSurface {
     base: core::ptr::null_mut(), w: 0, h: 0, pitch: 0, bpp: 4, gen: 0, mapped: 0,
     gpu: 0, kind: 2, handle: 0, format: 0, clip_on: 0, cx: 0, cy: 0, cw: 0, ch: 0,
@@ -161,12 +175,6 @@ pub extern "C" fn _start() -> ! {
 
         let mut status = [0u8; 80];
         scpy(&mut status, b"Escolha uma pasta para montar a fila\0");
-
-        // buffers dinamicos via Vec (alocados no heap SbrkAlloc)
-        let mut data: Vec<u8> = Vec::new();
-        data.reserve(4 * 1024 * 1024); // 4 MB reserva para fonte
-        let mut pcm: Vec<i16> = Vec::new();
-        pcm.reserve(1 * 1024 * 1024 / 2); // 1 MB de PCM16
 
         // fila de midia
         let mut q_names = [[0u8; 64]; QMAX];
@@ -337,24 +345,10 @@ pub extern "C" fn _start() -> ! {
                     if ri >= 0 && ri < q_n {
                         sel = ri;
                         let idx = sel as usize;
-                        // carrega arquivo no buffer dinamico
-                        data.clear();
-                        data.reserve(4 * 1024 * 1024);
-                        let nread = {
-                            let mut tmp = Vec::new();
-                            tmp.reserve(4 * 1024 * 1024);
-                            unsafe {
-                                let buf = tmp.as_mut_ptr();
-                                let len = tmp.capacity();
-                                let r = sys_vfs_read(&q_paths[idx], core::slice::from_raw_parts_mut(buf, len));
-                                tmp.set_len(if r > 0 { r as usize } else { 0 });
-                                data.extend_from_slice(&tmp);
-                                r
-                            }
-                        };
+                        let nread = sys_vfs_read(&q_paths[idx], &mut DATA);
                         fmt_ok = false; playing = false; play_pcm = false; pos = 0;
                         if nread > 44 && ends_ext(&q_names[idx], b".wav") {
-                            let d = &data;
+                            let d = &DATA;
                             let rd32 = |o: usize| -> u32 {
                                 (d[o] as u32) | ((d[o + 1] as u32) << 8) | ((d[o + 2] as u32) << 16) | ((d[o + 3] as u32) << 24)
                             };
@@ -383,12 +377,12 @@ pub extern "C" fn _start() -> ! {
                                 }
                             }
                         } else if nread > 4 && ends_ext(&q_names[idx], b".mp3") {
-                            // decode MP3 -> PCM (PCM16)
+                            // decode MP3 -> PCM_BUF (PCM16)
                             let mut orate: i32 = 0; let mut och: i32 = 0;
-                            let max_samples = (pcm.capacity()) as i32;
+                            let max_samples = (PCM_CAP / 2) as i32;
                             let samples = mp3_decode_all(
-                                data.as_ptr(), nread as i32,
-                                pcm.as_mut_ptr(), max_samples,
+                                DATA.as_ptr(), nread as i32,
+                                PCM_BUF.as_mut_ptr() as *mut i16, max_samples,
                                 &mut orate, &mut och,
                             );
                             if samples > 0 && orate > 0 && och > 0 {
@@ -403,7 +397,7 @@ pub extern "C" fn _start() -> ! {
                         } else if nread > 4 && ends_ext(&q_names[idx], b".mp4") {
                             mp4_file = mp4::Mp4File::new();
                             let nr = if nread < 0 { 0 } else { nread as usize };
-                            if mp4_file.parse(&data, nr) {
+                            if mp4_file.parse(&DATA, nr) {
                                 if let Some(at) = mp4_file.audio_track() {
                                     let mut s = [0u8; 80];
                                     scpy(&mut s, b"MP4: audio ");
@@ -496,7 +490,7 @@ pub extern "C" fn _start() -> ! {
                     let remain = data_len.saturating_sub(pos);
                     if want > remain { want = remain; }
                     if want > 0 {
-                        let base = if play_pcm { pcm.as_ptr() as *const u8 } else { data.as_ptr() };
+                        let base = if play_pcm { PCM_BUF.as_ptr() } else { DATA.as_ptr() };
                         let ptr = base.add(data_off + pos);
                         let _ = sys_audio_write(ptr, want as i32);
                         pos += want;
