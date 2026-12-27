@@ -427,6 +427,7 @@ unsafe fn stream_init() {
     if c.stream_started || CUR_DEV < 0 || CUR_DEV >= c.ndevs { return; }
     MMIO = c.mmio; CAD = c.cad;
     let dac = c.devs[CUR_DEV as usize].dac_nid;
+    if dac == 0 { return; } // sem DAC valido
     hda_verb(c.cad, dac, VERB_SET_CONV_FMT, 0x11);
     hda_verb(c.cad, dac, VERB_SET_CONV_STREAM_CHAN, 1 << 4);
     let bdlp = core::ptr::addr_of_mut!(BDL.0) as *mut u32;
@@ -451,8 +452,7 @@ unsafe fn stream_init() {
     wr32(sd + 0x1C, (bdlp as u64 >> 32) as u32);
     wr32(sd + 0x08, (DMA_ENTRIES * DMA_ENTRY_SIZE) as u32);
     wr16(sd + 0x0C, (DMA_ENTRIES - 1) as u32);
-    wr16(sd + 0x12, 0x11);
-    wr8(sd + 0x02, 1 << 4); // stream tag 1
+    wr16(sd + 0x0E, 0x11); // SD_SDFMT: 48kHz/16b/estereo
     wr8(sd + SD_OFF, 0x02); // RUN
     CTRLS[ci].stream_started = true;
     CTRLS[ci].dma_wp = 0;
