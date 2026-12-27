@@ -12,6 +12,14 @@
 use core::arch::asm;
 use trixie_irongfx::{FxRect, FxSurface};
 
+extern "C" {
+    fn mp3_decode_all(
+        inp: *const u8, in_len: i32,
+        out: *mut i16, out_max_samples: i32,
+        out_rate: *mut i32, out_channels: *mut i32,
+    ) -> i32;
+}
+
 #[inline(always)]
 unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
     let ret: i64;
@@ -58,6 +66,8 @@ unsafe fn sys_audio_setvol(v: i32) -> i64 { unsafe { sc(136, v as i64, 0, 0, 0, 
 unsafe fn sys_audio_getvol() -> i64 { unsafe { sc(137, 0, 0, 0, 0, 0, 0) } }
 unsafe fn sys_audio_setmute(m: i32) -> i64 { unsafe { sc(138, m as i64, 0, 0, 0, 0, 0) } }
 unsafe fn sys_audio_getmute() -> i64 { unsafe { sc(139, 0, 0, 0, 0, 0, 0) } }
+
+unsafe fn sys_win_fullscreen_req() -> i64 { unsafe { sc(145, 0, 0, 0, 0, 0, 0) } }
 
 // ---------- helpers ----------
 fn slen(s: &[u8]) -> i32 {
@@ -147,8 +157,10 @@ const COL_TRACK: u32 = 0x464646;
 const QPANEL_W: i32 = 300;
 const QMAX: usize = 64;
 
-// buffer do arquivo carregado (WAV ate 4 MiB)
-static mut DATA: [u8; 4 * 1024 * 1024] = [0; 4 * 1024 * 1024];
+// buffer do arquivo carregado (WAV/MP3 fonte ate 4 MiB)
+static mut DATA: [u8; 1024 * 1024] = [0; 1024 * 1024];
+// buffer PCM decodificado (MP3 -> PCM16). 2 MiB = ~10s stereo 48kHz.
+static mut PCM_BUF: [u8; 1024 * 1024] = [0; 1024 * 1024];
 
 const ZERO_SURFACE: FxSurface = FxSurface {
     base: core::ptr::null_mut(), w: 0, h: 0, pitch: 0, bpp: 4, gen: 0, mapped: 0,
@@ -196,6 +208,7 @@ pub extern "C" fn _start() -> ! {
         let mut pos = 0usize;
         let mut channels = 2i32;
         let mut rate = 48000i32;
+        let mut play_pcm: bool = false; // true => toca de PCM_BUF
         let mut last_tick = sys_ticks();
         let mut repeat = 0i32; // 0 off, 1 all, 2 one
         let mut vol = { let v = sys_audio_getvol(); if v < 0 || v > 100 { 70 } else { v as i32 } };
@@ -207,6 +220,7 @@ pub extern "C" fn _start() -> ! {
         let mut pick_entries = [VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 }; 64];
         let mut pick_n = 0i32;
         let mut pick_scroll = 0i32;
+        let mut fullscreen = false;
         let refresh = |entries: &mut [VfsNode; 64], n_out: &mut i32, path: &[u8; 256]| {
             let mut raw = [VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 }; 64];
             let n = sys_vfs_list(path, &mut raw, 64);
@@ -236,8 +250,7 @@ pub extern "C" fn _start() -> ! {
                 else if fb.w > 0 && fb.h > 0 { (fb.w as i32, fb.h as i32) }
                 else { (800, 600) };
             let qpw = ((w * 2) / 5).clamp(200, 300);
-            let cx0 = qpw;
-            let cw = w - cx0 - 24;
+            let (cx0, cw) = if fullscreen { (0i32, w - 24) } else { (qpw, w - qpw - 24) };
 
             let mut ev = AppEvent { ty: 0, key: 0, mx: 0, my: 0, mb: 0 };
             let (mut key, mut mx, mut my, mut mb) = (0i32, 0i32, 0i32, 0i32);
@@ -341,11 +354,11 @@ pub extern "C" fn _start() -> ! {
                     pick_open = false;
                 }
             } else if lclick {
-                // botao Abrir pasta
-                if inr(mx, my, 12, 52, qpw - 24, 34) {
+                // botao Abrir pasta (apenas fora da tela cheia)
+                if !fullscreen && inr(mx, my, 12, 52, qpw - 24, 34) {
                     pick_open = true;
-                } else if inr(mx, my, 12, 96, qpw - 24, h - 108) && q_n > 0 {
-                    let ri = (my - 96) / 26;
+                } else if !fullscreen && inr(mx, my, 12, 116, qpw - 24, h - 150) && q_n > 0 {
+                    let ri = (my - 116) / 26;
                     if ri >= 0 && ri < q_n {
                         sel = ri;
                         // carrega e toca (WAV) ou marca nao suportado
@@ -353,6 +366,7 @@ pub extern "C" fn _start() -> ! {
                         let nread = sys_vfs_read(&q_paths[idx], &mut DATA);
                         fmt_ok = false;
                         playing = false;
+                        play_pcm = false;
                         pos = 0;
                         if nread > 44 && ends_ext(&q_names[idx], b".wav") {
                             let rd32 = |o: usize| -> u32 {
@@ -385,18 +399,44 @@ pub extern "C" fn _start() -> ! {
                                 if fmt_ok && data_len > 0 {
                                     playing = true;
                                     last_tick = sys_ticks();
-                                    scpy(&mut status, b"Tocando\0");
+                                    scpy(&mut status, b"Tocando (WAV)\0");
                                 }
                             }
+                        } else if nread > 4 && ends_ext(&q_names[idx], b".mp3") {
+                            // decode MP3 -> PCM_BUF (PCM16)
+                            let mut orate: i32 = 0;
+                            let mut och: i32 = 0;
+                            let max_samples = (PCM_BUF.len() / 2) as i32;
+                            let samples = mp3_decode_all(
+                                DATA.as_ptr(), nread as i32,
+                                PCM_BUF.as_mut_ptr() as *mut i16, max_samples,
+                                &mut orate, &mut och,
+                            );
+                            if samples > 0 && orate > 0 && och > 0 {
+                                rate = orate;
+                                channels = och;
+                                data_off = 0;
+                                data_len = (samples as usize) * 2;
+                                play_pcm = true;
+                                fmt_ok = true;
+                                playing = true;
+                                last_tick = sys_ticks();
+                                scpy(&mut status, b"Tocando (MP3)\0");
+                            } else {
+                                scpy(&mut status, b"MP3 invalido/nao decodificado\0");
+                            }
                         }
-                        if !fmt_ok {
+                        if !fmt_ok && !ends_ext(&q_names[idx], b".mp3") && !ends_ext(&q_names[idx], b".wav") {
                             scpy(&mut status, b"Formato nao suportado ainda\0");
+                        } else if !fmt_ok && ends_ext(&q_names[idx], b".wav") {
+                            scpy(&mut status, b"WAV invalido\0");
                         }
                     }
                 } else {
-                    // controles: prev / play-pause / next / repetir
+                    // controles: prev / play-pause / next / repetir / tela cheia
                     let cy = h - 56;
                     let ccx = cx0 + cw / 2;
+                    let fs_x = cx0 + cw - 44;
                     if inr(mx, my, ccx - 60, cy, 32, 32) {
                         if sel > 0 { sel -= 1; playing = false; fmt_ok = false; }
                     } else if inr(mx, my, ccx - 20, cy - 4, 40, 40) {
@@ -405,26 +445,31 @@ pub extern "C" fn _start() -> ! {
                         if sel + 1 < q_n { sel += 1; playing = false; fmt_ok = false; }
                     } else if inr(mx, my, cx0 + 16, cy, 32, 32) {
                         repeat = (repeat + 1) % 3;
+                    } else if inr(mx, my, fs_x, cy, 32, 32) {
+                        fullscreen = !fullscreen;
+                        sys_win_fullscreen_req();
                     }
                 }
             }
             // sliders (volume e progresso): acompanhar enquanto segura
-            if lclick && inr(mx, my, 12, h - 84, 96, 28) {
-                muted = !muted;
-                sys_audio_setmute(if muted { 1 } else { 0 });
+            if !fullscreen {
+                if lclick && inr(mx, my, 12, h - 84, 96, 28) {
+                    muted = !muted;
+                    sys_audio_setmute(if muted { 1 } else { 0 });
+                }
+                let vol_x = 76i32;
+                let vol_w = (qpw - 96).max(70);
+                if (mb & 1) != 0 && inr(mx, my, vol_x - 4, h - 52, vol_w + 12, 28) {
+                    let mut p = (mx - vol_x) * 100 / vol_w;
+                    if p < 0 { p = 0; }
+                    if p > 100 { p = 100; }
+                    vol = p;
+                    sys_audio_setvol(vol);
+                }
             }
-            let vol_x = 76i32;
-            let vol_w = (qpw - 96).max(70);
-            if (mb & 1) != 0 && inr(mx, my, vol_x - 4, h - 52, vol_w + 12, 28) {
-                let mut p = (mx - vol_x) * 100 / vol_w;
-                if p < 0 { p = 0; }
-                if p > 100 { p = 100; }
-                vol = p;
-                sys_audio_setvol(vol);
-            }
-            if fmt_ok && (mb & 1) != 0 && inr(mx, my, cx0 + 16, h - 92, cw - 32, 24) {
-                let pw = cw - 32;
-                let mut frac = (mx - (cx0 + 16)) * 100 / pw;
+            let (seek_x, seek_w) = if fullscreen { (16i32, w - 32) } else { (cx0 + 16, cw - 32) };
+            if fmt_ok && (mb & 1) != 0 && inr(mx, my, seek_x, h - 92, seek_w, 24) {
+                let mut frac = (mx - seek_x) * 100 / seek_w;
                 if frac < 0 { frac = 0; }
                 if frac > 100 { frac = 100; }
                 let frame = (channels * 2) as usize;
@@ -432,7 +477,9 @@ pub extern "C" fn _start() -> ! {
                 last_tick = sys_ticks();
             }
             if key == 27 {
-                if pick_open { pick_open = false; } else { sys_exit(); }
+                if fullscreen { fullscreen = false; sys_win_fullscreen_req(); }
+                else if pick_open { pick_open = false; }
+                else { sys_exit(); }
             }
             if key == 32 && fmt_ok {
                 playing = !playing;
@@ -452,7 +499,9 @@ pub extern "C" fn _start() -> ! {
                     let remain = data_len.saturating_sub(pos);
                     if want > remain { want = remain; }
                     if want > 0 {
-                        let ptr = (core::ptr::addr_of!(DATA) as *const u8).add(data_off + pos);
+                        let base = if play_pcm { core::ptr::addr_of!(PCM_BUF) as *const u8 }
+                                   else { core::ptr::addr_of!(DATA) as *const u8 };
+                        let ptr = base.add(data_off + pos);
                         let _ = sys_audio_write(ptr, want as i32);
                         pos += want;
                     }
@@ -481,77 +530,94 @@ pub extern "C" fn _start() -> ! {
 
             // ---------- desenho ----------
             trixie_irongfx::fx_fill(&mut fxs, 0, 0, w, h, COL_BG);
-            // painel da fila
-            trixie_irongfx::fx_fill(&mut fxs, 0, 0, QPANEL_W, h, COL_PANEL);
-            trixie_irongfx::fx_text_scaled(&mut fxs, 16, 14, b"Player\0".as_ptr(), COL_TEXT, COL_PANEL, 2);
-            btn(&mut fxs, 12, 52, qpw - 24, 34, b"Abrir pasta...\0", true, inr(mx, my, 12, 52, qpw - 24, 34));
-            {
-                let mut lb = [0u8; 64];
-                scat(&mut lb, b"Fila\0");
-                let mut nb = [0u8; 16];
-                u2s(q_n as u32, &mut nb);
-                scat(&mut lb, b" (");
-                scat(&mut lb, &nb);
-                scat(&mut lb, b")\0");
-                txt(&mut fxs, 16, 94, &lb, COL_DIM, COL_PANEL);
-            }
-            // linhas da fila
-            {
-                let list_y = 116i32;
-                let max_rows = ((h - 108 - list_y) / 26).max(0);
-                let mut shown = 0i32;
-                for i in 0..q_n {
-                    if shown >= max_rows { break; }
-                    let ry = list_y + i * 26;
-                    let is_sel = i == sel;
-                    let hov = inr(mx, my, 12, ry, qpw - 24, 24);
-                    let rowbg = if is_sel { 0x2F4A67 } else if hov { COL_HOVER } else { COL_PANEL };
-                    if is_sel || hov {
-                        trixie_irongfx::fx_fill_rounded(&mut fxs, 12, ry, qpw - 24, 24, 5, rowbg);
-                    }
-                    let mut lb = [0u8; 80];
-                    if playing && is_sel { scat(&mut lb, b"> \0"); }
-                    scat(&mut lb, &q_names[i as usize]);
-                    trunc2(&mut lb, ((qpw - 40) / 8).max(10));
-                    txt(&mut fxs, 20, ry + 4, &lb, if is_sel { COL_TEXT } else { COL_TEXT2 }, rowbg);
-                    shown += 1;
+            if !fullscreen {
+                // painel da fila
+                trixie_irongfx::fx_fill(&mut fxs, 0, 0, qpw, h, COL_PANEL);
+                trixie_irongfx::fx_text_scaled(&mut fxs, 16, 14, b"Player\0".as_ptr(), COL_TEXT, COL_PANEL, 2);
+                btn(&mut fxs, 12, 52, qpw - 24, 34, b"Abrir pasta...\0", true, inr(mx, my, 12, 52, qpw - 24, 34));
+                {
+                    let mut lb = [0u8; 64];
+                    scat(&mut lb, b"Fila\0");
+                    let mut nb = [0u8; 16];
+                    u2s(q_n as u32, &mut nb);
+                    scat(&mut lb, b" (");
+                    scat(&mut lb, &nb);
+                    scat(&mut lb, b")\0");
+                    txt(&mut fxs, 16, 94, &lb, COL_DIM, COL_PANEL);
                 }
-                if q_n == 0 {
-                    txt(&mut fxs, 16, list_y + 4, b"Nenhum arquivo na fila\0", COL_DIM, COL_PANEL);
+                // linhas da fila
+                {
+                    let list_y = 116i32;
+                    let max_rows = ((h - 150 - list_y) / 26).max(0);
+                    let mut shown = 0i32;
+                    for i in 0..q_n {
+                        if shown >= max_rows { break; }
+                        let ry = list_y + i * 26;
+                        let is_sel = i == sel;
+                        let hov = inr(mx, my, 12, ry, qpw - 24, 24);
+                        let rowbg = if is_sel { 0x2F4A67 } else if hov { COL_HOVER } else { COL_PANEL };
+                        if is_sel || hov {
+                            trixie_irongfx::fx_fill_rounded(&mut fxs, 12, ry, qpw - 24, 24, 5, rowbg);
+                        }
+                        let mut lb = [0u8; 80];
+                        if playing && is_sel { scat(&mut lb, b"> \0"); }
+                        scat(&mut lb, &q_names[i as usize]);
+                        trunc2(&mut lb, ((qpw - 40) / 8).max(10));
+                        txt(&mut fxs, 20, ry + 4, &lb, if is_sel { COL_TEXT } else { COL_TEXT2 }, rowbg);
+                        shown += 1;
+                    }
+                    if q_n == 0 {
+                        txt(&mut fxs, 16, list_y + 4, b"Nenhum arquivo na fila\0", COL_DIM, COL_PANEL);
+                    }
                 }
             }
             // area principal
             let title_y = 18i32;
-            if sel >= 0 {
-                let mut t = [0u8; 96];
-                scpy(&mut t, &q_names[sel as usize]);
-                trunc2(&mut t, ((cw - 40) / 16).max(8));
-                trixie_irongfx::fx_text_scaled(&mut fxs, cx0 + 20, title_y, t.as_ptr(), COL_TEXT, COL_BG, 2);
-            } else {
-                trixie_irongfx::fx_text_scaled(&mut fxs, cx0 + 20, title_y, b"Nada selecionado\0".as_ptr(), COL_TEXT, COL_BG, 2);
+            if !fullscreen {
+                if sel >= 0 {
+                    let mut t = [0u8; 96];
+                    scpy(&mut t, &q_names[sel as usize]);
+                    trunc2(&mut t, ((cw - 40) / 16).max(8));
+                    trixie_irongfx::fx_text_scaled(&mut fxs, cx0 + 20, title_y, t.as_ptr(), COL_TEXT, COL_BG, 2);
+                } else {
+                    trixie_irongfx::fx_text_scaled(&mut fxs, cx0 + 20, title_y, b"Nada selecionado\0".as_ptr(), COL_TEXT, COL_BG, 2);
+                }
+                txt(&mut fxs, cx0 + 20, 54, &status, COL_DIM, COL_BG);
             }
-            txt(&mut fxs, cx0 + 20, 54, &status, COL_DIM, COL_BG);
             // area de video (preta; video entra na fase seguinte)
-            let vy = 84i32;
-            let vh = (h - 190 - vy).max(80);
-            trixie_irongfx::fx_fill_rounded(&mut fxs, cx0 + 20, vy, cw - 40, vh, 8, 0x000000);
+            let (vy, vh, vx0, vw_area) = if fullscreen {
+                (0i32, h - 120, 0i32, w)
+            } else {
+                (84i32, (h - 190 - 84).max(80), cx0 + 20, cw - 40)
+            };
+            trixie_irongfx::fx_fill_rounded(&mut fxs, vx0, vy, vw_area, vh, if fullscreen { 0 } else { 8 }, 0x000000);
             if !fmt_ok {
                 let msg: &[u8] = if sel >= 0 { b"Sem reproducao (formato nao suportado ainda)\0" } else { b"Selecione um item da fila\0" };
-                txt(&mut fxs, cx0 + 20 + ((cw - 40 - slen(msg) * 8) / 2).max(0), vy + vh / 2 - 8, msg, COL_DIM, 0x000000);
+                txt(&mut fxs, vx0 + ((vw_area - slen(msg) * 8) / 2).max(0), vy + vh / 2 - 8, msg, COL_DIM, 0x000000);
             } else {
                 let msg: &[u8] = b"WAV (audio)\0";
-                txt(&mut fxs, cx0 + 20 + ((cw - 40 - slen(msg) * 8) / 2).max(0), vy + vh / 2 - 8, msg, COL_DIM, 0x000000);
+                txt(&mut fxs, vx0 + ((vw_area - slen(msg) * 8) / 2).max(0), vy + vh / 2 - 8, msg, COL_DIM, 0x000000);
+            }
+            if fullscreen {
+                // titulo sobreposto no topo (legivel)
+                if sel >= 0 {
+                    let mut t = [0u8; 96];
+                    scpy(&mut t, &q_names[sel as usize]);
+                    trunc2(&mut t, ((w - 40) / 16).max(8));
+                    trixie_irongfx::fx_fill(&mut fxs, 0, 0, w, 36, 0x181818);
+                    trixie_irongfx::fx_text_scaled(&mut fxs, 16, 10, t.as_ptr(), COL_TEXT, 0x181818, 2);
+                }
             }
             // progresso
             let py = h - 92;
-            let pw = cw - 32;
-            trixie_irongfx::fx_fill_rounded(&mut fxs, cx0 + 16, py + 6, pw, 5, 2, COL_TRACK);
+            let (px_bar, pw) = if fullscreen { (16i32, w - 32) } else { (cx0 + 16, cw - 32) };
+            trixie_irongfx::fx_fill_rounded(&mut fxs, px_bar, py + 6, pw, 5, 2, COL_TRACK);
             if fmt_ok && data_len > 0 {
                 let fw = (pw * (pos as i32)) / (data_len as i32);
                 if fw > 0 {
-                    trixie_irongfx::fx_fill_rounded(&mut fxs, cx0 + 16, py + 6, fw, 5, 2, COL_ACCENT);
+                    trixie_irongfx::fx_fill_rounded(&mut fxs, px_bar, py + 6, fw, 5, 2, COL_ACCENT);
                 }
-                let kx = (cx0 + 16 + fw - 6).clamp(cx0 + 16, cx0 + 16 + pw - 12);
+                let kx = (px_bar + fw - 6).clamp(px_bar, px_bar + pw - 12);
                 trixie_irongfx::fx_fill_rounded(&mut fxs, kx, py, 12, 17, 6, 0xFFFFFF);
                 // tempos
                 let bytes_sec = (rate * channels * 2).max(1) as u32;
@@ -572,11 +638,12 @@ pub extern "C" fn _start() -> ! {
                 let mut tt = [0u8; 24];
                 fmt_t(cur_s, &mut tc);
                 fmt_t(tot_s, &mut tt);
-                txt(&mut fxs, cx0 + 16, py - 20, &tc, COL_DIM, COL_BG);
+                let tbg = if fullscreen { 0x000000 } else { COL_BG };
+                txt(&mut fxs, px_bar, py - 20, &tc, COL_DIM, tbg);
                 let mut tr = [0u8; 24];
                 scat(&mut tr, b"de \0");
                 scat(&mut tr, &tt);
-                txt(&mut fxs, cx0 + 16 + pw - slen(&tr) * 8 - 40, py - 20, &tr, COL_DIM, COL_BG);
+                txt(&mut fxs, px_bar + pw - slen(&tr) * 8 - 40, py - 20, &tr, COL_DIM, tbg);
             }
             // controles (padrao compacto Win11: icones vetoriais de
             // 32px, play circular de 40px em acento; sem texto-glifo)
@@ -586,9 +653,12 @@ pub extern "C" fn _start() -> ! {
             let hov_pl = inr(mx, my, ccx - 20, cy - 4, 40, 40);
             let hov_n = inr(mx, my, ccx + 28, cy, 32, 32);
             let hov_r = inr(mx, my, cx0 + 16, cy, 32, 32);
+            let fs_x = cx0 + cw - 44;
+            let hov_fs = inr(mx, my, fs_x, cy, 32, 32);
             if hov_p { trixie_irongfx::fx_fill_rounded(&mut fxs, ccx - 60, cy, 32, 32, 6, COL_HOVER); }
             if hov_n { trixie_irongfx::fx_fill_rounded(&mut fxs, ccx + 28, cy, 32, 32, 6, COL_HOVER); }
             if hov_r { trixie_irongfx::fx_fill_rounded(&mut fxs, cx0 + 16, cy, 32, 32, 6, COL_HOVER); }
+            if hov_fs { trixie_irongfx::fx_fill_rounded(&mut fxs, fs_x, cy, 32, 32, 6, COL_HOVER); }
             trixie_irongfx::fx_fill_rounded(&mut fxs, ccx - 20, cy - 4, 40, 40, 20, if hov_pl { 0x3D8CE8 } else { COL_ACCENT_D });
             let midy = cy + 16;
             // anterior: barra + triangulo apontando a esquerda
@@ -625,9 +695,26 @@ pub extern "C" fn _start() -> ! {
                     trixie_irongfx::fx_text_scaled(&mut fxs, rx - 3, cy + 13, b"1\0".as_ptr(), COL_BG, rc, 1);
                 }
             }
+            // tela cheia: cantos para fora / para dentro
+            {
+                let ic = if fullscreen { COL_ACCENT } else { COL_DIM };
+                let bx = fs_x + 7; let by = cy + 7;
+                // canto sup-esq
+                trixie_irongfx::fx_fill(&mut fxs, bx, by, 6, 2, ic);
+                trixie_irongfx::fx_fill(&mut fxs, bx, by, 2, 6, ic);
+                // canto sup-dir
+                trixie_irongfx::fx_fill(&mut fxs, bx + 12, by, 6, 2, ic);
+                trixie_irongfx::fx_fill(&mut fxs, bx + 16, by, 2, 6, ic);
+                // canto inf-esq
+                trixie_irongfx::fx_fill(&mut fxs, bx, by + 16, 6, 2, ic);
+                trixie_irongfx::fx_fill(&mut fxs, bx, by + 12, 2, 6, ic);
+                // canto inf-dir
+                trixie_irongfx::fx_fill(&mut fxs, bx + 12, by + 16, 6, 2, ic);
+                trixie_irongfx::fx_fill(&mut fxs, bx + 16, by + 12, 2, 6, ic);
+            }
             // volume+mudo no rodape do painel da fila (sem invadir os
             // controles em janelas estreitas)
-            {
+            if !fullscreen {
                 btn(&mut fxs, 12, h - 84, 96, 28, if muted { b"Ativar som\0" } else { b"Silenciar\0" }, false, inr(mx, my, 12, h - 84, 96, 28));
                 txt(&mut fxs, 12, h - 44, b"Volume\0", COL_DIM, COL_PANEL);
                 let vx = 76i32;

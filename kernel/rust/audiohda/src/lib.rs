@@ -174,7 +174,7 @@ const R_RIRBSIZE: usize = 0x5E; // 8b: 1:0 = 0b10 -> 256 entradas
 
 const GCTL_CRST: u32 = 1 << 0;
 
-static mut MMIO: *mut u8 = core::ptr::null_mut();
+static mut MMIO: *mut u8 = core::ptr::null_mut(); // mmio do ctrl ativo
 unsafe fn rd8(off: usize) -> u32 {
     unsafe { (MMIO.add(off) as *const u8).read_volatile() as u32 }
 }
@@ -226,6 +226,8 @@ const VERB_SET_CONV_FMT: u32 = 0x2; // 4b, payload 16b (fase 2: PCM)
 // +0x18 SDBDPL, +0x1C SDBDPU.
 const SD_OFF: usize = 0x00;
 const VERB_SET_PIN_WIDGET_CTRL: u32 = 0x707; // 12b (bit6 = out enable)
+const VERB_SET_EAPD_BTLENABLE: u32 = 0x70C; // 12b (bit1=EAPD)
+const VERB_SET_CONN_SELECT: u32 = 0x701; // 4b payload=index
 const VERB_GET_CONFIG_DEFAULT: u32 = 0xF1C; // 12b
 const VERB_GET_SUBSYSTEM_ID: u32 = 0xF20; // 12b
 const VERB_GET_AMP_GAIN_MUTE: u32 = 0x00B; // 4b, payload 16b
@@ -326,20 +328,41 @@ unsafe fn hda_verb(cad: u32, nid: u32, verb: u32, payload: u32) -> u32 {
 #[derive(Clone, Copy)]
 struct OutDev {
     dac_nid: u32,
+    pin_nid: u32,
     numsteps: u32,
+    pin_numsteps: u32,
     has_amp: bool,
+    pin_has_amp: bool,
     name: [u8; 40],
     name_len: i32,
 }
 const ZERO_DEV: OutDev = OutDev {
-    dac_nid: 0,
-    numsteps: 0,
-    has_amp: false,
-    name: [0; 40],
-    name_len: 0,
+    dac_nid: 0, pin_nid: 0, numsteps: 0, pin_numsteps: 0,
+    has_amp: false, pin_has_amp: false, name: [0; 40], name_len: 0,
 };
-static mut DEVS: [OutDev; 4] = [ZERO_DEV; 4];
-static mut NDEVS: i32 = 0;
+
+#[derive(Clone, Copy)]
+struct HdaCtrl {
+    mmio: *mut u8,
+    sd_base: usize,
+    cad: u32,
+    bus: u8, slot: u8, func: u8,
+    ndevs: i32,
+    devs: [OutDev; 4],
+    stream_started: bool,
+    dma_wp: usize,
+}
+const ZERO_CTRL: HdaCtrl = HdaCtrl {
+    mmio: core::ptr::null_mut(), sd_base: 0x80, cad: 0,
+    bus: 0, slot: 0, func: 0, ndevs: 0, devs: [ZERO_DEV; 4],
+    stream_started: false, dma_wp: 0,
+};
+static mut CTRLS: [HdaCtrl; 2] = [ZERO_CTRL; 2];
+static mut NCTRLS: i32 = 0;
+static mut MAP_CTRL: [i32; 8] = [0; 8];
+static mut MAP_DEV: [i32; 8] = [0; 8];
+static mut NDEV_TOTAL: i32 = 0;
+static mut CUR_CTRL: i32 = 0;
 static mut CAD: u32 = 0;
 static mut PROBED: bool = false;
 // estado local espelhando o audio core (VOL=70, MUTED=false): as ops
@@ -361,30 +384,51 @@ static mut SD_BASE: usize = 0x80;
 static mut STREAM_STARTED: bool = false;
 static mut DMA_WP: usize = 0;
 
-/// Aplica volume/mudo no DAC do dispositivo i (SET_AMP_GAIN_MUTE).
-unsafe fn apply_dev(i: i32) {
-    if i < 0 || i >= NDEVS {
-        return;
+/// Aplica volume/mudo no DAC+pin do device atual (ctrl ativo).
+unsafe fn apply_dev_cur() {
+    let ci = CUR_CTRL as usize;
+    if ci >= NCTRLS as usize { return; }
+    let c = &mut CTRLS[ci];
+    let di = CUR_DEV;
+    if di < 0 || di >= c.ndevs { return; }
+    let d = c.devs[di as usize];
+    MMIO = c.mmio; CAD = c.cad;
+    if d.pin_nid != 0 {
+        hda_verb(CAD, d.pin_nid, VERB_SET_POWER_STATE, 0);
+        hda_verb(CAD, d.pin_nid, VERB_SET_PIN_WIDGET_CTRL, PIN_CTRL_OUT_ENABLE);
+        hda_verb(CAD, d.pin_nid, VERB_SET_EAPD_BTLENABLE, 0x02);
     }
-    let d = core::ptr::addr_of!(DEVS[i as usize]);
-    if !(*d).has_amp || (*d).numsteps == 0 {
-        return; // sem amp: fase 2 usa volume knob / mixer
+    if d.has_amp && d.numsteps > 0 {
+        let gain = (((VOL_PCT as u32) * d.numsteps) / 100) & AMP_GAIN_MASK;
+        let payload = AMP_SET_OUTPUT | AMP_SET_LEFT | AMP_SET_RIGHT | gain | if MUTED { AMP_SET_MUTE } else { 0 };
+        hda_verb(c.cad, d.dac_nid, VERB_SET_AMP_GAIN_MUTE, payload);
     }
-    let gain = (((VOL_PCT as u32) * (*d).numsteps) / 100) & AMP_GAIN_MASK;
-    let payload = AMP_SET_OUTPUT | AMP_SET_LEFT | AMP_SET_RIGHT | gain
-        | if MUTED { AMP_SET_MUTE } else { 0 };
-    hda_verb(CAD, (*d).dac_nid, VERB_SET_AMP_GAIN_MUTE, payload);
+    if d.pin_has_amp && d.pin_numsteps > 0 {
+        let gain = (((VOL_PCT as u32) * d.pin_numsteps) / 100) & AMP_GAIN_MASK;
+        let payload = AMP_SET_OUTPUT | AMP_SET_LEFT | AMP_SET_RIGHT | gain | if MUTED { AMP_SET_MUTE } else { 0 };
+        hda_verb(c.cad, d.pin_nid, VERB_SET_AMP_GAIN_MUTE, payload);
+    }
+}
+unsafe fn stream_stop_ctrl(ci: usize) {
+    if ci >= NCTRLS as usize { return; }
+    let c = &mut CTRLS[ci];
+    if !c.stream_started || c.mmio.is_null() { return; }
+    MMIO = c.mmio;
+    wr8(c.sd_base + SD_OFF, 0x00);
+    c.stream_started = false;
 }
 
 /// Sobe o stream de saida 0: formato 48kHz/16b/estereo no DAC,
 /// BDL ciclica apontando o DMA_BUF e RUN no descriptor.
 unsafe fn stream_init() {
-    if STREAM_STARTED || CUR_DEV < 0 || CUR_DEV >= NDEVS {
-        return;
-    }
-    let dac = (*core::ptr::addr_of!(DEVS[CUR_DEV as usize])).dac_nid;
-    hda_verb(CAD, dac, VERB_SET_CONV_FMT, 0x11);
-    hda_verb(CAD, dac, VERB_SET_CONV_STREAM_CHAN, 1 << 4);
+    let ci = CUR_CTRL as usize;
+    if ci >= NCTRLS as usize { return; }
+    let c = &mut CTRLS[ci];
+    if c.stream_started || CUR_DEV < 0 || CUR_DEV >= c.ndevs { return; }
+    MMIO = c.mmio; CAD = c.cad;
+    let dac = c.devs[CUR_DEV as usize].dac_nid;
+    hda_verb(c.cad, dac, VERB_SET_CONV_FMT, 0x11);
+    hda_verb(c.cad, dac, VERB_SET_CONV_STREAM_CHAN, 1 << 4);
     let bdlp = core::ptr::addr_of_mut!(BDL.0) as *mut u32;
     let base = core::ptr::addr_of_mut!(DMA_BUF.0) as *mut u8 as u64;
     let mut i = 0usize;
@@ -397,7 +441,7 @@ unsafe fn stream_init() {
         i += 1;
     }
     clflush_range(bdlp as *const u8, DMA_ENTRIES * 16);
-    let sd = SD_BASE;
+    let sd = CTRLS[ci].sd_base;
     wr8(sd + SD_OFF, 0x00); // RUN=0
     wr8(sd + SD_OFF, 0x01); // SRST
     sleep_ticks(1);
@@ -410,8 +454,8 @@ unsafe fn stream_init() {
     wr16(sd + 0x12, 0x11);
     wr8(sd + 0x02, 1 << 4); // stream tag 1
     wr8(sd + SD_OFF, 0x02); // RUN
-    STREAM_STARTED = true;
-    DMA_WP = 0;
+    CTRLS[ci].stream_started = true;
+    CTRLS[ci].dma_wp = 0;
     log_msg(b"pcm: stream de saida iniciado");
 }
 
@@ -419,55 +463,50 @@ unsafe fn stream_init() {
 /// de escrita, wrapando; pode sobrescrever o que o DMA ainda nao leu
 /// — o chamador dosifica pelo ritmo de reproducao).
 unsafe extern "C" fn op_write(ptr: *const u8, len: i32) -> i32 {
-    if ptr.is_null() || len <= 0 || NDEVS == 0 {
-        return 0;
-    }
+    if ptr.is_null() || len <= 0 || NDEV_TOTAL == 0 { return 0; }
     stream_init();
-    if !STREAM_STARTED {
-        return 0;
-    }
+    let ci = CUR_CTRL as usize;
+    if ci >= NCTRLS as usize || !CTRLS[ci].stream_started { return 0; }
     let total = DMA_ENTRIES * DMA_ENTRY_SIZE;
     let mut done = 0usize;
     let dst0 = core::ptr::addr_of_mut!(DMA_BUF.0) as *mut u8;
     while done < len as usize {
-        let off = DMA_WP % total;
+        let off = CTRLS[ci].dma_wp % total;
         let chunk = (total - off).min(len as usize - done);
         let mut k = 0usize;
-        while k < chunk {
-            dst0.add(off + k).write_volatile(*ptr.add(done + k));
-            k += 1;
-        }
+        while k < chunk { dst0.add(off + k).write_volatile(*ptr.add(done + k)); k += 1; }
         clflush_range(dst0.add(off) as *const u8, chunk);
-        DMA_WP += chunk;
+        CTRLS[ci].dma_wp = CTRLS[ci].dma_wp + chunk;
         done += chunk;
     }
     len
 }
 
 // ---------- ops exportadas ao audio core (tabela de 5 usize) ----------
-unsafe extern "C" fn op_init(_arg: i32) -> i32 {
-    // o core NAO chama esta op (so 1/2/3); existe para re-probe manual.
-    // Guarda contra re-registro duplicado de dispositivos no core.
-    if PROBED {
-        return NDEVS;
-    }
-    hda_probe()
-}
+unsafe extern "C" fn op_init(_arg: i32) -> i32 { NDEV_TOTAL }
 unsafe extern "C" fn op_set_volume(v: i32) -> i32 {
     VOL_PCT = if v < 0 { 0 } else if v > 100 { 100 } else { v };
-    unsafe { apply_dev(CUR_DEV) };
+    apply_dev_cur();
     0
 }
 unsafe extern "C" fn op_set_mute(m: i32) -> i32 {
     MUTED = m != 0;
-    unsafe { apply_dev(CUR_DEV) };
+    apply_dev_cur();
     0
 }
 unsafe extern "C" fn op_set_device(d: i32) -> i32 {
-    if d >= 0 && d < NDEVS {
-        CUR_DEV = d;
-        unsafe { apply_dev(CUR_DEV) };
+    if d < 0 || d >= NDEV_TOTAL { return 0; }
+    let new_ci = MAP_CTRL[d as usize];
+    let new_di = MAP_DEV[d as usize];
+    if new_ci < 0 || new_ci >= NCTRLS { return 0; }
+    if new_ci != CUR_CTRL {
+        stream_stop_ctrl(CUR_CTRL as usize);
+        let b = CTRLS[new_ci as usize].bus; let s = CTRLS[new_ci as usize].slot; let f = CTRLS[new_ci as usize].func;
+        let _ = hda_ctrl_init_idx(new_ci as usize, b, s, f);
     }
+    CUR_CTRL = new_ci; CUR_DEV = new_di;
+    MMIO = CTRLS[CUR_CTRL as usize].mmio; CAD = CTRLS[CUR_CTRL as usize].cad;
+    apply_dev_cur();
     0
 }
 // Tabela de ops preenchida em runtime (fn->usize nao e' permitido em
@@ -479,9 +518,10 @@ static mut OPS_TABLE: [usize; 5] = [0; 5];
 /// Percorre codecs (cad 0..15), enumera widgets e registra no audio
 /// core cada pin de saida (speaker/line-out/HP) com caminho ate' um
 /// DAC com amp. Retorna quantos dispositivos reconheceu.
-unsafe fn hda_probe() -> i32 {
+unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
+    MMIO = CTRLS[ci].mmio;
     PROBED = true;
-    NDEVS = 0;
+    // (sem estado global NDEVS)
     let mut added = 0i32;
     // STATESTS: hardware real seta 1 bit por codec presente (o azalia
     // o usa para acha-los); o QEMU nao seta (sempre 0) -> fallback:
@@ -499,6 +539,7 @@ unsafe fn hda_probe() -> i32 {
             continue;
         }
         CAD = cad;
+        CTRLS[ci].cad = cad;
         log_msg(b"codec encontrado, vendor=");
         log_hex(vid);
         let subsys = hda_verb(cad, 0, VERB_GET_SUBSYSTEM_ID, 0);
@@ -531,32 +572,62 @@ unsafe fn hda_probe() -> i32 {
                 let cfg = hda_verb(cad, nid, VERB_GET_CONFIG_DEFAULT, 0);
                 let conn = (cfg & DEFCFG_CONN_MASK) >> 30;
                 let dev = (cfg & DEFCFG_DEV_MASK) >> 20;
-                // pin de saida: device line-out/speaker/HP e conexao
-                // que nao seja "none" (1)
-                if conn != 1 && (dev == 0 || dev == 1 || dev == 2) && added < 4 {
+                // pin de saida: line-out/speaker/HP e tambem HDMI/DP (digitais)
+                let is_analog = dev == 0 || dev == 1 || dev == 2;
+                let is_digital = dev == 3 || dev == 4 || dev == 5 || dev == 6;
+                if conn != 1 && (is_analog || is_digital) && added < 4 {
                     let cl = hda_verb(cad, nid, VERB_GET_CONN_LIST, 0);
                     let first = cl & 0x7F; // bit7 = range flag; NID em 6:0
                     if first != 0 {
-                        let ccap = hda_verb(cad, first, VERB_GET_PARAMETER, PAR_WCAP);
-                        let ctype = (ccap >> 20) & 0xF;
-                        // caminho util: DAC (converter de saida) com amp
-                        if ctype == WID_AUD_OUT && (ccap & WCAP_OUT_AMP) != 0 {
-                            let acap = hda_verb(cad, first, VERB_GET_PARAMETER, PAR_AMP_OUT_CAP);
+                        let mut dac_nid = 0u32;
+                        let mut ccap = hda_verb(cad, first, VERB_GET_PARAMETER, PAR_WCAP);
+                        let mut ctype = (ccap >> 20) & 0xF;
+                        if ctype == WID_AUD_OUT {
+                            dac_nid = first;
+                        } else if ctype == 2 || ctype == 3 || ctype == WID_PIN {
+                            // 1 nivel de indirecao: pin -> mixer/selector -> DAC (ALC235 etc)
+                            let cl2 = hda_verb(cad, first, VERB_GET_CONN_LIST, 0);
+                            let mut j = 0u32;
+                            while j < 4 {
+                                let cand = (cl2 >> (j * 8)) & 0x7F;
+                                if cand != 0 {
+                                    let cc2 = hda_verb(cad, cand, VERB_GET_PARAMETER, PAR_WCAP);
+                                    let ct2 = (cc2 >> 20) & 0xF;
+                                    if ct2 == WID_AUD_OUT { dac_nid = cand; ccap = cc2; ctype = ct2; break; }
+                                }
+                                j += 1;
+                            }
+                        }
+                        // caminho util: DAC (converter de saida)
+                        if dac_nid != 0 && ctype == WID_AUD_OUT && ((ccap & WCAP_OUT_AMP) != 0 || is_digital || true) {
+                            let acap = hda_verb(cad, dac_nid, VERB_GET_PARAMETER, PAR_AMP_OUT_CAP);
                             let numsteps = (acap >> 8) & 0x7F;
                             // power D0 (DAC + pin) e saida do pin ligada
-                            hda_verb(cad, first, VERB_SET_POWER_STATE, 0);
+                            hda_verb(cad, dac_nid, VERB_SET_POWER_STATE, 0);
                             hda_verb(cad, nid, VERB_SET_POWER_STATE, 0);
                             hda_verb(cad, nid, VERB_SET_PIN_WIDGET_CTRL, PIN_CTRL_OUT_ENABLE);
+                            hda_verb(cad, nid, VERB_SET_EAPD_BTLENABLE, 0x02);
+                            hda_verb(cad, nid, VERB_SET_CONN_SELECT, 0);
+                            let pin_wcap = wcap;
+                            let pin_acap = hda_verb(cad, nid, VERB_GET_PARAMETER, PAR_AMP_OUT_CAP);
+                            let pin_numsteps = (pin_acap >> 8) & 0x7F;
+                            let pin_has_amp = (pin_wcap & WCAP_OUT_AMP) != 0 && pin_numsteps > 0;
                             let nm: &[u8] = match dev {
                                 1 => b"Alto-falantes (HDA)\0",
                                 2 => b"Headset (HDA)\0",
+                                3 => b"HDMI/DP (HDA)\0",
+                                4 => b"HDMI/DP (HDA)\0",
+                                5 => b"HDMI/DP (HDA)\0",
+                                6 => b"HDMI/DP (HDA)\0",
                                 _ => b"Saida de linha (HDA)\0",
                             };
-                            let d = (core::ptr::addr_of_mut!(DEVS) as *mut OutDev)
-                                .add(added as usize);
-                            (*d).dac_nid = first;
-                            (*d).numsteps = numsteps;
-                            (*d).has_amp = numsteps > 0;
+                            let d = &mut CTRLS[ci].devs[added as usize];
+                            d.dac_nid = dac_nid;
+                            d.pin_nid = nid;
+                            d.numsteps = numsteps;
+                            d.pin_numsteps = pin_numsteps;
+                            d.has_amp = numsteps > 0;
+                            d.pin_has_amp = pin_has_amp;
                             // nome: copia + zera o resto (re-probe limpo)
                             let mut i = 0usize;
                             while i < 40 {
@@ -564,13 +635,17 @@ unsafe fn hda_probe() -> i32 {
                                 i += 1;
                             }
                             (*d).name_len = (nm.len() - 1) as i32;
-                            // registra no audio core: o dispositivo
-                            // aparece SOZINHO no menu de volume
-                            let add: unsafe extern "C" fn(*const u8, i32) -> i32 =
-                                core::mem::transmute(api().audio_add_device);
-                            add(nm.as_ptr(), (nm.len() - 1) as i32);
+                            let gi = NDEV_TOTAL;
+                            if gi < 8 {
+                                MAP_CTRL[gi as usize] = ci as i32;
+                                MAP_DEV[gi as usize] = added;
+                                let addfn: unsafe extern "C" fn(*const u8, i32) -> i32 =
+                                    core::mem::transmute(api().audio_add_device);
+                                addfn(nm.as_ptr(), (nm.len() - 1) as i32);
+                                NDEV_TOTAL += 1;
+                            }
                             added += 1;
-                            NDEVS += 1;
+                            CTRLS[ci].ndevs = added;
                         }
                     }
                 }
@@ -580,15 +655,12 @@ unsafe fn hda_probe() -> i32 {
             fg += 1;
         }
     }
-    if added > 0 {
-        CUR_DEV = 0;
-        apply_dev(0); // estado inicial (VOL=70, sem mudo)
-    }
+    if added > 0 { CTRLS[ci].ndevs = added; }
     added
 }
 
 // ---------- init do controlador ----------
-unsafe fn hda_ctrl_init(bus: u8, slot: u8, func: u8) -> i32 {
+unsafe fn hda_ctrl_init_idx(ci: usize, bus: u8, slot: u8, func: u8) -> i32 {
     // PCI: Memory Space + Bus Master
     let cmd = pci_rd(bus, slot, func, 0x04);
     pci_wr(bus, slot, func, 0x04, cmd | 0x06);
@@ -598,13 +670,13 @@ unsafe fn hda_ctrl_init(bus: u8, slot: u8, func: u8) -> i32 {
         return -1;
     }
     // QEMU intel-hda: container de BAR0 = 0x4000 (mmio 0x2000 + alias)
-    MMIO = k_mmio_map(bar0 as u64, 0x4000);
-    if MMIO.is_null() {
-        log_msg(b"mmio_map falhou");
-        return -1;
-    }
+    let mmio = k_mmio_map(bar0 as u64, 0x4000);
+    if mmio.is_null() { log_msg(b"mmio_map falhou"); return -1; }
+    CTRLS[ci].mmio = mmio;
+    CTRLS[ci].bus = bus; CTRLS[ci].slot = slot; CTRLS[ci].func = func;
+    MMIO = mmio;
     let gcap = rd16(R_GCAP);
-    SD_BASE = 0x80 + (((gcap >> 8) & 0xF) as usize) * 0x20; // 1o stream de saida
+    CTRLS[ci].sd_base = 0x80 + (((gcap >> 8) & 0xF) as usize) * 0x20;
     log_msg(b"GCAP=");
     log_hex(gcap);
     // Reset do controlador (azalia/spec 4.2.2): CRST=0, poll do
@@ -765,41 +837,46 @@ unsafe fn register_ops() -> i32 {
 #[no_mangle]
 pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
     unsafe {
-        if api_in.is_null() {
-            return -1;
-        }
+        if api_in.is_null() { return -1; }
         KAPI = api_in;
-        // 2) scan PCI por controlador HDA (class 04, subclass 03).
-        // Buses 0..8 cobrem QEMU e desktops tipicos; o scan e barato
-        // (1 config read por funcao inexistente).
         for bus in 0..8u8 {
             for slot in 0..32u8 {
                 for func in 0..8u8 {
                     let ven = pci_rd(bus, slot, func, 0x00);
-                    if ven == 0xFFFF {
-                        continue;
-                    }
-                    // reg 0x08 (u32 LE): class<<24 | subclass<<16 | progif<<8 | rev
+                    if ven == 0xFFFF { continue; }
                     let cls = pci_rd(bus, slot, func, 0x08);
-                    if (cls >> 24) & 0xFF != 0x04 || (cls >> 16) & 0xFF != 0x03 {
-                        continue;
-                    }
+                    if (cls >> 24) & 0xFF != 0x04 || (cls >> 16) & 0xFF != 0x03 { continue; }
+                    if NCTRLS >= 2 { continue; }
+                    let ci = NCTRLS as usize;
                     log_msg(b"controlador HDA encontrado, iniciando");
-                    if hda_ctrl_init(bus, slot, func) == 0 {
-                        let n = hda_probe();
+                    CTRLS[ci].bus = bus; CTRLS[ci].slot = slot; CTRLS[ci].func = func;
+                    if hda_ctrl_init_idx(ci, bus, slot, func) == 0 {
+                        let n = hda_probe_ctrl(ci);
                         if n > 0 {
                             log_msg(b"saida de audio reconhecida");
-                            register_ops();
+                            NCTRLS += 1;
+                            // continua scan para reconhecer outros HDAs (ex.: HDMI + PCH)
                         } else {
-                            log_msg(b"sem saida de audio (sem codec ou pin)");
+                            log_msg(b"sem saida util neste HDA, tentando proximo");
+                            CTRLS[ci] = ZERO_CTRL;
                         }
-                        return 0;
+                    } else {
+                        log_msg(b"ctrl_init falhou");
                     }
-                    log_msg(b"ctrl_init falhou");
                 }
             }
         }
-        log_msg(b"nenhum controlador HDA (class 04 sub 03)");
-        0 // modulo valido mesmo sem hardware: ops ficam inertes
+        if NDEV_TOTAL > 0 {
+            CUR_CTRL = MAP_CTRL[0];
+            CUR_DEV = MAP_DEV[0];
+            MMIO = CTRLS[CUR_CTRL as usize].mmio;
+            CAD = CTRLS[CUR_CTRL as usize].cad;
+            apply_dev_cur();
+            register_ops();
+            log_msg(b"HDA: dispositivos registrados (multi-controlador)");
+        } else {
+            log_msg(b"nenhum controlador HDA (class 04 sub 03)");
+        }
+        0
     }
 }

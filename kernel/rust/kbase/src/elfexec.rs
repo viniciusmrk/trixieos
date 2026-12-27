@@ -6,11 +6,28 @@ use crate::ext2;
 use crate::heap;
 use crate::kstring;
 use crate::pmm;
+use crate::serial;
 use crate::vmm;
 
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
+
+fn serial_hex64_u(v: u64) {
+    let mut n = v;
+    let mut digs = [0u8; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        digs[15 - i] = match (n & 0xF) as u32 {
+            0..=9 => b'0' + (n & 0xF) as u8,
+            _ => b'A' + ((n & 0xF) as u8 - 10),
+        };
+        n >>= 4;
+        i += 1;
+    }
+    serial::swrite(b"0x\0".as_ptr());
+    serial::swrite(digs.as_ptr());
+}
 
 #[repr(C, packed)]
 struct Elf64Ehdr {
@@ -110,25 +127,41 @@ pub extern "C" fn elf_load_user(
                 flags |= vmm::FLAG_WRITE;
             }
             let _ = PF_X;
-            if file_end < seg_end && !bss_ranges.is_null() && !bss_n_out.is_null() && *bss_n_out < 4 {
+            if file_end < seg_end && !bss_ranges.is_null() && !bss_n_out.is_null() && *bss_n_out < 16 {
                 let idx = *bss_n_out as usize;
                 (*bss_ranges.add(idx))[0] = file_end;
                 (*bss_ranges.add(idx))[1] = seg_end;
                 *bss_n_out += 1;
             }
             let mut va = seg_start;
-            while va < file_end {
+            let mut seg_fail = 0i32;
+            while va < seg_end {
                 let pg = pmm::alloc_page_rust();
                 if pg.is_null() {
-                    heap::kfree(buf);
-                    return -1;
+                    serial::swrite(b"[KLOG] elf: sem frames para segmento em 0x\0".as_ptr());
+                    serial_hex64_u(va);
+                    serial::swrite(b"\n\0".as_ptr());
+                    // não mata todo o load por falta de uma página do BSS;
+                    // páginas não mapeadas ainda são tratadas pelo demand paging
+                    // (se estiverem em bss_ranges) ou matam a tarefa com diagnóstico.
+                    seg_fail = 1;
+                    break;
                 }
                 kstring::memset(pg, 0, 4096);
                 if vmm::vmm_map_page_in(pml4, va, pg as u64, flags) != 0 {
-                    heap::kfree(buf);
-                    return -1;
+                    pmm::free_page_rust(pg);
+                    serial::swrite(b"[KLOG] elf: mapeamento falhou em 0x\0".as_ptr());
+                    serial_hex64_u(va);
+                    serial::swrite(b"\n\0".as_ptr());
+                    seg_fail = 1;
+                    break;
                 }
                 va += 0x1000;
+            }
+            // se faltou frame no meio do segmento, ainda avança o cursor para
+            // não desalinhar os próximos segmentos (o demand paging completa).
+            if seg_fail != 0 {
+                va = seg_end;
             }
             let mut off = 0u64;
             while off < (*ph).p_filesz {

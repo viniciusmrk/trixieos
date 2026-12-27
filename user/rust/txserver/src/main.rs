@@ -127,6 +127,10 @@ unsafe fn sys_win_minimize(tid: i32, min: i32) -> i64 { unsafe { sc(65, tid as i
 unsafe fn sys_win_resize(tid: i32, x: i32, y: i32, w: i32, h: i32, maxim: i32) -> i64 {
     unsafe { sc(66, tid as i64, x as i64, y as i64, w as i64, h as i64, maxim as i64) }
 }
+
+unsafe fn sys_win_fullscreen_poll() -> i64 {
+    unsafe { sc(146, 0, 0, 0, 0, 0, 0) }
+}
 // ---- IPC TrixieSell (migracao Wayland-style, fase 1) ----
 // Comandos do shell: 130 shell_send (shell), 131 shell_recv (comp consome),
 // 132/133 blob, 134 shell_push_ev (comp->shell), 135 shell_poll_ev (shell).
@@ -200,6 +204,7 @@ struct WinInfo {
     minimized: i32,
     dirty: i32,
     maximized: i32,
+    fullscreen: i32,
     rx: i32,
     ry: i32,
     rw: i32,
@@ -207,7 +212,7 @@ struct WinInfo {
 }
 const ZERO_WIN: WinInfo = WinInfo {
     tid: 0, x: 0, y: 0, w: 0, h: 0, wx: 0, wy: 0, ww: 0, wh: 0,
-    title: [0; 48], minimized: 0, dirty: 0, maximized: 0, rx: 0, ry: 0, rw: 0, rh: 0,
+    title: [0; 48], minimized: 0, dirty: 0, maximized: 0, fullscreen: 0, rx: 0, ry: 0, rw: 0, rh: 0,
 };
 const ZERO_NODE: VfsNode = VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 };
 const ZERO_BLK: BlkInfo = BlkInfo { name: [0; 16], sectors: 0, sector_size: 0, removable: 0, online: 0, pad: 0 };
@@ -927,6 +932,33 @@ pub extern "C" fn _start() -> ! {
                     shell_push_ev(EV_INPUT, ev.ty, ev.key, ev.mx, ev.my, ev.mb);
                 }
             }
+            /* Fullscreen real pedido por app (Player): syscall 145/146. */
+            if sys_win_fullscreen_poll() == 1 && focused_tid > 0 {
+                let mut wi_fs = -1i32;
+                for k in 0..last_nwin {
+                    if wins[k as usize].tid == focused_tid { wi_fs = k; break; }
+                }
+                if wi_fs >= 0 {
+                    let wnfs = wins[wi_fs as usize];
+                    if wnfs.fullscreen != 0 {
+                        sys_win_resize(focused_tid, wnfs.rx, wnfs.ry, wnfs.rw, wnfs.rh, 0);
+                        wins[wi_fs as usize].fullscreen = 0;
+                        wins[wi_fs as usize].maximized = 0;
+                    } else {
+                        if wnfs.maximized == 0 {
+                            wins[wi_fs as usize].rx = wnfs.wx;
+                            wins[wi_fs as usize].ry = wnfs.wy;
+                            wins[wi_fs as usize].rw = wnfs.ww;
+                            wins[wi_fs as usize].rh = wnfs.wh;
+                        }
+                        sys_win_resize(focused_tid, 0, 0, w_scr, h_scr, 1);
+                        wins[wi_fs as usize].fullscreen = 1;
+                        wins[wi_fs as usize].maximized = 1;
+                    }
+                    sys_win_focus(focused_tid);
+                    sys_win_front(focused_tid);
+                }
+            }
             if have_pos || ev.mx != 0 || ev.my != 0 {
                 mx = ev.mx;
                 my = ev.my;
@@ -1054,23 +1086,43 @@ pub extern "C" fn _start() -> ! {
                                 sys_win_focus(ht);
                                 sys_win_front(ht);
                             } else if wi >= 0 {
-                                let wn = &wins[wi as usize];
+                                let wn = wins[wi as usize];
                                 if act == 1 /* fechar */ {
                                     sys_kill(ht);
+                                    wins[wi as usize].fullscreen = 0;
                                     if focused_tid == ht {
                                         focused_tid = 0;
                                     }
                                 } else if act == 2 /* minimizar */ {
                                     sys_win_minimize(ht, 1);
+                                    wins[wi as usize].fullscreen = 0;
                                     if focused_tid == ht {
                                         focused_tid = 0;
                                     }
                                 } else if act == 3 /* maximizar/restore */ {
-                                    if wn.maximized != 0 {
+                                    if wn.fullscreen != 0 || wn.maximized != 0 {
                                         sys_win_resize(ht, wn.rx, wn.ry, wn.rw, wn.rh, 0);
+                                        wins[wi as usize].fullscreen = 0;
                                     } else {
                                         let (mxx, myy, mw2, mh2) = srv_maximize_rect(w_scr, h_scr);
                                         sys_win_resize(ht, mxx, myy, mw2, mh2, 1);
+                                    }
+                                    focused_tid = ht;
+                                    sys_win_focus(ht);
+                                    sys_win_front(ht);
+                                } else if act == 5 /* fullscreen toggle (tela inteira real) */ {
+                                    if wn.fullscreen != 0 {
+                                        sys_win_resize(ht, wn.rx, wn.ry, wn.rw, wn.rh, 0);
+                                        wins[wi as usize].fullscreen = 0;
+                                    } else {
+                                        if wn.maximized == 0 {
+                                            wins[wi as usize].rx = wn.wx;
+                                            wins[wi as usize].ry = wn.wy;
+                                            wins[wi as usize].rw = wn.ww;
+                                            wins[wi as usize].rh = wn.wh;
+                                        }
+                                        sys_win_resize(ht, 0, 0, w_scr, h_scr, 1);
+                                        wins[wi as usize].fullscreen = 1;
                                     }
                                     focused_tid = ht;
                                     sys_win_focus(ht);
@@ -1373,7 +1425,7 @@ pub extern "C" fn _start() -> ! {
                         if handled {
                             break;
                         }
-                        let wn = &wins[i as usize];
+                        let wn = wins[i as usize];
                         if wn.minimized != 0 {
                             continue;
                         }
@@ -1387,6 +1439,7 @@ pub extern "C" fn _start() -> ! {
                          * Drag (hit 5) e resize continuam locais. */
                         if hit == 1 && !SHELL_DELEGATED {
                             sys_kill(wn.tid);
+                            wins[i as usize].fullscreen = 0;
                             if focused_tid == wn.tid {
                                 focused_tid = 0;
                             }
@@ -1395,6 +1448,7 @@ pub extern "C" fn _start() -> ! {
                         }
                         if hit == 2 && !SHELL_DELEGATED {
                             sys_win_minimize(wn.tid, 1);
+                            wins[i as usize].fullscreen = 0;
                             if focused_tid == wn.tid {
                                 focused_tid = 0;
                             }
@@ -1402,8 +1456,9 @@ pub extern "C" fn _start() -> ! {
                             break;
                         }
                         if hit == 3 && !SHELL_DELEGATED {
-                            if wn.maximized != 0 {
+                            if wn.fullscreen != 0 || wn.maximized != 0 {
                                 sys_win_resize(wn.tid, wn.rx, wn.ry, wn.rw, wn.rh, 0);
+                                wins[i as usize].fullscreen = 0;
                             } else {
                                 let (mxx, myy, mw2, mh2) = srv_maximize_rect(w_scr, h_scr);
                                 sys_win_resize(wn.tid, mxx, myy, mw2, mh2, 1);
@@ -1423,8 +1478,9 @@ pub extern "C" fn _start() -> ! {
                                 if wn.tid == last_title_tid && now - last_title_tick < 120 {
                                     last_title_tid = 0;
                                     drag_tid = 0;
-                                    if wn.maximized != 0 {
+                                    if wn.fullscreen != 0 || wn.maximized != 0 {
                                         sys_win_resize(wn.tid, wn.rx, wn.ry, wn.rw, wn.rh, 0);
+                                        wins[i as usize].fullscreen = 0;
                                     } else {
                                         let (mxx, myy, mw2, mh2) = srv_maximize_rect(w_scr, h_scr);
                                         sys_win_resize(wn.tid, mxx, myy, mw2, mh2, 1);
@@ -1432,7 +1488,7 @@ pub extern "C" fn _start() -> ! {
                                 } else {
                                     last_title_tid = wn.tid;
                                     last_title_tick = now;
-                                    if wn.maximized == 0 {
+                                    if wn.maximized == 0 && wn.fullscreen == 0 {
                                         drag_tid = wn.tid;
                                         drag_end_tid = 0;
                                         drag_dx = mx - wn.wx;

@@ -377,6 +377,10 @@ static SHELL_EV_HEAD: AtomicU32 = AtomicU32::new(0); // produtor: compositor
 static SHELL_EV_TAIL: AtomicU32 = AtomicU32::new(0); // consumidor: shell
 static mut SHELL_BLOB: [u8; SHELL_BLOB_MAX] = [0; SHELL_BLOB_MAX];
 static SHELL_BLOB_LEN: AtomicU32 = AtomicU32::new(0);
+
+/* Pedido de fullscreen vindo de um app (ex.: Player). O compositor
+ * (txserver) faz poll e aplica no tid focado; flag unico (toggle). */
+static mut FULLSCREEN_REQ: i32 = 0;
 static SHELL_REG_LOGGED: AtomicI32 = AtomicI32::new(0);
 
 /// Empilha 1 msg no anel SPSC; false se cheio.
@@ -852,7 +856,7 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
         let mut entry = 0u64;
         let mut pml4 = 0u64;
         let mut stack_top = 0u64;
-        let mut bss_ranges = [[0u64; 2]; 4];
+        let mut bss_ranges = [[0u64; 2]; 16];
         let mut bss_n = 0i32;
         serial::swrite(b"[KLOG] exec: load begin \0".as_ptr());
         serial::swrite(path);
@@ -3611,6 +3615,19 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 touch_user_range(ptr as u64, len as u64);
                 crate::audio::audio_write(ptr, len) as u64
+            }
+            145 => {
+                // win_fullscreen_req(): app pede toggle de fullscreen real
+                // (tela inteira). O compositor (txserver) consome via 146.
+                unsafe { FULLSCREEN_REQ = 1; }
+                0
+            }
+            146 => {
+                // win_fullscreen_poll(): -> 1 se havia pedido (e limpa), 0
+                // caso contrario. Usado pelo txserver no loop.
+                let v = unsafe { FULLSCREEN_REQ };
+                unsafe { FULLSCREEN_REQ = 0; }
+                v as u64
             }
             _ => {
                 serial::swrite(b"[KLOG] unknown syscall\n\0".as_ptr());
