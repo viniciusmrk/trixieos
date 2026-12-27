@@ -12,6 +12,8 @@
 use core::arch::asm;
 use trixie_irongfx::{FxRect, FxSurface};
 
+mod mp4;
+
 extern "C" {
     fn mp3_decode_all(
         inp: *const u8, in_len: i32,
@@ -54,6 +56,9 @@ unsafe fn sys_sleep(ms: i64) { unsafe { sc(17, ms, 0, 0, 0, 0, 0) }; }
 unsafe fn sys_ticks() -> i64 { unsafe { sc(18, 0, 0, 0, 0, 0, 0) } }
 unsafe fn sys_vfs_read(path: &[u8], buf: &mut [u8]) -> i64 {
     unsafe { sc(30, path.as_ptr() as i64, buf.as_mut_ptr() as i64, buf.len() as i64, 0, 0, 0) }
+}
+unsafe fn sys_vfs_read_at(path: &[u8], buf: &mut [u8], off: usize) -> i64 {
+    unsafe { sc(75, path.as_ptr() as i64, buf.as_mut_ptr() as i64, buf.len() as i64, off as i64, 0, 0) }
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -157,10 +162,10 @@ const COL_TRACK: u32 = 0x464646;
 const QPANEL_W: i32 = 300;
 const QMAX: usize = 64;
 
-// buffer do arquivo carregado (WAV/MP3 fonte ate 4 MiB)
-static mut DATA: [u8; 1024 * 1024] = [0; 1024 * 1024];
-// buffer PCM decodificado (MP3 -> PCM16). 2 MiB = ~10s stereo 48kHz.
-static mut PCM_BUF: [u8; 1024 * 1024] = [0; 1024 * 1024];
+// buffer do arquivo carregado (WAV/MP3 fonte ate 8 MiB)
+static mut DATA: [u8; 8 * 1024 * 1024] = [0; 8 * 1024 * 1024];
+// buffer PCM decodificado (MP3 -> PCM16). 2 MiB = ~20s stereo 48kHz.
+static mut PCM_BUF: [u8; 2 * 1024 * 1024] = [0; 2 * 1024 * 1024];
 
 const ZERO_SURFACE: FxSurface = FxSurface {
     base: core::ptr::null_mut(), w: 0, h: 0, pitch: 0, bpp: 4, gen: 0, mapped: 0,
@@ -213,6 +218,8 @@ pub extern "C" fn _start() -> ! {
         let mut repeat = 0i32; // 0 off, 1 all, 2 one
         let mut vol = { let v = sys_audio_getvol(); if v < 0 || v > 100 { 70 } else { v as i32 } };
         let mut muted = sys_audio_getmute() != 0;
+        // parser MP4 (detecta faixas, nao decodifica AAC/H.264 ainda)
+        let mut mp4_file = mp4::Mp4File::new();
         // seletor de pasta
         let mut pick_open = false;
         let mut pick_path = [0u8; 256];
@@ -425,8 +432,37 @@ pub extern "C" fn _start() -> ! {
                             } else {
                                 scpy(&mut status, b"MP3 invalido/nao decodificado\0");
                             }
+                        } else if nread > 4 && ends_ext(&q_names[idx], b".mp4") {
+                            // parse MP4: detecta faixas de audio/video e mostra
+                            // metadados. Decoder AAC/H.264 ainda pendente.
+                            mp4_file = mp4::Mp4File::new();
+                            let nr = if nread < 0 { 0 } else { nread as usize };
+                            let buflen = nr.min(DATA.len());
+                            if mp4_file.parse(&DATA, buflen) {
+                                if let Some(at) = mp4_file.audio_track() {
+                                    let mut s = [0u8; 80];
+                                    scpy(&mut s, b"MP4: audio ");
+                                    let c = at.codec;
+                                    s[10] = c[0]; s[11] = c[1]; s[12] = c[2]; s[13] = c[3];
+                                    s[14] = b' ';
+                                    let mut nb = [0u8; 12];
+                                    u2s(at.timescale, &mut nb);
+                                    let mut k = 15usize;
+                                    while k < 15 + nb.len() && nb[k - 15] != 0 { s[k] = nb[k - 15]; k += 1; }
+                                    s[k] = b'\0';
+                                    scpy(&mut status, &s);
+                                } else if let Some(vt) = mp4_file.video_track() {
+                                    scpy(&mut status, b"MP4: apenas video (sem audio)\0");
+                                } else {
+                                    scpy(&mut status, b"MP4: sem faixas\0");
+                                }
+                            } else {
+                                scpy(&mut status, b"MP4 invalido\0");
+                            }
+                            fmt_ok = false;
+                            playing = false;
                         }
-                        if !fmt_ok && !ends_ext(&q_names[idx], b".mp3") && !ends_ext(&q_names[idx], b".wav") {
+                        if !fmt_ok && !ends_ext(&q_names[idx], b".mp3") && !ends_ext(&q_names[idx], b".wav") && !ends_ext(&q_names[idx], b".mp4") {
                             scpy(&mut status, b"Formato nao suportado ainda\0");
                         } else if !fmt_ok && ends_ext(&q_names[idx], b".wav") {
                             scpy(&mut status, b"WAV invalido\0");
