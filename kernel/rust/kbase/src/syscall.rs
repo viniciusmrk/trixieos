@@ -282,6 +282,7 @@ extern "C" {
     fn igpu_rcs_draw_quad(dst_ggtt: u32, dst_pitch: u32, dst_w: u32, dst_h: u32, tex_ggtt: u32, tex_pitch: u32, tex_w: u32, tex_h: u32, dx: i32, dy: i32, sx: i32, sy: i32, w: i32, h: i32) -> i32;
     fn irongfx_copy_rect(dggtt: u32, dpitch: u32, dx: i32, dy: i32, sggtt: u32, spitch: u32, sx: i32, sy: i32, w: i32, h: i32) -> i32;
     fn irongfx_begin() -> i32;
+    fn irongfx_recover() -> i32;
     fn irongfx_emit_copy(dggtt: u32, dpitch: u32, dx: i32, dy: i32, sggtt: u32, spitch: u32, sx: i32, sy: i32, w: i32, h: i32);
     fn irongfx_emit_fill(dggtt: u32, dpitch: u32, x: i32, y: i32, w: i32, h: i32, color: u32);
     fn irongfx_end_fence() -> u32;
@@ -322,6 +323,8 @@ static mut APP_WINS: [AppWin; MAX_APP_WINS] = [AppWin::ZERO; MAX_APP_WINS];
 static mut FOCUSED_APP_TID: i32 = 0;
 static mut PENDING_WIN_SLOT: i32 = -1;
 static mut PROC_LAST_TID: i32 = 0;
+/// Watchdog: contador de falhas consecutivas de irongfx_begin()
+static mut IRONGFX_BEGIN_FAIL_COUNT: u32 = 0;
 
 fn touch_user_range(addr: u64, len: u64) -> bool {
     if len == 0 {
@@ -2838,10 +2841,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if engine != FX_ENGINE_BCS && engine != FX_ENGINE_RCS {
                     return (-1i64) as u64;
                 }
-                if engine == FX_ENGINE_RCS && igpu_rcs_ready() == 0 {
-                    // 1.2: fila RCS so' existe com o ring do miniport up
-                    return (-5i64) as u64;
-                }
+                // Simetria de ready: fila RCS deve exigir o mesmo ready
+                // (irongfx_ready) que o submit (97) ja exige.
+                // Antes retornava -5 p/ RCS sem ring; agora -3 p/ padrao consistente.
                 if irongfx_ready() == 0 {
                     return (-3i64) as u64;
                 }
@@ -2889,9 +2891,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     return (-3i64) as u64;
                 }
                 if s.nops == 0 {
-                    s.fence_out = 0;
-                    *us = s;
-                    return 0;
+                    // Submit sem ops efetivas: retornar erro em vez de sucesso
+                    // com fence sobre lista vazia.
+                    return u64::MAX;
                 }
                 if s.ops == 0 {
                     return (-1i64) as u64;
@@ -3101,13 +3103,27 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 // sincrono no miniport (batch 3D proprio, espera o
                 // HEAD no proprio submit) — sem begin/end_fence BCS.
                 let is_rcs = qeng == FX_ENGINE_RCS;
-                if !is_rcs && irongfx_begin() != 0 {
-                    irongfx_unlock();
-                    heap::kfree(ops as *mut u8);
-                    heap::kfree(rd as *mut u8);
-                    heap::kfree(rs as *mut u8);
-                    heap::kfree(skip);
-                    return (-3i64) as u64;
+                // Watchdog de recovery: contar falhas consecutivas de begin
+                if !is_rcs {
+                    if irongfx_begin() != 0 {
+                        IRONGFX_BEGIN_FAIL_COUNT = IRONGFX_BEGIN_FAIL_COUNT.wrapping_add(1);
+                        if IRONGFX_BEGIN_FAIL_COUNT >= 32 {
+                            // Recover once after 32 consecutive failures
+                            unsafe { irongfx_recover() };
+                            IRONGFX_BEGIN_FAIL_COUNT = 0;
+                        }
+                        irongfx_unlock();
+                        heap::kfree(ops as *mut u8);
+                        heap::kfree(rd as *mut u8);
+                        heap::kfree(rs as *mut u8);
+                        heap::kfree(skip);
+                        return (-3i64) as u64;
+                    }
+                    // Success: zera o contador de falhas consecutivas
+                    IRONGFX_BEGIN_FAIL_COUNT = 0;
+                } else {
+                    // Caminho RCS: irongfx_begin não é usado, zera contador
+                    IRONGFX_BEGIN_FAIL_COUNT = 0;
                 }
                 let mut dmg_any = false;
                 let mut exec_fail = false;

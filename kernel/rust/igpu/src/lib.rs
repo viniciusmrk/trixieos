@@ -529,6 +529,7 @@ static mut LAST_FENCE: u32 = 0;
 static mut FENCE_ISSUED_U64: u64 = 0;
 static mut BUSY_CYCLES: u64 = 0;
 static mut BUSY_T0: u64 = 0;
+static mut RESET_SEQ: u32 = 0;
 
 fn ring_ptr() -> *mut u32 {
     unsafe { core::ptr::addr_of_mut!(RING) as *mut u32 }
@@ -732,9 +733,15 @@ fn wait_fence_ns(seq_in: u32, allow_recover: bool) -> i32 {
 /// Seq futuro (nunca emitido) pela época u64: reconstrói o candidato
 /// linear do seq32 perto do total emitido; > emitido = futuro.
 /// (A guarda i32 antiga aceitava bogus 0xFFFFFFF0 como "36 atrás".)
+/// Sequencias <= RESET_SEQ sao tratadas como ja concluidas (done),
+/// nao como future, para consistencia apos recovery.
 fn fence_is_future(seq: u32) -> bool {
     unsafe {
         let issued = FENCE_ISSUED_U64;
+        // Sequencias ate RESET_SEQ sao consideradas concluidas (nao future)
+        if seq <= RESET_SEQ {
+            return false;
+        }
         let mut cand = seq as u64;
         while cand + 0x8000_0000 < issued {
             cand += 1u64 << 32;
@@ -932,7 +939,11 @@ fn try_recover() -> i32 {
         }
         BLT_RECOVERING = 1;
         BLT_OK = 0;
-        sl2(b"[KLOG] IronGFX: ring BCS travado - reset+reinit\n\0");
+        // Save last emitted sequence before reset (pre-recovery epoch)
+        RESET_SEQ = LAST_FENCE;
+        sl2(b"[KLOG] IronGFX: ring BCS travado - reset+reinit, RESET_SEQ=\0");
+        sdec2(RESET_SEQ);
+        sl2(b"\n\0");
         gt_forcewake();
         wr(BCS_MI_MODE, (1u32 << 24) | (1u32 << 8)); // Stop Ring
         let t0 = rdtsc();
