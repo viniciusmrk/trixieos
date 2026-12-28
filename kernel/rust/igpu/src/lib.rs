@@ -1996,14 +1996,18 @@ fn plane_adopt() -> i32 {
 }
 
 /// Evasão de vblank: se o scanline está nas últimas 8 linhas do
-/// visível (painel 768), espera passar a janela do latch (vol.11:
-/// PRI_SURF é latcheado no vblank).
+/// visível, espera passar a janela do latch (vol.11: PRI_SURF é
+/// latcheado no vblank). A altura visivel vem de PIPE_VBLANK_A
+/// (0x60010, bits 12:0 = ultima linha ativa, PRM vol02c) — nao mais
+/// hardcoded para painel de 768 linhas.
 fn plane_evade_vblank() -> i32 {
     unsafe {
+        let vact = rd(0x60010) & 0x1FFF; // Vertical Blank Start = ultima linha visivel
+        let win_start = if vact >= 7 { vact - 7 } else { 0 };
         let t0 = rdtsc();
         loop {
             let dsl = rd(0x70000) & 0x1FFF; // PIPEADSL
-            if !(760..768).contains(&dsl) {
+            if dsl < win_start || dsl > vact {
                 return 0;
             }
             if rdtsc().wrapping_sub(t0) > 20_000_000 {

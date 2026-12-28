@@ -235,44 +235,62 @@ pub extern "C" fn rs_irongfx_reset_clip() { unsafe { basicgfx_reset_clip() } }
 pub extern "C" fn rs_irongfx_clear(rgb: u32) {
     // Sem engine de fill acelerado exposta aqui: o fallback basico
     // e' o executor correto e permanece atras do IronGFX.
+    winbuf_gpu_wait_pending();
     unsafe { basicgfx_clear(rgb) }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_fill_rect(x: u32, y: u32, w: u32, h: u32, rgb: u32) {
+    winbuf_gpu_wait_pending_if_overlap(x as i32, y as i32, x as i32 + w as i32, y as i32 + h as i32);
     unsafe { basicgfx_fill_rect(x, y, w, h, rgb) }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_draw_rect(x: u32, y: u32, w: u32, h: u32, rgb: u32) {
+    winbuf_gpu_wait_pending_if_overlap(x as i32, y as i32, x as i32 + w as i32, y as i32 + h as i32);
     unsafe { basicgfx_draw_rect(x, y, w, h, rgb) }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_draw_string(x: u32, y: u32, s: *const u8, fg: u32, bg: u32) {
+    // Sem retangulo conhecido; drena blit GPU pendente para evitar
+    // sobrescrita por BCS em voo (caso tipico: texto sobre janela).
+    winbuf_gpu_wait_pending();
     unsafe { basicgfx_draw_string(x, y, s, fg, bg) }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_fill_rect_alpha(x: u32, y: u32, w: u32, h: u32, rgb: u32, alpha: u8) {
+    winbuf_gpu_wait_pending_if_overlap(x as i32, y as i32, x as i32 + w as i32, y as i32 + h as i32);
     unsafe { basicgfx_fill_rect_alpha(x, y, w, h, rgb, alpha) }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_draw_line(x0: i32, y0: i32, x1: i32, y1: i32, rgb: u32) {
+    let rx0 = if x0 < x1 { x0 } else { x1 };
+    let ry0 = if y0 < y1 { y0 } else { y1 };
+    let rx1 = if x0 > x1 { x0 + 1 } else { x1 + 1 };
+    let ry1 = if y0 > y1 { y0 + 1 } else { y1 + 1 };
+    winbuf_gpu_wait_pending_if_overlap(rx0, ry0, rx1, ry1);
     unsafe { basicgfx_draw_line(x0, y0, x1, y1, rgb) }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_fill_circle(cx: i32, cy: i32, r: i32, rgb: u32) {
+    winbuf_gpu_wait_pending_if_overlap(cx - r, cy - r, cx + r + 1, cy + r + 1);
     unsafe { basicgfx_fill_circle(cx, cy, r, rgb) }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_sync_from_front() { sync_from_front() }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_put_pixel(x: u32, y: u32, rgb: u32) {
+    let ix = x as i32;
+    let iy = y as i32;
+    winbuf_gpu_wait_pending_if_overlap(ix, iy, ix + 1, iy + 1);
     unsafe { basicgfx_put_pixel(x, y, rgb) }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_draw_bmp_file(path: *const u8, x: i32, y: i32) -> i32 {
+    winbuf_gpu_wait_pending();
     unsafe { basicgfx_draw_bmp_file(path, x, y) }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_draw_bmp_scaled_r(path: *const u8, x: i32, y: i32, dw: i32, dh: i32, radius: i32) -> i32 {
+    winbuf_gpu_wait_pending_if_overlap(x, y, x + dw, y + dh);
     unsafe { basicgfx_draw_bmp_file_scaled_r(path, x, y, dw, dh, radius) }
 }
 #[no_mangle]
@@ -1703,6 +1721,61 @@ fn winbuf_free_zombies_for(owner: i32) {
         }
     }
 }
+static mut WINBUF_GPU_PENDING_FENCE: u32 = 0;
+static mut WINBUF_GPU_PENDING_RECT: [i32; 4] = [0, 0, 0, 0]; // x0,y0,x1,y1
+
+#[inline]
+fn rects_overlap(ax0: i32, ay0: i32, ax1: i32, ay1: i32, bx0: i32, by0: i32, bx1: i32, by1: i32) -> bool {
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
+}
+
+fn winbuf_gpu_note_pending(fence: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
+    unsafe {
+        if fence == 0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if WINBUF_GPU_PENDING_FENCE == 0 {
+            WINBUF_GPU_PENDING_RECT = [x0, y0, x1, y1];
+        } else {
+            // Uniao: a fence nova e' mais recente (BCS FIFO), entao esperar
+            // por ela cobre tambem os blits anteriores pendentes.
+            if x0 < WINBUF_GPU_PENDING_RECT[0] { WINBUF_GPU_PENDING_RECT[0] = x0; }
+            if y0 < WINBUF_GPU_PENDING_RECT[1] { WINBUF_GPU_PENDING_RECT[1] = y0; }
+            if x1 > WINBUF_GPU_PENDING_RECT[2] { WINBUF_GPU_PENDING_RECT[2] = x1; }
+            if y1 > WINBUF_GPU_PENDING_RECT[3] { WINBUF_GPU_PENDING_RECT[3] = y1; }
+        }
+        WINBUF_GPU_PENDING_FENCE = fence;
+    }
+}
+
+fn winbuf_gpu_wait_pending_if_overlap(x0: i32, y0: i32, x1: i32, y1: i32) {
+    unsafe {
+        let f = WINBUF_GPU_PENDING_FENCE;
+        if f == 0 {
+            return;
+        }
+        let r = WINBUF_GPU_PENDING_RECT;
+        if !rects_overlap(x0, y0, x1, y1, r[0], r[1], r[2], r[3]) {
+            return;
+        }
+        let _ = irongfx_wait_fence(f);
+        WINBUF_GPU_PENDING_FENCE = 0;
+        WINBUF_GPU_PENDING_RECT = [0, 0, 0, 0];
+    }
+}
+
+fn winbuf_gpu_wait_pending() {
+    unsafe {
+        let f = WINBUF_GPU_PENDING_FENCE;
+        if f == 0 {
+            return;
+        }
+        let _ = irongfx_wait_fence(f);
+        WINBUF_GPU_PENDING_FENCE = 0;
+        WINBUF_GPU_PENDING_RECT = [0, 0, 0, 0];
+    }
+}
+
 fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
     unsafe {
         static mut LOGGED_OK: i32 = 0;
@@ -1805,7 +1878,11 @@ fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
         // Sem wait por blit: o anel BCS e' FIFO e o present (sincrono)
         // espera a fence dele no topo — blits anteriores ja' completaram
         // por construcao. Esperar aqui serializava a composicao inteira
-        // (arrastar janela lento, HW #1069).
+        // (arrastar janela lento, HW #1069). Mas desenho CPU posterior
+        // sobre a mesma regiao do backbuffer pode ser sobrescrito pela
+        // copia BCS ainda em voo (race GGTT). Registra fence+retangulo
+        // para que o caminho CPU espere apenas em caso de sobreposicao.
+        winbuf_gpu_note_pending(wf, ix0, iy0, ix1, iy1);
         gpu_win_blits_incr();
         if LOGGED_OK == 0 {
             LOGGED_OK = 1;
@@ -1837,6 +1914,21 @@ fn winbuf_blit(wb: *mut Winbuf, x: i32, y: i32) {
     unsafe {
         if wb.is_null() || (*wb).buf.is_null() || back_ptr().is_null() {
             return;
+        }
+        // Se um blit GPU anterior ainda esta em voo sobre esta regiao do
+        // backbuffer, esperar antes de escrever por CPU (evita overwrite).
+        let mut bx0 = x;
+        let mut by0 = y;
+        let mut bx1 = x + (*wb).w as i32;
+        let mut by1 = y + (*wb).h as i32;
+        if bx0 < 0 { bx0 = 0; }
+        if by0 < 0 { by0 = 0; }
+        let sw = basicgfx_width() as i32;
+        let sh = basicgfx_height() as i32;
+        if bx1 > sw { bx1 = sw; }
+        if by1 > sh { by1 = sh; }
+        if bx1 > bx0 && by1 > by0 {
+            winbuf_gpu_wait_pending_if_overlap(bx0, by0, bx1, by1);
         }
         let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
         for row in 0..(*wb).h {
@@ -1901,6 +1993,8 @@ fn winbuf_blit_clip(wb: *mut Winbuf, x: i32, y: i32, cx0: i32, cy0: i32, cx1: i3
         if ix1 <= ix0 || iy1 <= iy0 {
             return;
         }
+        // Espera blit GPU pendente apenas se a regiao alvo se sobrepoe.
+        winbuf_gpu_wait_pending_if_overlap(ix0, iy0, ix1, iy1);
         for dy in iy0..iy1 {
             let row = (dy - y) as u32;
             let src = sbuf.add((row as u64 * (*wb).pitch as u64) as usize + ((ix0 - x) as u32 * BPPB) as usize);
@@ -1914,6 +2008,19 @@ fn winbuf_blit_scaled(wb: *mut Winbuf, x: i32, y: i32, dw: i32, dh: i32) {
     unsafe {
         if wb.is_null() || (*wb).buf.is_null() || back_ptr().is_null() || dw <= 0 || dh <= 0 {
             return;
+        }
+        let mut bx0 = x;
+        let mut by0 = y;
+        let mut bx1 = x + dw;
+        let mut by1 = y + dh;
+        if bx0 < 0 { bx0 = 0; }
+        if by0 < 0 { by0 = 0; }
+        let sw = basicgfx_width() as i32;
+        let sh = basicgfx_height() as i32;
+        if bx1 > sw { bx1 = sw; }
+        if by1 > sh { by1 = sh; }
+        if bx1 > bx0 && by1 > by0 {
+            winbuf_gpu_wait_pending_if_overlap(bx0, by0, bx1, by1);
         }
         let sbuf = if !(*wb).display_buf.is_null() { (*wb).display_buf } else { (*wb).buf };
         for row in 0..dh {
@@ -2421,6 +2528,8 @@ fn sync_from_front() {
         if back_ptr().is_null() {
             return;
         }
+        // Escrita CPU full-screen no backbuffer: drena blit GPU pendente.
+        winbuf_gpu_wait_pending();
         core::ptr::copy_nonoverlapping(rs_basic_drv_front_addr() as *const u8, back_ptr(), rs_basic_drv_back_size() as usize);
         rs_damage_clear();
     }

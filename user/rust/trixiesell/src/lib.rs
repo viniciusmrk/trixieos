@@ -209,7 +209,17 @@ pub fn draw_win_shadow(desk: &mut FxSurface, bx: i32, by: i32, bw: i32, bh: i32)
 pub fn draw_wallpaper(desk: &mut FxSurface, w: i32, h: i32, bmp: *const u8, has_bmp: bool, cull: Cull) {
     unsafe {
         if has_bmp {
-            trixie_irongfx::fx_draw_bmp_scaled(desk, bmp, 0, 0, w, h, 0);
+            // Fill-crop proporcional (cover): asset base 1366x768
+            let bw = 1366;
+            let bh = 768;
+            let scale_w = (w as i64 * 1000) / (bw as i64);
+            let scale_h = (h as i64 * 1000) / (bh as i64);
+            let scale = if scale_w > scale_h { scale_w } else { scale_h };
+            let dw = ((bw as i64 * scale + 500) / 1000) as i32;
+            let dh = ((bh as i64 * scale + 500) / 1000) as i32;
+            let dx = (w - dw) / 2;
+            let dy = (h - dh) / 2;
+            trixie_irongfx::fx_draw_bmp_scaled(desk, bmp, dx, dy, dw, dh, 0);
             return;
         }
         let mut y = 0i32;
@@ -232,7 +242,9 @@ pub fn draw_wallpaper(desk: &mut FxSurface, w: i32, h: i32, bmp: *const u8, has_
 // Amostra a regiao ja composta na superficie, desfoque em 5x5 taps e
 // mistura com o tint (alpha) — o "frosted glass" do macOS/Win11 sobre
 // qualquer wallpaper/tema. Lanes em ordem de memoria (B,G,R em bpp 3/4).
-static mut FROST_SCRATCH: [u8; 2048 * 80 * 4] = [0; 2048 * 80 * 4];
+// 448 linhas: cobre o menu iniciar cheio (12 itens = 422 px) e o popup
+// de volume (122 px); BSS demand-paged — so toca RAM quando frost roda.
+static mut FROST_SCRATCH: [u8; 2048 * 448 * 4] = [0; 2048 * 448 * 4];
 
 fn inside_rounded(lx: i32, ly: i32, w: i32, h: i32, r: i32) -> bool {
     if lx < 0 || ly < 0 || lx >= w || ly >= h {
@@ -262,7 +274,7 @@ fn frost_rect(
         if desk.base.is_null() || desk.pitch == 0 || !(bpp == 3 || bpp == 4) {
             return false;
         }
-        if w <= 0 || h <= 0 || w > 2048 || h > 80 {
+        if w <= 0 || h <= 0 || w > 2048 || h > 448 {
             return false;
         }
         let x0 = x.max(0);
@@ -274,7 +286,7 @@ fn frost_rect(
         }
         let cw = (x1 - x0) as usize;
         let ch = (y1 - y0) as usize;
-        if cw > 2048 || ch > 80 {
+        if cw > 2048 || ch > 448 {
             return false;
         }
         let pitch = desk.pitch as usize;
@@ -481,8 +493,12 @@ pub fn draw_volume_menu(
     let sy = y + 38;
     unsafe {
         draw_win_shadow(desk, x + 1, y + 2, VOL_MENU_W, VOL_MENU_H + 2);
-        trixie_irongfx::fx_fill_gradient_v(desk, x + 1, y + 1, VOL_MENU_W - 2, VOL_MENU_H, 0x2A3444, 0x141821);
-        fill_rounded(desk, x, y, VOL_MENU_W, VOL_MENU_H, 12, 0x0A0C10);
+        /* Vidro fosco escuro (mesmos parametros do dock, raio = raio do
+         * painel); fallback solido se frost nao for suportado. */
+        if !frost_rect(desk, x, y, VOL_MENU_W, VOL_MENU_H, [48, 36, 30], 68, 10, 12) {
+            trixie_irongfx::fx_fill_gradient_v(desk, x + 1, y + 1, VOL_MENU_W - 2, VOL_MENU_H, 0x2A3444, 0x141821);
+            fill_rounded(desk, x, y, VOL_MENU_W, VOL_MENU_H, 12, 0x0A0C10);
+        }
         trixie_irongfx::fx_fill(desk, x, y, VOL_MENU_W, 1, 0x3A4A5A);
         /* Cabecalho: "Volume" + valor ou "Mudo" (bg = fundo real do
          * menu — passar preto pintava caixas atras de cada glifo) */
@@ -743,8 +759,13 @@ pub fn draw_menu(desk: &mut FxSurface, apps: &[MenuItem], mx: i32, my: i32) {
     let menu_h = mn * 34 + 14;
     unsafe {
         draw_win_shadow(desk, 6, TOPBAR_H + 2, 224, menu_h + 2);
-        trixie_irongfx::fx_fill_gradient_v(desk, 7, TOPBAR_H + 3, 222, menu_h, 0x2A3444, 0x141821);
-        fill_rounded(desk, 7, TOPBAR_H + 3, 222, menu_h, 12, 0x0A0C10);
+        /* Vidro fosco escuro sobre o fundo ja composto (mesmo tratamento
+         * da topbar/dock: tint/pct/sample_r do dock, raio = raio do painel).
+         * Fallback: gradiente solido atual se o painel nao couber. */
+        if !frost_rect(desk, 7, TOPBAR_H + 3, 222, menu_h, [48, 36, 30], 68, 10, 12) {
+            trixie_irongfx::fx_fill_gradient_v(desk, 7, TOPBAR_H + 3, 222, menu_h, 0x2A3444, 0x141821);
+            fill_rounded(desk, 7, TOPBAR_H + 3, 222, menu_h, 12, 0x0A0C10);
+        }
         trixie_irongfx::fx_fill(desk, 7, TOPBAR_H + 3, 222, 1, 0x3A4A5A);
         const MTILE: [u32; 4] = [0x2B7FFF, 0x34C759, 0xFF6B4A, 0x1E1E24];
         for i in 0..mn {
