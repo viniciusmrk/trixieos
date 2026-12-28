@@ -997,15 +997,56 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
                             let pin_acap = hda_verb(cad, nid, VERB_GET_PARAMETER, PAR_AMP_OUT_CAP);
                             let pin_numsteps = (pin_acap >> 8) & 0x7F;
                             let pin_has_amp = (pin_wcap & WCAP_OUT_AMP) != 0 && pin_numsteps > 0;
-                            let nm: &[u8] = match dev {
-                                1 => b"Alto-falantes (HDA)\0",
-                                2 => b"Headset (HDA)\0",
-                                3 => b"HDMI/DP (HDA)\0",
-                                4 => b"HDMI/DP (HDA)\0",
-                                5 => b"HDMI/DP (HDA)\0",
-                                6 => b"HDMI/DP (HDA)\0",
-                                _ => b"Saida de linha (HDA)\0",
+                            // Nome real do dispositivo: codec (vendor/device)
+                            // + funcao/local do pin (default config), ex.
+                            // "Realtek ALC235 - Alto-falante interno".
+                            let loc = (cfg >> 24) & 0x3F;
+                            let mut nmbuf = [0u8; 40];
+                            let mut nlen = 0usize;
+                            let codec_label: &[u8] = match vid {
+                                0x10EC_0235 => b"Realtek ALC235",
+                                0x10EC_0255 => b"Realtek ALC255",
+                                0x10EC_0275 => b"Realtek ALC275",
+                                0x10EC_0298 => b"Realtek ALC298",
+                                0x10EC_0888 => b"Realtek ALC888",
+                                0x10EC_0899 => b"Realtek ALC899",
+                                _ if (vid >> 16) == 0x8086 => b"Intel HDMI/DP",
+                                _ if (vid >> 16) == 0x10EC => b"Realtek HD Audio",
+                                _ => b"HD Audio",
                             };
+                            let mut bi = 0usize;
+                            while bi < codec_label.len() && nlen < 39 {
+                                nmbuf[nlen] = codec_label[bi];
+                                nlen += 1;
+                                bi += 1;
+                            }
+                            let pin_label: &[u8] = match dev {
+                                1 => {
+                                    if loc == 0 { b"Alto-falante interno" as &[u8] } else { b"Alto-falante" }
+                                }
+                                2 => {
+                                    if loc == 2 { b"Fone frontal" as &[u8] } else { b"Fone de ouvido" }
+                                }
+                                3 | 4 | 5 | 6 => b"",
+                                0 => match loc {
+                                    1 => b"Saida traseira" as &[u8],
+                                    2 => b"Saida frontal" as &[u8],
+                                    _ => b"Saida de linha" as &[u8],
+                                },
+                                _ => b"Saida de linha",
+                            };
+                            if !pin_label.is_empty() {
+                                for sep in b" - " {
+                                    if nlen < 39 { nmbuf[nlen] = *sep; nlen += 1; }
+                                }
+                                let mut bi = 0usize;
+                                while bi < pin_label.len() && nlen < 39 {
+                                    nmbuf[nlen] = pin_label[bi];
+                                    nlen += 1;
+                                    bi += 1;
+                                }
+                            }
+                            let nm: &[u8] = &nmbuf[..(nlen + 1).min(40)];
                             let d = &mut CTRLS[ci].devs[added as usize];
                             d.dac_nid = dac_nid;
                             d.pin_nid = nid;
