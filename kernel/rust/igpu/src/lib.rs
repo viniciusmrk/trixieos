@@ -1153,12 +1153,11 @@ fn rcs_ring_program() -> i32 {
     }
 }
 
-// PIPE_CONTROL Gen7 (GFX_OP_PIPE_CONTROL(4) do i915): header +
-// 3 dwords. O codigo antigo usava 0x7A000003 (pacote de 5 dwords)
-// com so' 3 seguindo: a instrucao seguinte era consumida como dado
-// do pacote e o batch dessincronizava (HEAD parava no BATCH_START,
-// FAULT=0, mailbox intocado — o sintoma do self-test/quad no HW).
-const PC_HDR: u32 = 0x7A00_0002;
+// PIPE_CONTROL Gen7 (i915 GFX_OP_PIPE_CONTROL(5)): pacote de 5 dwords
+// (header, flags, addr_lo, addr_hi, data) — DWord Length = 3 (total-2).
+// Com 2 o hardware lia so' 3 dwords e o breadcrumb nunca escrevia a
+// sequencia no mailbox (quad FALHOU com RTtl=DEADBEEF no HW).
+const PC_HDR: u32 = 0x7A00_0003;
 const PC_CS_STALL: u32 = 1 << 20;
 const PC_RT_FLUSH: u32 = 1 << 12;
 const PC_DEPTH_FLUSH: u32 = 1 << 0;
@@ -1190,7 +1189,8 @@ unsafe fn rcs_emit_breadcrumb(ring: *mut u32, off_dw: usize, seq: u32) {
                 | PC_GLOBAL_GTT_IVB | PC_CS_STALL,
         );
         ring.add(off_dw + 2).write_volatile(RCS_MAILBOX_GGTT);
-        ring.add(off_dw + 3).write_volatile(seq);
+        ring.add(off_dw + 3).write_volatile(0); // addr_hi (endereco 64 bits)
+        ring.add(off_dw + 4).write_volatile(seq); // data -> mailbox
     }
 }
 
@@ -1212,13 +1212,13 @@ fn rcs_self_test() -> i32 {
         batch.add(4).write_volatile(0x0500_0000); // MI_BATCH_BUFFER_END
         clflush_range(batch as *const u8, 64);
         // ring: BATCH_START (secure GGTT) + breadcrumb, em append
-        let roff = rcs_ring_reserve(24);
+        let roff = rcs_ring_reserve(28);
         ring.add((roff / 4) as usize).write_volatile(0x1880_0000);
         ring.add((roff / 4 + 1) as usize).write_volatile(RCS_BATCH_GGTT);
         rcs_emit_breadcrumb(ring, (roff / 4 + 2) as usize, seq);
-        clflush_range(ring.add((roff / 4) as usize) as *const u8, 24);
+        clflush_range(ring.add((roff / 4) as usize) as *const u8, 28);
         sfence();
-        wr(RCS_TAIL, roff + 24);
+        wr(RCS_TAIL, roff + 28);
         let t0 = rdtsc();
         loop {
             clflush_range(mb as *const u8, 4);
@@ -1505,7 +1505,7 @@ fn rcs_quad_test() -> i32 {
         let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
         let mb = core::ptr::addr_of_mut!(RCS_MAILBOX) as *mut u32;
         let seq = rcs_next_seq();
-        let roff = rcs_ring_reserve(40);
+        let roff = rcs_ring_reserve(44);
         ring.add((roff / 4) as usize).write_volatile(PC_HDR);
         ring.add((roff / 4 + 1) as usize).write_volatile(PC_CS_STALL | PC_RT_FLUSH);
         ring.add((roff / 4 + 2) as usize).write_volatile(0);
@@ -1513,9 +1513,9 @@ fn rcs_quad_test() -> i32 {
         ring.add((roff / 4 + 4) as usize).write_volatile(0x1880_0000);
         ring.add((roff / 4 + 5) as usize).write_volatile(bbase);
         rcs_emit_breadcrumb(ring, (roff / 4 + 6) as usize, seq);
-        clflush_range(ring.add((roff / 4) as usize) as *const u8, 40);
+        clflush_range(ring.add((roff / 4) as usize) as *const u8, 44);
         sfence();
-        wr(RCS_TAIL, roff + 40);
+        wr(RCS_TAIL, roff + 44);
         // conclusao: breadcrumb do ring; pixel do RT (BR = amarelo)
         let center = rt.add((32 * 128 + 32) as usize);
         let t0 = rdtsc();
@@ -1730,7 +1730,7 @@ fn rcs_draw_quad_impl(
         let ring = core::ptr::addr_of_mut!(RCS_RING) as *mut u32;
         let mb = core::ptr::addr_of_mut!(RCS_MAILBOX) as *mut u32;
         let seq = rcs_next_seq();
-        let roff = rcs_ring_reserve(40);
+        let roff = rcs_ring_reserve(44);
         ring.add((roff / 4) as usize).write_volatile(PC_HDR);
         ring.add((roff / 4 + 1) as usize).write_volatile(PC_CS_STALL | PC_RT_FLUSH);
         ring.add((roff / 4 + 2) as usize).write_volatile(0);
@@ -1738,9 +1738,9 @@ fn rcs_draw_quad_impl(
         ring.add((roff / 4 + 4) as usize).write_volatile(0x1880_0000);
         ring.add((roff / 4 + 5) as usize).write_volatile(bbase);
         rcs_emit_breadcrumb(ring, (roff / 4 + 6) as usize, seq);
-        clflush_range(ring.add((roff / 4) as usize) as *const u8, 40);
+        clflush_range(ring.add((roff / 4) as usize) as *const u8, 44);
         sfence();
-        wr(RCS_TAIL, roff + 40);
+        wr(RCS_TAIL, roff + 44);
         let t0 = rdtsc();
         loop {
             clflush_range(mb as *const u8, 4);
@@ -2221,6 +2221,12 @@ fn rps_request(mhz: u32) -> u32 {
             }
             pause();
         }
+        sl2(b"[KLOG] IGPU: RPS A024=");
+        shex(rd(0xA024));
+        sl2(b"[KLOG] IGPU: RPS A008=");
+        shex(rd(0xA008));
+        sl2(b"[KLOG] IGPU: RPS A01C=");
+        shex(rd(0xA01C));
         let cagf = (rd(0xA01C) >> 7) & 0x3F; // GEN6_RPSTAT1
         RPS_CUR_MHZ = cagf * 50;
         RPS_CUR_MHZ
