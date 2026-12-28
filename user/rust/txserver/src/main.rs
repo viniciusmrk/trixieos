@@ -21,7 +21,7 @@ mod srvlogic {
     include!(concat!(env!("OUT_DIR"), "/serverlogic.rs"));
 }
 mod cursor_bitmap;
-use cursor_bitmap::{CURSOR_COV, CURSOR_OUTLINE};
+use cursor_bitmap::CURSOR_COV;
 
 use trixie_irongfx::{FxOp, FxQueue, FxRect, FxSurface};
 use trixiesell as txsell;
@@ -432,7 +432,7 @@ fn cursor_restore_under(desk: &mut FxSurface, x: i32, y: i32) {
 // margem para caber a sombra.
 
 fn shadow_cfg_off() -> bool {
-    // Padrao: LIGADO (como macOS/Win11). So' desliga com "sombra=0"
+    // Padrao: DESLIGADO (decisao do usuario). So' liga com "sombra=1"
     // explicito no theme.cfg.
     unsafe {
         let mut buf = [0u8; 256];
@@ -441,20 +441,21 @@ fn shadow_cfg_off() -> bool {
             buf.as_mut_ptr(),
             255,
         );
-        if n <= 0 { return false; }
+        if n <= 0 { return true; }
         let n = n as usize;
-        let needle = b"sombra=0";
+        let needle = b"sombra=1";
         if n >= needle.len() {
             for i in 0..=(n - needle.len()) {
-                if &buf[i..i + needle.len()] == needle { return true; }
+                if &buf[i..i + needle.len()] == needle { return false; }
             }
         }
-        false
+        true
     }
 }
 
 fn draw_cursor(desk: &mut FxSurface, mx: i32, my: i32) {
     unsafe {
+        // --- Draw anti-aliased fill ---
         for y in 0..CUR_H {
             for x in 0..CUR_W {
                 let c = CURSOR_COV[y as usize][x as usize];
@@ -465,22 +466,43 @@ fn draw_cursor(desk: &mut FxSurface, mx: i32, my: i32) {
                 trixie_irongfx::fx_put_pixel(desk, mx + 2 + x, my + 2 + y, col);
             }
         }
+        // --- Draw thin 1px outline (contorno fino e discreto) ---
+        // Desenha apenas nos pixels de borda da área do cursor (1px limpo),
+        // sem o bitmap CURSOR_OUTLINE antigo que criava halo grosso/duplo.
         for y in 0..CUR_H {
             for x in 0..CUR_W {
-                let c = CURSOR_COV[y as usize][x as usize];
-                if c == 0 {
-                    continue;
+                // Verifica se este é um pixel de contorno: tem vizinho interno coberto
+                // mas pelo menos um vizinho externo descoberto (ou está na borda da área 16x24).
+                let mut is_border = false;
+                if CURSOR_COV[y as usize][x as usize] != 0 {
+                    // Verifica vizinhos 4-conectados fora da área preenchida
+                    let mut has_internal = false;
+                    let mut has_external = false;
+                    for (dx, dy) in [(0i32, 1), (0, -1), (1, 0), (-1, 0)] {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx >= 0 && nx < CUR_W && ny >= 0 && ny < CUR_H {
+                            if CURSOR_COV[ny as usize][nx as usize] != 0 {
+                                has_internal = true;
+                            } else {
+                                has_external = true;
+                            }
+                        } else {
+                            // Fora dos limites do cursor = border
+                            has_external = true;
+                        }
+                    }
+                    // É border se tem pixels internos E externos, ou está na borda do retângulo 16x24
+                    if has_internal && has_external {
+                        is_border = true;
+                    } else if !has_internal && !has_external {
+                        // Pixel isolado ou único do cursor - também border
+                        is_border = true;
+                    }
                 }
-                let col = if CURSOR_OUTLINE[y as usize][x as usize] != 0 {
-                    if c > 200 { 0x000000 } else if c > 100 { 0x3A3A3A } else { 0x707070 }
-                } else if c > 200 {
-                    0xFFFFFF
-                } else if c > 100 {
-                    0xC8C8C8
-                } else {
-                    0x909090
-                };
-                trixie_irongfx::fx_put_pixel(desk, mx + x, my + y, col);
+                if is_border {
+                    trixie_irongfx::fx_put_pixel(desk, mx + 2 + x, my + 2 + y, 0x000000);
+                }
             }
         }
     }
@@ -1957,7 +1979,7 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                     if sec_changed && ndmg < 20 {
-                        dmg_rects[ndmg] = [w_scr - 96, 0, 96, TOPBAR_H + 2];
+                        dmg_rects[ndmg] = [0, 0, w_scr, TOPBAR_H];
                         ndmg += 1;
                     }
                     if hov_changed {

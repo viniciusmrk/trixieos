@@ -83,6 +83,20 @@ pub fn put_str_shadow(desk: &mut FxSurface, x: i32, y: i32, s: *const u8, fg: u3
     put_str(desk, x, y, s, fg, bg);
 }
 
+/// Texto sem pintar fundo solido: compoe o glifo (AA) sobre o pixel
+/// ja existente. Usar sobre paineis frost/blur para nao criar "chips".
+pub fn put_str_transparent(desk: &mut FxSurface, x: i32, y: i32, s: *const u8, fg: u32) {
+    unsafe { trixie_irongfx::fx_text_transparent(desk, x, y, s, fg) }
+}
+
+/// Sombra + texto em modo transparente (para paineis frost).
+/// A sombra tambem e' composta por alpha (sem bg solido) para nao
+/// deixar um quadrado escuro sob o glifo.
+pub fn put_str_shadow_transparent(desk: &mut FxSurface, x: i32, y: i32, s: *const u8, fg: u32) {
+    put_str_transparent(desk, x + 1, y + 1, s, 0x000000);
+    put_str_transparent(desk, x, y, s, fg);
+}
+
 // ===== Culling de damage (retangulos são do compositor) =====
 
 /// Culling vertical para desenho em bandas (gradiente do wallpaper).
@@ -204,8 +218,9 @@ pub fn draw_win_shadow(desk: &mut FxSurface, bx: i32, by: i32, bw: i32, bh: i32)
 
 // ===== Wallpaper =====
 
-/// Wallpaper: BMP tema se houver, senao gradiente vertical em bandas
-/// de 8px (com culling de damage opcional herdado do compositor).
+/// Wallpaper: BMP tema se houver, senao gradiente vertical linha-a-linha
+/// interpolado (sem bandas). Com culling de damage opcional herdado do
+/// compositor e vinheta sutil nas bordas superior/inferior.
 pub fn draw_wallpaper(desk: &mut FxSurface, w: i32, h: i32, bmp: *const u8, has_bmp: bool, cull: Cull) {
     unsafe {
         if has_bmp {
@@ -220,20 +235,54 @@ pub fn draw_wallpaper(desk: &mut FxSurface, w: i32, h: i32, bmp: *const u8, has_
             let dx = (w - dw) / 2;
             let dy = (h - dh) / 2;
             trixie_irongfx::fx_draw_bmp_scaled(desk, bmp, dx, dy, dw, dh, 0);
+            // Vinheta sutil 1px nas bordas superior/inferior sobre o BMP
+            if h > 0 {
+                let t0 = 0i32 * 255 / h;
+                let r0 = ((26 - (t0 >> 4)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+                let g0 = ((35 - (t0 >> 4)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+                let b0 = ((64 - (t0 >> 3)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+                trixie_irongfx::fx_fill(desk, 0, 0, w, 1, (r0 << 16) | (g0 << 8) | b0);
+                let yb = h - 1;
+                let tb = yb * 255 / h;
+                let r1 = ((26 - (tb >> 4)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+                let g1 = ((35 - (tb >> 4)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+                let b1 = ((64 - (tb >> 3)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+                trixie_irongfx::fx_fill(desk, 0, yb, w, 1, (r1 << 16) | (g1 << 8) | b1);
+            }
             return;
         }
+        // Gradiente vertical linha-a-linha interpolado (sem bandas),
+        // respeitando o Cull atual (y0/y1) e as cores atuais.
         let mut y = 0i32;
         while y < h {
-            let t = if h != 0 { y * 255 / h } else { 0 };
-            let r = (26 - (t >> 4)) as u32;
-            let g = (35 - (t >> 4)) as u32;
-            let b = (64 - (t >> 3)) as u32;
-            let col = (r << 16) | (g << 8) | b;
-            let bh = if h - y < 8 { h - y } else { 8 };
-            if !(cull.on && (y + 8 <= cull.y0 || y >= cull.y1)) {
-                trixie_irongfx::fx_fill(desk, 0, y, w, bh, col);
+            // Culling: skip lines entirely outside the damage cull region.
+            // Adaptado do original: y+8 <= cull.y0 || y >= cull.y1 -> y+1 <= cull.y0 || y >= cull.y1
+            if !(cull.on && (y + 1 <= cull.y0 || y >= cull.y1)) {
+                let t = if h != 0 { y * 255 / h } else { 0 };
+                let r = (26 - (t >> 4)).max(0).min(255) as u32;
+                let g = (35 - (t >> 4)).max(0).min(255) as u32;
+                let b = (64 - (t >> 3)).max(0).min(255) as u32;
+                let col = (r << 16) | (g << 8) | b;
+                trixie_irongfx::fx_fill(desk, 0, y, w, 1, col);
             }
-            y += 8;
+            y += 1;
+        }
+        // Vinheta sutil 1px nas bordas superior/inferior, cores derivadas
+        // do gradiente escurecidas levemente, custos baixos (apenas 2 fills).
+        if h > 0 {
+            // Top 1px vignette
+            let t0 = 0i32 * 255 / h;
+            let r0 = ((26 - (t0 >> 4)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+            let g0 = ((35 - (t0 >> 4)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+            let b0 = ((64 - (t0 >> 3)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+            trixie_irongfx::fx_fill(desk, 0, 0, w, 1, (r0 << 16) | (g0 << 8) | b0);
+            // Bottom 1px vignette
+            let yb = h - 1;
+            let tb = yb * 255 / h;
+            let r1 = ((26 - (tb >> 4)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+            let g1 = ((35 - (tb >> 4)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+            let b1 = ((64 - (tb >> 3)).max(0).min(255).saturating_sub(8) as i32).clamp(0, 255) as u32;
+            trixie_irongfx::fx_fill(desk, 0, yb, w, 1, (r1 << 16) | (g1 << 8) | b1);
         }
     }
 }
@@ -373,9 +422,10 @@ pub fn draw_topbar(desk: &mut FxSurface, w_scr: i32, clk: &[u8; 6], net_online: 
         }
         trixie_irongfx::fx_fill(desk, 0, 0, w_scr, 1, 0x3A4A5A);
         trixie_irongfx::fx_fill(desk, 0, TOPBAR_H - 1, w_scr, 1, 0x2A3444);
-        put_str_shadow(desk, 14, 4, b"TrixieOS\0".as_ptr(), 0xF2F5F8, 0x151922);
+        // Logo/relogio sobre frost: texto transparente (sem chips de bg).
+        put_str_shadow_transparent(desk, 14, 4, b"TrixieOS\0".as_ptr(), 0xF2F5F8);
         fill_rounded(desk, w_scr - 74, 3, 66, TOPBAR_H - 6, 6, 0x0C0E14);
-        put_str_shadow(desk, w_scr - 62, 4, clk.as_ptr(), 0xE8EEF7, 0x0C0E14);
+        put_str_shadow_transparent(desk, w_scr - 62, 4, clk.as_ptr(), 0xE8EEF7);
         draw_net_icon(desk, w_scr, net_online, net_connecting);
     }
 }
@@ -422,13 +472,12 @@ static VD: [&[u8]; 10] = [
     b"0\0", b"1\0", b"2\0", b"3\0", b"4\0", b"5\0", b"6\0", b"7\0", b"8\0", b"9\0",
 ];
 
-/// Desenha u32 decimal em (x,y) digito a digito (avanço 8px, fonte
-/// 8x16), retorna o x final.
-unsafe fn put_num(desk: &mut FxSurface, mut x: i32, y: i32, v: u32, fg: u32, bg: u32) -> i32 {
+/// Variante transparente de `put_num` (sem bg solido), para paineis frost.
+unsafe fn put_num_transparent(desk: &mut FxSurface, mut x: i32, y: i32, v: u32, fg: u32) -> i32 {
     if v >= 10 {
-        x = put_num(desk, x, y, v / 10, fg, bg);
+        x = put_num_transparent(desk, x, y, v / 10, fg);
     }
-    put_str(desk, x, y, VD[(v % 10) as usize].as_ptr(), fg, bg);
+    put_str_transparent(desk, x, y, VD[(v % 10) as usize].as_ptr(), fg);
     x + 8
 }
 
@@ -500,14 +549,14 @@ pub fn draw_volume_menu(
             fill_rounded(desk, x, y, VOL_MENU_W, VOL_MENU_H, 12, 0x0A0C10);
         }
         trixie_irongfx::fx_fill(desk, x, y, VOL_MENU_W, 1, 0x3A4A5A);
-        /* Cabecalho: "Volume" + valor ou "Mudo" (bg = fundo real do
-         * menu — passar preto pintava caixas atras de cada glifo) */
-        put_str_shadow(desk, sx, y + 10, b"Volume\0".as_ptr(), 0xE8EEF7, 0x0A0C10);
+        /* Cabecalho: "Volume" + valor ou "Mudo". Texto transparente
+         * sobre o painel frost (sem chips de bg atras dos glifos). */
+        put_str_shadow_transparent(desk, sx, y + 10, b"Volume\0".as_ptr(), 0xE8EEF7);
         if muted {
-            put_str_shadow(desk, x + VOL_MENU_W - 56, y + 10, b"Mudo\0".as_ptr(), 0xFF5A5A, 0x0A0C10);
+            put_str_shadow_transparent(desk, x + VOL_MENU_W - 56, y + 10, b"Mudo\0".as_ptr(), 0xFF5A5A);
         } else {
-            let ex = put_num(desk, x + VOL_MENU_W - 56, y + 10, volume as u32, 0x6AA0FF, 0x0A0C10);
-            put_str(desk, ex, y + 10, b"%\0".as_ptr(), 0x6AA0FF, 0x0A0C10);
+            let ex = put_num_transparent(desk, x + VOL_MENU_W - 56, y + 10, volume as u32, 0x6AA0FF);
+            put_str_transparent(desk, ex, y + 10, b"%\0".as_ptr(), 0x6AA0FF);
         }
         /* Slider: trilho escuro + preenchimento azul + knob claro */
         fill_rounded(desk, sx, sy, sw, 8, 4, 0x0C0E14);
@@ -526,11 +575,10 @@ pub fn draw_volume_menu(
         let mfg: u32 = if muted { 0xFF5A5A } else { 0xE8EEF7 };
         trixie_irongfx::fx_fill(desk, sx + 4, ry + 10, 3, 5, mfg);
         trixie_irongfx::fx_fill(desk, sx + 7, ry + 8, 2, 9, mfg);
-        let mbg: u32 = if hov { 0x1A2230 } else { 0x0A0C10 };
         if muted {
-            put_str_shadow(desk, sx + 16, ry + 6, b"Ativar som\0".as_ptr(), 0xE8EEF7, mbg);
+            put_str_shadow_transparent(desk, sx + 16, ry + 6, b"Ativar som\0".as_ptr(), 0xE8EEF7);
         } else {
-            put_str_shadow(desk, sx + 16, ry + 6, b"Silenciar\0".as_ptr(), 0xE8EEF7, mbg);
+            put_str_shadow_transparent(desk, sx + 16, ry + 6, b"Silenciar\0".as_ptr(), 0xE8EEF7);
         }
         /* Linha de saida (estilo Windows): clique alterna o dispositivo
          * — TODO: lista popup quando o audio core enumerar endpoints. */
@@ -547,7 +595,7 @@ pub fn draw_volume_menu(
         } else {
             dev_name
         };
-        put_str_shadow(desk, sx + 16, dy + 6, nm.as_ptr(), 0xE8EEF7, if hovd { 0x1A2230 } else { 0x0A0C10 });
+        put_str_shadow_transparent(desk, sx + 16, dy + 6, nm.as_ptr(), 0xE8EEF7);
         /* Seta (chevron) a direita */
         let chx = x + VOL_MENU_W - 18;
         let chy = dy + 9;
@@ -687,22 +735,12 @@ pub fn draw_dock_bg(desk: &mut FxSurface, dock_x: i32, dock_y: i32, dock_w: i32)
         // (wallpaper/janelas atras) misturado ao tint. Fallback solido
         // escuro se a superficie nao permitir leitura/amostragem.
         let rad = 18i32;
-        if frost_rect(desk, dock_x, dock_y, dock_w, DOCK_H, [48, 36, 30], 68, 10, rad) {
-            // bordas 1px insetadas dos cantos + highlight superior interno
-            let y1 = dock_y + DOCK_H - 1;
-            if dock_w - rad * 2 > 0 {
-                trixie_irongfx::fx_fill(desk, dock_x + rad, dock_y, dock_w - rad * 2, 1, 0x7E8DA3);
-                trixie_irongfx::fx_fill(desk, dock_x + rad, dock_y + 1, dock_w - rad * 2, 1, 0x39465A);
-                trixie_irongfx::fx_fill(desk, dock_x + rad, y1, dock_w - rad * 2, 1, 0x0D121C);
-            }
-            if DOCK_H - rad * 2 > 0 {
-                trixie_irongfx::fx_fill(desk, dock_x, dock_y + rad, 1, DOCK_H - rad * 2, 0x55647A);
-                trixie_irongfx::fx_fill(desk, dock_x + dock_w - 1, dock_y + rad, 1, DOCK_H - rad * 2, 0x55647A);
-            }
+        if frost_rect(desk, dock_x, dock_y, dock_w, DOCK_H, [32, 28, 25], 78, 16, rad) {
+            // Linhas de borda removidas conforme solicitado para evitar linhas incompletas nos cantos.
         } else {
-            trixie_irongfx::fx_fill_rounded_border(desk, dock_x, dock_y, dock_w, DOCK_H, 18, 0x232936, 0x55647A);
+            trixie_irongfx::fx_fill_rounded_border(desk, dock_x, dock_y, dock_w, DOCK_H, 18, 0x1A1F29, 0x687B94);
             if dock_w - rad * 2 > 0 {
-                trixie_irongfx::fx_fill(desk, dock_x + rad, dock_y + 1, dock_w - rad * 2, 1, 0x39465A);
+                trixie_irongfx::fx_fill(desk, dock_x + rad, dock_y + 1, dock_w - rad * 2, 1, 0x4B5E78);
             }
         }
     }
@@ -716,21 +754,22 @@ pub fn draw_dock_hover(desk: &mut FxSurface, scx: i32, scy: i32) {
         let x = scx - s / 2;
         let y = scy - s / 2;
         let r = 14i32;
-        blend_rounded(desk, x, y, s, s, r, [247, 229, 215], 22);
+        blend_rounded(desk, x, y, s, s, r, [255, 240, 225], 36);
         // Realce superior suave
-        trixie_irongfx::fx_fill(desk, x + r, y + 1, s - r * 2, 1, 0x8FA3BC);
+        trixie_irongfx::fx_fill(desk, x + r, y + 1, s - r * 2, 1, 0xFFFFFF);
     }
 }
 
 /// Indicador de app rodando: ponto pequeno e discreto abaixo do icone.
 /// `blink_on` calculado pelo servidor (sys_ticks).
 pub fn draw_running_dot(desk: &mut FxSurface, sx: i32, dock_y: i32, blink_on: bool) {
-    let color = if blink_on { 0xD7E1EC } else { 0x7E8CA0 };
+    let color = if blink_on { 0xFFFFFF } else { 0x9AB0D0 };
     let dot = 4i32;
     let x = sx + SLOT_W / 2 - dot / 2;
-    let y = dock_y + DOCK_H - 8;
+    let y = dock_y + DOCK_H - 7;
     unsafe {
-        trixie_irongfx::fx_fill_rounded(desk, x, y, dot, dot, 2, color);
+        trixie_irongfx::fx_fill_rounded(desk, x, y, dot, dot, 2, 0x0A0E14);
+        trixie_irongfx::fx_fill_rounded(desk, x, y, dot, dot, 1, color);
     }
 }
 
@@ -792,7 +831,8 @@ pub fn draw_menu(desk: &mut FxSurface, apps: &[MenuItem], mx: i32, my: i32) {
                     put_str(desk, 26, iy + 9, ini.as_ptr(), 0xFFFFFF, MTILE[(i & 3) as usize]);
                 }
             }
-            put_str_shadow(desk, 56, iy + 9, label.as_ptr(), if item_hover { 0xFFFFFF } else { 0xE8EEF7 }, if item_hover { 0x141821 } else { 0x0A0C10 });
+            // Texto sobre painel frost (ou pill hover): transparente.
+            put_str_shadow_transparent(desk, 56, iy + 9, label.as_ptr(), if item_hover { 0xFFFFFF } else { 0xE8EEF7 });
         }
     }
 }

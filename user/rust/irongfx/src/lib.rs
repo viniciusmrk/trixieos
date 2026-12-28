@@ -2225,7 +2225,7 @@ fn bilinear_alpha(rows: &[u8], gw: i32, gh: i32, sc: i32, dx: i32, dy: i32) -> u
     (top * (256 - fy) + bot * fy) / 65536
 }
 
-unsafe fn draw_char(s: &FxSurface, x: i32, y: i32, cp_in: u32, fg: u32, bg: u32) {
+unsafe fn draw_char(s: &FxSurface, x: i32, y: i32, cp_in: u32, fg: u32, bg: u32, transparent: bool) {
     unsafe {
         let mut cp = cp_in;
         let (glyph_row, gw, gh): (&[u8], u32, u32);
@@ -2260,8 +2260,15 @@ unsafe fn draw_char(s: &FxSurface, x: i32, y: i32, cp_in: u32, fg: u32, bg: u32)
                         continue;
                     }
                     let a = tent_alpha(glyph_row, gw as i32, gh as i32, col as i32, row as i32);
-                    let colr = blend_aa(fg, bg, a);
-                    px(s, xx, yy, colr);
+                    if transparent {
+                        // Fundo transparente: compoe fg sobre o pixel ja
+                        // existente (frost/gradiente) sem pintar bg em
+                        // alpha==0 — evita "chips" escuros em paineis.
+                        if a != 0 { blend_px(s, xx, yy, fg, a); }
+                    } else {
+                        let colr = blend_aa(fg, bg, a);
+                        px(s, xx, yy, colr);
+                    }
                 }
             }
             return;
@@ -2291,18 +2298,18 @@ unsafe fn draw_char(s: &FxSurface, x: i32, y: i32, cp_in: u32, fg: u32, bg: u32)
                     continue;
                 }
                 let a = tent_alpha(glyph_row, gw as i32, gh as i32, col as i32, row as i32);
-                let colr = blend_aa(fg, bg, a);
-                px(s, xx, yy, colr);
+                if transparent {
+                    if a != 0 { blend_px(s, xx, yy, fg, a); }
+                } else {
+                    let colr = blend_aa(fg, bg, a);
+                    px(s, xx, yy, colr);
+                }
             }
         }
     }
 }
 
-/// Desenha texto com escala inteira (1 = normal, 2 = dobro, 3 = triplo).
-/// Usa a mesma fonte bitmap, ampliando cada pixel do glyph — permite
-/// titulos e hierarquia visual sem depender de uma fonte vetorial.
-#[no_mangle]
-pub unsafe extern "C" fn fx_text_scaled(
+unsafe fn fx_text_scaled_inner(
     s: *mut FxSurface,
     x: i32,
     y_in: i32,
@@ -2310,6 +2317,7 @@ pub unsafe extern "C" fn fx_text_scaled(
     fg: u32,
     bg: u32,
     scale: i32,
+    transparent: bool,
 ) {
     if s.is_null() || strp.is_null() {
         return;
@@ -2387,13 +2395,47 @@ pub unsafe extern "C" fn fx_text_scaled(
                     } else {
                         bilinear_alpha(&glyph, gw, gh, sc, dcol, drow)
                     };
-                    px(surf, xx, py, blend_aa(fg, bg, a));
+                    if transparent {
+                        if a != 0 { blend_px(surf, xx, py, fg, a); }
+                    } else {
+                        px(surf, xx, py, blend_aa(fg, bg, a));
+                    }
                 }
             }
             dmg_add(s, cx, y_in, gw * sc, gh * sc);
             cx += gw * sc;
         }
     }
+}
+
+/// Desenha texto com escala inteira (1 = normal, 2 = dobro, 3 = triplo).
+/// Usa a mesma fonte bitmap, ampliando cada pixel do glyph — permite
+/// titulos e hierarquia visual sem depender de uma fonte vetorial.
+#[no_mangle]
+pub unsafe extern "C" fn fx_text_scaled(
+    s: *mut FxSurface,
+    x: i32,
+    y_in: i32,
+    strp: *const u8,
+    fg: u32,
+    bg: u32,
+    scale: i32,
+) {
+    fx_text_scaled_inner(s, x, y_in, strp, fg, bg, scale, false);
+}
+
+/// Variante transparente de `fx_text_scaled`: compoe fg sobre o pixel
+/// existente sem pintar bg onde alpha == 0.
+#[no_mangle]
+pub unsafe extern "C" fn fx_text_scaled_transparent(
+    s: *mut FxSurface,
+    x: i32,
+    y_in: i32,
+    strp: *const u8,
+    fg: u32,
+    scale: i32,
+) {
+    fx_text_scaled_inner(s, x, y_in, strp, fg, 0, scale, true);
 }
 
 #[no_mangle]
@@ -2437,7 +2479,61 @@ pub unsafe extern "C" fn fx_text(s: *mut FxSurface, x: i32, y_in: i32, strp: *co
             };
             i += adv;
             dmg_add(s as *mut FxSurface, cx, y, 8, 32);
-            draw_char(s, cx, y, cp, fg, bg);
+            draw_char(s, cx, y, cp, fg, bg, false);
+            cx += 8;
+        }
+    }
+}
+
+/// Variante transparente de `fx_text`: desenha glifos compondo `fg`
+/// com a cobertura AA sobre o pixel ja existente na superficie, sem
+/// escrever `bg` onde alpha == 0. Usar sobre paineis frost/gradiente
+/// para evitar "chips" de fundo solido atras de cada glifo.
+#[no_mangle]
+pub unsafe extern "C" fn fx_text_transparent(s: *mut FxSurface, x: i32, y_in: i32, strp: *const u8, fg: u32) {
+    if s.is_null() || strp.is_null() {
+        return;
+    }
+    unsafe {
+        let s = &mut *s;
+        if s.mapped == 0 {
+            // Sem surface mapeada nao ha como compor sobre o pixel
+            // existente; cai no texto do sys (opaco) como melhor
+            // esforco.
+            sys_text(x, y_in, strp, fg, 0x000000);
+            return;
+        }
+        gpu_flush();
+        font_load();
+        let mut y = y_in;
+        let mut cx = x;
+        let len = cstr_len(strp);
+        let mut i = 0usize;
+        while i < len {
+            let p0 = byte_cstr(strp, len, i);
+            if p0 == b'\n' {
+                cx = x;
+                y += 16;
+                i += 1;
+                continue;
+            }
+            let p1 = byte_cstr(strp, len, i + 1);
+            let p2 = byte_cstr(strp, len, i + 2);
+            let p3 = byte_cstr(strp, len, i + 3);
+            let (cp, adv): (u32, usize) = if p0 < 0x80 {
+                (p0 as u32, 1)
+            } else if (p0 & 0xE0) == 0xC0 && (p1 & 0xC0) == 0x80 {
+                ((((p0 & 0x1F) as u32) << 6) | ((p1 & 0x3F) as u32), 2)
+            } else if (p0 & 0xF0) == 0xE0 && (p1 & 0xC0) == 0x80 && (p2 & 0xC0) == 0x80 {
+                ((((p0 & 0x0F) as u32) << 12) | (((p1 & 0x3F) as u32) << 6) | ((p2 & 0x3F) as u32), 3)
+            } else if (p0 & 0xF8) == 0xF0 && (p1 & 0xC0) == 0x80 && (p2 & 0xC0) == 0x80 && (p3 & 0xC0) == 0x80 {
+                ((((p0 & 0x07) as u32) << 18) | (((p1 & 0x3F) as u32) << 12) | (((p2 & 0x3F) as u32) << 6) | ((p3 & 0x3F) as u32), 4)
+            } else {
+                (p0 as u32, 1)
+            };
+            i += adv;
+            dmg_add(s as *mut FxSurface, cx, y, 8, 32);
+            draw_char(s, cx, y, cp, fg, 0, true);
             cx += 8;
         }
     }

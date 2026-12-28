@@ -914,6 +914,25 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
                 fg += 1;
                 continue; // so' audio function group interessa
             }
+            // Haswell: reissue vendor verbs BEFORE the AFG D0 (intelhdmi.c:
+            // "Haswell needs to re-issue the vendor-specific verbs before
+            // turning to D0. Otherwise you may get severe h/w communication
+            // errors."). Vendor NID 0x08 for MODEL_HSW (80862807..280b);
+            // bit EN_ALL_PIN_CVTS=0x01 enables the 2nd & 3rd pins and
+            // converters. Idempotent (GET first, SET only if bit unset),
+            // mirroring intel_haswell_enable_all_pins().
+            if vid == 0x8086_2807 || vid == 0x8086_2808 || vid == 0x8086_2809
+                || vid == 0x8086_280a || vid == 0x8086_280b
+            {
+                const VENDOR_NID: u32 = 0x08;
+                const GET_VENDOR_VERB: u32 = 0xF81;
+                const SET_VENDOR_VERB: u32 = 0x781;
+                const EN_ALL_PIN_CVTS: u32 = 0x01;
+                let vp = hda_verb(cad, VENDOR_NID, GET_VENDOR_VERB, 0);
+                if (vp & EN_ALL_PIN_CVTS) == 0 {
+                    hda_verb(cad, VENDOR_NID, SET_VENDOR_VERB, vp | EN_ALL_PIN_CVTS);
+                }
+            }
             hda_verb(cad, fg, VERB_SET_POWER_STATE, 0); // D0 (azalia)
             let wnc = hda_verb(cad, fg, VERB_GET_PARAMETER, PAR_NODE_COUNT);
             let start = (wnc >> 16) & 0xFF;
