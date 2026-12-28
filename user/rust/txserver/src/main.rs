@@ -2208,10 +2208,6 @@ pub extern "C" fn _start() -> ! {
                     if rodando {
                         txsell::draw_running_dot(&mut desk, sx, dock_y, (sys_ticks() / 200) % 2 == 0);
                     }
-                    /* Separador sutil entre slots */
-                    if i < (DYN_N as usize).saturating_sub(1) {
-                        txsell::draw_dock_separator(&mut desk, sx, dock_y);
-                    }
                 }
                 } // dock intersecta o rect
 
