@@ -1977,6 +1977,21 @@ pub extern "C" fn _start() -> ! {
                             ndmg += 1;
                         }
                     }
+                    // Magnificacao: cursor perto da dock redesenha a dock
+                    // expandida (vizinhos a ate 120px + overflow acima),
+                    // nao so o slot sob o cursor — senao a escala congela
+                    // dentro do mesmo slot e clipa o overflow.
+                    if ndmg < 20 && mx >= dock_x - 124 && mx <= dock_x + dock_w + 124
+                        && my >= dock_y - 40 && my <= dock_y + DOCK_H + 2 {
+                        let dx0 = (dock_x - 124).max(0);
+                        let dy0 = (dock_y - 40).max(0);
+                        let dx1 = (dock_x + dock_w + 124).min(w_scr);
+                        let dy1 = (dock_y + DOCK_H + 2).min(h_scr);
+                        if dx1 > dx0 && dy1 > dy0 {
+                            dmg_rects[ndmg] = [dx0, dy0, dx1 - dx0, dy1 - dy0];
+                            ndmg += 1;
+                        }
+                    }
                     if ndmg == 0 {
                         damage_only = false;
                         // So tinha suja coberta: nada visivel a desenhar
@@ -2153,8 +2168,10 @@ pub extern "C" fn _start() -> ! {
                     let scx = sx + SLOT_W / 2;
                     let scy = dock_y + DOCK_H / 2;
                     // magnificacao suave (inteira): +60% no centro do slot,
-                    // decaindo ate 0 a 120 px de distancia (sem salto binario)
-                    let dist = (mx - scx).abs();
+                    // decaindo ate 0 a 120 px de distancia (sem salto binario);
+                    // so com o cursor perto da dock (vertical incluso)
+                    let near_dock_y = my >= dock_y - 8 && my <= dock_y + DOCK_H + 8;
+                    let dist = if near_dock_y { (mx - scx).abs() } else { 999 };
                     let new_w = if dist >= 120 { 44 } else { 44 + (44 * 3 / 5) * (120 - dist) / 120 };
                     let new_h = new_w;
                     // Centro no slot, alinhado pela base do painel, pode transbordar acima do painel como no macOS
