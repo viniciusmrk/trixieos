@@ -655,6 +655,10 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
         // codec presente? vendor id != 0 (root node, param 0)
         let vid = hda_verb(cad, 0, VERB_GET_PARAMETER, PAR_VENDOR_ID);
         if vid == 0 {
+            if cad == 3 || (sts >> cad) & 1 == 1 {
+                log_msg(b"probe: cad sem resposta cad=");
+                log_hex(cad);
+            }
             continue;
         }
         found_any = true;
@@ -719,6 +723,13 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
                                 }
                                 j += 1;
                             }
+                        }
+                        if dac_nid == 0 {
+                            // dev|conn|ctype|first (1 byte cada) — diagnostico HDMI/ALC
+                            log_msg(b"probe: pin sem DAC nid=");
+                            log_hex(nid);
+                            log_msg(b"probe: dev|conn|ctype|first=");
+                            log_hex((dev << 24) | (conn << 16) | (ctype << 8) | first);
                         }
                         // caminho util: DAC (converter de saida)
                         if dac_nid != 0 && ctype == WID_AUD_OUT && ((ccap & WCAP_OUT_AMP) != 0 || is_digital || true) {
