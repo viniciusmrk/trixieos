@@ -31,10 +31,10 @@ const DOCK_H: i32 = 64;
 const TOPBAR_H: i32 = 24;
 const DOCK_N: usize = 4;
 const DRV_MAX: usize = 4;
-const CUR_W: i32 = 16;
-const CUR_H: i32 = 24;
-const CUR_BOX_W: usize = (CUR_W + 4) as usize;
-const CUR_BOX_H: usize = (CUR_H + 4) as usize;
+const CUR_W: i32 = 12;
+const CUR_H: i32 = 19;
+const CUR_BOX_W: usize = CUR_W as usize;
+const CUR_BOX_H: usize = CUR_H as usize;
 
 const THEME_TITLE_A: &[u8] = b"/system/temas/padrao/titlebar-a.bmp\0";
 const THEME_TITLE_I: &[u8] = b"/system/temas/padrao/titlebar-i.bmp\0";
@@ -377,9 +377,9 @@ fn cursor_save_under(desk: &FxSurface, x: i32, y: i32) {
         }
         CUR_SAVED_OK = true;
         for r in 0..CUR_BOX_H as i32 {
-            let sy = y - 2 + r;
+            let sy = y + r;
             for c in 0..CUR_BOX_W as i32 {
-                let sx = x - 2 + c;
+                let sx = x + c;
                 let mut v: u32 = 0;
                 if sx >= 0 && sy >= 0 && sx < desk.w as i32 && sy < desk.h as i32 {
                     if desk.bpp == 3 {
@@ -401,12 +401,12 @@ fn cursor_restore_under(desk: &mut FxSurface, x: i32, y: i32) {
             return;
         }
         for r in 0..CUR_BOX_H as i32 {
-            let sy = y - 2 + r;
+            let sy = y + r;
             if sy < 0 || sy >= desk.h as i32 {
                 continue;
             }
             for c in 0..CUR_BOX_W as i32 {
-                let sx = x - 2 + c;
+                let sx = x + c;
                 if sx < 0 || sx >= desk.w as i32 {
                     continue;
                 }
@@ -422,7 +422,7 @@ fn cursor_restore_under(desk: &mut FxSurface, x: i32, y: i32) {
                 }
             }
         }
-        trixie_irongfx::fx_damage(desk, x - 2, y - 2, CUR_BOX_W as i32, CUR_BOX_H as i32);
+        trixie_irongfx::fx_damage(desk, x, y, CUR_BOX_W as i32, CUR_BOX_H as i32);
     }
 }
 // ---------- sombras ----------
@@ -455,53 +455,35 @@ fn shadow_cfg_off() -> bool {
 
 fn draw_cursor(desk: &mut FxSurface, mx: i32, my: i32) {
     unsafe {
-        // --- Draw anti-aliased fill ---
+        // Preenchimento branco (interior) + contorno preto fino 1px (borda externa).
+        // Hotspot (0,0) = bico superior-esquerdo (mx,my).
         for y in 0..CUR_H {
             for x in 0..CUR_W {
                 let c = CURSOR_COV[y as usize][x as usize];
                 if c == 0 {
                     continue;
                 }
-                let col = if c > 200 { 0x05070A } else if c > 100 { 0x141C28 } else { 0x1C2736 };
-                trixie_irongfx::fx_put_pixel(desk, mx + 2 + x, my + 2 + y, col);
+                trixie_irongfx::fx_put_pixel(desk, mx + x, my + y, 0xFFFFFF);
             }
         }
-        // --- Draw thin 1px outline (contorno fino e discreto) ---
-        // Desenha apenas nos pixels de borda da área do cursor (1px limpo),
-        // sem o bitmap CURSOR_OUTLINE antigo que criava halo grosso/duplo.
         for y in 0..CUR_H {
             for x in 0..CUR_W {
-                // Verifica se este é um pixel de contorno: tem vizinho interno coberto
-                // mas pelo menos um vizinho externo descoberto (ou está na borda da área 16x24).
+                if CURSOR_COV[y as usize][x as usize] == 0 {
+                    continue;
+                }
                 let mut is_border = false;
-                if CURSOR_COV[y as usize][x as usize] != 0 {
-                    // Verifica vizinhos 4-conectados fora da área preenchida
-                    let mut has_internal = false;
-                    let mut has_external = false;
-                    for (dx, dy) in [(0i32, 1), (0, -1), (1, 0), (-1, 0)] {
-                        let nx = x as i32 + dx;
-                        let ny = y as i32 + dy;
-                        if nx >= 0 && nx < CUR_W && ny >= 0 && ny < CUR_H {
-                            if CURSOR_COV[ny as usize][nx as usize] != 0 {
-                                has_internal = true;
-                            } else {
-                                has_external = true;
-                            }
-                        } else {
-                            // Fora dos limites do cursor = border
-                            has_external = true;
-                        }
-                    }
-                    // É border se tem pixels internos E externos, ou está na borda do retângulo 16x24
-                    if has_internal && has_external {
+                for (dx, dy) in [(0i32, 1), (0, -1), (1, 0), (-1, 0)] {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || nx >= CUR_W || ny < 0 || ny >= CUR_H
+                        || CURSOR_COV[ny as usize][nx as usize] == 0
+                    {
                         is_border = true;
-                    } else if !has_internal && !has_external {
-                        // Pixel isolado ou único do cursor - também border
-                        is_border = true;
+                        break;
                     }
                 }
                 if is_border {
-                    trixie_irongfx::fx_put_pixel(desk, mx + 2 + x, my + 2 + y, 0x000000);
+                    trixie_irongfx::fx_put_pixel(desk, mx + x, my + y, 0x000000);
                 }
             }
         }
@@ -1881,16 +1863,16 @@ pub extern "C" fn _start() -> ! {
                         if x0 < 0 { x0 = 0; }
                         let mut y0 = if my < oy { my } else { oy };
                         if y0 < 0 { y0 = 0; }
-                        let mut x1 = (if mx > ox { mx } else { ox }) + CUR_W + 4;
+                        let mut x1 = (if mx > ox { mx } else { ox }) + CUR_BOX_W as i32;
                         if x1 > w_scr { x1 = w_scr; }
-                        let mut y1 = (if my > oy { my } else { oy }) + CUR_H + 4;
+                        let mut y1 = (if my > oy { my } else { oy }) + CUR_BOX_H as i32;
                         if y1 > h_scr { y1 = h_scr; }
                         dmg_rects[ndmg] = [x0, y0, x1 - x0, y1 - y0];
                         ndmg += 1;
                     } else if HW_CURSOR == 0 && CUR_DRAWN_X < 0 {
-                        let mut x1 = mx + CUR_W + 4;
+                        let mut x1 = mx + CUR_BOX_W as i32;
                         if x1 > w_scr { x1 = w_scr; }
-                        let mut y1 = my + CUR_H + 4;
+                        let mut y1 = my + CUR_BOX_H as i32;
                         if y1 > h_scr { y1 = h_scr; }
                         if mx >= 0 && my >= 0 {
                             dmg_rects[ndmg] = [mx, my, x1 - mx, y1 - my];
@@ -2050,6 +2032,42 @@ pub extern "C" fn _start() -> ! {
                 }
                 if drag_end_tid > 0 && drag_tid <= 0 {
                     drag_end_tid = 0;
+                }
+            }
+
+            // Garante o invariante da topbar: se qualquer retangulo de dano
+            // intersecta a topbar (dry < TOPBAR_H), adicionamos a faixa inteira
+            // [0, 0, w_scr, TOPBAR_H] (se couber no limite de 20) e cortamos
+            // a porção y < TOPBAR_H dos demais retângulos.
+            if damage_only && ndmg > 0 {
+                let mut topbar_needed = false;
+                for i in 0..ndmg {
+                    let r = dmg_rects[i];
+                    let rx2 = r[0] + r[2];
+                    let ry2 = r[1] + r[3];
+                    if r[1] < TOPBAR_H && ry2 > 0 && rx2 > 0 && r[0] < w_scr {
+                        if r[1] < 0 || ry2 > TOPBAR_H || r[0] > 0 || rx2 < w_scr {
+                            topbar_needed = true;
+                        }
+                    }
+                }
+                if topbar_needed && ndmg < 20 {
+                    dmg_rects[ndmg] = [0, 0, w_scr, TOPBAR_H];
+                    ndmg += 1;
+                }
+                for i in 0..ndmg {
+                    let mut r = dmg_rects[i];
+                    if r[1] < TOPBAR_H && (r[1] + r[3]) > TOPBAR_H && r != [0, 0, w_scr, TOPBAR_H] {
+                        let new_y = TOPBAR_H;
+                        let new_h = (r[1] + r[3]) - TOPBAR_H;
+                        dmg_rects[i] = [r[0], new_y, r[2], new_h];
+                    } else if r[1] < TOPBAR_H && (r[1] + r[3]) <= TOPBAR_H && r != [0, 0, w_scr, TOPBAR_H] {
+                        // Totalmente dentro da topbar mas nao e a faixa inteira:
+                        // transformamos em faixa horizontal completa [0, r[1], w_scr, r[3]] ou deixamos para a faixa inteira.
+                        // Para garantir que nao fique patch parcial com frost interno estranho,
+                        // podemos forcar x=0, w=w_scr.
+                        dmg_rects[i] = [0, r[1], w_scr, r[3]];
+                    }
                 }
             }
 
@@ -2271,8 +2289,8 @@ pub extern "C" fn _start() -> ! {
                     for ri in 0..ndmg {
                         let (rx, ry, rw, rh) = (dmg_rects[ri][0], dmg_rects[ri][1], dmg_rects[ri][2], dmg_rects[ri][3]);
                         if CUR_DRAWN_X >= rx && CUR_DRAWN_Y >= ry
-                            && CUR_DRAWN_X + CUR_W + 4 <= rx + rw
-                            && CUR_DRAWN_Y + CUR_H + 4 <= ry + rh
+                            && CUR_DRAWN_X + CUR_BOX_W as i32 <= rx + rw
+                            && CUR_DRAWN_Y + CUR_BOX_H as i32 <= ry + rh
                         {
                             rect_cobriu_antiga = true;
                             break;
@@ -2286,8 +2304,8 @@ pub extern "C" fn _start() -> ! {
                 if CUR_DRAWN_X >= 0 {
                     let ux0 = if mx < CUR_DRAWN_X { mx } else { CUR_DRAWN_X };
                     let uy0 = if my < CUR_DRAWN_Y { my } else { CUR_DRAWN_Y };
-                    let ux1 = (if mx > CUR_DRAWN_X { mx } else { CUR_DRAWN_X }) + CUR_W + 4;
-                    let uy1 = (if my > CUR_DRAWN_Y { my } else { CUR_DRAWN_Y }) + CUR_H + 4;
+                    let ux1 = (if mx > CUR_DRAWN_X { mx } else { CUR_DRAWN_X }) + CUR_BOX_W as i32;
+                    let uy1 = (if my > CUR_DRAWN_Y { my } else { CUR_DRAWN_Y }) + CUR_BOX_H as i32;
                     trixie_irongfx::fx_damage(&mut desk, ux0, uy0, ux1 - ux0, uy1 - uy0);
                 }
                 draw_cursor(&mut desk, mx, my);
