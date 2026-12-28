@@ -803,6 +803,7 @@ pub extern "C" fn _start() -> ! {
         let mut fb = FbInfo { w: 0, h: 0, pitch: 0, bpp: 0 };
         sys_fb_info(&mut fb);
         trixie_irongfx::fx_check(&mut desk);
+        let mut gpu_bcs_ok = false;
         // Probe IronGFX 1.1 (1x1 desktop->desktop)
         {
             let mut q = FxQueue { handle: 0, engine: 0 };
@@ -825,6 +826,7 @@ pub extern "C" fn _start() -> ! {
                 } else {
                     trixie_irongfx::fx_last_error()
                 };
+                gpu_bcs_ok = sr == 0 && wr == 0;
                 let mut ln = [0u8; 96];
                 scat2(&mut ln, b"[fx] IronGFX 1.1 fila BCS submit=");
                 scat_i2(&mut ln, 96, sr);
@@ -843,6 +845,9 @@ pub extern "C" fn _start() -> ! {
                 sys_write(ln.as_ptr());
             }
         }
+        // Pacing adaptativo: ~60 fps (2 ticks) com BCS/GPU ativo; ~30 fps
+        // (3 ticks) no caminho generico em CPU (QEMU std VGA).
+        let frame_budget: i64 = if gpu_bcs_ok { 2 } else { 3 };
         let mut w_scr = fb.w as i32;
         let mut h_scr = fb.h as i32;
         if w_scr <= 0 || h_scr <= 0 {
@@ -1817,19 +1822,19 @@ pub extern "C" fn _start() -> ! {
                  * hover, tecla e drag nunca sao adiados. */
                 if mouse_changed && !hov_changed && mb == last_mb && nkeys == 0
                     && drag_tid <= 0 && !menu_open && !DRV_CHANGED && !dock_force_full
-                    && sys_ticks() - last_frame_tick < 3
+                    && sys_ticks() - last_frame_tick < frame_budget
                 {
                     continue;
                 }
-                /* Pacing de composicao (~30fps): o wake-on-damage
-                 * acorda o servidor a cada present de cliente; sem
-                 * teto, app falando rapido fazia o loop recompor em
-                 * rajada e o sistema arrastava. Clique, drag, menu
-                 * e tecla nunca esperam. */
+                /* Pacing de composicao adaptativo (~30fps generico / ~60fps
+                 * com BCS): o wake-on-damage acorda o servidor a cada
+                 * present de cliente; sem teto, app falando rapido fazia o
+                 * loop recompor em rajada e o sistema arrastava. Clique,
+                 * drag, menu e tecla nunca esperam. */
                 if any_dirty && drag_tid <= 0 && !menu_open && nkeys == 0 && mb == last_mb {
                     let el = sys_ticks() - last_frame_tick;
-                    if el < 3 {
-                        sys_sleep_ms(((3 - el) * 10) as i64);
+                    if el < frame_budget {
+                        sys_sleep_ms(((frame_budget - el) * 10) as i64);
                     }
                 }
                 if !any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin
