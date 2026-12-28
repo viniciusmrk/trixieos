@@ -338,6 +338,8 @@ unsafe fn hda_verb(cad: u32, nid: u32, verb: u32, payload: u32) -> u32 {
 struct OutDev {
     dac_nid: u32,
     pin_nid: u32,
+    mixer_nid: u32, // 0 = caminho direto pin->DAC
+    mixer_idx: u32,
     numsteps: u32,
     pin_numsteps: u32,
     has_amp: bool,
@@ -346,7 +348,7 @@ struct OutDev {
     name_len: i32,
 }
 const ZERO_DEV: OutDev = OutDev {
-    dac_nid: 0, pin_nid: 0, numsteps: 0, pin_numsteps: 0,
+    dac_nid: 0, pin_nid: 0, mixer_nid: 0, mixer_idx: 0, numsteps: 0, pin_numsteps: 0,
     has_amp: false, pin_has_amp: false, name: [0; 40], name_len: 0,
 };
 
@@ -407,6 +409,14 @@ unsafe fn apply_dev_cur() {
         hda_verb(CAD, d.pin_nid, VERB_SET_PIN_WIDGET_CTRL, PIN_CTRL_OUT_ENABLE);
         hda_verb(CAD, d.pin_nid, VERB_SET_EAPD_BTLENABLE, 0x02);
     }
+    if d.dac_nid != 0 {
+        hda_verb(c.cad, d.dac_nid, VERB_SET_POWER_STATE, 0);
+    }
+    if d.mixer_nid != 0 {
+        // caminho pin->mixer->DAC (ALC235 etc): seleciona a entrada do DAC
+        hda_verb(c.cad, d.mixer_nid, VERB_SET_POWER_STATE, 0);
+        hda_verb(c.cad, d.mixer_nid, VERB_SET_CONN_SELECT, d.mixer_idx);
+    }
     if d.has_amp && d.numsteps > 0 {
         let gain = (((VOL_PCT as u32) * d.numsteps) / 100) & AMP_GAIN_MASK;
         let payload = AMP_SET_OUTPUT | AMP_SET_LEFT | AMP_SET_RIGHT | gain | if MUTED { AMP_SET_MUTE } else { 0 };
@@ -463,6 +473,13 @@ unsafe fn stream_init() {
     // o estado pode ter caido desde entao; converter em D3 ignora o
     // write de formato).
     hda_verb(c.cad, dac, VERB_SET_POWER_STATE, 0);
+    {
+        let dev = c.devs[CUR_DEV as usize];
+        if dev.mixer_nid != 0 {
+            hda_verb(c.cad, dev.mixer_nid, VERB_SET_POWER_STATE, 0);
+            hda_verb(c.cad, dev.mixer_nid, VERB_SET_CONN_SELECT, dev.mixer_idx);
+        }
+    }
     // SET_CONV_FMT com PROVA por readback: verb SET responde payload 0
     // tanto em sucesso quanto em timeout (QEMU hda-codec.c faz
     // hda_codec_response(hda, true, 0) nos dois casos), entao o retorno
@@ -522,17 +539,28 @@ unsafe fn stream_init() {
     let ctl2 = rd8(sd + 0x02);
     wr8(sd + 0x02, (ctl2 & 0x0F) | (1 << 4));
     wr8(sd + SD_OFF, 0x02); // RUN
-    // leitura de confirmacao apos RUN: so' marca stream_started se o
-    // readback do controlador mostrar RUN=1 (byte0 bit1) e tag=1
-    // (byte2 bits 7:4) — do contrario loga e retorna sem marcar.
-    let ctl0 = rd8(sd + SD_OFF);
-    let ctl2b = rd8(sd + 0x02);
-    if (ctl0 & 0x02) == 0 || ((ctl2b >> 4) & 0xF) != 1 {
-        log_msg(b"pcm: RUN/tag nao confirmados ctl0=");
-        log_hex(ctl0);
-        log_msg(b"pcm: ctl2=");
-        log_hex(ctl2b);
-        return;
+    // confirmacao apos RUN com polling: hardware real pode demorar a
+    // refletir RUN=1 na leitura imediata; so' marca stream_started com
+    // RUN=1 (byte0 bit1) e tag=1 (byte2 bits 7:4) no readback.
+    let t0 = pit_ticks();
+    let mut g: u64 = 0;
+    let mut ctl0;
+    let mut ctl2b;
+    loop {
+        ctl0 = rd8(sd + SD_OFF);
+        ctl2b = rd8(sd + 0x02);
+        if (ctl0 & 0x02) != 0 && ((ctl2b >> 4) & 0xF) == 1 {
+            break;
+        }
+        g += 1;
+        if g > 2_000_000 || pit_ticks().wrapping_sub(t0) > 10 {
+            log_msg(b"pcm: RUN/tag nao confirmados ctl0=");
+            log_hex(ctl0);
+            log_msg(b"pcm: ctl2=");
+            log_hex(ctl2b);
+            return;
+        }
+        pause();
     }
     CTRLS[ci].stream_started = true;
     CTRLS[ci].dma_wp = 0;
@@ -616,15 +644,20 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
     let sts = rd16(R_STATESTS);
     log_msg(b"STATESTS=");
     log_hex(sts);
+    let mut found_any = false;
     for cad in 0..16u32 {
-        if sts != 0 && (sts >> cad) & 1 == 0 {
-            continue; // bit limpo no STATESTS: codec ausente neste cad
+        // STATESTS limpo normalmente pula, mas Intel HDMI/DP costuma ser
+        // cad 3 mesmo com STATESTS so' no bit 0 (visto no hw.Haswell);
+        // antes do primeiro codec achado, cad 0 e 3 sempre sao testados.
+        if sts != 0 && (sts >> cad) & 1 == 0 && (found_any || !(cad == 0 || cad == 3)) {
+            continue;
         }
         // codec presente? vendor id != 0 (root node, param 0)
         let vid = hda_verb(cad, 0, VERB_GET_PARAMETER, PAR_VENDOR_ID);
         if vid == 0 {
             continue;
         }
+        found_any = true;
         CAD = cad;
         CTRLS[ci].cad = cad;
         log_msg(b"codec encontrado, vendor=");
@@ -667,6 +700,8 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
                     let first = cl & 0x7F; // bit7 = range flag; NID em 6:0
                     if first != 0 {
                         let mut dac_nid = 0u32;
+                        let mut mixer_nid = 0u32;
+                        let mut mixer_idx = 0u32;
                         let mut ccap = hda_verb(cad, first, VERB_GET_PARAMETER, PAR_WCAP);
                         let mut ctype = (ccap >> 20) & 0xF;
                         if ctype == WID_AUD_OUT {
@@ -680,7 +715,7 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
                                 if cand != 0 {
                                     let cc2 = hda_verb(cad, cand, VERB_GET_PARAMETER, PAR_WCAP);
                                     let ct2 = (cc2 >> 20) & 0xF;
-                                    if ct2 == WID_AUD_OUT { dac_nid = cand; ccap = cc2; ctype = ct2; break; }
+                                    if ct2 == WID_AUD_OUT { dac_nid = cand; ccap = cc2; ctype = ct2; mixer_nid = first; mixer_idx = j; break; }
                                 }
                                 j += 1;
                             }
@@ -711,6 +746,8 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
                             let d = &mut CTRLS[ci].devs[added as usize];
                             d.dac_nid = dac_nid;
                             d.pin_nid = nid;
+                            d.mixer_nid = mixer_nid;
+                            d.mixer_idx = mixer_idx;
                             d.numsteps = numsteps;
                             d.pin_numsteps = pin_numsteps;
                             d.has_amp = numsteps > 0;

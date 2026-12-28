@@ -2733,6 +2733,10 @@ fn enumerate_port_raw(p: u8) -> i32 {
             return -1;
         }
         if address_device(p, slot) != 0 {
+            // Libera o slot alocado p/ evitar vazamento caso AddressDevice falhe.
+            if slot != 0 {
+                let _ = cmd_disable_slot(slot);
+            }
             sl(b"[KLOG] USB: enum falha AddressDevice\n\0");
             return -1;
         }
@@ -3024,14 +3028,26 @@ fn enumerate_port_raw(p: u8) -> i32 {
 fn enumerate_port(p: u8) -> i32 {
     unsafe {
         let r = enumerate_port_raw(p);
-        if r == 0 && (p as usize) < 33 {
-            XHCI_PORT_ENUMERATED[p as usize] = 1;
+        if (p as usize) < 33 {
+            if r == 0 {
+                XHCI_PORT_ENUMERATED[p as usize] = 1;
+            } else {
+                // dispositivo presente mas nao suportado (sem HID/MSC):
+                // apos 3 tentativas, estaciona a porta como enumerada para
+                // nao queimar um slot xHCI a cada retry para sempre.
+                PORT_TRIES[p as usize] = PORT_TRIES[p as usize].saturating_add(1);
+                if PORT_TRIES[p as usize] >= 3 {
+                    XHCI_PORT_ENUMERATED[p as usize] = 1;
+                    if p >= 1 { PORT_PENDING &= !(1u32 << (p as u32 - 1)); }
+                }
+            }
         }
         r
     }
 }
 
 static mut PORT_PENDING: u32 = 0;
+static mut PORT_TRIES: [u8; 33] = [0; 33];
 static mut PORT_FAIL_TICK: [u64; 33] = [0; 33];
 
 fn port_check(p: u8) {
@@ -3062,7 +3078,7 @@ fn port_check(p: u8) {
         if ccs == 0 {
             let _ = port_cmd(p, 2, core::ptr::null_mut());
             if (p as usize) < 33 {
-                XHCI_PORT_ENUMERATED[p as usize] = 0;
+                XHCI_PORT_ENUMERATED[p as usize] = 0; PORT_TRIES[p as usize] = 0;
             }
             PORT_PENDING &= !(1u32 << (p as u32 - 1));
         }
@@ -4238,60 +4254,6 @@ pub extern "C" fn usb_poll() {
                     }
                 }
                 p += 1;
-            }
-        }
-        // Scan periodico xHCI: detecta hotplug mesmo se o evento PSC
-        // (type 34) for perdido. NAO re-enumera portas ja enumeradas
-        // (evita loop/queima de slots em devices nao-HID/MSC internos).
-        unsafe {
-            static mut LAST_XHCI_SCAN: u64 = 0;
-            let nowt = stim();
-            if nowt.wrapping_sub(LAST_XHCI_SCAN) >= 200 {
-                LAST_XHCI_SCAN = nowt;
-                let mut p = 1u8;
-                while p <= XHCI_PORTS && p <= 32 {
-                    let off = xport_off(p);
-                    let sc = rd32a(XHCI_OP, off);
-                    let ccs = sc & 1u32 != 0;
-                    let csc = sc & (1u32 << 17) != 0;
-                    if !ccs && XHCI_PORT_ENUMERATED[p as usize] != 0 {
-                        // desconectou (sem PSC)
-                        if MS_READY != 0 && MS_PORT == p { MS_READY = 0; MS_PORT = 0; }
-                        if MSC_READY != 0 && MSC_PORT == p { MSC_READY = 0; MSC_BLK.online = 0; }
-                        let _ = port_cmd(p, 2, core::ptr::null_mut());
-                        XHCI_PORT_ENUMERATED[p as usize] = 0;
-                        PORT_PENDING &= !(1u32 << (p as u32 - 1));
-                        // limpa CSC se pendente
-                        if csc {
-                            let cur = rd32a(XHCI_OP, off);
-                            wr32a(XHCI_OP, off, (cur & 0x0E00_C3E0u32) | (1u32 << 17));
-                        }
-                        sl(b"[KLOG] USB: xHCI porta desconectada (scan)\n ");
-                    } else if ccs && XHCI_PORT_ENUMERATED[p as usize] == 0 {
-                        // conectado mas nao enumerado: so tenta se CSC (mudanca real)
-                        // ou se nunca tentou (ft==0, plug apos boot/PSC perdido).
-                        // NAO insiste em devices que ja falharam como nao-suportados.
-                        let ft = PORT_FAIL_TICK[p as usize];
-                        let never_tried = ft == 0;
-                        let retry_ok = nowt.wrapping_sub(ft) >= 1000;
-                        if csc || (never_tried) || (PORT_PENDING & (1u32 << (p as u32 - 1)) != 0 && retry_ok) {
-                            if csc {
-                                // deixa port_check limpar CSC e enumerar
-                                port_check(p);
-                            } else {
-                                if enumerate_port(p) != 0 {
-                                    PORT_FAIL_TICK[p as usize] = nowt;
-                                    PORT_PENDING |= 1u32 << (p as u32 - 1);
-                                }
-                            }
-                        }
-                    } else if csc && ccs && XHCI_PORT_ENUMERATED[p as usize] != 0 {
-                        // CSC espurio em porta ja enumerada: apenas limpa o bit
-                        let cur = rd32a(XHCI_OP, off);
-                        wr32a(XHCI_OP, off, (cur & 0x0E00_C3E0u32) | (1u32 << 17));
-                    }
-                    p += 1;
-                }
             }
         }
         {
