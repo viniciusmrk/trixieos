@@ -2214,29 +2214,30 @@ fn rps_request(mhz: u32) -> u32 {
         let mhz = mhz.clamp(200, 1200);
         let ratio = mhz / 50;
         gt_forcewake();
-        // GEN6_RP_CONTROL: HW_NORMAL_MODE | IS_GFX | ENABLE |
-        // UP_BUSY_AVG | DOWN_IDLE_AVG (padrao gen6_rps_enable do
-        // i915). Sem RP_ENABLE o RPNSWREQ e' ignorado e a GT fica
-        // no clock da BIOS (400MHz lido no HW #1067).
-        wr(0xA024, (2u32 << 9) | (1u32 << 8) | (1u32 << 7) | (2u32 << 3) | 2);
-        let _ = rd(0xA024);
-        wr(0xA008, ratio << 24); // GEN6_RPNSWREQ
+        // Sequencia i915 gen6_rps_enable/rps_set_power + coreboot
+        // gma_pm_init_haswell: thresholds/EI/timeout ANTES do pedido,
+        // RPNSWREQ antes do RP_CONTROL (com bit11 MEDIA_TURBO = 0xD92).
+        // Sem isso a maquina de estados nunca sai do clock da BIOS
+        // (400 MHz lido no HW) e o pedido e' ignorado.
+        wr(0xA010, 50_000); // RP_DOWN_TIMEOUT
+        wr(0xA02C, 0xe808); // RP_UP_THRESHOLD
+        wr(0xA030, 0x3bd08); // RP_DOWN_THRESHOLD
+        wr(0xA068, 0x101d0); // RP_UP_EI
+        wr(0xA06C, 0x55730); // RP_DOWN_EI
+        wr(0xA070, 0xa); // RP_IDLE_HYSTERSIS
+        wr(0xA008, ratio << 24); // GEN6_RPNSWREQ (HSW_FREQ)
         let _ = rd(0xA008);
-        // Espera a transicao (RPSTAT1 busy bit14) ate ~20ms.
-        let t0 = rdtsc();
-        while rd(0xA01C) & (1u32 << 14) != 0 {
-            if rdtsc().wrapping_sub(t0) > 60_000_000 {
-                break;
-            }
-            pause();
-        }
+        // GEN6_RP_CONTROL: MEDIA_TURBO | HW_NORMAL | IS_GFX | ENABLE |
+        // UP_BUSY_AVG | DOWN_IDLE_AVG (= 0xD92 do i915).
+        wr(0xA024, (1u32 << 11) | (2u32 << 9) | (1u32 << 8) | (1u32 << 7) | (2u32 << 3) | 2);
+        let _ = rd(0xA024);
         sl2(b"[KLOG] IGPU: RPS A024=");
         shex(rd(0xA024));
         sl2(b"[KLOG] IGPU: RPS A008=");
         shex(rd(0xA008));
         sl2(b"[KLOG] IGPU: RPS A01C=");
         shex(rd(0xA01C));
-        let cagf = (rd(0xA01C) >> 7) & 0x3F; // GEN6_RPSTAT1
+        let cagf = (rd(0xA01C) >> 7) & 0x7F; // GEN6_RPSTAT1 (HSW CAGF_MASK)
         RPS_CUR_MHZ = cagf * 50;
         RPS_CUR_MHZ
     }
@@ -2810,7 +2811,7 @@ pub extern "C" fn rs_igpu_drv_freq_atual_mhz() -> u32 {
         }
         gt_forcewake();
         let val = rd(0xA01C);
-        let cagf = (val >> 7) & 0x3F;
+        let cagf = (val >> 7) & 0x7F;
         cagf * 50
     }
 }
