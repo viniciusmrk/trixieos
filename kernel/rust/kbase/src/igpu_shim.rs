@@ -54,6 +54,9 @@ struct IgpuExports {
     rps_freq: usize,
     rcs_ready: usize,
     rcs_draw_quad: usize,
+    freq_atual_mhz: usize,
+    rcs_batches: usize,
+    rcs_fence_ok: usize,
 }
 impl IgpuExports {
     const ZERO: Self = IgpuExports {
@@ -100,6 +103,9 @@ impl IgpuExports {
         rps_freq: 0,
         rcs_ready: 0,
         rcs_draw_quad: 0,
+        freq_atual_mhz: 0,
+        rcs_batches: 0,
+        rcs_fence_ok: 0,
     };
 }
 
@@ -218,6 +224,9 @@ disp!(igpu_rps_freq, rps_freq, u32, 0,);
 /// sincrono (espera HEAD==TAIL no miniport), -1 sem backend.
 disp!(igpu_rcs_ready, rcs_ready, i32, 0,);
 disp!(igpu_rcs_draw_quad, rcs_draw_quad, i32, -1, dst_ggtt: u32, dst_pitch: u32, dst_w: u32, dst_h: u32, tex_ggtt: u32, tex_pitch: u32, tex_w: u32, tex_h: u32, dx: i32, dy: i32, sx: i32, sy: i32, w: i32, h: i32);
+disp!(igpu_freq_atual_mhz, freq_atual_mhz, u32, 0,);
+disp!(igpu_rcs_batches, rcs_batches, u32, 0,);
+disp!(igpu_rcs_fence_ok, rcs_fence_ok, u32, 0,);
 disp!(irongfx_copy_rect, copy_rect, i32, -1, d: u32, dp: u32, dx: i32, dy: i32, s: u32, sp: u32, sx: i32, sy: i32, w: i32, h: i32);
 
 #[no_mangle]

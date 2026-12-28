@@ -1525,6 +1525,8 @@ fn rcs_quad_test() -> i32 {
         loop {
             clflush_range(mb as *const u8, 4);
             if mb.read_volatile() == seq {
+                RCS_BATCHES = RCS_BATCHES.wrapping_add(1);
+                RCS_FENCE_OK = RCS_FENCE_OK.wrapping_add(1);
                 clflush_range(center as *const u8, 4);
                 if center.read_volatile() & 0x00FF_FFFF == 0x00FF_FF00 {
                     return 0;
@@ -1748,6 +1750,8 @@ fn rcs_draw_quad_impl(
         loop {
             clflush_range(mb as *const u8, 4);
             if mb.read_volatile() == seq {
+                RCS_BATCHES = RCS_BATCHES.wrapping_add(1);
+                RCS_FENCE_OK = RCS_FENCE_OK.wrapping_add(1);
                 return 0;
             }
             if rdtsc().wrapping_sub(t0) > 600_000_000 {
@@ -2200,6 +2204,8 @@ fn pw_put() -> i32 {
     }
 }
 static mut RPS_CUR_MHZ: u32 = 0;
+static mut RCS_BATCHES: u32 = 0;
+static mut RCS_FENCE_OK: u32 = 0;
 fn rps_request(mhz: u32) -> u32 {
     unsafe {
         if FOUND == 0 || MMIO_BASE.is_null() || id_supported(DEV_ID) == 0 {
@@ -2797,6 +2803,26 @@ pub extern "C" fn rs_igpu_drv_rps_freq() -> u32 {
     unsafe { RPS_CUR_MHZ }
 }
 #[no_mangle]
+pub extern "C" fn rs_igpu_drv_freq_atual_mhz() -> u32 {
+    unsafe {
+        if FOUND == 0 || MMIO_BASE.is_null() {
+            return 0;
+        }
+        gt_forcewake();
+        let val = rd(0xA01C);
+        let cagf = (val >> 7) & 0x3F;
+        cagf * 50
+    }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_rcs_batches() -> u32 {
+    unsafe { RCS_BATCHES }
+}
+#[no_mangle]
+pub extern "C" fn rs_igpu_drv_rcs_fence_ok() -> u32 {
+    unsafe { RCS_FENCE_OK }
+}
+#[no_mangle]
 pub extern "C" fn rs_igpu_drv_busy_cycles() -> u64 {
     account_busy();
     unsafe { BUSY_CYCLES }
@@ -2849,6 +2875,9 @@ pub struct IgpuExports {
     pub rps_freq: usize,
     pub rcs_ready: usize,
     pub rcs_draw_quad: usize,
+    pub freq_atual_mhz: usize,
+    pub rcs_batches: usize,
+    pub rcs_fence_ok: usize,
 }
 
 static mut EXPORTS: IgpuExports = IgpuExports {
@@ -2895,6 +2924,9 @@ static mut EXPORTS: IgpuExports = IgpuExports {
     rps_freq: 0,
     rcs_ready: 0,
     rcs_draw_quad: 0,
+    freq_atual_mhz: 0,
+    rcs_batches: 0,
+    rcs_fence_ok: 0,
 };
 
 #[no_mangle]

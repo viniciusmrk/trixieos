@@ -66,6 +66,9 @@ pub struct RenderStats {
     pub ggtt_free_slots: u64,
     pub ggtt_total_slots: u64,
     pub stolen_mb: u64,
+    pub gpu_freq_mhz: u32,
+    pub rcs_batches: u64,
+    pub rcs_fence_ok: u64,
 }
 
 /// Layout identico a basicgfx_winbuf_t (executor). Chamadores veem
@@ -192,6 +195,9 @@ extern "C" {
     fn igpu_ggtt_map_pages(phys: *const u64, npages: u32) -> u32;
     fn igpu_ggtt_unmap(ggtt_off: u32, npages: u32);
     fn irongfx_ready() -> i32;
+    fn igpu_freq_atual_mhz() -> u32;
+    fn igpu_rcs_batches() -> u32;
+    fn igpu_rcs_fence_ok() -> u32;
 }
 
 const VMM_PRESENT: u64 = 1;
@@ -418,7 +424,15 @@ pub extern "C" fn rs_irongfx_back_surface(out_va: *mut *mut u8) -> i32 {
 pub extern "C" fn rs_irongfx_set_flip_hold(h: i32) { unsafe { FLIP_HOLD = h } }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_render_stats(o: *mut RenderStats) {
-    unsafe { basicgfx_render_stats(o) }
+    unsafe {
+        basicgfx_render_stats(o);
+        if !o.is_null() {
+            let stats: &mut RenderStats = &mut *o;
+            stats.gpu_freq_mhz = igpu_freq_atual_mhz();
+            stats.rcs_batches = igpu_rcs_batches() as u64;
+            stats.rcs_fence_ok = igpu_rcs_fence_ok() as u64;
+        }
+    }
 }
 #[no_mangle]
 pub extern "C" fn rs_irongfx_winbuf_create(w: u32, h: u32) -> *mut Winbuf { winbuf_create(w, h) }

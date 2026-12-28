@@ -126,6 +126,9 @@ struct RenderStats {
     ggtt_free_slots: u64,
     ggtt_total_slots: u64,
     stolen_mb: u64,
+    gpu_freq_mhz: u32,
+    rcs_batches: u64,
+    rcs_fence_ok: u64,
 }
 const ZERO_TASK: TaskInfo = TaskInfo {
     id: 0,
@@ -158,6 +161,9 @@ const ZERO_RS: RenderStats = RenderStats {
     ggtt_free_slots: 0,
     ggtt_total_slots: 0,
     stolen_mb: 0,
+    gpu_freq_mhz: 0,
+    rcs_batches: 0,
+    rcs_fence_ok: 0,
 };
 
 // ---------- helpers ----------
@@ -204,6 +210,28 @@ fn seqs(a: &[u8], b: &[u8]) -> bool {
 }
 fn u2s(v: u32, b: &mut [u8]) {
     let mut t = [0u8; 16];
+    let mut i = 0;
+    if v == 0 {
+        b[0] = b'0';
+        b[1] = 0;
+        return;
+    }
+    let mut v = v;
+    while v > 0 {
+        t[i] = b'0' + (v % 10) as u8;
+        i += 1;
+        v /= 10;
+    }
+    let mut j = 0;
+    while i > 0 {
+        i -= 1;
+        b[j] = t[i];
+        j += 1;
+    }
+    b[j] = 0;
+}
+fn u64s(v: u64, b: &mut [u8]) {
+    let mut t = [0u8; 24];
     let mut i = 0;
     if v == 0 {
         b[0] = b'0';
@@ -525,6 +553,9 @@ pub extern "C" fn _start() -> ! {
         let mut drawn_rbmp = 0u64;
         let (mut r_ggtt_free, mut r_ggtt_total, mut r_stolen_mb) = (0u64, 0u64, 0u64);
         let mut drawn_rggttfree = u64::MAX;
+        let (mut r_gpu_freq_mhz, mut r_rcs_batches, mut r_rcs_fence_ok) = (0u32, 0u64, 0u64);
+        let (mut drawn_rgpu_freq_mhz, mut drawn_rrcs_batches, mut drawn_rrcs_fence_ok) =
+            (u32::MAX, u64::MAX, u64::MAX);
         let (mut in_usb, mut in_ps2) = (0u32, 0u32);
         let (mut drawn_inusb, mut drawn_inps2) = (0xFFFFFFFFu32, 0xFFFFFFFFu32);
         let mut prev_task_ticks = [0u64; 128];
@@ -734,6 +765,9 @@ pub extern "C" fn _start() -> ! {
                         r_ggtt_free = rs.ggtt_free_slots;
                         r_ggtt_total = rs.ggtt_total_slots;
                         r_stolen_mb = rs.stolen_mb;
+                        r_gpu_freq_mhz = rs.gpu_freq_mhz;
+                        r_rcs_batches = rs.rcs_batches;
+                        r_rcs_fence_ok = rs.rcs_fence_ok;
                     }
                 }
                 if have_gpu_prev && r_tsc_hz >= 100 {
@@ -909,6 +943,9 @@ pub extern "C" fn _start() -> ! {
                     || r_wb_cpu != drawn_rwbcpu
                     || r_bmp_gpu != drawn_rbmp
                     || r_ggtt_free != drawn_rggttfree
+                    || r_gpu_freq_mhz != drawn_rgpu_freq_mhz
+                    || r_rcs_batches != drawn_rrcs_batches
+                    || r_rcs_fence_ok != drawn_rrcs_fence_ok
                     || in_usb != drawn_inusb
                     || in_ps2 != drawn_inps2;
                 if !changed {
@@ -1198,6 +1235,17 @@ pub extern "C" fn _start() -> ! {
                 }
                 trixie_irongfx::fx_text_scaled(&mut fxs, lx, ry, b"Memoria compartilhada\0".as_ptr(), COL_DIM, bg, 1);
                 ui_val(&mut fxs, lx + colw, ry, &lv, COL_TEXT, bg);
+                ry += 20;
+                lv = [0u8; 64];
+                if r_gpu_freq_mhz != 0 {
+                    u2s(r_gpu_freq_mhz, &mut nb3);
+                    scat(&mut lv, &nb3);
+                    scat(&mut lv, b" MHz\0");
+                } else {
+                    scat(&mut lv, b"-\0");
+                }
+                trixie_irongfx::fx_text_scaled(&mut fxs, lx, ry, b"Frequencia GT\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, lx + colw, ry, &lv, COL_TEXT, bg);
                 // direita: Driver / API / Aceleracao 2D+3D / Filas
                 let mut ry2 = dyy;
                 let drv: &[u8] = if caps.engines & 1 != 0 {
@@ -1248,6 +1296,16 @@ pub extern "C" fn _start() -> ! {
                 scat(&mut lv, b" - \0");
                 scat(&mut lv, fmts);
                 trixie_irongfx::fx_text_scaled(&mut fxs, rx, ry2, b"Filas / formatos\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, rx + colw, ry2, &lv, COL_TEXT, bg);
+                ry2 += 20;
+                lv = [0u8; 64];
+                u64s(r_rcs_batches, &mut lv);
+                trixie_irongfx::fx_text_scaled(&mut fxs, rx, ry2, b"Lotes RCS\0".as_ptr(), COL_DIM, bg, 1);
+                ui_val(&mut fxs, rx + colw, ry2, &lv, COL_TEXT, bg);
+                ry2 += 20;
+                lv = [0u8; 64];
+                u64s(r_rcs_fence_ok, &mut lv);
+                trixie_irongfx::fx_text_scaled(&mut fxs, rx, ry2, b"Fences RCS\0".as_ptr(), COL_DIM, bg, 1);
                 ui_val(&mut fxs, rx + colw, ry2, &lv, COL_TEXT, bg);
             }
 
@@ -1524,6 +1582,9 @@ pub extern "C" fn _start() -> ! {
             drawn_rwbcpu = r_wb_cpu;
             drawn_rbmp = r_bmp_gpu;
             drawn_rggttfree = r_ggtt_free;
+            drawn_rgpu_freq_mhz = r_gpu_freq_mhz;
+            drawn_rrcs_batches = r_rcs_batches;
+            drawn_rrcs_fence_ok = r_rcs_fence_ok;
             drawn_inusb = in_usb;
             drawn_inps2 = in_ps2;
             drawn_mx = mmx;
