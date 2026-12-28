@@ -338,8 +338,12 @@ unsafe fn hda_verb(cad: u32, nid: u32, verb: u32, payload: u32) -> u32 {
 struct OutDev {
     dac_nid: u32,
     pin_nid: u32,
-    mixer_nid: u32, // 0 = caminho direto pin->DAC
-    mixer_idx: u32,
+    // Caminho pin -> (intermediarios...) -> DAC. Ate 3 nos intermediarios;
+    // path_len=0 significa conexao direta pin->DAC.
+    path_nodes: [u32; 3], // NIDs dos nos intermediarios
+    path_sel: [u32; 3],   // indice na conn list de cada intermediario -> proximo
+    path_len: u32,
+    pin_sel: u32, // indice na conn list do pin -> primeiro no (ou DAC se direto)
     numsteps: u32,
     pin_numsteps: u32,
     has_amp: bool,
@@ -348,8 +352,18 @@ struct OutDev {
     name_len: i32,
 }
 const ZERO_DEV: OutDev = OutDev {
-    dac_nid: 0, pin_nid: 0, mixer_nid: 0, mixer_idx: 0, numsteps: 0, pin_numsteps: 0,
-    has_amp: false, pin_has_amp: false, name: [0; 40], name_len: 0,
+    dac_nid: 0,
+    pin_nid: 0,
+    path_nodes: [0; 3],
+    path_sel: [0; 3],
+    path_len: 0,
+    pin_sel: 0,
+    numsteps: 0,
+    pin_numsteps: 0,
+    has_amp: false,
+    pin_has_amp: false,
+    name: [0; 40],
+    name_len: 0,
 };
 
 #[derive(Clone, Copy)]
@@ -381,6 +395,56 @@ static mut PROBED: bool = false;
 static mut VOL_PCT: i32 = 70;
 static mut MUTED: bool = false;
 static mut CUR_DEV: i32 = 0;
+// Formato PCM atual (default 48kHz/16b/estereo). SDFMT calculado
+// por encode_sdfmt; somente representacoes EXATAS sao aceitas.
+static mut CUR_RATE: u32 = 48000;
+static mut CUR_CH: u32 = 2;
+static mut CUR_BITS: u32 = 16;
+static mut CUR_SDFMT: u16 = 0x0011; // 48kHz/16b/2ch
+
+/// Codifica (rate,channels,bits) no formato HDA SDFMT (16 bits).
+/// bit14 BASE (0=48k,1=44.1k), bits13:11 MULT-1 (1..4), bits10:8 DIV-1 (1..8),
+/// bits6:4 BITS (8=0,16=1,20=2,24=3,32=4), bits3:0 CHAN=canais-1.
+/// Aceita apenas representacao EXATA (mult*base/div == rate). Senao None.
+fn encode_sdfmt(rate: u32, channels: u32, bits: u32) -> Option<u16> {
+    let bits_enc = match bits {
+        8 => 0u16,
+        16 => 1u16,
+        20 => 2u16,
+        24 => 3u16,
+        32 => 4u16,
+        _ => return None,
+    };
+    if channels < 1 || channels > 16 {
+        return None;
+    }
+    // Tenta bases 48k e 44.1k; escolhe a primeira representacao EXATA.
+    let bases: [(u32, u16); 2] = [(48000, 0), (44100, 1)];
+    let mut bi = 0usize;
+    while bi < bases.len() {
+        let (base, base_bit) = bases[bi];
+        let mut mult: u32 = 1;
+        while mult <= 4 {
+            let mut div: u32 = 1;
+            while div <= 8 {
+                // EXATA: mult*base deve ser divisivel por div e igual a rate
+                let num = mult * base;
+                if num % div == 0 && (num / div) == rate {
+                    let val: u16 = (base_bit << 14)
+                        | (((mult as u16) - 1) << 11)
+                        | (((div as u16) - 1) << 8)
+                        | (bits_enc << 4)
+                        | ((channels as u16) - 1);
+                    return Some(val);
+                }
+                div += 1;
+            }
+            mult += 1;
+        }
+        bi += 1;
+    }
+    None
+}
 // Buffer DMA ciclico de saida (256KB em 64 entradas BDL de 4KB) e a
 // propia BDL (alinhada 128B). VA==phys no loader (identity map).
 const DMA_ENTRIES: usize = 64;
@@ -398,33 +462,54 @@ static mut DMA_WP: usize = 0;
 /// Aplica volume/mudo no DAC+pin do device atual (ctrl ativo).
 unsafe fn apply_dev_cur() {
     let ci = CUR_CTRL as usize;
-    if ci >= NCTRLS as usize { return; }
+    if ci >= NCTRLS as usize {
+        return;
+    }
     let c = &mut CTRLS[ci];
     let di = CUR_DEV;
-    if di < 0 || di >= c.ndevs { return; }
+    if di < 0 || di >= c.ndevs {
+        return;
+    }
     let d = c.devs[di as usize];
-    MMIO = c.mmio; CAD = c.cad;
+    MMIO = c.mmio;
+    CAD = c.cad;
+    // DAC em D0
+    if d.dac_nid != 0 {
+        hda_verb(c.cad, d.dac_nid, VERB_SET_POWER_STATE, 0);
+    }
+    // Nos intermediarios (pin -> ... -> DAC): D0 + SET_CONN_SELECT para o proximo
+    let mut k = 0u32;
+    while k < d.path_len && k < 3 {
+        let nid = d.path_nodes[k as usize];
+        if nid != 0 {
+            hda_verb(c.cad, nid, VERB_SET_POWER_STATE, 0);
+            hda_verb(c.cad, nid, VERB_SET_CONN_SELECT, d.path_sel[k as usize]);
+        }
+        k += 1;
+    }
+    // Pin: D0, enable out/EAPD e seleciona o primeiro no (ou DAC se direto)
     if d.pin_nid != 0 {
         hda_verb(CAD, d.pin_nid, VERB_SET_POWER_STATE, 0);
         hda_verb(CAD, d.pin_nid, VERB_SET_PIN_WIDGET_CTRL, PIN_CTRL_OUT_ENABLE);
         hda_verb(CAD, d.pin_nid, VERB_SET_EAPD_BTLENABLE, 0x02);
-    }
-    if d.dac_nid != 0 {
-        hda_verb(c.cad, d.dac_nid, VERB_SET_POWER_STATE, 0);
-    }
-    if d.mixer_nid != 0 {
-        // caminho pin->mixer->DAC (ALC235 etc): seleciona a entrada do DAC
-        hda_verb(c.cad, d.mixer_nid, VERB_SET_POWER_STATE, 0);
-        hda_verb(c.cad, d.mixer_nid, VERB_SET_CONN_SELECT, d.mixer_idx);
+        hda_verb(CAD, d.pin_nid, VERB_SET_CONN_SELECT, d.pin_sel);
     }
     if d.has_amp && d.numsteps > 0 {
         let gain = (((VOL_PCT as u32) * d.numsteps) / 100) & AMP_GAIN_MASK;
-        let payload = AMP_SET_OUTPUT | AMP_SET_LEFT | AMP_SET_RIGHT | gain | if MUTED { AMP_SET_MUTE } else { 0 };
+        let payload = AMP_SET_OUTPUT
+            | AMP_SET_LEFT
+            | AMP_SET_RIGHT
+            | gain
+            | if MUTED { AMP_SET_MUTE } else { 0 };
         hda_verb(c.cad, d.dac_nid, VERB_SET_AMP_GAIN_MUTE, payload);
     }
     if d.pin_has_amp && d.pin_numsteps > 0 {
         let gain = (((VOL_PCT as u32) * d.pin_numsteps) / 100) & AMP_GAIN_MASK;
-        let payload = AMP_SET_OUTPUT | AMP_SET_LEFT | AMP_SET_RIGHT | gain | if MUTED { AMP_SET_MUTE } else { 0 };
+        let payload = AMP_SET_OUTPUT
+            | AMP_SET_LEFT
+            | AMP_SET_RIGHT
+            | gain
+            | if MUTED { AMP_SET_MUTE } else { 0 };
         hda_verb(c.cad, d.pin_nid, VERB_SET_AMP_GAIN_MUTE, payload);
     }
 }
@@ -457,28 +542,46 @@ unsafe fn sd_srst_wait(sd: usize, want: u32) -> bool {
     }
 }
 
-/// Sobe o stream de saida 0: formato 48kHz/16b/estereo no DAC,
-/// BDL ciclica apontando o DMA_BUF e RUN no descriptor. So' marca
+/// Sobe o stream de saida 0: formato CUR_SDFMT (default 48kHz/16b/estereo)
+/// no DAC, BDL ciclica apontando o DMA_BUF e RUN no descriptor. So' marca
 /// stream_started com o DAC configurado (readback) e o SD rodando
 /// (RUN=1 e tag=1 no readback do controlador).
 unsafe fn stream_init() {
     let ci = CUR_CTRL as usize;
-    if ci >= NCTRLS as usize { return; }
+    if ci >= NCTRLS as usize {
+        return;
+    }
     let c = &mut CTRLS[ci];
-    if c.stream_started || CUR_DEV < 0 || CUR_DEV >= c.ndevs { return; }
-    MMIO = c.mmio; CAD = c.cad;
-    let dac = c.devs[CUR_DEV as usize].dac_nid;
-    if dac == 0 { return; } // sem DAC valido
+    if c.stream_started || CUR_DEV < 0 || CUR_DEV >= c.ndevs {
+        return;
+    }
+    MMIO = c.mmio;
+    CAD = c.cad;
+    let dev = c.devs[CUR_DEV as usize];
+    let dac = dev.dac_nid;
+    if dac == 0 {
+        return;
+    } // sem DAC valido
     // D0 no DAC ANTES de configurar formato (o probe acorda o DAC, mas
     // o estado pode ter caido desde entao; converter em D3 ignora o
     // write de formato).
     hda_verb(c.cad, dac, VERB_SET_POWER_STATE, 0);
-    {
-        let dev = c.devs[CUR_DEV as usize];
-        if dev.mixer_nid != 0 {
-            hda_verb(c.cad, dev.mixer_nid, VERB_SET_POWER_STATE, 0);
-            hda_verb(c.cad, dev.mixer_nid, VERB_SET_CONN_SELECT, dev.mixer_idx);
+    // Nos intermediarios: D0 + SET_CONN_SELECT para o proximo no/DAC.
+    let mut k = 0u32;
+    while k < dev.path_len && k < 3 {
+        let nid = dev.path_nodes[k as usize];
+        if nid != 0 {
+            hda_verb(c.cad, nid, VERB_SET_POWER_STATE, 0);
+            hda_verb(c.cad, nid, VERB_SET_CONN_SELECT, dev.path_sel[k as usize]);
         }
+        k += 1;
+    }
+    // Pin: D0 + seleciona o primeiro no (ou DAC se direto), mantendo out ligado.
+    if dev.pin_nid != 0 {
+        hda_verb(c.cad, dev.pin_nid, VERB_SET_POWER_STATE, 0);
+        hda_verb(c.cad, dev.pin_nid, VERB_SET_PIN_WIDGET_CTRL, PIN_CTRL_OUT_ENABLE);
+        hda_verb(c.cad, dev.pin_nid, VERB_SET_EAPD_BTLENABLE, 0x02);
+        hda_verb(c.cad, dev.pin_nid, VERB_SET_CONN_SELECT, dev.pin_sel);
     }
     // SET_CONV_FMT com PROVA por readback: verb SET responde payload 0
     // tanto em sucesso quanto em timeout (QEMU hda-codec.c faz
@@ -486,11 +589,14 @@ unsafe fn stream_init() {
     // 0 de hda_verb nao prova nada — o que prova e' o GET voltar igual
     // ao que foi escrito (timeout -> readback 0 -> mismatch -> aborta
     // SEM marcar stream_started).
-    hda_verb(c.cad, dac, VERB_SET_CONV_FMT, 0x11);
+    let fmt = CUR_SDFMT as u32;
+    hda_verb(c.cad, dac, VERB_SET_CONV_FMT, fmt);
     let fmt_rb = hda_verb(c.cad, dac, VERB_GET_CONV_FMT, 0);
-    if fmt_rb != 0x11 {
+    if fmt_rb != fmt {
         log_msg(b"pcm: SET_CONV_FMT nao confirmado, readback=");
         log_hex(fmt_rb);
+        log_msg(b"pcm: esperado=");
+        log_hex(fmt);
         log_msg(b"pcm: stream abortado, stream_started nao marcado");
         return;
     }
@@ -534,7 +640,7 @@ unsafe fn stream_init() {
     wr32(sd + 0x1C, (bdlp as u64 >> 32) as u32);
     wr32(sd + 0x08, (DMA_ENTRIES * DMA_ENTRY_SIZE) as u32);
     wr16(sd + 0x0C, (DMA_ENTRIES - 1) as u32);
-    wr16(sd + 0x12, 0x11); // SD_SDFMT: 48kHz/16b/estereo
+    wr16(sd + 0x12, CUR_SDFMT as u32); // SD_SDFMT: formato atual (default 48kHz/16b/2ch)
     // stream tag 1 no byte 2 do SD_CTL (bits 23:20), apos o SRST
     let ctl2 = rd8(sd + 0x02);
     wr8(sd + 0x02, (ctl2 & 0x0F) | (1 << 4));
@@ -627,9 +733,112 @@ unsafe extern "C" fn op_stop(_arg: i32) -> i32 {
     stream_stop_ctrl(CUR_CTRL as usize);
     0
 }
-static mut OPS_TABLE: [usize; 6] = [0; 6];
+
+/// op[6]: set_format(rate,channels,bits) -> 0 ok / -1 invalido.
+/// Aceita apenas representacao EXATA no SDFMT HDA; senao -1 sem mudar estado.
+/// Se o stream ja estava rodando, para para reaplicar no proximo write.
+unsafe extern "C" fn op_set_format(rate: i32, channels: i32, bits: i32) -> i32 {
+    if rate <= 0 || channels <= 0 || bits <= 0 {
+        return -1;
+    }
+    let r = rate as u32;
+    let ch = channels as u32;
+    let b = bits as u32;
+    let fmt = match encode_sdfmt(r, ch, b) {
+        Some(v) => v,
+        None => return -1,
+    };
+    // So muda estado apos validar representacao exata.
+    CUR_RATE = r;
+    CUR_CH = ch;
+    CUR_BITS = b;
+    CUR_SDFMT = fmt;
+    // Se ja estava tocando, para para que stream_init reconfigure com o novo formato.
+    if CUR_CTRL >= 0 && (CUR_CTRL as usize) < (NCTRLS as usize) {
+        stream_stop_ctrl(CUR_CTRL as usize);
+    }
+    0
+}
+static mut OPS_TABLE: [usize; 7] = [0; 7];
 
 // ---------- reconhecimento ----------
+/// Le uma entrada da conn list (short form). payload=offset de indice; 4 NIDs por read.
+/// Mascara 0x7F; bit7 indica range (nao suportado aqui) -> 0. Para em 0.
+unsafe fn conn_list_nid(cad: u32, nid: u32, idx: u32) -> u32 {
+    let off = (idx / 4) * 4;
+    let cl = hda_verb(cad, nid, VERB_GET_CONN_LIST, off);
+    let byte = (cl >> ((idx % 4) * 8)) & 0xFF;
+    if byte & 0x80 != 0 {
+        // range/long form: nao suportado; trata como fim
+        return 0;
+    }
+    byte & 0x7F
+}
+
+/// DFS limitada para achar caminho pin/.../DAC.
+/// `node` e' o no atual cuja conn list sera varrida.
+/// `remaining_intermediates` limita quantos nos intermediarios ainda podem ser inseridos.
+/// `path_pos` e' a quantidade de intermediarios ja preenchidos.
+/// Retorna Some((dac_nid, idx_in_node)) onde idx_in_node e' o indice na conn list de `node`
+/// que leva ao proximo passo do caminho; preenche path_nodes/path_sel para os intermediarios.
+unsafe fn dfs_find_dac(
+    cad: u32,
+    node: u32,
+    remaining_intermediates: i32,
+    path_nodes: &mut [u32; 3],
+    path_sel: &mut [u32; 3],
+    path_pos: usize,
+    pin_nid: u32,
+) -> Option<(u32, u32)> {
+    let mut idx: u32 = 0;
+    while idx < 16 {
+        let cand = conn_list_nid(cad, node, idx);
+        if cand == 0 {
+            break;
+        }
+        // evita ciclos simples (pin ou nos ja no caminho)
+        let mut seen = cand == pin_nid || cand == node;
+        let mut s: usize = 0;
+        while s < path_pos {
+            if path_nodes[s] == cand {
+                seen = true;
+                break;
+            }
+            s += 1;
+        }
+        if !seen {
+            let wcap = hda_verb(cad, cand, VERB_GET_PARAMETER, PAR_WCAP);
+            let wtype = (wcap >> 20) & 0xF;
+            if wtype == WID_AUD_OUT {
+                return Some((cand, idx));
+            }
+            // intermediario aceitavel (mixer/selector/pin widget raro)
+            if remaining_intermediates > 0
+                && (wtype == 2 || wtype == 3 || wtype == WID_PIN)
+                && path_pos < 3
+            {
+                path_nodes[path_pos] = cand;
+                if let Some((dac, next_idx)) = dfs_find_dac(
+                    cad,
+                    cand,
+                    remaining_intermediates - 1,
+                    path_nodes,
+                    path_sel,
+                    path_pos + 1,
+                    pin_nid,
+                ) {
+                    path_sel[path_pos] = next_idx;
+                    return Some((dac, idx));
+                }
+                path_nodes[path_pos] = 0;
+                path_sel[path_pos] = 0;
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// Percorre codecs (cad 0..15), enumera widgets e registra no audio
 /// core cada pin de saida (speaker/line-out/HP) com caminho ate' um
 /// DAC com amp. Retorna quantos dispositivos reconheceu.
@@ -700,47 +909,69 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
                 let is_analog = dev == 0 || dev == 1 || dev == 2;
                 let is_digital = dev == 3 || dev == 4 || dev == 5 || dev == 6;
                 if conn != 1 && (is_analog || is_digital) && added < 4 {
-                    let cl = hda_verb(cad, nid, VERB_GET_CONN_LIST, 0);
-                    let first = cl & 0x7F; // bit7 = range flag; NID em 6:0
-                    if first != 0 {
-                        let mut dac_nid = 0u32;
-                        let mut mixer_nid = 0u32;
-                        let mut mixer_idx = 0u32;
-                        let mut ccap = hda_verb(cad, first, VERB_GET_PARAMETER, PAR_WCAP);
-                        let mut ctype = (ccap >> 20) & 0xF;
-                        if ctype == WID_AUD_OUT {
-                            dac_nid = first;
-                        } else if ctype == 2 || ctype == 3 || ctype == WID_PIN {
-                            // 1 nivel de indirecao: pin -> mixer/selector -> DAC (ALC235 etc)
-                            let cl2 = hda_verb(cad, first, VERB_GET_CONN_LIST, 0);
-                            let mut j = 0u32;
-                            while j < 4 {
-                                let cand = (cl2 >> (j * 8)) & 0x7F;
-                                if cand != 0 {
-                                    let cc2 = hda_verb(cad, cand, VERB_GET_PARAMETER, PAR_WCAP);
-                                    let ct2 = (cc2 >> 20) & 0xF;
-                                    if ct2 == WID_AUD_OUT { dac_nid = cand; ccap = cc2; ctype = ct2; mixer_nid = first; mixer_idx = j; break; }
-                                }
-                                j += 1;
+                    // DFS limitada (profundidade <= 4 saltos): pin -> ... -> DAC
+                    let mut path_nodes: [u32; 3] = [0; 3];
+                    let mut path_sel: [u32; 3] = [0; 3];
+                    let mut dac_nid: u32 = 0;
+                    let mut pin_sel: u32 = 0;
+                    let mut path_len: u32 = 0;
+                    if let Some((found_dac, sel0)) = dfs_find_dac(
+                        cad,
+                        nid,
+                        3, // ate 3 intermediarios
+                        &mut path_nodes,
+                        &mut path_sel,
+                        0,
+                        nid,
+                    ) {
+                        dac_nid = found_dac;
+                        pin_sel = sel0;
+                        // conta intermediarios preenchidos
+                        let mut k: usize = 0;
+                        while k < 3 {
+                            if path_nodes[k] == 0 {
+                                break;
                             }
+                            k += 1;
                         }
-                        if dac_nid == 0 {
-                            // dev|conn|ctype|first (1 byte cada) — diagnostico HDMI/ALC
-                            log_msg(b"probe: pin sem DAC nid=");
-                            log_hex(nid);
-                            log_msg(b"probe: dev|conn|ctype|first=");
-                            log_hex((dev << 24) | (conn << 16) | (ctype << 8) | first);
-                        }
-                        // caminho util: DAC (converter de saida)
-                        if dac_nid != 0 && ctype == WID_AUD_OUT && ((ccap & WCAP_OUT_AMP) != 0 || is_digital || true) {
+                        path_len = k as u32;
+                    } else {
+                        // diagnostico: sem caminho para DAC
+                        let cl = hda_verb(cad, nid, VERB_GET_CONN_LIST, 0);
+                        let first = cl & 0x7F;
+                        let ccap = if first != 0 {
+                            hda_verb(cad, first, VERB_GET_PARAMETER, PAR_WCAP)
+                        } else {
+                            0
+                        };
+                        let ctype = (ccap >> 20) & 0xF;
+                        log_msg(b"probe: pin sem DAC nid=");
+                        log_hex(nid);
+                        log_msg(b"probe: dev|conn|ctype|first=");
+                        log_hex((dev << 24) | (conn << 16) | (ctype << 8) | first);
+                    }
+                    // caminho util: DAC (converter de saida)
+                    if dac_nid != 0 {
+                        let ccap = hda_verb(cad, dac_nid, VERB_GET_PARAMETER, PAR_WCAP);
+                        let ctype = (ccap >> 20) & 0xF;
+                        if ctype == WID_AUD_OUT {
                             let acap = hda_verb(cad, dac_nid, VERB_GET_PARAMETER, PAR_AMP_OUT_CAP);
                             let numsteps = (acap >> 8) & 0x7F;
-                            // power D0 (DAC + pin) e saida do pin ligada
+                            // power D0 (DAC + intermediarios + pin) e saida do pin ligada
                             hda_verb(cad, dac_nid, VERB_SET_POWER_STATE, 0);
+                            let mut pi: u32 = 0;
+                            while pi < path_len && pi < 3 {
+                                let pn = path_nodes[pi as usize];
+                                if pn != 0 {
+                                    hda_verb(cad, pn, VERB_SET_POWER_STATE, 0);
+                                    hda_verb(cad, pn, VERB_SET_CONN_SELECT, path_sel[pi as usize]);
+                                }
+                                pi += 1;
+                            }
                             hda_verb(cad, nid, VERB_SET_POWER_STATE, 0);
                             hda_verb(cad, nid, VERB_SET_PIN_WIDGET_CTRL, PIN_CTRL_OUT_ENABLE);
                             hda_verb(cad, nid, VERB_SET_EAPD_BTLENABLE, 0x02);
-                            hda_verb(cad, nid, VERB_SET_CONN_SELECT, 0);
+                            hda_verb(cad, nid, VERB_SET_CONN_SELECT, pin_sel);
                             let pin_wcap = wcap;
                             let pin_acap = hda_verb(cad, nid, VERB_GET_PARAMETER, PAR_AMP_OUT_CAP);
                             let pin_numsteps = (pin_acap >> 8) & 0x7F;
@@ -757,8 +988,10 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
                             let d = &mut CTRLS[ci].devs[added as usize];
                             d.dac_nid = dac_nid;
                             d.pin_nid = nid;
-                            d.mixer_nid = mixer_nid;
-                            d.mixer_idx = mixer_idx;
+                            d.path_nodes = path_nodes;
+                            d.path_sel = path_sel;
+                            d.path_len = path_len;
+                            d.pin_sel = pin_sel;
                             d.numsteps = numsteps;
                             d.pin_numsteps = pin_numsteps;
                             d.has_amp = numsteps > 0;
@@ -960,6 +1193,7 @@ unsafe fn register_ops() -> i32 {
     OPS_TABLE[3] = op_set_device as usize;
     OPS_TABLE[4] = op_write as usize;
     OPS_TABLE[5] = op_stop as usize;
+    OPS_TABLE[6] = op_set_format as usize;
     let reg: unsafe extern "C" fn(*const usize) -> i32 =
         core::mem::transmute(api().audio_register);
     let rc = reg(core::ptr::addr_of!(OPS_TABLE).cast::<usize>());

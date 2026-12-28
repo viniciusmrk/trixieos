@@ -151,6 +151,7 @@ pub unsafe fn sys_audio_getvol() -> i64 { unsafe { sc(137, 0, 0, 0, 0, 0, 0) } }
 pub unsafe fn sys_audio_setmute(m: i32) -> i64 { unsafe { sc(138, m as i64, 0, 0, 0, 0, 0) } }
 pub unsafe fn sys_audio_getmute() -> i64 { unsafe { sc(139, 0, 0, 0, 0, 0, 0) } }
 pub unsafe fn sys_audio_stop() -> i64 { unsafe { sc(147, 0, 0, 0, 0, 0, 0) } }
+pub unsafe fn sys_audio_set_format(rate:i32,channels:i32,bits:i32)->i64 { unsafe { sc(148, rate as i64, channels as i64, bits as i64, 0, 0, 0) } }
 
 // Fullscreen real (syscall 145/146)
 pub unsafe fn sys_win_fullscreen_req() -> i64 { unsafe { sc(145, 0, 0, 0, 0, 0, 0) } }

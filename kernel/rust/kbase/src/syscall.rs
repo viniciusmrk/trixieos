@@ -3687,6 +3687,22 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 // audio_stop(): para o stream DMA do driver ativo (op 5).
                 crate::audio::audio_stop() as u64
             }
+            148 => {
+                // audio_set_format(rate, ch, bits): configura formato de audio.
+                // rate em rdi, channels em rsi, bits em rdx.
+                // retorna 0 ok como u64; -1 (inválido/sem driver) => u64::MAX.
+                unsafe {
+                    let rate = (*f).rdi as i32;
+                    let ch = (*f).rsi as i32;
+                    let bits = (*f).rdx as i32;
+                    let res = crate::audio::audio_set_format(rate, ch, bits);
+                    if res < 0 {
+                        u64::MAX
+                    } else {
+                        res as u64
+                    }
+                }
+            }
             _ => {
                 serial::swrite(b"[KLOG] unknown syscall\n\0".as_ptr());
                 u64::MAX

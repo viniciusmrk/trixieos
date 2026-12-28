@@ -228,11 +228,14 @@ unsafe extern "C" fn op_write(_ptr: *const u8, _len: i32) -> i32 {
 unsafe extern "C" fn op_stop(_arg: i32) -> i32 {
     0 // sem stream para parar (PCM nao implementado)
 }
+unsafe extern "C" fn op_set_format(_rate: i32, _ch: i32, _bits: i32) -> i32 {
+    -1 // PCM do AC'97 nao implementado: formato nunca aceito
+}
 unsafe extern "C" fn op_set_device(d: i32) -> i32 {
     let _ = d; // um unico dispositivo de saida neste driver
     0
 }
-static mut OPS_TABLE: [usize; 6] = [0; 6];
+static mut OPS_TABLE: [usize; 7] = [0; 7];
 
 // ---------- reconhecimento ----------
 unsafe fn ac97_probe() -> i32 {
@@ -330,6 +333,7 @@ pub extern "C" fn module_entry(api_in: *const KernelApi) -> i32 {
                             OPS_TABLE[3] = op_set_device as usize;
                             OPS_TABLE[4] = op_write as usize;
                             OPS_TABLE[5] = op_stop as usize;
+                            OPS_TABLE[6] = op_set_format as usize;
                             let reg: unsafe extern "C" fn(*const usize) -> i32 =
                                 core::mem::transmute((*api_in).audio_register);
                             if reg(core::ptr::addr_of!(OPS_TABLE).cast::<usize>()) == 0 {

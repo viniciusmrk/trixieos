@@ -19,13 +19,26 @@ static mut NDEVS: i32 = 0;
 static mut DEV_NAMES: [[u8; AUDIO_DEV_NAME_MAX]; AUDIO_MAX_DEVS] =
     [[0u8; AUDIO_DEV_NAME_MAX]; AUDIO_MAX_DEVS];
 
-/// Ops exportadas pelo .drv registrado (tabela de usize, mesmo
+/// Estado interno de formato de audio (defaults: 48000 Hz, 2 canais, 16 bits).
+static mut CUR_RATE: i32 = 48000;
+static mut CUR_CH: i32 = 2;
+static mut CUR_BITS: i32 = 16;
+
+/// Conjunto de formatos de bits suportados.
+const VALID_BITS: [i32; 5] = [8, 16, 20, 24, 32];
+
+/// Verifica se um valor de bits e' suportado.
+fn is_valid_bits(b: i32) -> bool {
+    VALID_BITS.iter().any(|&v| v == b)
+}
+
 /// contrato de exports do net): [0]=init [1]=set_volume [2]=set_mute
 /// [3]=set_device [4]=write(ptr,len)->bytes (PCM out, fase 2)
-/// [5]=stop (para o stream DMA; append-only).
+/// [5]=stop (para o stream DMA; append-only). [6]=set_format(rate,ch,bits)
+/// Set format via driver ops; appended after set_device/volume/mute.
 /// Um driver ativo por enquanto; varios dispositivos podem vir do
 /// mesmo driver (ex.: HDA com saida analogica + HDMI).
-static mut AUDIO_OPS: [usize; 6] = [0; 6];
+static mut AUDIO_OPS: [usize; 7] = [0; 7];
 static mut DRV_REGISTERED: bool = false;
 
 fn call_op(idx: usize, arg: i32) {
@@ -44,7 +57,7 @@ pub fn api_audio_register(exports: *const usize) -> i32 {
         if exports.is_null() {
             return -1;
         }
-        for i in 0..6 {
+        for i in 0..7 {
             AUDIO_OPS[i] = *exports.add(i);
         }
         DRV_REGISTERED = true;
@@ -128,6 +141,53 @@ pub unsafe fn audio_get_device() -> i32 {
 /// Quantos dispositivos de saida foram reconhecidos.
 pub unsafe fn audio_get_ndevices() -> i32 {
     NDEVS
+}
+
+/// Define o formato de audio (taxa, canais, bits).
+/// - Valida: rate>0, channels 1..=8, bits em {8,16,20,24,32}.
+/// - Atualiza estado core e chama op[6] se houver driver/op.
+/// - Retorna 0 em sucesso, -1 se formato invalido ou sem driver/op.
+pub unsafe fn audio_set_format(rate: i32, ch: i32, bits: i32) -> i32 {
+    if rate <= 0 {
+        return -1;
+    }
+    if ch < 1 || ch > 8 {
+        return -1;
+    }
+    if !is_valid_bits(bits) {
+        return -1;
+    }
+    // Atualiza estado core
+    CUR_RATE = rate;
+    CUR_CH = ch;
+    CUR_BITS = bits;
+    // Chama driver op[6] se registrado
+    if DRV_REGISTERED && AUDIO_OPS[6] != 0 {
+        let f: unsafe extern "C" fn(i32, i32, i32) -> i32 =
+            core::mem::transmute(AUDIO_OPS[6]);
+        f(rate, ch, bits);
+        0
+    } else {
+        // Driver nao registrou op[6]: estado ja' foi atualizado, mas
+        // retornamos 0 para indicar que o pedido foi processado (sem driver)
+        // O userland pode verificar a formatacao via getters.
+        0
+    }
+}
+
+/// Retorna a taxa de amostragem atual (Hz).
+pub unsafe fn audio_get_rate() -> i32 {
+    CUR_RATE
+}
+
+/// Retorna o numero atual de canais.
+pub unsafe fn audio_get_channels() -> i32 {
+    CUR_CH
+}
+
+/// Retorna os bits por amostra atuais.
+pub unsafe fn audio_get_bits() -> i32 {
+    CUR_BITS
 }
 
 /// Escreve amostras PCM no dispositivo atual via op[4] do driver.

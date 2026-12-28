@@ -62,6 +62,7 @@ unsafe fn sys_audio_getvol() -> i64 { unsafe { ironui::sys_audio_getvol() } }
 unsafe fn sys_audio_setmute(m: i32) -> i64 { unsafe { ironui::sys_audio_setmute(m) } }
 unsafe fn sys_audio_getmute() -> i64 { unsafe { ironui::sys_audio_getmute() } }
 unsafe fn sys_audio_stop() -> i64 { unsafe { ironui::sys_audio_stop() } }
+unsafe fn sys_audio_set_format(rate: i32, channels: i32, bits: i32) -> i64 { unsafe { ironui::sys_audio_set_format(rate, channels, bits) } }
 
 // Fullscreen real (syscall 145/146)
 unsafe fn sys_win_fullscreen_req() -> i64 { unsafe { ironui::sys_win_fullscreen_req() } }
@@ -369,14 +370,15 @@ pub extern "C" fn _start() -> ! {
                             if &d[0..4] == b"RIFF" && &d[8..12] == b"WAVE" {
                                 let total = nread as usize;
                                 let mut off = 12usize;
+                                let mut wav_bits: i32 = 16;
                                 while off + 8 <= total {
                                     let cid = &d[off..off + 4];
                                     let csz = rd32(off + 4) as usize;
                                     if cid == b"fmt " && csz >= 16 && off + 24 <= total {
-                                        let bits = rd16(off + 22) as i32;
+                                        wav_bits = rd16(off + 22) as i32;
                                         channels = rd16(off + 10) as i32;
                                         rate = rd32(off + 12) as i32;
-                                        if bits == 16 && channels >= 1 && rate > 0 { fmt_ok = true; }
+                                        if wav_bits == 16 && channels >= 1 && rate > 0 { fmt_ok = true; }
                                     } else if cid == b"data" {
                                         data_off = off + 8;
                                         data_len = csz.min(total.saturating_sub(data_off));
@@ -385,6 +387,7 @@ pub extern "C" fn _start() -> ! {
                                     off += 8 + csz + (csz & 1);
                                 }
                                 if fmt_ok && data_len > 0 {
+                                    let _ = sys_audio_set_format(rate, channels, wav_bits);
                                     playing = true; last_tick = sys_ticks();
                                     scpy(&mut status, b"Tocando (WAV)\0");
                                 }
@@ -401,7 +404,9 @@ pub extern "C" fn _start() -> ! {
                             if samples > 0 && orate > 0 && och > 0 {
                                 rate = orate; channels = och;
                                 data_off = 0; data_len = (samples as usize) * 2;
-                                play_pcm = true; fmt_ok = true; playing = true;
+                                play_pcm = true; fmt_ok = true;
+                                let _ = sys_audio_set_format(orate, och, 16);
+                                playing = true;
                                 last_tick = sys_ticks();
                                 scpy(&mut status, b"Tocando (MP3)\0");
                             } else {
