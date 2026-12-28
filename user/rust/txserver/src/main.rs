@@ -1011,7 +1011,9 @@ pub extern "C" fn _start() -> ! {
                 static mut SHELL_LAST_HB: i64 = 0;
                 static mut SHELL_DOCK_LOGGED: i32 = 0;
                 let mut cmd = [0i32; 6];
-                if shell_recv_cmd(cmd.as_mut_ptr()) == 1 {
+                let mut cmd_n = 0i32;
+                while cmd_n < 8 && shell_recv_cmd(cmd.as_mut_ptr()) == 1 {
+                    cmd_n += 1;
                     SHELL_LAST_HB = sys_ticks();
                     if cmd[0] == 1 /* CMD_HEARTBEAT */ {
                         SHELL_HB += 1;
@@ -1204,7 +1206,8 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                     }
-                } else if SHELL_DOCK_OK && sys_ticks() - SHELL_LAST_HB > 1000 {
+                }
+                if cmd_n == 0 && SHELL_DOCK_OK && sys_ticks() - SHELL_LAST_HB > 1000 {
                     /* shell mudo ha ~10s: log only. O dock continua sob
                      * controle do TrixieSell — nao ha mais fallback interno. */
                     SHELL_DOCK_OK = false;

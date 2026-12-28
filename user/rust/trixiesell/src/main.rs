@@ -714,8 +714,11 @@ unsafe fn handle_input(ty: i32, key: i32, emx: i32, emy: i32, emb: i32) {
     /* Grace period: descarta eventos espurios do boot (ring de input
      * nao zerado do kernel) — sem isto, "cliques fantasma" disparam
      * hit-tests assim que o compositor comeca a espelhar. */
-    if sc(SC_TICKS, 0, 0, 0, 0, 0, 0) - REG_TICK < INPUT_GRACE_TICKS {
-        return;
+    if !GRACE_DONE {
+        if sc(SC_TICKS, 0, 0, 0, 0, 0, 0) - REG_TICK < INPUT_GRACE_TICKS {
+            return;
+        }
+        GRACE_DONE = true; // sem syscall de ticks por evento daqui em diante
     }
     if emx != 0 || emy != 0 {
         IN_MX = emx;
@@ -732,6 +735,7 @@ unsafe fn handle_input(ty: i32, key: i32, emx: i32, emy: i32, emb: i32) {
 static mut IN_MX: i32 = 0;
 static mut IN_MY: i32 = 0;
 static mut IN_MB: i32 = 0;
+static mut GRACE_DONE: bool = false;
 static mut MENU_OPEN: bool = false;
 static mut VOL_MENU_OPEN: bool = false;
 
@@ -744,20 +748,22 @@ pub extern "C" fn _start() -> ! {
         // shell NUNCA sai por falha de registro; tenta de novo ate'
         // conseguir (log rate-limited), pois sem ele o dock some.
         let mut reg_try: i32 = 0;
+        let mut reg_sleep: i64 = 200;
         loop {
             let reg = sc(SC_SHELL_REGISTER, 0, 0, 0, 0, 0, 0);
             if reg == 0 {
                 break;
             }
             reg_try += 1;
-            if reg_try <= 5 || reg_try % 50 == 0 {
+            if reg_try == 1 {
                 wlog(b"[trixiesell] registro falhou (tentativa ");
                 wnum(reg_try as i64);
                 wlog(b") rc=");
                 wnum(reg);
                 wlog(b"\n");
             }
-            sc(SC_SLEEP_MS, 200, 0, 0, 0, 0, 0);
+            sc(SC_SLEEP_MS, reg_sleep, 0, 0, 0, 0, 0);
+            reg_sleep = (reg_sleep * 2).min(2000); // backoff exponencial com teto
         }
         if reg_try > 0 {
             wlog(b"[trixiesell] registro ok apos ");
@@ -791,6 +797,13 @@ pub extern "C" fn _start() -> ! {
                 let mut ev = [0i32; 6];
                 if sc(SC_SHELL_POLL_EV, ev.as_mut_ptr() as i64, 0, 0, 0, 0, 0) == 1 {
                     drained += 1;
+                    if drained >= 64 {
+                        // teto por passada: nao segura a CPU em rajada de input
+                        if ev[0] == EV_INPUT {
+                            handle_input(ev[1], ev[2], ev[3], ev[4], ev[5]);
+                        }
+                        break;
+                    }
                     if ev[0] == EV_HELLO {
                         if !hello {
                             hello = true;

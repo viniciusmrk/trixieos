@@ -215,6 +215,9 @@ pub extern "C" fn _start() -> ! {
         let mut fullscreen = false;
 
         let mut prev_mb = 0i32;
+        let mut frame_no = 0i32;
+        let mut prev_mx = -9999i32;
+        let mut prev_my = -9999i32;
         loop {
             sys_fb_info(&mut fb);
             trixie_irongfx::fx_check(&mut fxs);
@@ -492,8 +495,7 @@ pub extern "C" fn _start() -> ! {
             // ---------- motor de reproducao WAV ----------
             if playing && fmt_ok {
                 let now = sys_ticks();
-                // descarta backlog apos stall: no maximo 3 ticks (~30 ms) por vez
-                let el = (now - last_tick).max(0).min(3) as usize;
+                let el = (now - last_tick).max(0) as usize;
                 if el > 0 {
                     let bpt = ((rate * channels * 2) / 100).max(1) as usize;
                     let frame = (channels * 2) as usize;
@@ -501,12 +503,14 @@ pub extern "C" fn _start() -> ! {
                     let remain = data_len.saturating_sub(pos);
                     if want > remain { want = remain; }
                     if want > 64 * 1024 { want = 64 * 1024; }
+                    let mut fed: usize = 0;
                     if want > 0 {
                         let base = if play_pcm { PCM_BUF.as_ptr() } else { DATA.as_ptr() };
                         let ptr = base.add(data_off + pos);
                         let n = sys_audio_write(ptr, want as i32);
                         if n > 0 {
-                            pos += (n as usize).min(want);
+                            fed = (n as usize).min(want);
+                            pos += fed;
                             audio_fails = 0;
                         } else {
                             audio_fails += 1;
@@ -518,7 +522,14 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                     }
-                    last_tick = now;
+                    // acumula so o tempo efetivamente alimentado: o deficit
+                    // apos um stall vira catch-up nos proximos frames (sem
+                    // descartar divida nem virar rajada unica).
+                    if fed > 0 {
+                        last_tick += (fed / bpt.max(1)) as i64;
+                    } else {
+                        last_tick = now;
+                    }
                     if pos >= data_len {
                         if repeat == 2 { pos = 0; last_tick = sys_ticks(); }
                         else {
@@ -530,6 +541,16 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
             }
+
+            // Durante playback: alimenta audio/drena eventos a cada ~10 ms,
+            // mas so redesenha ~1 de cada 3 frames (progresso nao precisa de
+            // 30 fps; redraw+present bloqueantes matavam o mouse).
+            frame_no += 1;
+            if playing && !lclick && key == 0 && mx == prev_mx && my == prev_my && (frame_no % 3 != 0) {
+                sys_sleep(10);
+                continue;
+            }
+            prev_mx = mx; prev_my = my;
 
             // ---------- desenho ----------
             trixie_irongfx::fx_fill(&mut fxs, 0, 0, w, h, COL_BG);
@@ -764,7 +785,7 @@ pub extern "C" fn _start() -> ! {
                 txt(&mut fxs, px0 + 16, py0 + mh - 28, b"Clique numa pasta para entrar\0", COL_DIM, 0x2B2B2B);
             }
             trixie_irongfx::fx_present(&mut fxs);
-            sys_sleep(33); // playback: redraw em ~30fps; 10ms faminto de CPU e travava o mouse
+            sys_sleep(if playing { 10 } else { 33 });
         }
     }
 }
