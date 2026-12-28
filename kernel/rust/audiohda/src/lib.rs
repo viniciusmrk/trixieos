@@ -512,6 +512,27 @@ unsafe fn apply_dev_cur() {
             | if MUTED { AMP_SET_MUTE } else { 0 };
         hda_verb(c.cad, d.pin_nid, VERB_SET_AMP_GAIN_MUTE, payload);
     }
+    if !d.has_amp && !d.pin_has_amp {
+        // sem amp no DAC/pin (ex.: ALC236): aplica o ganho nos intermediarios
+        let mut k: u32 = 0;
+        while k < d.path_len && k < 3 {
+            let pn = d.path_nodes[k as usize];
+            if pn != 0 {
+                let acap = hda_verb(c.cad, pn, VERB_GET_PARAMETER, PAR_AMP_OUT_CAP);
+                let ns = (acap >> 8) & 0x7F;
+                if ns > 0 {
+                    let gain = (((VOL_PCT as u32) * ns) / 100) & AMP_GAIN_MASK;
+                    let payload = AMP_SET_OUTPUT
+                        | AMP_SET_LEFT
+                        | AMP_SET_RIGHT
+                        | gain
+                        | if MUTED { AMP_SET_MUTE } else { 0 };
+                    hda_verb(c.cad, pn, VERB_SET_AMP_GAIN_MUTE, payload);
+                }
+            }
+            k += 1;
+        }
+    }
 }
 unsafe fn stream_stop_ctrl(ci: usize) {
     if ci >= NCTRLS as usize { return; }
@@ -660,6 +681,7 @@ unsafe fn stream_init() {
         }
         g += 1;
         if g > 2_000_000 || pit_ticks().wrapping_sub(t0) > 10 {
+            wr8(sd + SD_OFF, 0x00); // nao deixa DMA orfao rodando sem stream_started
             log_msg(b"pcm: RUN/tag nao confirmados ctl0=");
             log_hex(ctl0);
             log_msg(b"pcm: ctl2=");
@@ -812,9 +834,10 @@ unsafe fn dfs_find_dac(
             if wtype == WID_AUD_OUT {
                 return Some((cand, idx));
             }
-            // intermediario aceitavel (mixer/selector/pin widget raro)
+            // intermediario aceitavel: mixer (2) ou selector (3) apenas;
+            // pin como intermediario ligaria um segundo pin indevidamente
             if remaining_intermediates > 0
-                && (wtype == 2 || wtype == 3 || wtype == WID_PIN)
+                && (wtype == 2 || wtype == 3)
                 && path_pos < 3
             {
                 path_nodes[path_pos] = cand;
@@ -853,12 +876,11 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
     let sts = rd16(R_STATESTS);
     log_msg(b"STATESTS=");
     log_hex(sts);
-    let mut found_any = false;
     for cad in 0..16u32 {
         // STATESTS limpo normalmente pula, mas Intel HDMI/DP costuma ser
         // cad 3 mesmo com STATESTS so' no bit 0 (visto no hw.Haswell);
         // antes do primeiro codec achado, cad 0 e 3 sempre sao testados.
-        if sts != 0 && (sts >> cad) & 1 == 0 && (found_any || !(cad == 0 || cad == 3)) {
+        if sts != 0 && (sts >> cad) & 1 == 0 && !(cad == 0 || cad == 3) {
             continue;
         }
         // codec presente? vendor id != 0 (root node, param 0)
@@ -870,7 +892,6 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
             }
             continue;
         }
-        found_any = true;
         CAD = cad;
         CTRLS[ci].cad = cad;
         log_msg(b"codec encontrado, vendor=");
