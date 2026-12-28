@@ -2710,7 +2710,15 @@ unsafe fn present_current(s: *mut FxSurface) {
             if n > 0 {
                 let mut fence: u32 = 0;
                 if fx_queue_submit(core::ptr::addr_of_mut!(FILL_Q), ops.as_ptr(), n as i32, &mut fence) == 0 && fence != 0 {
-                    if fx_fence_wait(core::ptr::addr_of_mut!(FILL_Q), fence, 1000) == 0 {
+                    // Fence curta (FX_FENCE_TIMEOUT_MS): em timeout o
+                    // present cai no caminho damage legado abaixo
+                    // (sys_fx_damage por retangulo) — o PRESENT ja'
+                    // submetido segue na fila FIFO do kernel e o damage
+                    // leva a regiao a tela sem depender do fence. cur/
+                    // pend so' zeram no sucesso ou no fim da funcao,
+                    // como antes: nenhum estado corrompido, apenas nao
+                    // esperar quando a GPU atrasar.
+                    if fx_fence_wait(core::ptr::addr_of_mut!(FILL_Q), fence, FX_FENCE_TIMEOUT_MS) == 0 {
                         s.cur_on = 0;
                         s.ncur = 0;
                         return;

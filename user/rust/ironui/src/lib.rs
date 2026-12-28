@@ -18,7 +18,7 @@ pub use theme::{
 };
 pub use win11::{
     draw_titlebar, draw_titlebar_with_window_buttons, draw_window_buttons,
-    draw_toggle_switch, draw_slider,
+    draw_toggle_switch, draw_toggle_switch_ex, draw_slider, draw_slider_ex,
     draw_sidebar_item, draw_tooltip, draw_acrylic_panel, draw_progress_bar_win11,
     draw_input_win11, draw_button_win11,
     ToggleSwitch, Slider, WINDOW_BUTTONS_W,

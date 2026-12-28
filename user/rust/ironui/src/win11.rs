@@ -173,6 +173,9 @@ pub unsafe fn draw_slider_ex(
 }
 
 /// Item de sidebar (menu lateral) estilo Windows 11.
+/// Selecao Win11: pill arredondada a esquerda + fundo arredondado
+/// (selected/hover). `icon` nao vazio e renderizado como glyph/texto
+/// (mesma fonte do fx_text); se vazio, mantem o bloco azul antigo.
 pub unsafe fn draw_sidebar_item(
     desk: *mut FxSurface,
     x: i32, y: i32, w: i32, h: i32,
@@ -181,12 +184,23 @@ pub unsafe fn draw_sidebar_item(
 ) {
     let bg = if selected { theme::LIST_SELECTED } else if hovered { theme::LIST_HOVER } else { 0x000000 };
     if bg != 0 {
-        gfx::fx_fill(desk, x, y, w, h, bg);
+        // fundo arredondado (cantos suaves dos itens da sidebar Win11)
+        gfx::fx_fill_rounded(desk, x, y, w, h, 4, bg);
     }
-    // ícone (simulado como bloco colorido)
-    gfx::fx_fill(desk, x + 12, y + h / 2 - 6, 16, 12, 0x6AA0FF);
+    if selected {
+        // pill arredondada na borda esquerda (indicador de item atual)
+        let ph = (h - 8).max(3).min(h);
+        gfx::fx_fill_rounded(desk, x, y + (h - ph) / 2, 3, ph, 1, theme::LIST_SELECTED_TEXT);
+    }
+    let fg = if selected { theme::LIST_SELECTED_TEXT } else { theme::TEXT };
+    // ícone: glyph/texto quando fornecido; bloco colorido apenas como fallback
+    if slen(icon) > 0 {
+        gfx::fx_text(desk, x + 12, y + (h - 16) / 2, icon.as_ptr(), fg, bg);
+    } else {
+        gfx::fx_fill(desk, x + 12, y + h / 2 - 6, 16, 12, 0x6AA0FF);
+    }
     // label
-    gfx::fx_text(desk, x + 36, y + (h - 16) / 2, label.as_ptr(), 0xEAF0FA, bg);
+    gfx::fx_text(desk, x + 36, y + (h - 16) / 2, label.as_ptr(), fg, bg);
 }
 
 /// Desenha um tooltip pequeno com borda.
