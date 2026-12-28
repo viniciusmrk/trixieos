@@ -466,8 +466,14 @@ fn ggtt_init(entries: u32) {
             ggtt_set(slot, ggtt_pte_read(slot) & 1 != 0);
         }
         for slot in managed..GGTT_ENTRIES {
-            gtt_ptr().add(slot as usize).write_volatile(0);
-            ggtt_set(slot, false);
+            // preserva mapeamentos vivos acima da janela gerenciada
+            // (ex.: FB do GOP acima de 64MB): so' zera PTE invalido
+            if ggtt_pte_read(slot) & 1 != 0 {
+                ggtt_set(slot, true);
+            } else {
+                gtt_ptr().add(slot as usize).write_volatile(0);
+                ggtt_set(slot, false);
+            }
         }
         if GGTT_ENTRIES > managed {
             clflush_range(
@@ -557,9 +563,6 @@ fn account_busy() {
 fn emit_flush_store(addr_ggtt: u32, data: u32) {
     // dw0: opcode 0x26, TLB-invalidate(18), PostSync=1 (bits15:14), len=2 (QW)
     blt_emit(&[0x1304_4002, addr_ggtt | (1u32 << 2), data, 0]);
-}
-fn emit_store_imm(addr_ggtt: u32, data: u32) {
-    blt_emit(&[0x1000_0002, addr_ggtt, data]);
 }
 /// XY_COLOR_BLT (vol.02b): client2, opcode 0x50, byte-mask 3, len 4;
 /// dw1: pitch(bytes*) | ROP 0xF0<<16 | depth 32bpp (3<<24).
@@ -1953,10 +1956,10 @@ fn plane_adopt() -> i32 {
         }
         wr(PRI_STRIDE, stride_bytes);
         wr(PRI_OFFSET, off);
-        wr(PRI_CTL, ctl);
+        wr(PRI_CTL, ctl & !(1u32 << 9)); // bit9 async flip: linear nao suporta (PRM)
         wr(PRI_SURF, surf);
         let _ = rd(PRI_SURF);
-        if rd(PRI_CTL) == ctl
+        if rd(PRI_CTL) == (ctl & !(1u32 << 9))
             && rd(PRI_STRIDE) == stride_bytes
             && rd(PRI_OFFSET) == off
             && rd(PRI_SURF) & 0xFFFF_F000 == surf

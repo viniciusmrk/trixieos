@@ -1611,8 +1611,9 @@ pub unsafe extern "C" fn fx_put_pixel_a(s: *mut FxSurface, x: i32, y: i32, rgb: 
 }
 
 /// Blit RGBA8888 (R,G,B,A) com escala nearest-neighbor e alpha.
-/// 1 gpu_flush + 1 dmg_add para o retângulo inteiro (muito mais rápido
-/// que fx_put_pixel por pixel). src_stride em bytes (0 = sw*4).
+/// 1 gpu_flush + 1 dmg_add para o retângulo inteiro.
+/// src_stride em bytes (0 = sw*4).
+/// Escala com interpolacao bilinear e alpha premultiplicado.
 #[no_mangle]
 pub unsafe extern "C" fn fx_blit_rgba_scaled(
     s: *mut FxSurface,
@@ -1654,34 +1655,92 @@ pub unsafe extern "C" fn fx_blit_rgba_scaled(
         gpu_flush();
         dmg_add(s, dx0, dy0, dx1 - dx0, dy1 - dy0);
         let stride = if src_stride > 0 { src_stride as usize } else { (sw as usize) * 4 };
+
+        // Fast path 1:1: copia direta (sem bilinear/premul).
+        let identity = dw == sw && dh == sh;
         let mut dy = dy0;
         while dy < dy1 {
-            let sy = (((dy - y) as i64 * sh as i64) / (dh as i64)) as i32;
-            let sy = if sy < 0 { 0 } else if sy >= sh { sh - 1 } else { sy };
-            let srow = src.add((sy as usize) * stride);
+            let (sy0i, sy1i, wy): (i32, i32, u32) = if identity {
+                let sy = (dy - y).clamp(0, sh - 1);
+                (sy, sy, 0)
+            } else {
+                let fy_fp = (((dy - y) * 2 + 1) as i64 * (sh as i64) * 128 / (dh as i64) - 128) as i32;
+                let sy0 = fy_fp.div_euclid(256);
+                let wy = fy_fp.rem_euclid(256) as u32;
+                let sy0c = sy0.clamp(0, sh - 1);
+                let sy1c = (sy0 + 1).clamp(0, sh - 1);
+                (sy0c, sy1c, wy)
+            };
+            let srow0 = src.add((sy0i as usize) * stride);
+            let srow1 = src.add((sy1i as usize) * stride);
             let mut dxp = dx0;
-            // ponteiro destino da linha
             if sref.bpp == 4 {
                 let drow = (sref.base.add((dy as usize) * sref.pitch as usize) as *mut u32).add(dxp as usize);
                 while dxp < dx1 {
-                    let sx = (((dxp - x) as i64 * sw as i64) / (dw as i64)) as i32;
-                    let sx = if sx < 0 { 0 } else if sx >= sw { sw - 1 } else { sx };
-                    let sp = srow.add((sx as usize) * 4);
-                    let sr = *sp as u32;
-                    let sg = *sp.add(1) as u32;
-                    let sb = *sp.add(2) as u32;
-                    let sa = *sp.add(3) as u32;
-                    // framebuffer e' 0x00RRGGBB (como fx_fill): aqui
-                    // montamos B | G<<8 | R<<16 a partir de RGBA
-                    if sa >= 250 {
-                        drow.add((dxp - dx0) as usize).write_unaligned(sb | (sg << 8) | (sr << 16));
-                    } else if sa > 5 {
-                        let d = drow.add((dxp - dx0) as usize).read_unaligned() & 0xFFFFFF;
-                        let ia = 255 - sa;
-                        let rr = div255(sr * sa + ((d >> 16) & 0xFF) * ia);
-                        let gg = div255(sg * sa + ((d >> 8) & 0xFF) * ia);
-                        let bb = div255(sb * sa + (d & 0xFF) * ia);
-                        drow.add((dxp - dx0) as usize).write_unaligned(bb | (gg << 8) | (rr << 16));
+                    let (sx0i, sx1i, wx): (i32, i32, u32) = if identity {
+                        let sx = (dxp - x).clamp(0, sw - 1);
+                        (sx, sx, 0)
+                    } else {
+                        let fx_fp = (((dxp - x) * 2 + 1) as i64 * (sw as i64) * 128 / (dw as i64) - 128) as i32;
+                        let sx0 = fx_fp.div_euclid(256);
+                        let wx = fx_fp.rem_euclid(256) as u32;
+                        let sx0c = sx0.clamp(0, sw - 1);
+                        let sx1c = (sx0 + 1).clamp(0, sw - 1);
+                        (sx0c, sx1c, wx)
+                    };
+
+                    let (sr, sg, sb, sa) = if identity {
+                        let sp = srow0.add((sx0i as usize) * 4);
+                        (*sp as u32, *sp.add(1) as u32, *sp.add(2) as u32, *sp.add(3) as u32)
+                    } else {
+                        let p00 = srow0.add((sx0i as usize) * 4);
+                        let p10 = srow0.add((sx1i as usize) * 4);
+                        let p01 = srow1.add((sx0i as usize) * 4);
+                        let p11 = srow1.add((sx1i as usize) * 4);
+                        let w00 = (256 - wx) * (256 - wy);
+                        let w10 = wx * (256 - wy);
+                        let w01 = (256 - wx) * wy;
+                        let w11 = wx * wy;
+                        // premultiplica por alpha antes de interpolar (evita halo)
+                        let a00 = *p00.add(3) as u32;
+                        let a10 = *p10.add(3) as u32;
+                        let a01 = *p01.add(3) as u32;
+                        let a11 = *p11.add(3) as u32;
+                        let sa = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11) >> 16;
+                        if sa == 0 {
+                            dxp += 1;
+                            continue;
+                        }
+                        let pr = ((*p00 as u32) * a00 * w00 + (*p10 as u32) * a10 * w10 + (*p01 as u32) * a01 * w01 + (*p11 as u32) * a11 * w11) / 255;
+                        let pg = ((*p00.add(1) as u32) * a00 * w00 + (*p10.add(1) as u32) * a10 * w10 + (*p01.add(1) as u32) * a01 * w01 + (*p11.add(1) as u32) * a11 * w11) / 255;
+                        let pb = ((*p00.add(2) as u32) * a00 * w00 + (*p10.add(2) as u32) * a10 * w10 + (*p01.add(2) as u32) * a01 * w01 + (*p11.add(2) as u32) * a11 * w11) / 255;
+                        ((pr >> 16).min(sa), (pg >> 16).min(sa), (pb >> 16).min(sa), sa.min(255))
+                    };
+
+                    if identity {
+                        // 1:1: fonte straight-alpha, mesma logica anterior
+                        if sa >= 250 {
+                            drow.add((dxp - dx0) as usize).write_unaligned(sb | (sg << 8) | (sr << 16));
+                        } else if sa > 5 {
+                            let d = drow.add((dxp - dx0) as usize).read_unaligned() & 0xFFFFFF;
+                            let ia = 255 - sa;
+                            let rr = div255(sr * sa + ((d >> 16) & 0xFF) * ia);
+                            let gg = div255(sg * sa + ((d >> 8) & 0xFF) * ia);
+                            let bb = div255(sb * sa + (d & 0xFF) * ia);
+                            drow.add((dxp - dx0) as usize).write_unaligned(bb | (gg << 8) | (rr << 16));
+                        }
+                    } else {
+                        // fonte premultiplicada: out = src_premul + dst*(1-sa)
+                        if sa >= 250 {
+                            drow.add((dxp - dx0) as usize).write_unaligned(sb | (sg << 8) | (sr << 16));
+                        } else if sa > 5 {
+                            let d = drow.add((dxp - dx0) as usize).read_unaligned() & 0xFFFFFF;
+                            let ia = 255 - sa;
+                            let rr = (sr + div255(((d >> 16) & 0xFF) * ia)).min(255);
+                            let gg = (sg + div255(((d >> 8) & 0xFF) * ia)).min(255);
+                            let bb = (sb + div255((d & 0xFF) * ia)).min(255);
+                            drow.add((dxp - dx0) as usize).write_unaligned(bb | (gg << 8) | (rr << 16));
+                        }
                     }
                     dxp += 1;
                 }
@@ -1690,27 +1749,70 @@ pub unsafe extern "C" fn fx_blit_rgba_scaled(
                 let mut i = 0i32;
                 let wline = dx1 - dx0;
                 while i < wline {
-                    let sx = ((((dx0 + i) - x) as i64 * sw as i64) / (dw as i64)) as i32;
-                    let sx = if sx < 0 { 0 } else if sx >= sw { sw - 1 } else { sx };
-                    let sp = srow.add((sx as usize) * 4);
-                    let sr = *sp as u32;
-                    let sg = *sp.add(1) as u32;
-                    let sb = *sp.add(2) as u32;
-                    let sa = *sp.add(3) as u32;
+                    let curx = dx0 + i;
+                    let (sx0i, sx1i, wx): (i32, i32, u32) = if identity {
+                        let sx = (curx - x).clamp(0, sw - 1);
+                        (sx, sx, 0)
+                    } else {
+                        let fx_fp = (((curx - x) * 2 + 1) as i64 * (sw as i64) * 128 / (dw as i64) - 128) as i32;
+                        let sx0 = fx_fp.div_euclid(256);
+                        let wx = fx_fp.rem_euclid(256) as u32;
+                        let sx0c = sx0.clamp(0, sw - 1);
+                        let sx1c = (sx0 + 1).clamp(0, sw - 1);
+                        (sx0c, sx1c, wx)
+                    };
+                    let (sr, sg, sb, sa) = if identity {
+                        let sp = srow0.add((sx0i as usize) * 4);
+                        (*sp as u32, *sp.add(1) as u32, *sp.add(2) as u32, *sp.add(3) as u32)
+                    } else {
+                        let p00 = srow0.add((sx0i as usize) * 4);
+                        let p10 = srow0.add((sx1i as usize) * 4);
+                        let p01 = srow1.add((sx0i as usize) * 4);
+                        let p11 = srow1.add((sx1i as usize) * 4);
+                        let w00 = (256 - wx) * (256 - wy);
+                        let w10 = wx * (256 - wy);
+                        let w01 = (256 - wx) * wy;
+                        let w11 = wx * wy;
+                        let a00 = *p00.add(3) as u32;
+                        let a10 = *p10.add(3) as u32;
+                        let a01 = *p01.add(3) as u32;
+                        let a11 = *p11.add(3) as u32;
+                        let sa = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11) >> 16;
+                        if sa == 0 { i += 1; continue; }
+                        let pr = ((*p00 as u32) * a00 * w00 + (*p10 as u32) * a10 * w10 + (*p01 as u32) * a01 * w01 + (*p11 as u32) * a11 * w11) / 255;
+                        let pg = ((*p00.add(1) as u32) * a00 * w00 + (*p10.add(1) as u32) * a10 * w10 + (*p01.add(1) as u32) * a01 * w01 + (*p11.add(1) as u32) * a11 * w11) / 255;
+                        let pb = ((*p00.add(2) as u32) * a00 * w00 + (*p10.add(2) as u32) * a10 * w10 + (*p01.add(2) as u32) * a01 * w01 + (*p11.add(2) as u32) * a11 * w11) / 255;
+                        ((pr >> 16).min(sa), (pg >> 16).min(sa), (pb >> 16).min(sa), sa.min(255))
+                    };
                     let dp = drow.add((i as usize) * 3);
-                    // bpp3: framebuffer e' [B,G,R] (como fx_fill)
-                    if sa >= 250 {
-                        dp.write(sb as u8);
-                        dp.add(1).write(sg as u8);
-                        dp.add(2).write(sr as u8);
-                    } else if sa > 5 {
-                        let db = dp.read() as u32;
-                        let dg = dp.add(1).read() as u32;
-                        let dr = dp.add(2).read() as u32;
-                        let ia = 255 - sa;
-                        dp.write(div255(sb * sa + db * ia) as u8);
-                        dp.add(1).write(div255(sg * sa + dg * ia) as u8);
-                        dp.add(2).write(div255(sr * sa + dr * ia) as u8);
+                    if identity {
+                        if sa >= 250 {
+                            dp.write(sb as u8);
+                            dp.add(1).write(sg as u8);
+                            dp.add(2).write(sr as u8);
+                        } else if sa > 5 {
+                            let db = dp.read() as u32;
+                            let dg = dp.add(1).read() as u32;
+                            let dr = dp.add(2).read() as u32;
+                            let ia = 255 - sa;
+                            dp.write(div255(sb * sa + db * ia) as u8);
+                            dp.add(1).write(div255(sg * sa + dg * ia) as u8);
+                            dp.add(2).write(div255(sr * sa + dr * ia) as u8);
+                        }
+                    } else {
+                        if sa >= 250 {
+                            dp.write(sb as u8);
+                            dp.add(1).write(sg as u8);
+                            dp.add(2).write(sr as u8);
+                        } else if sa > 5 {
+                            let db = dp.read() as u32;
+                            let dg = dp.add(1).read() as u32;
+                            let dr = dp.add(2).read() as u32;
+                            let ia = 255 - sa;
+                            dp.write((sb + div255(db * ia)).min(255) as u8);
+                            dp.add(1).write((sg + div255(dg * ia)).min(255) as u8);
+                            dp.add(2).write((sr + div255(dr * ia)).min(255) as u8);
+                        }
                     }
                     i += 1;
                 }
@@ -2572,19 +2674,38 @@ pub unsafe extern "C" fn fx_draw_bmp_scaled(s: *mut FxSurface, path: *const u8, 
         if outw <= 0 || outh <= 0 {
             return -1;
         }
+        let identity = outw == cw && outh == ch;
+        // dmg unico para o retangulo destino (clippado)
+        let mut bdx0 = x;
+        let mut bdy0 = y;
+        let mut bdx1 = x + outw;
+        let mut bdy1 = y + outh;
+        if bdx0 < 0 { bdx0 = 0; }
+        if bdy0 < 0 { bdy0 = 0; }
+        if bdx1 > s.w as i32 { bdx1 = s.w as i32; }
+        if bdy1 > s.h as i32 { bdy1 = s.h as i32; }
+        if s.clip_on != 0 {
+            if bdx0 < s.cx { bdx0 = s.cx; }
+            if bdy0 < s.cy { bdy0 = s.cy; }
+            if bdx1 > s.cx + s.cw { bdx1 = s.cx + s.cw; }
+            if bdy1 > s.cy + s.ch { bdy1 = s.cy + s.ch; }
+        }
+        if bdx1 > bdx0 && bdy1 > bdy0 {
+            dmg_add(s as *mut FxSurface, bdx0, bdy0, bdx1 - bdx0, bdy1 - bdy0);
+        }
         for syi in 0..outh {
             let dy = y + syi;
             if dy < 0 || dy >= s.h as i32 {
                 continue;
             }
-            let fy = ((syi as u32).wrapping_mul(ch as u32).wrapping_mul(256)) / outh as u32;
-            let mut y0 = fy >> 8;
-            let mut y1 = y0 + 1;
-            if y1 >= ch as u32 {
-                y1 = ch as u32 - 1;
-            }
-            let wy = fy & 0xFF;
-                let _ = (&mut y0, &mut y1);
+            let (y0s, y1s, wy) = if identity {
+                (syi as u32, syi as u32, 0u32)
+            } else {
+                let fy_fp = (((syi * 2 + 1) as i64 * (ch as i64) * 128 / (outh as i64)) - 128) as i32;
+                let y0s = fy_fp.div_euclid(256).clamp(0, ch - 1) as u32;
+                let y1s = (fy_fp.div_euclid(256) + 1).clamp(0, ch - 1) as u32;
+                (y0s, y1s, fy_fp.rem_euclid(256) as u32)
+            };
             for sxi in 0..outw {
                 let dx = x + sxi;
                 if dx < 0 || dx >= s.w as i32 {
@@ -2596,31 +2717,40 @@ pub unsafe extern "C" fn fx_draw_bmp_scaled(s: *mut FxSurface, path: *const u8, 
                 if radius > 0 && !in_round(sxi, syi, outw, outh, radius) {
                     continue;
                 }
-                let fx = ((sxi as u32).wrapping_mul(cw as u32).wrapping_mul(256)) / outw as u32;
-                let x0 = fx >> 8;
-                let mut x1 = x0 + 1;
-                if x1 >= cw as u32 {
-                    x1 = cw as u32 - 1;
-                }
-                let wx = fx & 0xFF;
-                let o00 = (y0 * cw as u32 + x0) * 4;
-                let o10 = (y0 * cw as u32 + x1) * 4;
-                let o01 = (y1 * cw as u32 + x0) * 4;
-                let o11 = (y1 * cw as u32 + x1) * 4;
+                let (x0s, x1s, wx) = if identity {
+                    (sxi as u32, sxi as u32, 0u32)
+                } else {
+                    let fx_fp = (((sxi * 2 + 1) as i64 * (cw as i64) * 128 / (outw as i64)) - 128) as i32;
+                    let x0s = fx_fp.div_euclid(256).clamp(0, cw - 1) as u32;
+                    let x1s = (fx_fp.div_euclid(256) + 1).clamp(0, cw - 1) as u32;
+                    (x0s, x1s, fx_fp.rem_euclid(256) as u32)
+                };
+                let o00 = (y0s * cw as u32 + x0s) * 4;
+                let o10 = (y0s * cw as u32 + x1s) * 4;
+                let o01 = (y1s * cw as u32 + x0s) * 4;
+                let o11 = (y1s * cw as u32 + x1s) * 4;
                 let w00 = (256 - wx) * (256 - wy);
                 let w10 = wx * (256 - wy);
                 let w01 = (256 - wx) * wy;
                 let w11 = wx * wy;
                 let ga = |o: u32| rgba.add(o as usize + 3).read() as u32;
-                let a = (ga(o00) * w00 + ga(o10) * w10 + ga(o01) * w01 + ga(o11) * w11) >> 16;
+                let a00 = ga(o00);
+                let a10 = ga(o10);
+                let a01 = ga(o01);
+                let a11 = ga(o11);
+                let a = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11) >> 16;
                 if a == 0 {
                     continue;
                 }
                 let gc = |o: u32, c: usize| rgba.add(o as usize + c).read() as u32;
-                let r = (gc(o00, 0) * w00 + gc(o10, 0) * w10 + gc(o01, 0) * w01 + gc(o11, 0) * w11) >> 16;
-                let g = (gc(o00, 1) * w00 + gc(o10, 1) * w10 + gc(o01, 1) * w01 + gc(o11, 1) * w11) >> 16;
-                let b = (gc(o00, 2) * w00 + gc(o10, 2) * w10 + gc(o01, 2) * w01 + gc(o11, 2) * w11) >> 16;
-                if a == 255 {
+                // premultiplica por alpha antes de interpolar (evita halo de borda)
+                let r = ((gc(o00, 0) * a00 * w00 + gc(o10, 0) * a10 * w10 + gc(o01, 0) * a01 * w01 + gc(o11, 0) * a11 * w11) / 255) >> 16;
+                let g = ((gc(o00, 1) * a00 * w00 + gc(o10, 1) * a10 * w10 + gc(o01, 1) * a01 * w01 + gc(o11, 1) * a11 * w11) / 255) >> 16;
+                let b = ((gc(o00, 2) * a00 * w00 + gc(o10, 2) * a10 * w10 + gc(o01, 2) * a01 * w01 + gc(o11, 2) * a11 * w11) / 255) >> 16;
+                let r = r.min(a);
+                let g = g.min(a);
+                let b = b.min(a);
+                if a >= 255 {
                     px(s, dx, dy, (r << 16) | (g << 8) | b);
                 } else {
                     let dst = px_get(s, dx, dy);
@@ -2628,9 +2758,10 @@ pub unsafe extern "C" fn fx_draw_bmp_scaled(s: *mut FxSurface, path: *const u8, 
                     let dg = (dst >> 8) & 0xFF;
                     let db = dst & 0xFF;
                     let ia = 255 - a;
-                    let nr = (r * a + dr * ia) / 255;
-                    let ng = (g * a + dg * ia) / 255;
-                    let nb = (b * a + db * ia) / 255;
+                    // src premultiplicado: out = src_premul + dst*(1-a)
+                    let nr = (r + (dr * ia) / 255).min(255);
+                    let ng = (g + (dg * ia) / 255).min(255);
+                    let nb = (b + (db * ia) / 255).min(255);
                     px(s, dx, dy, (nr << 16) | (ng << 8) | nb);
                 }
             }

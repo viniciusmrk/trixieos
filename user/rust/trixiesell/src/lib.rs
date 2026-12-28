@@ -228,13 +228,137 @@ pub fn draw_wallpaper(desk: &mut FxSurface, w: i32, h: i32, bmp: *const u8, has_
     }
 }
 
+// ===== Vidro fosco (backdrop blur) =====
+// Amostra a regiao ja composta na superficie, desfoque em 5x5 taps e
+// mistura com o tint (alpha) — o "frosted glass" do macOS/Win11 sobre
+// qualquer wallpaper/tema. Lanes em ordem de memoria (B,G,R em bpp 3/4).
+static mut FROST_SCRATCH: [u8; 2048 * 80 * 4] = [0; 2048 * 80 * 4];
+
+fn inside_rounded(lx: i32, ly: i32, w: i32, h: i32, r: i32) -> bool {
+    if lx < 0 || ly < 0 || lx >= w || ly >= h {
+        return false;
+    }
+    if r <= 0 {
+        return true;
+    }
+    let cx = if lx < r { r } else if lx >= w - r { w - 1 - r } else { return true; };
+    let cy = if ly < r { r } else if ly >= h - r { h - 1 - r } else { return true; };
+    let dx = lx - cx;
+    let dy = ly - cy;
+    dx * dx + dy * dy <= r * r
+}
+
+/// Desfoque + tint sobre o retangulo (x,y,w,h) ja desenhado na superficie.
+/// `tint_bgr` em ordem de lanes da memoria; `tint_pct` 0..100 = peso do tint.
+/// `rad` > 0 restringe a escrita ao retangulo arredondado. False = nao feito
+/// (formato/limites nao suportados: chamador usa fill solido).
+fn frost_rect(
+    desk: &mut FxSurface,
+    x: i32, y: i32, w: i32, h: i32,
+    tint_bgr: [u32; 3], tint_pct: u32, sample_r: i32, rad: i32,
+) -> bool {
+    unsafe {
+        let bpp = desk.bpp as usize;
+        if desk.base.is_null() || desk.pitch == 0 || !(bpp == 3 || bpp == 4) {
+            return false;
+        }
+        if w <= 0 || h <= 0 || w > 2048 || h > 80 {
+            return false;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(desk.w as i32);
+        let y1 = (y + h).min(desk.h as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+        let cw = (x1 - x0) as usize;
+        let ch = (y1 - y0) as usize;
+        if cw > 2048 || ch > 80 {
+            return false;
+        }
+        let pitch = desk.pitch as usize;
+        let scr = core::ptr::addr_of_mut!(FROST_SCRATCH) as *mut u8;
+        // copia a regiao para o scratch
+        for row in 0..ch {
+            let src = desk.base.add((y0 as usize + row) * pitch + x0 as usize * bpp);
+            core::ptr::copy_nonoverlapping(src, scr.add(row * cw * bpp), cw * bpp);
+        }
+        let keep = 100u32.saturating_sub(tint_pct);
+        let taps: [i32; 5] = [-sample_r, -sample_r / 2, 0, sample_r / 2, sample_r];
+        for ly in 0..ch as i32 {
+            for lx in 0..cw as i32 {
+                if rad > 0 && !inside_rounded(lx, ly, cw as i32, ch as i32, rad) {
+                    continue;
+                }
+                let mut acc = [0u32; 3];
+                for &dy in taps.iter() {
+                    let sy = (ly + dy).clamp(0, ch as i32 - 1) as usize;
+                    for &dx in taps.iter() {
+                        let sx = (lx + dx).clamp(0, cw as i32 - 1) as usize;
+                        let p = scr.add((sy * cw + sx) * bpp);
+                        acc[0] += *p as u32;
+                        acc[1] = acc[1] + *(p.add(1)) as u32;
+                        acc[2] = acc[2] + *(p.add(2)) as u32;
+                    }
+                }
+                let dst = desk
+                    .base
+                    .add((y0 as usize + ly as usize) * pitch + (x0 as usize + lx as usize) * bpp);
+                for lane in 0..3 {
+                    let blurred = acc[lane] / 25;
+                    let out = (blurred * keep + tint_bgr[lane] * tint_pct) / 100;
+                    *dst.add(lane) = out.min(255) as u8;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Mistura suave sobre o conteudo atual (hover/tints sobre o fosco).
+fn blend_rounded(
+    desk: &mut FxSurface,
+    x: i32, y: i32, w: i32, h: i32, rad: i32,
+    tint_bgr: [u32; 3], tint_pct: u32,
+) {
+    unsafe {
+        let bpp = desk.bpp as usize;
+        if desk.base.is_null() || desk.pitch == 0 || !(bpp == 3 || bpp == 4) {
+            return;
+        }
+        let pitch = desk.pitch as usize;
+        let keep = 100u32.saturating_sub(tint_pct);
+        for ly in 0..h {
+            for lx in 0..w {
+                if !inside_rounded(lx, ly, w, h, rad) {
+                    continue;
+                }
+                let px = x + lx;
+                let py = y + ly;
+                if px < 0 || py < 0 || px >= desk.w as i32 || py >= desk.h as i32 {
+                    continue;
+                }
+                let p = desk.base.add(py as usize * pitch + px as usize * bpp);
+                for lane in 0..3 {
+                    let cur = *p.add(lane) as u32;
+                    *p.add(lane) = ((cur * keep + tint_bgr[lane] * tint_pct) / 100).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
 // ===== Topbar =====
 
 /// Topbar completa: gradiente, linhas de brilho/separacao, logo,
 /// caixa do relogio (clk ja' formatado pelo servidor) e icone de rede.
 pub fn draw_topbar(desk: &mut FxSurface, w_scr: i32, clk: &[u8; 6], net_online: bool, net_connecting: bool) {
     unsafe {
-        trixie_irongfx::fx_fill_gradient_v(desk, 0, 0, w_scr, TOPBAR_H, 0x181C26, 0x0F121A);
+        // Vidro fosco escuro sobre o wallpaper; fallback: gradiente solido.
+        if !frost_rect(desk, 0, 0, w_scr, TOPBAR_H, [28, 20, 16], 72, 10, 0) {
+            trixie_irongfx::fx_fill_gradient_v(desk, 0, 0, w_scr, TOPBAR_H, 0x181C26, 0x0F121A);
+        }
         trixie_irongfx::fx_fill(desk, 0, 0, w_scr, 1, 0x3A4A5A);
         trixie_irongfx::fx_fill(desk, 0, TOPBAR_H - 1, w_scr, 1, 0x2A3444);
         put_str_shadow(desk, 14, 4, b"TrixieOS\0".as_ptr(), 0xF2F5F8, 0x151922);
@@ -543,12 +667,27 @@ pub fn draw_dock_bg(desk: &mut FxSurface, dock_x: i32, dock_y: i32, dock_w: i32)
         // Sombra suave (helper existente do arquivo; respeita SHADOW_ENABLED)
         draw_win_shadow(desk, dock_x, dock_y, dock_w, DOCK_H);
 
-        // Painel flutuante "vidro fosco" claro (simulado): fill + borda sutil
-        trixie_irongfx::fx_fill_rounded_border(desk, dock_x, dock_y, dock_w, DOCK_H, 18, 0xDCE4EF, 0xB7C5D8);
-        // Highlight superior 1px (vidro), insetado dos cantos arredondados
-        let inset = 18i32;
-        if dock_w - inset * 2 > 0 {
-            trixie_irongfx::fx_fill(desk, dock_x + inset, dock_y + 1, dock_w - inset * 2, 1, 0xF4F8FC);
+        // Vidro fosco escuro de verdade: desfoque do fundo ja composto
+        // (wallpaper/janelas atras) misturado ao tint. Fallback solido
+        // escuro se a superficie nao permitir leitura/amostragem.
+        let rad = 18i32;
+        if frost_rect(desk, dock_x, dock_y, dock_w, DOCK_H, [48, 36, 30], 68, 10, rad) {
+            // bordas 1px insetadas dos cantos + highlight superior interno
+            let y1 = dock_y + DOCK_H - 1;
+            if dock_w - rad * 2 > 0 {
+                trixie_irongfx::fx_fill(desk, dock_x + rad, dock_y, dock_w - rad * 2, 1, 0x7E8DA3);
+                trixie_irongfx::fx_fill(desk, dock_x + rad, dock_y + 1, dock_w - rad * 2, 1, 0x39465A);
+                trixie_irongfx::fx_fill(desk, dock_x + rad, y1, dock_w - rad * 2, 1, 0x0D121C);
+            }
+            if DOCK_H - rad * 2 > 0 {
+                trixie_irongfx::fx_fill(desk, dock_x, dock_y + rad, 1, DOCK_H - rad * 2, 0x55647A);
+                trixie_irongfx::fx_fill(desk, dock_x + dock_w - 1, dock_y + rad, 1, DOCK_H - rad * 2, 0x55647A);
+            }
+        } else {
+            trixie_irongfx::fx_fill_rounded_border(desk, dock_x, dock_y, dock_w, DOCK_H, 18, 0x232936, 0x55647A);
+            if dock_w - rad * 2 > 0 {
+                trixie_irongfx::fx_fill(desk, dock_x + rad, dock_y + 1, dock_w - rad * 2, 1, 0x39465A);
+            }
         }
     }
 }
@@ -556,21 +695,21 @@ pub fn draw_dock_bg(desk: &mut FxSurface, dock_x: i32, dock_y: i32, dock_w: i32)
 /// Brilho de hover sob o icone do slot (arredondado, atras do icone).
 pub fn draw_dock_hover(desk: &mut FxSurface, scx: i32, scy: i32) {
     unsafe {
-        // Brilho arredondado (nao retangulo cheio)
+        // Brilho translucido sobre o fosco (mistura com o fundo, sem bloco solido)
         let s = 48i32;
         let x = scx - s / 2;
         let y = scy - s / 2;
         let r = 14i32;
-        trixie_irongfx::fx_fill_rounded_border(desk, x, y, s, s, r, 0xD7E5F7, 0xB4C9E3);
+        blend_rounded(desk, x, y, s, s, r, [247, 229, 215], 22);
         // Realce superior suave
-        trixie_irongfx::fx_fill(desk, x + r, y + 1, s - r * 2, 1, 0xF1F7FD);
+        trixie_irongfx::fx_fill(desk, x + r, y + 1, s - r * 2, 1, 0x8FA3BC);
     }
 }
 
 /// Indicador de app rodando: ponto pequeno e discreto abaixo do icone.
 /// `blink_on` calculado pelo servidor (sys_ticks).
 pub fn draw_running_dot(desk: &mut FxSurface, sx: i32, dock_y: i32, blink_on: bool) {
-    let color = if blink_on { 0x5B6A7D } else { 0x8494A7 };
+    let color = if blink_on { 0xD7E1EC } else { 0x7E8CA0 };
     let dot = 4i32;
     let x = sx + SLOT_W / 2 - dot / 2;
     let y = dock_y + DOCK_H - 8;

@@ -2579,34 +2579,6 @@ fn draw_bmp_scaled(path: *const u8, x: i32, y: i32, dw: i32, dh: i32) -> i32 {
         }
         let (cw, ch) = ((*c).w, (*c).h);
         let (outw, outh) = (if dw > 0 { dw } else { cw }, if dh > 0 { dh } else { ch });
-        if outw == cw && outh == ch {
-            for syi in 0..outh {
-                let dy = y + syi;
-                if dy < RT_CLIP_Y as i32 || dy >= (RT_CLIP_Y + RT_CLIP_H) as i32 {
-                    continue;
-                }
-                let dst = RT_BUF.add((dy as u32 as u64 * RT_PITCH as u64) as usize);
-                let src = (*c).rgba.add((syi as u32 * cw as u32 * 4) as usize);
-                for sxi in 0..outw {
-                    let dx = x + sxi;
-                    if dx < RT_CLIP_X as i32 || dx >= (RT_CLIP_X + RT_CLIP_W) as i32 {
-                        continue;
-                    }
-                    let a = src.add((sxi as usize) * 4 + 3).read();
-                    let rgb = ((src.add((sxi as usize) * 4).read() as u32) << 16) | (((src.add((sxi as usize) * 4 + 1).read()) as u32) << 8) | src.add((sxi as usize) * 4 + 2).read() as u32;
-                    let p = dst.add((dx as u32 * BPPB) as usize);
-                    if a == 255 {
-                        write_px(p, pack(rgb));
-                    } else if a != 0 {
-                        let dstc = unpack_to_rgb(read_px(p));
-                        let (dr, dg, db, ia) = ((dstc >> 16) & 0xFF, (dstc >> 8) & 0xFF, dstc & 0xFF, 255u32 - a as u32);
-                        write_px(p, pack(((((rgb >> 16) & 0xFF) * a as u32 + dr * ia) / 255 << 16) | ((((rgb >> 8) & 0xFF) * a as u32 + dg * ia) / 255 << 8) | (((rgb & 0xFF) * a as u32 + db * ia) / 255)));
-                    }
-                }
-            }
-            mark_dirty(x as u32, y as u32, outw as u32, outh as u32);
-            return 0;
-        }
         for syi in 0..outh {
             let dy = y + syi;
             if dy < RT_CLIP_Y as i32 || dy >= (RT_CLIP_Y + RT_CLIP_H) as i32 {

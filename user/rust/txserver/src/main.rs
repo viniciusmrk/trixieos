@@ -31,8 +31,8 @@ const DOCK_H: i32 = 64;
 const TOPBAR_H: i32 = 24;
 const DOCK_N: usize = 4;
 const DRV_MAX: usize = 4;
-const CUR_W: i32 = 10;
-const CUR_H: i32 = 16;
+const CUR_W: i32 = 16;
+const CUR_H: i32 = 24;
 const CUR_BOX_W: usize = (CUR_W + 4) as usize;
 const CUR_BOX_H: usize = (CUR_H + 4) as usize;
 
@@ -432,7 +432,8 @@ fn cursor_restore_under(desk: &mut FxSurface, x: i32, y: i32) {
 // margem para caber a sombra.
 
 fn shadow_cfg_off() -> bool {
-    // Padrao: DESLIGADO. So' liga com "sombra=1" explicito no theme.cfg.
+    // Padrao: LIGADO (como macOS/Win11). So' desliga com "sombra=0"
+    // explicito no theme.cfg.
     unsafe {
         let mut buf = [0u8; 256];
         let n = sys_vfs_read(
@@ -440,15 +441,15 @@ fn shadow_cfg_off() -> bool {
             buf.as_mut_ptr(),
             255,
         );
-        if n <= 0 { return true; }
+        if n <= 0 { return false; }
         let n = n as usize;
-        let needle = b"sombra=1";
+        let needle = b"sombra=0";
         if n >= needle.len() {
             for i in 0..=(n - needle.len()) {
-                if &buf[i..i + needle.len()] == needle { return false; }
+                if &buf[i..i + needle.len()] == needle { return true; }
             }
         }
-        true
+        false
     }
 }
 
