@@ -2616,21 +2616,47 @@ fn draw_bmp_scaled(path: *const u8, x: i32, y: i32, dw: i32, dh: i32) -> i32 {
                 let o11 = ((y1 * cw as u32 + x1) * 4) as usize;
                 let (w00, w10, w01, w11) = ((256 - wx) * (256 - wy), wx * (256 - wy), (256 - wx) * wy, wx * wy);
                 let crgba = (*c).rgba;
-                let samp = |chn: usize| (crgba.add(o00 + chn).read() as u32 * w00 + crgba.add(o10 + chn).read() as u32 * w10 + crgba.add(o01 + chn).read() as u32 * w01 + crgba.add(o11 + chn).read() as u32 * w11) >> 16;
-                let (r, g, b, a) = (samp(0), samp(1), samp(2), samp(3));
+                // Bilinear interpolation with premultiplied alpha
+                // Premultiply R, G, B by alpha for each of the 4 neighbors before interpolating
+                let r00 = crgba.add(o00 + 0).read() as u32 * crgba.add(o00 + 3).read() as u32;
+                let g00 = crgba.add(o00 + 1).read() as u32 * crgba.add(o00 + 3).read() as u32;
+                let b00 = crgba.add(o00 + 2).read() as u32 * crgba.add(o00 + 3).read() as u32;
+                let a00 = crgba.add(o00 + 3).read() as u32;
+                let r10 = crgba.add(o10 + 0).read() as u32 * crgba.add(o10 + 3).read() as u32;
+                let g10 = crgba.add(o10 + 1).read() as u32 * crgba.add(o10 + 3).read() as u32;
+                let b10 = crgba.add(o10 + 2).read() as u32 * crgba.add(o10 + 3).read() as u32;
+                let a10 = crgba.add(o10 + 3).read() as u32;
+                let r01 = crgba.add(o01 + 0).read() as u32 * crgba.add(o01 + 3).read() as u32;
+                let g01 = crgba.add(o01 + 1).read() as u32 * crgba.add(o01 + 3).read() as u32;
+                let b01 = crgba.add(o01 + 2).read() as u32 * crgba.add(o01 + 3).read() as u32;
+                let a01 = crgba.add(o01 + 3).read() as u32;
+                let r11 = crgba.add(o11 + 0).read() as u32 * crgba.add(o11 + 3).read() as u32;
+                let g11 = crgba.add(o11 + 1).read() as u32 * crgba.add(o11 + 3).read() as u32;
+                let b11 = crgba.add(o11 + 2).read() as u32 * crgba.add(o11 + 3).read() as u32;
+                let a11 = crgba.add(o11 + 3).read() as u32;
+                // Weighted interpolation (16.16 fixed-point weights, sum to 65536)
+                let r = (r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11) >> 16;
+                let g = (g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11) >> 16;
+                let b = (b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11) >> 16;
+                let a = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11) >> 16;
                 if a == 0 {
                     continue;
                 }
-                let rgb = (r << 16) | (g << 8) | b;
+                // Premultiply RGB by interpolated alpha
+                let r_pm = r * a / 255;
+                let g_pm = g * a / 255;
+                let b_pm = b * a / 255;
+                let rgb = (r_pm << 16) | (g_pm << 8) | b_pm;
                 let dst = dst_line.add((dx as u32 * BPPB) as usize);
                 if a == 255 {
                     write_px(dst, pack(rgb));
                 } else {
                     let drgb = unpack_to_rgb(read_px(dst));
                     let (drc, dgc, dbc) = ((drgb >> 16) & 0xFF, (drgb >> 8) & 0xFF, drgb & 0xFF);
-                    let nr = (r * a + drc * (255 - a)) / 255;
-                    let ngc = (g * a + dgc * (255 - a)) / 255;
-                    let nbc = (b * a + dbc * (255 - a)) / 255;
+                    // Premultiplied alpha blending: result = src_pm + dst * (255 - src_a) / 255
+                    let nr = (r_pm * 255 + drc * (255 - a)) / 255;
+                    let ngc = (g_pm * 255 + dgc * (255 - a)) / 255;
+                    let nbc = (b_pm * 255 + dbc * (255 - a)) / 255;
                     write_px(dst, pack((nr << 16) | (ngc << 8) | nbc));
                 }
                 let _ = (&mut x0, &mut y0);
