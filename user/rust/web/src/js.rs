@@ -1,15 +1,27 @@
 
 //! Mini motor JS (subset) do Web.
 //! Suporta: literais number/string/bool/null/undefined, var/let/const,
-//! if/else (com else-if), while, for, break/continue, return,
-//! funcoes com parametros, recursao limitada, operadores
+//! if/else (com else-if), while, for, for-of, break/continue, return,
+//! ternario cond ? a : b (aninhado), throw/try-catch-finally,
+//! funcoes com parametros + funcoes como valor (callback),
+//! recursao limitada, operadores
 //! + - * / % ! && || == != === !== < > <= >= ++ -- += -=,
-//! Math.floor/abs/min/max/round, parseInt, String(),
-//! .length em strings, console.log, document.write,
+//! Math.floor/abs/min/max/round/ceil/random (LCG), parseInt, String(),
+//! JSON.parse/JSON.stringify (objetos/arrays/strings/nums/bools/null),
+//! metodos de array: push/pop/join/indexOf/forEach/map/filter,
+//! metodos de string: charAt/indexOf/upper|LowerCase/substring/slice/
+//! trim/replace/split, .length, console.log, document.write,
 //! localStorage.getItem/setItem, location.href.
 //! Sem GC real (arenas fixas), sem objetos/arrays completos.
 //! Cadeias em membros desconhecidos (ex.: el.style.display='none')
 //! sao consumidas e ignoradas (evita desalinhar o parser).
+//! LIMITACOES CONHECIDAS (motor de inteiros):
+//!  - Val::Num e i32: literais decimais sao truncados no parser (ex.: 1.5 -> 1);
+//!    logo Math.floor/ceil/round sao identidade para os valores que o motor
+//!    consegue representar, e Math.random() devolve inteiro em [0,1000)
+//!    (PRNG LCG, seed estatica) em vez de float em [0,1).
+//!  - JSON.parse trunca fracoes/exponentes por causa do Num i32; JSON
+//!    malformado devolve null em vez de lancar excecao.
 #![allow(dead_code)]
 
 const MAX_VARS: usize = 96;
@@ -25,7 +37,7 @@ const MAX_OBJS: usize = 8;
 const MAX_KEYS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Val { Undef, Null, Num(i32), Bool(bool), Str([u8;MAX_STR], u16), Arr(u16), Obj(u16) }
+pub enum Val { Undef, Null, Num(i32), Bool(bool), Str([u8;MAX_STR], u16), Arr(u16), Obj(u16), Func(u16) }
 
 #[derive(Clone, Copy)]
 struct JsArr { used: bool, len: usize, items: [Val; MAX_ARR_LEN] }
@@ -36,7 +48,7 @@ struct JsObj { used: bool, n: usize, keys: [[u8;24]; MAX_KEYS], kl: [u8; MAX_KEY
 const OBJ0: JsObj = JsObj { used: false, n: 0, keys: [[0;24]; MAX_KEYS], kl: [0; MAX_KEYS], vals: [Val::Undef; MAX_KEYS] };
 impl Val {
     pub fn num(&self)->i32{ match *self{Val::Num(n)=>n,Val::Bool(b)=>if b{1}else{0},_=>0} }
-    pub fn truthy(&self)->bool{ match *self{Val::Bool(b)=>b, Val::Num(n)=>n!=0, Val::Str(_,l)=>l>0, Val::Arr(_)=>true, Val::Obj(_)=>true, Val::Null|Val::Undef=>false} }
+    pub fn truthy(&self)->bool{ match *self{Val::Bool(b)=>b, Val::Num(n)=>n!=0, Val::Str(_,l)=>l>0, Val::Arr(_)=>true, Val::Obj(_)=>true, Val::Func(_)=>true, Val::Null|Val::Undef=>false} }
     fn is_str(&self)->bool{ matches!(*self, Val::Str(..)) }
     fn str_bytes(&self)->&[u8]{ match *self { Val::Str(ref b,l)=>&b[..l as usize], _=>&[] } }
     fn num_of(&self)->i32 {
@@ -73,6 +85,7 @@ impl Val {
             Val::Bool(false)=>{ let n5=5.min(out.len()); out[..n5].copy_from_slice(&b"false"[..n5]); n5 }
             Val::Null=>{ let n4=4.min(out.len()); out[..n4].copy_from_slice(&b"null"[..n4]); n4 }
             Val::Undef=>{ let n9=9.min(out.len()); out[..n9].copy_from_slice(&b"undefined"[..n9]); n9 }
+            Val::Func(_)=>{ let n8=8.min(out.len()); out[..n8].copy_from_slice(&b"function"[..n8]); n8 }
         }
     }
 }
@@ -101,6 +114,9 @@ pub struct Js {
     ret_val: Val,
     brk: bool,
     cont: bool,
+    exc: bool,
+    exc_val: Val,
+    rng: u64,
     pub out: [u8; 2048], pub out_len: usize,
     pub doc_write: [u8; 8192], pub doc_write_len: usize,
     pub storage: [Kv; 32],
@@ -114,6 +130,7 @@ impl Js {
             src:[0;MAX_SRC],src_len:0,pos:0,
             vars:[VAR0;MAX_VARS],funcs:[FN0;MAX_FUNCS],arrs:[ARR0;MAX_ARRS],objs:[OBJ0;MAX_OBJS],
             steps:0,call_depth:0,ret_set:false,ret_val:Val::Undef,brk:false,cont:false,
+            exc:false,exc_val:Val::Undef,rng:0x2545F4914F6CDD1D,
             out:[0;2048],out_len:0,
             doc_write:[0;8192],doc_write_len:0,
             storage:[KV0;32],nav:[0;256],nav_len:0,page_url:[0;256],page_url_len:0,
@@ -127,12 +144,24 @@ impl Js {
         self.src_len=n; self.pos=0;
         self.steps=MAX_STEPS;
         self.ret_set=false; self.brk=false; self.cont=false;
+        self.exc=false; self.exc_val=Val::Undef;
         while self.pos < self.src_len {
             self.skip_ws();
             if self.pos>=self.src_len { break; }
             if self.steps==0 { break; }
             self.stmt();
-            if self.ret_set || self.brk || self.cont { break; }
+            if self.ret_set || self.brk || self.cont || self.exc { break; }
+        }
+        // excecao nao capturada: reporta e encerra o script
+        if self.exc {
+            self.exc=false;
+            let ev=self.exc_val; self.exc_val=Val::Undef;
+            for &c in b"[KLOG] JS: Uncaught: " { self.out_push(c); }
+            let mut msgb=[0u8;MAX_STR]; let mut mn=0usize;
+            if let Val::Obj(oi)=ev { let mv=self.obj_get(oi,b"message"); mn=mv.to_str(&mut msgb); }
+            else { mn=ev.to_str(&mut msgb); }
+            for &c in &msgb[..mn] { self.out_push(c); }
+            self.out_push(b'\n');
         }
     }
 
@@ -161,6 +190,19 @@ impl Js {
         self.skip_ws();
         if self.pos+s.len()<=self.src_len && &self.src[self.pos..self.pos+s.len()]==s { self.pos+=s.len(); true } else { false }
     }
+    /// eat de palavra-chave: so casa se o proximo char nao for de identificador.
+    /// Evita que `do` engula `document`, `for` engula `format`, etc.
+    fn eat_kw(&mut self, s:&[u8])->bool{
+        self.skip_ws();
+        if self.pos+s.len()<=self.src_len && &self.src[self.pos..self.pos+s.len()]==s {
+            let n=self.pos+s.len();
+            let c=if n<self.src_len {self.src[n]} else {0};
+            if c.is_ascii_alphanumeric()||c==b'_'||c==b'$' { return false; }
+            self.pos+=s.len();
+            return true;
+        }
+        false
+    }
     /// eat sem pular espacos (para tokens colados)
     fn eat_raw(&mut self, s:&[u8])->bool{
         if self.pos+s.len()<=self.src_len && &self.src[self.pos..self.pos+s.len()]==s { self.pos+=s.len(); true } else { false }
@@ -179,10 +221,10 @@ impl Js {
     /// Pula um bloco `{...}` ou um comando simples (respeitando if/else etc).
     fn skip_stmt(&mut self){
         self.skip_ws();
-        if self.eat(b"if") { self.skip_paren(); self.skip_stmt(); if self.eat(b"else") { self.skip_stmt(); } return; }
-        if self.eat(b"while") || self.eat(b"for") { self.skip_paren(); self.skip_stmt(); return; }
-        if self.eat(b"do") { self.skip_stmt(); let _=self.eat(b"while"); self.skip_paren(); let _=self.eat(b";"); return; }
-        if self.eat(b"function") { self.skip_ws(); let _=self.ident(); self.skip_paren(); self.skip_stmt(); return; }
+        if self.eat_kw(b"if") { self.skip_paren(); self.skip_stmt(); if self.eat_kw(b"else") { self.skip_stmt(); } return; }
+        if self.eat_kw(b"while") || self.eat_kw(b"for") { self.skip_paren(); self.skip_stmt(); return; }
+        if self.eat_kw(b"do") { self.skip_stmt(); let _=self.eat_kw(b"while"); self.skip_paren(); let _=self.eat(b";"); return; }
+        if self.eat_kw(b"function") { self.skip_ws(); let _=self.ident(); self.skip_paren(); self.skip_stmt(); return; }
         self.skip_ws();
         if self.peek()==b'{' {
             let mut d=0i32;
@@ -213,7 +255,7 @@ impl Js {
         if self.steps==0 { self.pos=self.src_len; return; }
         self.steps-=1;
 
-        if self.eat(b"var")||self.eat(b"let")||self.eat(b"const"){
+        if self.eat_kw(b"var")||self.eat_kw(b"let")||self.eat_kw(b"const"){
             loop {
                 self.skip_ws();
                 let (name,n)=self.ident();
@@ -228,28 +270,28 @@ impl Js {
             let _=self.eat_raw(b";");
             return;
         }
-        if self.eat(b"return"){
+        if self.eat_kw(b"return"){
             self.skip_ws();
             let v = if self.peek()==b';' || self.peek()==b'}' || self.pos>=self.src_len { Val::Undef } else { self.expr() };
             let _=self.eat_raw(b";");
             self.ret_set=true; self.ret_val=v;
             return;
         }
-        if self.eat(b"break"){ let _=self.eat_raw(b";"); self.brk=true; return; }
-        if self.eat(b"continue"){ let _=self.eat_raw(b";"); self.cont=true; return; }
-        if self.eat(b"if"){
+        if self.eat_kw(b"break"){ let _=self.eat_raw(b";"); self.brk=true; return; }
+        if self.eat_kw(b"continue"){ let _=self.eat_raw(b";"); self.cont=true; return; }
+        if self.eat_kw(b"if"){
             self.skip_ws();
             let cond = if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { Val::Undef };
             if cond.truthy() {
                 self.exec_block();
-                if self.eat(b"else") { self.skip_stmt(); }
+                if self.eat_kw(b"else") { self.skip_stmt(); }
             } else {
                 self.skip_stmt();
-                if self.eat(b"else") { self.exec_block(); }
+                if self.eat_kw(b"else") { self.exec_block(); }
             }
             return;
         }
-        if self.eat(b"while"){
+        if self.eat_kw(b"while"){
             self.skip_ws();
             let cond_start = self.pos;
             let mut iters = 0u32;
@@ -264,7 +306,7 @@ impl Js {
                 self.exec_block();
                 if self.brk { self.brk=false; break; }
                 if self.cont { self.cont=false; }
-                if self.ret_set { break; }
+                if self.ret_set || self.exc { break; }
                 self.pos = block_start; // reexecuta o corpo
                 // encontra fim do bloco para nao reexecutar em loop infinito se corpo vazio
                 let _ = 0;
@@ -278,18 +320,18 @@ impl Js {
             self.skip_stmt();
             return;
         }
-        if self.eat(b"for"){
+        if self.eat_kw(b"for"){
             self.skip_ws();
             if self.peek()!=b'(' { return; }
             // for (var x of array) ?
             let save_for = self.pos;
             self.pos+=1;
             self.skip_ws();
-            let _ = self.eat(b"var") || self.eat(b"let") || self.eat(b"const");
+            let _ = self.eat_kw(b"var") || self.eat_kw(b"let") || self.eat_kw(b"const");
             self.skip_ws();
             let (vn, vl) = self.ident();
             self.skip_ws();
-            if vl > 0 && self.eat(b"of") {
+            if vl > 0 && self.eat_kw(b"of") {
                 let arrv = self.assign();
                 self.skip_ws();
                 if self.peek()==b')' { self.pos+=1; }
@@ -298,7 +340,7 @@ impl Js {
                     let len = self.arrs[ai as usize].len;
                     let mut k = 0usize;
                     while k < len {
-                        if self.steps==0 || self.ret_set { break; }
+                        if self.steps==0 || self.ret_set || self.exc { break; }
                         self.steps = self.steps.saturating_sub(1);
                         let v = self.arrs[ai as usize].items[k];
                         self.set_var(&vn[..vl], v);
@@ -306,6 +348,7 @@ impl Js {
                         self.exec_block();
                         if self.brk { self.brk=false; break; }
                         if self.cont { self.cont=false; }
+                        if self.exc { break; }
                         k += 1;
                     }
                 }
@@ -351,7 +394,7 @@ impl Js {
                 self.exec_block();
                 if self.brk { self.brk=false; break; }
                 if self.cont { self.cont=false; }
-                if self.ret_set { break; }
+                if self.ret_set || self.exc { break; }
                 // update
                 self.pos = upd_start;
                 if upd_start < upd_end {
@@ -363,7 +406,7 @@ impl Js {
             self.skip_stmt();
             return;
         }
-        if self.eat(b"function"){
+        if self.eat_kw(b"function"){
             self.skip_ws();
             let (name,n)=self.ident();
             let mut params=[[0u8;24];4]; let mut param_lens=[0u8;4]; let mut param_n=0u8;
@@ -379,7 +422,7 @@ impl Js {
             return;
         }
         // do { } while(...)
-        if self.eat(b"do"){
+        if self.eat_kw(b"do"){
             let body_start=self.pos;
             let mut iters=0u32;
             loop {
@@ -389,8 +432,8 @@ impl Js {
                 self.exec_block();
                 if self.brk { self.brk=false; break; }
                 if self.cont { self.cont=false; }
-                if self.ret_set { break; }
-                let _=self.eat(b"while");
+                if self.ret_set || self.exc { break; }
+                let _=self.eat_kw(b"while");
                 self.skip_ws();
                 let cond = if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { Val::Undef };
                 if !cond.truthy() { break; }
@@ -399,7 +442,7 @@ impl Js {
             let _=self.eat_raw(b";");
             return;
         }
-        if self.eat(b"switch"){
+        if self.eat_kw(b"switch"){
             self.skip_ws();
             let sv = if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { Val::Undef };
             self.skip_ws();
@@ -411,14 +454,14 @@ impl Js {
                     if self.pos>=self.src_len { break; }
                     if self.peek()==b'}' { self.pos+=1; break; }
                     if self.steps==0 { self.skip_to_block_end(); break; }
-                    if self.eat(b"case"){
+                    if self.eat_kw(b"case"){
                         let cv=self.assign();
                         self.skip_ws();
                         if self.peek()==b':' { self.pos+=1; }
                         if !matched && self.vals_eq(sv,cv,true) { matched=true; }
                         continue;
                     }
-                    if self.eat(b"default"){
+                    if self.eat_kw(b"default"){
                         self.skip_ws();
                         if self.peek()==b':' { self.pos+=1; }
                         if !matched { matched=true; }
@@ -427,7 +470,7 @@ impl Js {
                     if matched {
                         self.stmt();
                         if self.brk { self.brk=false; self.skip_to_block_end(); break; }
-                        if self.ret_set { self.skip_to_block_end(); break; }
+                        if self.ret_set || self.exc { self.skip_to_block_end(); break; }
                     } else {
                         self.skip_stmt();
                     }
@@ -435,20 +478,30 @@ impl Js {
             }
             return;
         }
-        if self.eat(b"try"){
+        if self.eat_kw(b"try"){
             self.exec_block();
-            if self.eat(b"catch"){
+            let mut had_exc=false; let mut caught=Val::Undef;
+            if self.exc { had_exc=true; caught=self.exc_val; self.exc=false; self.exc_val=Val::Undef; }
+            if self.eat_kw(b"catch"){
                 self.skip_ws();
-                if self.peek()==b'(' { self.skip_paren(); }
-                if !self.ret_set { self.exec_block(); }
+                if self.peek()==b'(' {
+                    self.pos+=1;
+                    let (en,el)=self.ident();
+                    if el>0 && had_exc { self.set_var(&en[..el], caught); }
+                    self.skip_ws();
+                    if self.peek()==b')'{self.pos+=1;}
+                }
+                if had_exc { self.exec_block(); } // pode relancar: propaga
                 else { self.skip_stmt(); }
             }
-            if self.eat(b"finally"){ if !self.ret_set { self.exec_block(); } else { self.skip_stmt(); } }
+            if self.eat_kw(b"finally"){ if !self.ret_set && !self.exc { self.exec_block(); } else { self.skip_stmt(); } }
             return;
         }
-        if self.eat(b"throw"){
-            while self.pos<self.src_len && self.src[self.pos]!=b';' && self.src[self.pos]!=b'\n' { self.pos+=1; }
+        if self.eat_kw(b"throw"){
+            self.skip_ws();
+            let v = if self.pos<self.src_len && self.peek()!=b';' && self.peek()!=b'}' { self.expr() } else { Val::Undef };
             let _=self.eat_raw(b";");
+            self.exc=true; self.exc_val=v;
             return;
         }
         if self.peek()==b'{' {
@@ -469,7 +522,7 @@ impl Js {
                 self.skip_ws();
                 if self.pos>=self.src_len { break; }
                 if self.peek()==b'}' { self.pos+=1; break; }
-                if self.ret_set || self.brk || self.cont { self.skip_to_block_end(); break; }
+                if self.ret_set || self.brk || self.cont || self.exc { self.skip_to_block_end(); break; }
                 if self.steps==0 { self.skip_to_block_end(); break; }
                 self.stmt();
             }
@@ -561,14 +614,31 @@ impl Js {
     }
 
     fn or_(&mut self)->Val {
-        let mut v=self.and_();
+        let mut v=self.ternary_();
         loop {
             self.skip_ws();
             if self.peek()==b'|' && self.peek_at(1)==b'|' {
                 self.pos+=2;
-                let r=self.and_();
+                let r=self.ternary_();
                 v=Val::Bool(v.truthy()||r.truthy());
             } else { break; }
+        }
+        v
+    }
+    /// Ternario `cond ? a : b` (associativa a direita, pode aninhar).
+    /// Nao conflita com `??`/`??=` nem com optional chaining `?.`
+    /// (nao suportados; guardamos para nao consumir mal o token).
+    fn ternary_(&mut self)->Val {
+        let v=self.and_();
+        self.skip_ws();
+        let c=self.peek(); let n1=self.peek_at(1);
+        if c==b'?' && n1!=b'?' && n1!=b'=' && n1!=b'.' {
+            self.pos+=1;
+            let a=self.ternary_();
+            self.skip_ws();
+            if self.peek()==b':' { self.pos+=1; }
+            let b=self.ternary_();
+            return if v.truthy() { a } else { b };
         }
         v
     }
@@ -779,19 +849,22 @@ impl Js {
                 continue;
             }
             if self.peek()==b'(' {
-                // chamada em valor nao-ident (raro): consome args
+                // chamada em valor nao-ident: funcao como valor (IIFE/callback) ou consome args
                 self.pos+=1;
+                let mut args=[Val::Undef;4]; let mut an=0usize;
                 loop {
                     self.skip_ws();
                     if self.peek()==b')' { self.pos+=1; break; }
                     if self.pos>=self.src_len { break; }
-                    let _=self.assign();
+                    let a=self.assign();
+                    if an<4 { args[an]=a; an+=1; }
                     self.skip_ws();
                     if self.peek()==b',' { self.pos+=1; continue; }
                     if self.peek()==b')' { self.pos+=1; break; }
                     break;
                 }
-                v=Val::Undef;
+                if let Val::Func(fi)=v { v=self.call_func(fi as usize, &args[..an]); }
+                else { v=Val::Undef; }
                 continue;
             }
             break;
@@ -880,6 +953,27 @@ impl Js {
                 if a.len>0 { a.len-=1; let v=a.items[a.len]; return v; }
                 return Val::Undef;
             }
+            // forEach/map/filter com callback (Val::Func)
+            if m==b"forEach"||m==b"map"||m==b"filter" {
+                let fi = if let Some(Val::Func(f))=args.first() { *f as usize } else { return Val::Undef };
+                let out = if m==b"forEach" { None } else { match self.arr_new() { Val::Arr(x)=>Some(x), _=>None } };
+                let mut k=0usize;
+                loop {
+                    if self.steps==0 || self.ret_set || self.exc { break; }
+                    let len=self.arrs[ai as usize].len;
+                    if k>=len { break; }
+                    self.steps=self.steps.saturating_sub(1);
+                    let item=self.arrs[ai as usize].items[k];
+                    let r=self.call_func(fi, &[item, Val::Num(k as i32), Val::Arr(ai)]);
+                    if self.exc { break; }
+                    if let Some(oi)=out {
+                        if m==b"map" { self.arr_push(oi, r); }
+                        else if r.truthy() { self.arr_push(oi, item); }
+                    }
+                    k+=1;
+                }
+                return match out { Some(oi)=>Val::Arr(oi), None=>Val::Undef };
+            }
         }
         // metodos de string
         if recv.is_str() {
@@ -916,7 +1010,45 @@ impl Js {
                 nb[..n].copy_from_slice(&sb[a2..b2]);
                 return Val::Str(nb,n as u16);
             }
-            if m==b"split" { return Val::Undef; }
+            if m==b"split" {
+                // split(sep[, limit]): sep vazio -> divide em caracteres.
+                // limit>0: no maximo `limit` partes (ultima contem o resto).
+                let limit = if args.len()>1 { args[1].num() } else { -1 };
+                let a=self.arr_new();
+                let ai = match a { Val::Arr(x)=>x, _=>return a };
+                let mut sep_b=[0u8;MAX_STR];
+                let sep_l = if !args.is_empty() { args[0].to_str(&mut sep_b) } else { 0 };
+                if sep_l==0 {
+                    for i in 0..sl { let mut nb=[0u8;MAX_STR]; nb[0]=sb[i]; self.arr_push(ai, Val::Str(nb,1)); }
+                    return a;
+                }
+                let sep=&sep_b[..sep_l];
+                let mut start=0usize; let mut parts=0i32;
+                loop {
+                    if limit>0 && parts>=limit-1 { break; }
+                    let mut found=None;
+                    let mut i=start;
+                    while i+sep_l<=sl {
+                        if &sb[i..i+sep_l]==sep { found=Some(i); break; }
+                        i+=1;
+                    }
+                    match found {
+                        Some(idx) => {
+                            let mut nb=[0u8;MAX_STR];
+                            nb[..idx-start].copy_from_slice(&sb[start..idx]);
+                            self.arr_push(ai, Val::Str(nb,(idx-start) as u16));
+                            parts+=1;
+                            start=idx+sep_l;
+                        }
+                        None => break,
+                    }
+                }
+                let mut nb=[0u8;MAX_STR];
+                let n=sl-start;
+                nb[..n].copy_from_slice(&sb[start..sl]);
+                self.arr_push(ai, Val::Str(nb,n as u16));
+                return a;
+            }
             if m==b"trim" {
                 let mut a=0usize; let mut b=sl;
                 while a<b && (sb[a]==b' '||sb[a]==b'\n'||sb[a]==b'\t'||sb[a]==b'\r'){a+=1;}
@@ -1062,14 +1194,41 @@ impl Js {
             let (name,n)=self.ident();
             let mut id=[0u8;32]; id[..n].copy_from_slice(&name[..n]);
             let kw=&id[..n];
+            // expressao de funcao (callback): function nome?(params) { corpo }
+            // vira Val::Func (slot anonimo; reusado se a mesma posicao no fonte)
+            if kw==b"function" {
+                self.skip_ws();
+                let _fname=self.ident(); // nome opcional, ignorado
+                self.skip_paren();       // parametros
+                let bs=self.pos;
+                let be=self.find_block_end(bs);
+                let mut params=[[0u8;24];4]; let mut pls=[0u8;4]; let mut pn=0u8;
+                let r=self.def_anon(bs,be,&mut params,&mut pls,&mut pn);
+                self.pos=be;
+                return match r { Some(i)=>Val::Func(i), None=>Val::Undef };
+            }
             if kw==b"true" {return Val::Bool(true);}
             if kw==b"false" {return Val::Bool(false);}
             if kw==b"null" {return Val::Null;}
             if kw==b"undefined" {return Val::Undef;}
             if kw==b"new" {
+                self.skip_ws(); // ident() nao pula espacos: "new Error(...)" tem espaco
                 let (ctor,cl)=self.ident();
                 if cl>0 {
                     self.skip_ws();
+                    if cl==5 && &ctor[..5]==b"Error" {
+                        // new Error(msg): objeto com name/message (para try/catch).
+                        // Atencao: parsear os args ANTES do skip_paren generico.
+                        let mut msg=Val::Undef;
+                        if self.peek()==b'(' { self.pos+=1; if self.peek()!=b')' { msg=self.assign(); } self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        let o=self.obj_new();
+                        if let Val::Obj(oi)=o {
+                            let mut nb=[0u8;MAX_STR]; nb[..5].copy_from_slice(b"Error");
+                            self.obj_set(oi,b"name",Val::Str(nb,5));
+                            self.obj_set(oi,b"message",msg);
+                        }
+                        return o;
+                    }
                     if self.peek()==b'(' { self.skip_paren(); }
                     if cl==5 && &ctor[..5]==b"Array" { return self.arr_new(); }
                     if cl==6 && &ctor[..6]==b"Object" { return self.dom_stub(); }
@@ -1079,7 +1238,7 @@ impl Js {
             if kw==b"typeof" {
                 self.skip_ws();
                 let name2= if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { self.unary() };
-                let t: &[u8] = match name2 { Val::Num(_)=>b"number", Val::Str(..)=>b"string", Val::Bool(_)=>b"boolean", Val::Null=>b"object", Val::Arr(_)=>b"object", Val::Obj(_)=>b"object", Val::Undef=>b"undefined" };
+                let t: &[u8] = match name2 { Val::Num(_)=>b"number", Val::Str(..)=>b"string", Val::Bool(_)=>b"boolean", Val::Null=>b"object", Val::Arr(_)=>b"object", Val::Obj(_)=>b"object", Val::Func(_)=>b"function", Val::Undef=>b"undefined" };
                 let mut b=[0u8;MAX_STR]; b[..t.len()].copy_from_slice(t);
                 return Val::Str(b,t.len() as u16);
             }
@@ -1277,8 +1436,15 @@ impl Js {
                         self.skip_ws();
                         while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
                         if self.peek()==b')' { self.pos+=1; }
-                        if ml==5 && &m[..5]==b"parse" { return self.dom_stub(); }
-                        if ml==9 && &m[..9]==b"stringify" { return Val::Str([0;MAX_STR],0); }
+                        if ml==5 && &m[..5]==b"parse" {
+                            let mut sb=[0u8;MAX_STR]; let n=a.to_str(&mut sb);
+                            return self.json_parse(&sb[..n]);
+                        }
+                        if ml==9 && &m[..9]==b"stringify" {
+                            let mut sb=[0u8;MAX_STR];
+                            let n=self.json_str(a,&mut sb,0);
+                            return Val::Str(sb,n as u16);
+                        }
                         return a;
                     }
                     self.pos=save;
@@ -1315,19 +1481,26 @@ impl Js {
                         // pode haver mais args: consome
                         while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
                         if self.peek()==b')' { self.pos+=1; }
+                        // Num e i32 (motor de inteiros): floor/ceil/round sao
+                        // identidade; decimais sao truncados no parser de numero
+                        // (ver limitacoes no header do modulo).
                         let r = match m[..ml].as_ref() {
-                            b"floor" => Val::Num(a.num() - ((a.num() % 1 + 1) % 1)),
+                            b"floor" => Val::Num(a.num()),
                             b"ceil"  => Val::Num(a.num()),
                             b"round" => Val::Num(a.num()),
                             b"abs"   => Val::Num(a.num().abs()),
                             b"min"   => Val::Num(a.num().min(b.num())),
                             b"max"   => Val::Num(a.num().max(b.num())),
-                            b"random"=> Val::Num(0),
+                            b"random"=> {
+                                // PRNG LCG 64 bits (constantes classicos Knuth),
+                                // seed estatica; devolve inteiro em [0,1000).
+                                self.rng=self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                Val::Num(((self.rng>>33)%1000) as i32)
+                            }
                             b"sqrt"  => { let x=a.num(); let mut r=0; if x>0 { while (r+1)*(r+1)<=x { r+=1; } } Val::Num(r) },
                             b"floor2"=> Val::Num(a.num()),
                             _=>Val::Undef,
                         };
-                        // floor real para negativos/decimais vem do parser de numero
                         return r;
                     }
                 }
@@ -1366,21 +1539,37 @@ impl Js {
                     if self.peek()==b')' { self.pos+=1; break; }
                     break;
                 }
+                // variavel guardando funcao?
+                let vv=self.get_var(&id[..n]);
+                if let Val::Func(fi)=vv { return self.call_func(fi as usize, &args[..an]); }
                 return self.call_user(&id[..n], &args[..an]);
             }
-            return self.get_var(&id[..n]);
+            let vv=self.get_var(&id[..n]);
+            if !matches!(vv, Val::Undef) { return vv; }
+            // referencia de funcao como valor: arr.map(nomeDaFuncao)
+            for i in 0..MAX_FUNCS {
+                let f=&self.funcs[i];
+                if f.used && f.name_len as usize==n && &f.name[..n]==&id[..n] { return Val::Func(i as u16); }
+            }
+            return Val::Undef;
         }
         self.pos+=1;
         Val::Undef
     }
 
     fn call_user(&mut self, name:&[u8], args:&[Val])->Val {
-        let mut fi: Option<usize> = None;
         for i in 0..MAX_FUNCS {
             let f=&self.funcs[i];
-            if f.used && f.name_len as usize==name.len() && &f.name[..name.len()]==name { fi=Some(i); break; }
+            if f.used && f.name_len as usize==name.len() && &f.name[..name.len()]==name {
+                return self.call_func(i, args);
+            }
         }
-        let fi = match fi { Some(i)=>i, None=>return Val::Undef };
+        Val::Undef
+    }
+    /// Chama a funcao do slot `fi` (nome ou anonima). Excecao (`self.exc`)
+    /// propagada: o chamador (try/loops/run) decide o que fazer.
+    fn call_func(&mut self, fi:usize, args:&[Val])->Val {
+        if !self.funcs[fi].used { return Val::Undef; }
         if self.call_depth >= MAX_CALL_DEPTH { return Val::Undef; }
         let body_start=self.funcs[fi].body_start; let body_end=self.funcs[fi].body_end;
         let pn=self.funcs[fi].param_n as usize;
@@ -1433,7 +1622,46 @@ impl Js {
         }
     }
     fn def_func(&mut self, name:&[u8], start:usize, end:usize, params:&mut [[u8;24];4], param_lens:&mut [u8;4], param_n:&mut u8){
-        // parametros: entre '(' no inicio do corpo-1 e ')'
+        self.parse_func_params(start, end, params, param_lens, param_n);
+        for f in self.funcs.iter_mut(){
+            if f.used && f.name_len as usize==name.len() && &f.name[..name.len()]==name {
+                f.body_start=start; f.body_end=end; f.params=*params; f.param_lens=*param_lens; f.param_n=*param_n; return;
+            }
+        }
+        for f in self.funcs.iter_mut(){
+            if !f.used {
+                f.used=true;
+                let n=name.len().min(32);
+                f.name[..n].copy_from_slice(&name[..n]);
+                f.name_len=n as u8;
+                f.body_start=start; f.body_end=end;
+                f.params=*params; f.param_lens=*param_lens; f.param_n=*param_n;
+                return;
+            }
+        }
+    }
+    /// Funcao anonima (expressao `function(...){...}`): sempre aloc/pega um
+    /// slot proprio; reusa o slot se a mesma posicao no fonte ja foi definida
+    /// (evita esgotar MAX_FUNCS em loops).
+    fn def_anon(&mut self, start:usize, end:usize, params:&mut [[u8;24];4], param_lens:&mut [u8;4], param_n:&mut u8)->Option<u16>{
+        for i in 0..MAX_FUNCS {
+            let f=&self.funcs[i];
+            if f.used && f.name_len==0 && f.body_start==start && f.body_end==end { return Some(i as u16); }
+        }
+        self.parse_func_params(start, end, params, param_lens, param_n);
+        for i in 0..MAX_FUNCS {
+            if !self.funcs[i].used {
+                self.funcs[i]=FN0;
+                self.funcs[i].used=true;
+                self.funcs[i].body_start=start; self.funcs[i].body_end=end;
+                self.funcs[i].params=*params; self.funcs[i].param_lens=*param_lens; self.funcs[i].param_n=*param_n;
+                return Some(i as u16);
+            }
+        }
+        None
+    }
+    /// Parametros: entre '(' antes do inicio do corpo e ')'
+    fn parse_func_params(&mut self, start:usize, end:usize, params:&mut [[u8;24];4], param_lens:&mut [u8;4], param_n:&mut u8){
         *param_n=0;
         let mut p=start;
         // volta para o '(' mais proximo antes de start
@@ -1456,21 +1684,131 @@ impl Js {
                 if i<end && self.src[i]==b',' { i+=1; }
             }
         }
-        for f in self.funcs.iter_mut(){
-            if f.used && f.name_len as usize==name.len() && &f.name[..name.len()]==name {
-                f.body_start=start; f.body_end=end; f.params=*params; f.param_lens=*param_lens; f.param_n=*param_n; return;
+    }
+
+    // ---------- JSON ----------
+    /// Serializa `v` como JSON em `out` (profundidade max 4; sem floats).
+    fn json_str(&self, v:Val, out:&mut [u8], depth:u32)->usize {
+        if depth>4 || out.is_empty() { return 0; }
+        match v {
+            Val::Null|Val::Undef|Val::Func(_) => { let s=&b"null"[..]; out[..s.len()].copy_from_slice(s); s.len() }
+            Val::Bool(true) => { let s=&b"true"[..]; out[..s.len()].copy_from_slice(s); s.len() }
+            Val::Bool(false)=> { let s=&b"false"[..]; out[..s.len()].copy_from_slice(s); s.len() }
+            Val::Num(x) => {
+                let mut buf=[0u8;16]; let mut i=16; let mut m=x; let neg=m<0; if neg{m=-m;}
+                if m==0{i-=1;buf[i]=b'0';}
+                while m>0{i-=1;buf[i]=b'0'+(m%10) as u8; m/=10;}
+                if neg{i-=1;buf[i]=b'-';}
+                let l=16-i; out[..l].copy_from_slice(&buf[i..]); l
+            }
+            Val::Str(_,_) => json_str_quoted(v.str_bytes(), out),
+            Val::Arr(ai)=>{
+                let a=&self.arrs[ai as usize];
+                let cap=out.len();
+                out[0]=b'['; let mut n=1usize;
+                for k in 0..a.len {
+                    if n>=cap { break; }
+                    if k>0 { out[n]=b','; n+=1; }
+                    let w=self.json_str(a.items[k], &mut out[n..], depth+1);
+                    n+=w;
+                }
+                if n<cap { out[n]=b']'; n+=1; }
+                n
+            }
+            Val::Obj(oi)=>{
+                let o=&self.objs[oi as usize];
+                let cap=out.len();
+                out[0]=b'{'; let mut n=1usize;
+                for k in 0..o.n {
+                    if n>=cap { break; }
+                    if k>0 { out[n]=b','; n+=1; }
+                    let kl=o.kl[k] as usize;
+                    let w=json_str_quoted(&o.keys[k][..kl], &mut out[n..]);
+                    n+=w;
+                    if n>=cap { break; }
+                    out[n]=b':'; n+=1;
+                    if n>=cap { break; }
+                    let w2=self.json_str(o.vals[k], &mut out[n..], depth+1);
+                    n+=w2;
+                }
+                if n<cap { out[n]=b'}'; n+=1; }
+                n
             }
         }
-        for f in self.funcs.iter_mut(){
-            if !f.used {
-                f.used=true;
-                let n=name.len().min(32);
-                f.name[..n].copy_from_slice(&name[..n]);
-                f.name_len=n as u8;
-                f.body_start=start; f.body_end=end;
-                f.params=*params; f.param_lens=*param_lens; f.param_n=*param_n;
-                return;
+    }
+    /// Parse de JSON simples (objetos/arrays/strings/nums/bools/null).
+    /// Malformado -> null. Fracoes/exponentes truncados (Num e i32).
+    fn json_parse(&mut self, src:&[u8])->Val {
+        let mut p=0usize;
+        self.json_value(src,&mut p,0)
+    }
+    fn json_value(&mut self, src:&[u8], p:&mut usize, depth:u32)->Val {
+        if depth>4 { return Val::Null; }
+        json_skip_ws(src,p);
+        if *p>=src.len() { return Val::Null; }
+        match src[*p] {
+            b'{' => {
+                *p+=1;
+                let o=self.obj_new();
+                let oi=match o { Val::Obj(i)=>i, _=>return Val::Null };
+                loop {
+                    json_skip_ws(src,p);
+                    if *p>=src.len() { break; }
+                    if src[*p]==b'}' { *p+=1; break; }
+                    // chave: string ou identificador
+                    let key= if src[*p]==b'"' { js_json_string(src,p) } else {
+                        let mut kb=[0u8;MAX_STR]; let mut kn=0usize;
+                        while *p<src.len() && (src[*p].is_ascii_alphanumeric()||src[*p]==b'_'||src[*p]==b'$') { if kn<24 { kb[kn]=src[*p]; } kn+=1; *p+=1; }
+                        if kn>24 { kn=24; }
+                        Val::Str(kb,kn as u16)
+                    };
+                    json_skip_ws(src,p);
+                    if *p<src.len() && src[*p]==b':' { *p+=1; }
+                    let v=self.json_value(src,p,depth+1);
+                    if key.is_str() { self.obj_set(oi, key.str_bytes(), v); }
+                    json_skip_ws(src,p);
+                    if *p<src.len() && src[*p]==b',' { *p+=1; continue; }
+                    if *p<src.len() && src[*p]==b'}' { *p+=1; break; }
+                    break;
+                }
+                o
             }
+            b'[' => {
+                *p+=1;
+                let a=self.arr_new();
+                let ai=match a { Val::Arr(i)=>i, _=>return Val::Null };
+                loop {
+                    json_skip_ws(src,p);
+                    if *p>=src.len() { break; }
+                    if src[*p]==b']' { *p+=1; break; }
+                    let v=self.json_value(src,p,depth+1);
+                    self.arr_push(ai,v);
+                    json_skip_ws(src,p);
+                    if *p<src.len() && src[*p]==b',' { *p+=1; continue; }
+                    if *p<src.len() && src[*p]==b']' { *p+=1; break; }
+                    break;
+                }
+                a
+            }
+            b'"' => js_json_string(src,p),
+            b'-'|b'0'..=b'9' => {
+                let mut neg=false;
+                if src[*p]==b'-' { neg=true; *p+=1; }
+                let mut n:i64=0;
+                while *p<src.len() && src[*p].is_ascii_digit() { n=n.saturating_mul(10).saturating_add((src[*p]-b'0') as i64); *p+=1; }
+                // fracao: truncada (motor de inteiros)
+                if *p<src.len() && src[*p]==b'.' { *p+=1; while *p<src.len() && src[*p].is_ascii_digit() { *p+=1; } }
+                // expoente: ignorado
+                if *p<src.len() && (src[*p]==b'e'||src[*p]==b'E') { *p+=1; if *p<src.len() && (src[*p]==b'+'||src[*p]==b'-') { *p+=1; } while *p<src.len() && src[*p].is_ascii_digit() { *p+=1; } }
+                let mut v=n;
+                if v>i32::MAX as i64 { v=i32::MAX as i64; }
+                if neg { v=-v; }
+                Val::Num(v as i32)
+            }
+            b't' => { if *p+4<=src.len() && &src[*p..*p+4]==b"true" { *p+=4; Val::Bool(true) } else { *p+=1; Val::Null } }
+            b'f' => { if *p+5<=src.len() && &src[*p..*p+5]==b"false" { *p+=5; Val::Bool(false) } else { *p+=1; Val::Null } }
+            b'n' => { if *p+4<=src.len() && &src[*p..*p+4]==b"null" { *p+=4; Val::Null } else { *p+=1; Val::Null } }
+            _ => { *p+=1; Val::Null }
         }
     }
 
@@ -1529,6 +1867,62 @@ impl Js {
 }
 
 fn unreachable_str() -> [u8;MAX_STR] { [0u8;MAX_STR] }
+
+fn json_skip_ws(src:&[u8], p:&mut usize){
+    while *p<src.len() && (src[*p]==b' '||src[*p]==b'\t'||src[*p]==b'\n'||src[*p]==b'\r') { *p+=1; }
+}
+fn json_hex_nibble(d:u8)->u8 { if d<10 { b'0'+d } else { b'a'+d-10 } }
+/// Escreve `src` como string JSON (entre aspas, com escapes) em `out`.
+/// Devolve quantos bytes escreveu (trunca no limite de `out`).
+fn json_str_quoted(src:&[u8], out:&mut [u8])->usize {
+    let cap=out.len();
+    if cap==0 { return 0; }
+    let mut n=0usize;
+    out[0]=b'"'; n=1;
+    for &c in src {
+        if n+6>cap { break; } // cada escape no maximo ocupa 6 bytes (\u00XX)
+        match c {
+            b'"'  => { out[n]=b'\\'; out[n+1]=b'"';  n+=2; }
+            b'\\' => { out[n]=b'\\'; out[n+1]=b'\\'; n+=2; }
+            b'\n' => { out[n]=b'\\'; out[n+1]=b'n';  n+=2; }
+            b'\r' => { out[n]=b'\\'; out[n+1]=b'r';  n+=2; }
+            b'\t' => { out[n]=b'\\'; out[n+1]=b't';  n+=2; }
+            c if c<0x20 => { out[n]=b'\\'; out[n+1]=b'u'; out[n+2]=b'0'; out[n+3]=b'0'; out[n+4]=json_hex_nibble(c>>4); out[n+5]=json_hex_nibble(c&15); n+=6; }
+            _ => { out[n]=c; n+=1; }
+        }
+    }
+    if n<cap { out[n]=b'"'; n+=1; }
+    n
+}
+/// Le uma string JSON (assume src[*p]==b'"'); devolve Val::Str com escapes
+/// resolvidos (\n \t \r \b \/ \" \\ \uXXXX -> ASCII; fora do ASCII vira '?').
+fn js_json_string(src:&[u8], p:&mut usize)->Val {
+    *p+=1; // aspas
+    let mut b=[0u8;MAX_STR]; let mut n=0usize;
+    while *p<src.len() {
+        let c=src[*p]; *p+=1;
+        if c==b'"' { break; }
+        let mut r=c;
+        if c==b'\\' && *p<src.len() {
+            let e=src[*p]; *p+=1;
+            if e==b'u' {
+                let mut cp:u32=0;
+                for _ in 0..4 {
+                    if *p<src.len() {
+                        let h=src[*p]; *p+=1;
+                        let d=(h as char).to_digit(16).unwrap_or(0);
+                        cp=cp*16+d;
+                    }
+                }
+                r=if cp<0x80 { cp as u8 } else { b'?' };
+            } else {
+                r=match e { b'n'=>b'\n', b't'=>b'\t', b'r'=>b'\r', b'b'=>8, b'f'=>12, _=>e };
+            }
+        }
+        if n<MAX_STR { b[n]=r; n+=1; }
+    }
+    Val::Str(b,n as u16)
+}
 
 fn vals_eq_static(a: Val, b: Val, strict: bool) -> bool {
     if strict {

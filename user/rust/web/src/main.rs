@@ -740,10 +740,13 @@ struct ElemInfo {
     id_len: u8,
     hidden: bool,
     style: Style,
+    child_count: u16,
+    is_first: bool,
+    is_last: bool,
 }
 const ELEM_ZERO: ElemInfo = ElemInfo {
     tag: [0; 16], tag_len: 0, cls: [0; 64], cls_len: 0, id: [0; 48], id_len: 0,
-    hidden: false, style: STYLE_ZERO,
+    hidden: false, style: STYLE_ZERO, child_count: 0, is_first: false, is_last: false,
 };
 
 struct Layout {
@@ -765,6 +768,8 @@ struct Layout {
     pending_space: bool,
     eff_width: usize,
     stack: [ElemInfo; 24],
+    siblings_buf: [[ElemInfo; 16]; 24],
+    siblings_count: [usize; 24],
     depth: usize,
     cur_style: Style,
     hidden_depth: usize,
@@ -1157,12 +1162,16 @@ struct CssRule {
     scale: i8, // -1 nenhum, 1 normal, 2 grande
     indent: i8, // -1 nenhum, senao colunas de indentacao
     width: i8, // -1 nenhum, senao largura em colunas (cap 120)
+    anc_direct: u8, // 1 = combinador filho direto '>' (anc deve ser pai imediato)
+    sel_pseudo: u8, // 0=nenhum, 1=hover(ignora), 2=first-child, 3=last-child
+    anc_combinator: u8, // 0=descendente, 1='>' (filho direto), 2='+' (irmão adjacente), 3='~' (irmão geral)
 }
 const CSS_RULE_ZERO: CssRule = CssRule {
     sel_tag: [0; 24], sel_tag_len: 0, sel_cls: [0; 32], sel_cls_len: 0,
     sel_id: [0; 48], sel_id_len: 0, anc_tag: [0; 24], anc_tag_len: 0,
     anc_cls: [0; 32], anc_cls_len: 0, spec: 0, color: -1, bg: -1,
     bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1,
+    anc_direct: 0, sel_pseudo: 0, anc_combinator: 0,
 };
 const MAX_CSS_RULES: usize = 128;
 static mut CSS_RULES: [CssRule; MAX_CSS_RULES] = [CSS_RULE_ZERO; MAX_CSS_RULES];
@@ -1185,6 +1194,103 @@ fn hexval(c: u8) -> i32 {
     else if c >= b'a' && c <= b'f' { (c - b'a' + 10) as i32 }
     else if c >= b'A' && c <= b'F' { (c - b'A' + 10) as i32 }
     else { -1 }
+}
+fn parse_percent_or_u8(s: &[u8]) -> i32 {
+    let s = css_trim(s);
+    let mut n: i32 = 0;
+    let mut any = false;
+    let mut i = 0usize;
+    while i < s.len() && s[i].is_ascii_digit() { n = n.saturating_mul(10).saturating_add((s[i]-b'0') as i32); any=true; i+=1; }
+    if !any { return -1; }
+    if i < s.len() && s[i] == b'%' { return (n.min(100) * 255 / 100).min(255); }
+    n.min(255)
+}
+fn parse_angle_deg(s: &[u8]) -> i32 {
+    let s = css_trim(s);
+    let mut n: i32 = 0;
+    let mut any = false;
+    let mut i = 0usize;
+    let mut neg = false;
+    if i < s.len() && s[i] == b'-' { neg = true; i += 1; }
+    while i < s.len() && s[i].is_ascii_digit() { n = n.saturating_mul(10).saturating_add((s[i]-b'0') as i32); any=true; i+=1; }
+    if !any { return 0; }
+    if neg { n = -n; }
+    // "turn" (0..1) -> graus; "rad" não suportado (raro) -> trata como graus
+    if i + 3 < s.len() && eq_ci(&s[i..i+4], b"turn") { n = n.saturating_mul(360); }
+    n
+}
+fn parse_percent_0_100(s: &[u8]) -> i32 {
+    let s = css_trim(s);
+    let mut n: i32 = 0;
+    let mut any = false;
+    let mut i = 0usize;
+    while i < s.len() && s[i].is_ascii_digit() { n = n.saturating_mul(10).saturating_add((s[i]-b'0') as i32); any=true; i+=1; }
+    if !any { return -1; }
+    n.clamp(0, 100)
+}
+fn parse_alpha_0_1000(s: &[u8]) -> i32 {
+    let s = css_trim(s);
+    if s.is_empty() { return 1000; }
+    let mut i = 0usize;
+    let mut sign_neg = false;
+    if i < s.len() && s[i] == b'+' { i += 1; }
+    else if i < s.len() && s[i] == b'-' { sign_neg = true; i += 1; }
+    let mut int_part: i32 = 0;
+    let mut any = false;
+    while i < s.len() && s[i].is_ascii_digit() { int_part = int_part.saturating_mul(10).saturating_add((s[i]-b'0') as i32); any = true; i += 1; }
+    let mut frac: i32 = 0;
+    let mut frac_div: i32 = 1;
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() && frac_div < 1000 {
+            frac = frac * 10 + (s[i]-b'0') as i32;
+            frac_div *= 10;
+            i += 1;
+        }
+    }
+    if !any && frac_div == 1 { return 1000; }
+    if i < s.len() && s[i] == b'%' {
+        let v = int_part.clamp(0, 100);
+        return if sign_neg { 0 } else { v * 10 };
+    }
+    let mut v = int_part.saturating_mul(1000).saturating_add(frac.saturating_mul(1000 / frac_div));
+    if sign_neg { v = 0; }
+    v.clamp(0, 1000)
+}
+fn compose_over_white(rgb: i32, alpha_0_1000: i32) -> i32 {
+    if alpha_0_1000 >= 1000 { return rgb; }
+    if alpha_0_1000 <= 0 { return -1; } // alpha==0 => transparente (consistente com 'transparent')
+    let r = ((rgb >> 16) & 0xFF) as i32;
+    let g = ((rgb >> 8) & 0xFF) as i32;
+    let b = (rgb & 0xFF) as i32;
+    let a = alpha_0_1000;
+    let ia = 1000 - a;
+    let nr = (r * a + 255 * ia + 500) / 1000;
+    let ng = (g * a + 255 * ia + 500) / 1000;
+    let nb = (b * a + 255 * ia + 500) / 1000;
+    (nr.clamp(0,255) << 16) | (ng.clamp(0,255) << 8) | nb.clamp(0,255)
+}
+fn hsl_to_rgb(h_deg: i32, s_pct: i32, l_pct: i32) -> i32 {
+    let mut h = h_deg % 360;
+    if h < 0 { h += 360; }
+    let s = s_pct.clamp(0, 100) * 10; // 0..1000
+    let l = l_pct.clamp(0, 100) * 10; // 0..1000
+    let c = (1000 - (2*l - 1000).abs()) * s / 1000; // 0..1000
+    let hprime = (h * 1000) / 60; // 0..6000
+    let x = c * (1000 - ((hprime % 2000) - 1000).abs()) / 1000;
+    let (r1,g1,b1) = match hprime {
+        0..=999 => (c, x, 0),
+        1000..=1999 => (x, c, 0),
+        2000..=2999 => (0, c, x),
+        3000..=3999 => (0, x, c),
+        4000..=4999 => (x, 0, c),
+        _ => (c, 0, x),
+    };
+    let m = l - c/2;
+    let r = ((r1 + m).clamp(0,1000) * 255 + 500) / 1000;
+    let g = ((g1 + m).clamp(0,1000) * 255 + 500) / 1000;
+    let b = ((b1 + m).clamp(0,1000) * 255 + 500) / 1000;
+    (r.clamp(0,255) << 16) | (g.clamp(0,255) << 8) | b.clamp(0,255)
 }
 fn parse_color(raw: &[u8]) -> i32 {
     let mut v = css_trim(raw);
@@ -1214,26 +1320,81 @@ fn parse_color(raw: &[u8]) -> i32 {
         }
         return -1;
     }
-    if v.len() >= 3 && eq_ci(&v[..3], b"rgb") {
-        // rgb(r, g, b) — so' inteiros
-        let mut nums = [0i32; 3];
-        let mut nn = 0usize;
-        let mut cur: i32 = -1;
+    if v.len() >= 4 && (eq_ci(&v[..4], b"rgba") || eq_ci(&v[..3], b"rgb")) {
+        // rgb/rgba: suporta inteiros, % e alpha opcional (4o componente).
+        // Alpha: compõe sobre branco (modelo sem canal alpha). alpha==0 => transparente.
+        let mut parts: [[u8; 24]; 4] = [[0; 24]; 4];
+        let mut plen: [usize; 4] = [0; 4];
+        let mut pn: usize = 0;
+        // extrai conteúdo dentro de (...)
+        let mut start = 0usize;
+        let mut end = v.len();
         let mut k = 0usize;
-        while k < v.len() && nn < 3 {
-            let c = v[k];
-            if c.is_ascii_digit() {
-                let d = (c - b'0') as i32;
-                cur = if cur < 0 { d } else { cur * 10 + d };
-            } else if cur >= 0 {
-                nums[nn] = cur.min(255);
-                nn += 1;
-                cur = -1;
-            }
-            k += 1;
+        while k < v.len() { if v[k] == b'(' { start = k + 1; break; } k += 1; }
+        k = start;
+        while k < v.len() { if v[k] == b')' { end = k; break; } k += 1; }
+        // split por vírgula / espaços / '/'
+        let mut j = start;
+        while j < end && pn < 4 {
+            while j < end && (v[j] == b' ' || v[j] == b'\t' || v[j] == b',' || v[j] == b'/') { j += 1; }
+            if j >= end { break; }
+            let s0 = j;
+            while j < end && v[j] != b' ' && v[j] != b'\t' && v[j] != b',' && v[j] != b'/' { j += 1; }
+            let n = (j - s0).min(24);
+            parts[pn][..n].copy_from_slice(&v[s0..s0+n]);
+            plen[pn] = n;
+            pn += 1;
         }
-        if cur >= 0 && nn < 3 { nums[nn] = cur.min(255); nn += 1; }
-        if nn == 3 { return nums[0] * 65536 + nums[1] * 256 + nums[2]; }
+        if pn >= 3 {
+            let r = parse_percent_or_u8(&parts[0][..plen[0]]);
+            let g = parse_percent_or_u8(&parts[1][..plen[1]]);
+            let b = parse_percent_or_u8(&parts[2][..plen[2]]);
+            if r >= 0 && g >= 0 && b >= 0 {
+                let rgb = (r << 16) | (g << 8) | b;
+                if pn >= 4 {
+                    let a = parse_alpha_0_1000(&parts[3][..plen[3]]);
+                    return compose_over_white(rgb, a);
+                }
+                return rgb;
+            }
+        }
+        return -1;
+    }
+    if v.len() >= 4 && (eq_ci(&v[..4], b"hsla") || eq_ci(&v[..3], b"hsl")) {
+        // hsl/hsla: h (deg) s% l% [ / alpha ]
+        let mut parts: [[u8; 24]; 4] = [[0; 24]; 4];
+        let mut plen: [usize; 4] = [0; 4];
+        let mut pn: usize = 0;
+        let mut start = 0usize;
+        let mut end = v.len();
+        let mut k = 0usize;
+        while k < v.len() { if v[k] == b'(' { start = k + 1; break; } k += 1; }
+        k = start;
+        while k < v.len() { if v[k] == b')' { end = k; break; } k += 1; }
+        let mut j = start;
+        while j < end && pn < 4 {
+            while j < end && (v[j] == b' ' || v[j] == b'\t' || v[j] == b',' || v[j] == b'/') { j += 1; }
+            if j >= end { break; }
+            let s0 = j;
+            while j < end && v[j] != b' ' && v[j] != b'\t' && v[j] != b',' && v[j] != b'/' { j += 1; }
+            let n = (j - s0).min(24);
+            parts[pn][..n].copy_from_slice(&v[s0..s0+n]);
+            plen[pn] = n;
+            pn += 1;
+        }
+        if pn >= 3 {
+            let h = parse_angle_deg(&parts[0][..plen[0]]);
+            let s = parse_percent_0_100(&parts[1][..plen[1]]);
+            let l = parse_percent_0_100(&parts[2][..plen[2]]);
+            if s >= 0 && l >= 0 {
+                let rgb = hsl_to_rgb(h, s, l);
+                if pn >= 4 {
+                    let a = parse_alpha_0_1000(&parts[3][..plen[3]]);
+                    return compose_over_white(rgb, a);
+                }
+                return rgb;
+            }
+        }
         return -1;
     }
     let named: &[(&[u8], i32)] = &[
@@ -1336,17 +1497,48 @@ fn parse_decls(block: &[u8], t: &mut DeclTmp) {
         } else if eq_ci(prop, b"font-size") {
             let s = parse_font_size(val);
             if s > 0 { t.scale = s; }
-        } else if eq_ci(prop, b"margin-left") || eq_ci(prop, b"padding-left") || eq_ci(prop, b"margin") || eq_ci(prop, b"padding") || eq_ci(prop, b"margin-right") {
-            // "auto" (ex.: margin:0 auto) centraliza como no CSS real
-            if contains_ci(val, b"auto") {
-                t.align = 2;
-            }
-            // primeira medida em px -> colunas de 8px (clamp 0..24)
+        } else if eq_ci(prop, b"margin-left") || eq_ci(prop, b"padding-left") {
+            // margem/padding esquerdo: soma ao indent (box model simplificado, colunas de 8px)
             let mut n: i32 = 0; let mut any = false;
             for &c in val { if c.is_ascii_digit() { n = n.saturating_mul(10).saturating_add((c - b'0') as i32); any = true; } else if any { break; } }
             if any {
-                let cols = (n / 8).clamp(0, 24);
-                t.indent = cols as i8;
+                let cols = (n / 8).clamp(0, 24) as i8;
+                t.indent = if t.indent < 0 { cols } else { t.indent.saturating_add(cols).min(24) };
+            }
+        } else if eq_ci(prop, b"margin-right") || eq_ci(prop, b"padding-right") {
+            // sem indent direito no modelo; apenas não contamina o indent esquerdo
+        } else if eq_ci(prop, b"margin") || eq_ci(prop, b"padding") {
+            // shorthand: 1-4 valores. "auto" em horizontal centraliza.
+            if contains_ci(val, b"auto") { t.align = 2; }
+            // coleta até 4 números na ordem
+            let mut nums: [i32; 4] = [0; 4];
+            let mut nn: usize = 0;
+            let mut k = 0usize;
+            while k < val.len() && nn < 4 {
+                while k < val.len() && (val[k] == b' ' || val[k] == b'\t' || val[k] == b',') { k += 1; }
+                if k >= val.len() { break; }
+                // token
+                let s0 = k;
+                while k < val.len() && val[k] != b' ' && val[k] != b'\t' && val[k] != b',' { k += 1; }
+                let tok = &val[s0..k];
+                // número?
+                let mut n: i32 = 0; let mut any = false; let mut neg = false; let mut ti = 0usize;
+                if ti < tok.len() && tok[ti] == b'-' { neg = true; ti += 1; }
+                while ti < tok.len() && tok[ti].is_ascii_digit() { n = n.saturating_mul(10).saturating_add((tok[ti]-b'0') as i32); any=true; ti+=1; }
+                if any { if neg { n = 0; } nums[nn] = n; nn += 1; }
+                else if eq_ci(tok, b"auto") { nums[nn] = -999; nn += 1; } // marcador
+            }
+            let left_px = match nn {
+                1 => nums[0],
+                2 => nums[1],
+                3 => nums[1],
+                4 => nums[3],
+                _ => -1,
+            };
+            if left_px >= 0 {
+                let cols = (left_px / 8).clamp(0, 24) as i8;
+                // combina com indent existente (ex.: padding+margin) por soma saturada
+                t.indent = if t.indent < 0 { cols } else { t.indent.saturating_add(cols).min(24) };
             }
         } else if eq_ci(prop, b"width") || eq_ci(prop, b"max-width") {
             // px -> colunas de 8px; % tratado como largura relativa
@@ -1368,15 +1560,29 @@ fn parse_decls(block: &[u8], t: &mut DeclTmp) {
 }
 struct SelPart {
     tag: [u8; 24], tag_len: u8, cls: [u8; 32], cls_len: u8,
-    id: [u8; 48], id_len: u8, spec: u16,
+    id: [u8; 48], id_len: u8, spec: u16, pseudo: u8, // 0=nenhum,1=hover(nao casa),2=first-child,3=last-child
 }
 fn parse_sel_part(raw: &[u8]) -> SelPart {
-    let mut p = SelPart { tag: [0; 24], tag_len: 0, cls: [0; 32], cls_len: 0, id: [0; 48], id_len: 0, spec: 0 };
+    let mut p = SelPart { tag: [0; 24], tag_len: 0, cls: [0; 32], cls_len: 0, id: [0; 48], id_len: 0, spec: 0, pseudo: 0 };
     let mut s = css_trim(raw);
-    // corta pseudo-classe/elemento
+    // detecta pseudo-classe simples e corta o sufixo
     let mut k = 0usize;
     while k < s.len() {
-        if s[k] == b':' { s = &s[..k]; break; }
+        if s[k] == b':' {
+            let pseudo = &s[k+1..];
+            if eq_ci(pseudo, b"hover") || eq_ci(pseudo, b"active") || eq_ci(pseudo, b"focus") || eq_ci(pseudo, b"visited") {
+                p.pseudo = 1; // pseudo de interação: não aplica estaticamente
+            } else if eq_ci(pseudo, b"first-child") {
+                p.pseudo = 2;
+            } else if eq_ci(pseudo, b"last-child") {
+                p.pseudo = 3;
+            } else {
+                // pseudo desconhecido: mantém comportamento antigo (ignora pseudo, aplica base)
+                p.pseudo = 0;
+            }
+            s = &s[..k];
+            break;
+        }
         k += 1;
     }
     let mut i = 0usize;
@@ -1465,14 +1671,21 @@ fn parse_css(css: &[u8]) {
                 sp = e + 1;
                 if one.is_empty() { continue; }
                 if CSS_N >= MAX_CSS_RULES { break; }
-                // descendente simples: ultimo token = alvo, anterior = ancestral
+                // descendente/filho simples: ultimo token = alvo, anterior = ancestral
                 let mut toks: [(usize, usize); 4] = [(0, 0); 4];
+                let mut comb_before: [u8; 4] = [b' '; 4];
                 let mut nt = 0usize;
                 let mut j = 0usize;
+                let mut last_comb: u8 = b' ';
                 while j < one.len() && nt < 4 {
-                    while j < one.len() && (one[j] == b' ' || one[j] == b'\t' || one[j] == b'\n' || one[j] == b'\r' || one[j] == b'>' || one[j] == b'+' || one[j] == b'~') { j += 1; }
+                    while j < one.len() && (one[j] == b' ' || one[j] == b'\t' || one[j] == b'\n' || one[j] == b'\r' || one[j] == b'>' || one[j] == b'+' || one[j] == b'~') {
+                        if one[j] == b'>' || one[j] == b'+' || one[j] == b'~' { last_comb = one[j]; }
+                        j += 1;
+                    }
                     if j >= one.len() { break; }
                     let s0 = j;
+                    comb_before[nt] = last_comb;
+                    last_comb = b' ';
                     while j < one.len() && one[j] != b' ' && one[j] != b'\t' && one[j] != b'\n' && one[j] != b'\r' && one[j] != b'>' && one[j] != b'+' && one[j] != b'~' { j += 1; }
                     toks[nt] = (s0, j);
                     nt += 1;
@@ -1480,11 +1693,24 @@ fn parse_css(css: &[u8]) {
                 if nt == 0 { continue; }
                 let (ts, te) = toks[nt - 1];
                 let target = parse_sel_part(&one[ts..te]);
-                let mut anc = SelPart { tag: [0; 24], tag_len: 0, cls: [0; 32], cls_len: 0, id: [0; 48], id_len: 0, spec: 0 };
+                let mut anc = SelPart { tag: [0; 24], tag_len: 0, cls: [0; 32], cls_len: 0, id: [0; 48], id_len: 0, spec: 0, pseudo: 0 };
+                let mut anc_direct: u8 = 0;
+                let mut anc_combinator: u8 = 0;
                 if nt >= 2 {
                     let (as_, ae) = toks[nt - 2];
                     anc = parse_sel_part(&one[as_..ae]);
+                    let comb = comb_before[nt - 1];
+                    if comb == b'>' {
+                        anc_direct = 1;
+                        anc_combinator = 1;
+                    } else if comb == b'+' {
+                        anc_combinator = 2;
+                    } else if comb == b'~' {
+                        anc_combinator = 3;
+                    }
                 }
+                // pseudo de interação (:hover/:active/:focus/:visited): não aplicar estaticamente
+                if target.pseudo == 1 { continue; }
                 let r = &mut CSS_RULES[CSS_N];
                 *r = CSS_RULE_ZERO;
                 r.sel_tag[..target.tag_len as usize].copy_from_slice(&target.tag[..target.tag_len as usize]);
@@ -1506,6 +1732,9 @@ fn parse_css(css: &[u8]) {
                 r.indent = tmp.indent;
                 r.width = tmp.width;
                 r.scale = tmp.scale;
+                r.anc_direct = anc_direct;
+                r.anc_combinator = anc_combinator;
+                r.sel_pseudo = target.pseudo;
                 CSS_N += 1;
             }
         }
@@ -1522,7 +1751,7 @@ fn class_has(cls_attr: &[u8], want: &[u8]) -> bool {
     }
     false
 }
-fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[ElemInfo]) -> Style {
+fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[ElemInfo], is_first: bool, is_last: bool, prev_sibling: Option<&ElemInfo>, older_siblings: &[ElemInfo]) -> Style {
     // Heranca CSS: color/font/bold/text-align/font-size vem do pai
     // (bg, display e margem nao herdam).
     let mut st = STYLE_ZERO;
@@ -1537,17 +1766,48 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
         let mut b_indent = 0u16;
         for ri in 0..CSS_N {
             let r = &CSS_RULES[ri];
+            if r.sel_pseudo == 2 && !is_first { continue; } // :first-child
+            if r.sel_pseudo == 3 && !is_last { continue; } // :last-child
             if r.sel_tag_len > 0 && !eq_ci(tag, &r.sel_tag[..r.sel_tag_len as usize]) { continue; }
             if r.sel_cls_len > 0 && !class_has(cls, &r.sel_cls[..r.sel_cls_len as usize]) { continue; }
             if r.sel_id_len > 0 && !eq_ci(id, &r.sel_id[..r.sel_id_len as usize]) { continue; }
             if r.anc_tag_len > 0 || r.anc_cls_len > 0 {
                 let mut ok = false;
-                for a in ancestors {
-                    let atag = &a.tag[..a.tag_len as usize];
-                    let acls = &a.cls[..a.cls_len as usize];
-                    let t_ok = r.anc_tag_len == 0 || eq_ci(atag, &r.anc_tag[..r.anc_tag_len as usize]);
-                    let c_ok = r.anc_cls_len == 0 || class_has(acls, &r.anc_cls[..r.anc_cls_len as usize]);
-                    if t_ok && c_ok { ok = true; break; }
+                if r.anc_combinator == 2 {
+                    // irmão adjacente '+': apenas o irmão imediatamente anterior
+                    if let Some(prev) = prev_sibling {
+                        let ptag = &prev.tag[..prev.tag_len as usize];
+                        let pcls = &prev.cls[..prev.cls_len as usize];
+                        let t_ok = r.anc_tag_len == 0 || eq_ci(ptag, &r.anc_tag[..r.anc_tag_len as usize]);
+                        let c_ok = r.anc_cls_len == 0 || class_has(pcls, &r.anc_cls[..r.anc_cls_len as usize]);
+                        ok = t_ok && c_ok;
+                    }
+                } else if r.anc_combinator == 3 {
+                    // irmão geral '~': qualquer irmão anterior no mesmo pai
+                    for prev in older_siblings {
+                        let ptag = &prev.tag[..prev.tag_len as usize];
+                        let pcls = &prev.cls[..prev.cls_len as usize];
+                        let t_ok = r.anc_tag_len == 0 || eq_ci(ptag, &r.anc_tag[..r.anc_tag_len as usize]);
+                        let c_ok = r.anc_cls_len == 0 || class_has(pcls, &r.anc_cls[..r.anc_cls_len as usize]);
+                        if t_ok && c_ok { ok = true; break; }
+                    }
+                } else if r.anc_direct == 1 {
+                    // filho direto '>': só o pai imediato
+                    if let Some(a) = ancestors.last() {
+                        let atag = &a.tag[..a.tag_len as usize];
+                        let acls = &a.cls[..a.cls_len as usize];
+                        let t_ok = r.anc_tag_len == 0 || eq_ci(atag, &r.anc_tag[..r.anc_tag_len as usize]);
+                        let c_ok = r.anc_cls_len == 0 || class_has(acls, &r.anc_cls[..r.anc_cls_len as usize]);
+                        ok = t_ok && c_ok;
+                    }
+                } else {
+                    for a in ancestors {
+                        let atag = &a.tag[..a.tag_len as usize];
+                        let acls = &a.cls[..a.cls_len as usize];
+                        let t_ok = r.anc_tag_len == 0 || eq_ci(atag, &r.anc_tag[..r.anc_tag_len as usize]);
+                        let c_ok = r.anc_cls_len == 0 || class_has(acls, &r.anc_cls[..r.anc_cls_len as usize]);
+                        if t_ok && c_ok { ok = true; break; }
+                    }
                 }
                 if !ok { continue; }
             }
@@ -1580,7 +1840,24 @@ fn lay_push(lay: &mut Layout, tag: &[u8], attrs: &[u8]) {
     let cls = attr_val(attrs, b"class").unwrap_or(b"");
     let id = attr_val(attrs, b"id").unwrap_or(b"");
     let inline = attr_val(attrs, b"style").unwrap_or(b"");
-    let mut style = resolve_style(tag, cls, id, inline, &lay.stack[..lay.depth]);
+    let is_first = if lay.depth > 0 { lay.stack[lay.depth - 1].child_count == 0 } else { true };
+    let mut prev_sibling: Option<ElemInfo> = None;
+    let mut older_siblings: [ElemInfo; 16] = [ELEM_ZERO; 16];
+    let mut older_count = 0usize;
+    if lay.depth > 0 {
+        let p_idx = lay.depth - 1;
+        let scount = lay.siblings_count[p_idx];
+        if scount > 0 {
+            prev_sibling = Some(lay.siblings_buf[p_idx][scount - 1]);
+        }
+        older_count = scount.min(16);
+        for k in 0..older_count {
+            older_siblings[k] = lay.siblings_buf[p_idx][k];
+        }
+        lay.stack[p_idx].child_count = lay.stack[p_idx].child_count.saturating_add(1);
+    }
+    let is_last = false; // no momento da abertura, assumimos falso (pode ser ajustado ou tratado no fechamento, mas :last-child estatico e' raro/aproximado)
+    let mut style = resolve_style(tag, cls, id, inline, &lay.stack[..lay.depth], is_first, is_last, prev_sibling.as_ref(), &older_siblings[..older_count]);
     if eq_ci(tag, b"b") || eq_ci(tag, b"strong") { style.bold = true; }
     if eq_ci(tag, b"center") { style.align = 2; }
     if eq_ci(tag, b"big") { style.scale = 2; }
@@ -1605,6 +1882,20 @@ fn lay_push(lay: &mut Layout, tag: &[u8], attrs: &[u8]) {
     e.id_len = in_ as u8;
     e.hidden = style.hide;
     e.style = style;
+    e.is_first = is_first;
+    e.is_last = is_last;
+    e.child_count = 0;
+    
+    // registra nos irmãos do pai atual
+    if lay.depth > 0 {
+        let p_idx = lay.depth - 1;
+        let scount = lay.siblings_count[p_idx];
+        if scount < 16 {
+            lay.siblings_buf[p_idx][scount] = e;
+            lay.siblings_count[p_idx] = scount + 1;
+        }
+    }
+
     lay.stack[lay.depth] = e;
     lay.depth += 1;
     lay.cur_style = style;
@@ -1694,6 +1985,8 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
             list_depth: 0,
             li_counter: 0,
             prev_blank: false,
+            siblings_buf: [[ELEM_ZERO; 16]; 24],
+            siblings_count: [0; 24],
         };
         let mut i = 0usize;
         let mut skip_tag: [u8; 16] = [0; 16];
@@ -1747,7 +2040,7 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                     j += 1;
                 }
                 let name = &html[name_start..j];
-                // atributos ate' '>'
+                // atributos ate' '>' (tolerante a aspas/tags malformadas)
                 let attr_start = j;
                 let mut quote = 0u8;
                 while j < html.len() {
@@ -1755,11 +2048,30 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                     if quote != 0 {
                         if c == quote {
                             quote = 0;
+                        } else if c == b'<' {
+                            // aspa não fechada: provável tag malformada; não engole o doc
+                            let next = if j + 1 < html.len() { html[j + 1] } else { 0 };
+                            if next.is_ascii_alphabetic() || next == b'/' || next == b'!' || next == b'?' {
+                                j = j.saturating_sub(1);
+                                break;
+                            }
+                        } else if c == b'\n' {
+                            // heurística: aspa aberta por tempo demais numa linha nova + '<'
+                            let mut k = j + 1;
+                            while k < html.len() && (html[k] == b' ' || html[k] == b'\t' || html[k] == b'\r') { k += 1; }
+                            if k < html.len() && html[k] == b'<' { break; }
                         }
                     } else if c == b'"' || c == b'\'' {
                         quote = c;
                     } else if c == b'>' {
                         break;
+                    } else if c == b'<' {
+                        // '<' dentro de tag sem quote: tag anterior malformada sem '>'
+                        let next = if j + 1 < html.len() { html[j + 1] } else { 0 };
+                        if next.is_ascii_alphabetic() || next == b'/' || next == b'!' {
+                            j = j.saturating_sub(1);
+                            break;
+                        }
                     }
                     j += 1;
                 }
