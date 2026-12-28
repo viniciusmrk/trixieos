@@ -1124,6 +1124,14 @@ unsafe fn gpu_available() -> bool {
         FILL_Q_OK
     }
 }
+/// Timeout do fence no caminho de present/flush do cliente (ms).
+/// Com 1000 ms um fence atrasado da BCS congelava o app inteiro
+/// (mouse freeze-resume durante playback/redraw). 50 ms cobre um
+/// batch de fills normal com margem; se estourar, o chamador segue
+/// sem esperar — cada caminho tem fallback proprio (ver gpu_flush e
+/// present_current).
+const FX_FENCE_TIMEOUT_MS: u32 = 50;
+
 unsafe fn gpu_flush() {
     unsafe {
         if PEND_N == 0 {
@@ -1131,10 +1139,47 @@ unsafe fn gpu_flush() {
         }
         let mut fence: u32 = 0;
         if fx_queue_submit(core::ptr::addr_of_mut!(FILL_Q), PEND_OPS.as_ptr(), PEND_N as i32, &mut fence) == 0 && fence != 0 {
-            fx_fence_wait(core::ptr::addr_of_mut!(FILL_Q), fence, 1000);
+            // Timeout responsivo: se a fence nao completar em
+            // FX_FENCE_TIMEOUT_MS, segue sem esperar — os ops ja'
+            // foram submetidos (o ring BCS do kernel e' FIFO e
+            // preserva a ordem) e PEND_N zera do mesmo jeito. Pior
+            // caso: um fill atrasado sobrescreve escrita CPU feita
+            // agora na mesma regiao (artefato de 1 frame, some no
+            // proximo redraw). Nenhum estado do cliente e' corrompido.
+            fx_fence_wait(core::ptr::addr_of_mut!(FILL_Q), fence, FX_FENCE_TIMEOUT_MS);
         }
         PEND_N = 0;
     }
+}
+
+/// True se ha' fill pendente em PEND_OPS com destino a mesma
+/// superficie de `s` cujo retangulo intercepta [x0,y0,x1,y1).
+/// PEND_OPS so' recebe FX_OP_FILL de fx_fill, apenas para superficies
+/// kind 0/1: dst_tid 0 = janela propria do chamador, -2 = backbuffer
+/// desktop (kind 1). Superficie kind 3 nunca recebe fill pendente,
+/// entao blend de CPU nela nunca compete com a GPU.
+/// Conservador de proposito: qualquer intersecao obriga o flush
+/// sincrono; sem intersecao os ops permanecem acumulados e a ordem
+/// das ops na fila nao e' alterada (ring BCS FIFO).
+unsafe fn gpu_pending_covers(s: &FxSurface, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    if PEND_N == 0 || (s.kind != 0 && s.kind != 1) {
+        return false;
+    }
+    let want = if s.kind == 1 { -2 } else { 0 };
+    for i in 0..PEND_N {
+        let op = &PEND_OPS[i];
+        if op.dst_tid != want {
+            continue;
+        }
+        if op.dx < x1
+            && x0 < op.dx.wrapping_add(op.w)
+            && op.dy < y1
+            && y0 < op.dy.wrapping_add(op.h)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[no_mangle]
@@ -1364,7 +1409,34 @@ pub unsafe extern "C" fn fx_fill_rounded(s: *mut FxSurface, x: i32, y: i32, w: i
                     let a = (rem * 255 / den).min(255);
                     if a > 0 {
                         if !flushed {
-                            gpu_flush();
+                            // Flush sincrono por frame aqui era a outra
+                            // metade do freeze do mouse (fence de ate
+                            // 1000 ms no meio do redraw). O blend de AA
+                            // e' escrita CPU: so' compete com fill
+                            // pendente da MESMA superficie. Sem
+                            // intersecao com as duas faixas do canto
+                            // (linhas [y+dy, y+dy+n) e [y+h-dy-n, y+h-dy),
+                            // colunas [x+inset-1, x+w-inset+1)), os ops
+                            // ficam acumulados na fila — sem syscall, sem
+                            // espera, e a ordenacao das ops nao muda. Com
+                            // intersecao, flush como antes, agora com o
+                            // timeout curto de FX_FENCE_TIMEOUT_MS.
+                            let covers = gpu_pending_covers(
+                                sref,
+                                x + inset - 1,
+                                y + dy,
+                                x + w - inset + 1,
+                                y + dy + n,
+                            ) || gpu_pending_covers(
+                                sref,
+                                x + inset - 1,
+                                y + h - dy - n,
+                                x + w - inset + 1,
+                                y + h - dy,
+                            );
+                            if covers {
+                                gpu_flush();
+                            }
                             flushed = true;
                         }
                         blend_c(sref, x + inset - 1, y + dy + k, rgb, a);

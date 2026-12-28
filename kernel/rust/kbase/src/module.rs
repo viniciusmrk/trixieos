@@ -640,6 +640,14 @@ static mut NODES_B: [VfsNode; 32] = [VfsNode {
 
 #[no_mangle]
 pub extern "C" fn module_load_scan(root: *const u8) -> i32 {
+    module_load_scan_mode(root, 0)
+}
+
+/// mode: 0 = todos os subsistemas; 1 = pula o de audio; 2 = so o de audio.
+/// O boot carrega audio por ultimo PORQUE o codec HDMI/DP Intel vive no
+/// power well de display, ligado apenas no igpu_init (apos o scan).
+#[no_mangle]
+pub extern "C" fn module_load_scan_mode(root: *const u8, mode: i32) -> i32 {
     if root.is_null() || unsafe { vfs_is_mounted() } == 0 {
         return -1;
     }
@@ -657,6 +665,12 @@ pub extern "C" fn module_load_scan(root: *const u8) -> i32 {
         path_join(path.as_mut_ptr(), path.len(), root, unsafe { (*node).name.as_ptr() });
         if unsafe { (*node).typ } == 2 {
             let sub = subsystem_from_dir(unsafe { (*node).name.as_ptr() });
+            if mode == 1 && sub == crate::driver::SUB_AUDIO {
+                continue;
+            }
+            if mode == 2 && sub != crate::driver::SUB_AUDIO {
+                continue;
+            }
             let lf = loader_for(sub);
             let m = unsafe { vfs_list(path.as_ptr(), core::ptr::addr_of_mut!(NODES_B) as *mut VfsNode, 32) };
             if m > 0 {

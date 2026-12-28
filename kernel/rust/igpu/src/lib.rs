@@ -2155,13 +2155,20 @@ fn pw_get() -> i32 {
         if first {
             pw_gt_wr(0x45404, rd(0x45404) | (2u32 << 30));
             let t0 = rdtsc();
+            let mut pw_ok = false;
             while rd(0x45400) & (1u32 << 30) == 0 {
                 if rdtsc().wrapping_sub(t0) > 300_000_000 {
                     break;
                 }
                 pause();
+                pw_ok = rd(0x45400) & (1u32 << 30) != 0;
             }
-            sl2(b"[KLOG] IGPU: power well display ON (driver req)\n\0");
+            pw_ok = pw_ok || (rd(0x45400) & (1u32 << 30) != 0);
+            if pw_ok {
+                sl2(b"[KLOG] IGPU: power well display ON (driver req)\n\0");
+            } else {
+                sl2(b"[KLOG] IGPU: power well display NAO ligou (timeout)\n\0");
+            }
             1
         } else {
             0

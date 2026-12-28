@@ -877,9 +877,9 @@ unsafe fn hda_probe_ctrl(ci: usize) -> i32 {
     log_msg(b"STATESTS=");
     log_hex(sts);
     for cad in 0..16u32 {
-        // STATESTS limpo normalmente pula, mas Intel HDMI/DP costuma ser
-        // cad 3 mesmo com STATESTS so' no bit 0 (visto no hw.Haswell);
-        // antes do primeiro codec achado, cad 0 e 3 sempre sao testados.
+        // STATESTS limpo normalmente pula; cad 0 e 3 sao sempre testados
+        // (HDMI Intel esperado no cad 0, vendor 80862807; cad 3 e fallback
+        // barato de ~1 timeout quando ausente).
         if sts != 0 && (sts >> cad) & 1 == 0 && !(cad == 0 || cad == 3) {
             continue;
         }

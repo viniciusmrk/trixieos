@@ -1053,9 +1053,13 @@ pub extern "C" fn kmain(magic: u32, info_addr: u32) {
         // e o registro no audio core dentro do proprio module_entry
         // (nao ha gerenciador de slots como no net).
         module::module_register_loader(driver::SUB_AUDIO, Some(module::module_load_path));
-        module::module_load_scan(b"/system/driver\0".as_ptr());
+        // fase 1: gpu/net (sem audio) — o codec HDMI/DP Intel vive no power
+        // well de display, que so liga no igpu_init (fase seguinte).
+        module::module_load_scan_mode(b"/system/driver\0".as_ptr(), 1);
         igpu_init(if cmdline_has_token(find_cmdline(info_addr as *const u8), b"igpu_blt=0\0".as_ptr()) { 0 } else { 1 });
         net_init();
+        // fase 2: audio, agora com o power well de display ligado.
+        module::module_load_scan_mode(b"/system/driver\0".as_ptr(), 2);
         boot_step(b"iGPU probe: OK\0".as_ptr(), 0x007C_FC00);
         console::console_init(
             G_FB.addr,

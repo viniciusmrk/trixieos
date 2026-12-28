@@ -540,35 +540,49 @@ pub fn draw_window_chrome(
 
 pub fn draw_dock_bg(desk: &mut FxSurface, dock_x: i32, dock_y: i32, dock_w: i32) {
     unsafe {
-        fill_rounded(desk, dock_x - 1, dock_y - 1, dock_w + 2, DOCK_H + 2, 15, 0x141821);
-        fill_rounded(desk, dock_x, dock_y, dock_w, DOCK_H, 14, 0x0C0E14);
-        trixie_irongfx::fx_fill(desk, dock_x, dock_y, dock_w, 1, 0x2A3444);
+        // Sombra suave (helper existente do arquivo; respeita SHADOW_ENABLED)
+        draw_win_shadow(desk, dock_x, dock_y, dock_w, DOCK_H);
+
+        // Painel flutuante "vidro fosco" claro (simulado): fill + borda sutil
+        trixie_irongfx::fx_fill_rounded_border(desk, dock_x, dock_y, dock_w, DOCK_H, 18, 0xDCE4EF, 0xB7C5D8);
+        // Highlight superior 1px (vidro), insetado dos cantos arredondados
+        let inset = 18i32;
+        if dock_w - inset * 2 > 0 {
+            trixie_irongfx::fx_fill(desk, dock_x + inset, dock_y + 1, dock_w - inset * 2, 1, 0xF4F8FC);
+        }
     }
 }
 
-/// Brilho de hover sob o icone do slot (56x56 centrado em scx/scy).
+/// Brilho de hover sob o icone do slot (arredondado, atras do icone).
 pub fn draw_dock_hover(desk: &mut FxSurface, scx: i32, scy: i32) {
     unsafe {
-        trixie_irongfx::fx_fill_gradient_v(desk, scx - 28, scy - 28, 56, 56, 0x2A3A4A, 0x1E2A36);
-        fill_rounded(desk, scx - 28, scy - 28, 56, 56, 14, 0x000000);
-        trixie_irongfx::fx_fill(desk, scx - 28, scy - 28, 56, 1, 0x6AA0FF);
-        trixie_irongfx::fx_fill(desk, scx - 28, scy + 27, 56, 1, 0x141821);
+        // Brilho arredondado (nao retangulo cheio)
+        let s = 48i32;
+        let x = scx - s / 2;
+        let y = scy - s / 2;
+        let r = 14i32;
+        trixie_irongfx::fx_fill_rounded_border(desk, x, y, s, s, r, 0xD7E5F7, 0xB4C9E3);
+        // Realce superior suave
+        trixie_irongfx::fx_fill(desk, x + r, y + 1, s - r * 2, 1, 0xF1F7FD);
     }
 }
 
-/// Indicador de app rodando: ponto pulsante abaixo do icone.
+/// Indicador de app rodando: ponto pequeno e discreto abaixo do icone.
 /// `blink_on` calculado pelo servidor (sys_ticks).
 pub fn draw_running_dot(desk: &mut FxSurface, sx: i32, dock_y: i32, blink_on: bool) {
-    let pulse = if blink_on { 0x6AA0FF } else { 0x3A6EA5 };
+    let color = if blink_on { 0x5B6A7D } else { 0x8494A7 };
+    let dot = 4i32;
+    let x = sx + SLOT_W / 2 - dot / 2;
+    let y = dock_y + DOCK_H - 8;
     unsafe {
-        fill_rounded(desk, sx + SLOT_W / 2 - 4, dock_y + DOCK_H - 10, 8, 8, 4, pulse);
-        trixie_irongfx::fx_fill(desk, sx + SLOT_W / 2 - 3, dock_y + DOCK_H - 9, 6, 1, 0xFFFFFF);
+        trixie_irongfx::fx_fill_rounded(desk, x, y, dot, dot, 2, color);
     }
 }
 
 pub fn draw_dock_separator(desk: &mut FxSurface, sx: i32, dock_y: i32) {
     unsafe {
-        trixie_irongfx::fx_fill(desk, sx + SLOT_W, dock_y + 8, 1, DOCK_H - 16, 0x1A222C);
+        // Separador vertical fino e sutil
+        trixie_irongfx::fx_fill(desk, sx + SLOT_W, dock_y + 14, 1, DOCK_H - 28, 0xB8C6D8);
     }
 }
 

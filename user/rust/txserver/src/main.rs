@@ -2152,14 +2152,29 @@ pub extern "C" fn _start() -> ! {
                     let sx = dock_x + 6 + i as i32 * SLOT_W;
                     let scx = sx + SLOT_W / 2;
                     let scy = dock_y + DOCK_H / 2;
-                    let ix = scx - 22;
-                    let iy = scy - 22;
+                    // magnificacao suave (inteira): +60% no centro do slot,
+                    // decaindo ate 0 a 120 px de distancia (sem salto binario)
+                    let dist = (mx - scx).abs();
+                    let new_w = if dist >= 120 { 44 } else { 44 + (44 * 3 / 5) * (120 - dist) / 120 };
+                    let new_h = new_w;
+                    // Centro no slot, alinhado pela base do painel, pode transbordar acima do painel como no macOS
+                    let ix = scx - new_w / 2;
+                    let iy = dock_y + DOCK_H - new_h;
                     let hov = mx >= sx && mx < sx + SLOT_W && my >= dock_y && my < dock_y + DOCK_H;
                     if hov {
                         txsell::draw_dock_hover(&mut desk, scx, scy);
                     }
-                    if !damage_only || (ix + 44 > drx && ix < drx + drw && iy + 44 > dry && iy < dry + drh) {
-                        txsell::draw_app_icon(&mut desk, i as i32, ix, iy, hov, DYN[i].icon.as_ptr(), DYN[i].icon[0] != 0);
+                    // Ajusta dano para incluir area expandida dos icones vizinhos ao cursor
+                    let dmg_ok = !damage_only || (ix + new_w > drx && ix < drx + drw && iy + new_h > dry && iy < dry + drh);
+                    if dmg_ok {
+                        if DYN[i].icon[0] != 0 {
+                            let path = DYN[i].icon.as_ptr();
+                            unsafe {
+                                trixie_irongfx::fx_draw_bmp_scaled(&mut desk, path, ix, iy, new_w, new_h, 10);
+                            }
+                        } else {
+                            txsell::draw_app_icon(&mut desk, i as i32, ix, iy, hov, DYN[i].icon.as_ptr(), DYN[i].icon[0] != 0);
+                        }
                     }
                     /* Indicador de app rodando: o servidor so' da o tick do blink */
                     let mut rodando = false;

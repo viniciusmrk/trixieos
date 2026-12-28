@@ -93,12 +93,29 @@ pub unsafe fn draw_toggle_switch(
     x: i32, y: i32,
     toggle: &mut ToggleSwitch,
 ) {
+    unsafe { draw_toggle_switch_ex(desk, x, y, toggle, false) };
+}
+
+/// Variante estendida do toggle switch com estado `disabled` (Win11:
+/// trilha cinza com contorno, knob esmaecido, sem hover).
+/// Aditiva: `draw_toggle_switch` delega aqui com disabled=false.
+pub unsafe fn draw_toggle_switch_ex(
+    desk: *mut FxSurface,
+    x: i32, y: i32,
+    toggle: &mut ToggleSwitch,
+    disabled: bool,
+) {
     let w = 40i32; let h = 20i32;
-    let track = if toggle.on { theme::TOGGLE_ON } else { theme::TOGGLE_OFF };
-    let track = if toggle.hovered { lighten(track as i32, 15) as u32 } else { track };
-    gfx::fx_fill_rounded(desk, x, y, w, h, 10, track);
+    if disabled {
+        gfx::fx_fill_rounded_border(desk, x, y, w, h, 10, theme::TOGGLE_OFF, theme::BORDER);
+    } else {
+        let track = if toggle.on { theme::TOGGLE_ON } else { theme::TOGGLE_OFF };
+        let track = if toggle.hovered { lighten(track as i32, 15) as u32 } else { track };
+        gfx::fx_fill_rounded(desk, x, y, w, h, 10, track);
+    }
     let knob_x = if toggle.on { x + w - 14 } else { x + 2 };
-    gfx::fx_fill_rounded(desk, knob_x, y + 2, 14, 14, 7, theme::TOGGLE_KNOB);
+    let knob = if disabled { theme::MUTED } else { theme::TOGGLE_KNOB };
+    gfx::fx_fill_rounded(desk, knob_x, y + 2, 14, 14, 7, knob);
 }
 
 /// Estado do slider.
@@ -115,20 +132,44 @@ pub unsafe fn draw_slider(
     x: i32, y: i32, w: i32,
     slider: &mut Slider,
 ) {
+    unsafe { draw_slider_ex(desk, x, y, w, slider, false, &[]) };
+}
+
+/// Variante estendida do slider com estado `disabled` (Win11: fill/thumb
+/// esmaecidos, sem hover) e label opcional desenhado a direita da trilha
+/// (quando `label` nao vazio; celula de fundo escura, como draw_label_modern).
+/// Aditiva: `draw_slider` delega aqui com disabled=false e label vazio.
+pub unsafe fn draw_slider_ex(
+    desk: *mut FxSurface,
+    x: i32, y: i32, w: i32,
+    slider: &mut Slider,
+    disabled: bool,
+    label: &[u8],
+) {
     let h = 4i32;
     let track_y = y + 4;
     gfx::fx_fill_rounded(desk, x, track_y, w, h, 2, theme::SLIDER_TRACK);
+    let fill_col = if disabled { theme::SCROLL_THUMB } else { theme::SLIDER_FILL };
     let fill_w = ((w as u32 * slider.value / 100) as i32).max(0).min(w);
     if fill_w > 0 {
-        gfx::fx_fill_rounded(desk, x, track_y, fill_w, h, 2, theme::SLIDER_FILL);
+        gfx::fx_fill_rounded(desk, x, track_y, fill_w, h, 2, fill_col);
     }
     // thumb
     let thumb_x = x + fill_w - 6;
     let thumb_w = 12i32; let thumb_h = 12i32;
     let thumb_y = y + 4 - 4;
-    let thumb_col = if slider.hovered || slider.dragging { lighten(theme::SLIDER_THUMB as i32, 10) as u32 } else { theme::SLIDER_THUMB };
-    gfx::fx_fill_rounded(desk, thumb_x, thumb_y, thumb_w, thumb_h, 4, thumb_col);
-    gfx::fx_fill(desk, thumb_x, thumb_y, thumb_w, 1, 0xB8C2CC);
+    if disabled {
+        gfx::fx_fill_rounded_border(desk, thumb_x, thumb_y, thumb_w, thumb_h, 4, theme::MUTED, theme::BORDER);
+    } else {
+        let thumb_col = if slider.hovered || slider.dragging { lighten(theme::SLIDER_THUMB as i32, 10) as u32 } else { theme::SLIDER_THUMB };
+        gfx::fx_fill_rounded(desk, thumb_x, thumb_y, thumb_w, thumb_h, 4, thumb_col);
+        gfx::fx_fill(desk, thumb_x, thumb_y, thumb_w, 1, 0xB8C2CC);
+    }
+    // label opcional a direita da trilha
+    if slen(label) > 0 {
+        let lfg = if disabled { theme::MUTED } else { theme::TEXT_SOFT };
+        gfx::fx_text(desk, x + w + 10, y - 2, label.as_ptr(), lfg, 0x000000);
+    }
 }
 
 /// Item de sidebar (menu lateral) estilo Windows 11.
