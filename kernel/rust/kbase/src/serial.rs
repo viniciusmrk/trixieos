@@ -45,6 +45,14 @@ fn serial_tx_ready() -> bool {
     inb(COM1 + 5) & 0x20 != 0
 }
 
+fn write_char_nowait(c: u8) {
+    // Escrita direta na UART, sem lock e sem espera: segura em contexto
+    // de interrupção (IRQs desabilitadas). Se TX não estiver pronto, pula.
+    if serial_tx_ready() {
+        outb(COM1, c);
+    }
+}
+
 pub(crate) fn write_char(c: u8) {
     // Teto curto: sob flood, o char e' descartado na UART (o bootlog
     // em RAM continua completo) em vez de travar quem loga — inclusive
@@ -64,13 +72,16 @@ pub extern "C" fn serial_write_char(c: u8) {
 }
 
 fn bootlog_put(c: u8) {
+    // Sem lock e sem truncar estado: apenas grava se houver espaço.
     unsafe {
         let len = BOOTLOG_LEN as usize;
         if len + 1 < BOOTLOG_MAX {
             BOOTLOG[len] = c;
-            BOOTLOG_LEN += 1;
-            BOOTLOG[BOOTLOG_LEN as usize] = 0;
+            let new_len = (len + 1) as u32;
+            BOOTLOG_LEN = new_len;
+            BOOTLOG[new_len as usize] = 0;
         }
+        // buffer cheio: descarta sem corromper bytes já gravados
     }
 }
 
@@ -93,7 +104,8 @@ pub(crate) fn write_raw_cstr(s: *const u8) {
 
 #[no_mangle]
 pub extern "C" fn serial_write_raw(s: *const u8) {
-    write_raw_cstr(s);
+    // Usa caminho com lock para proteger o bootlog.
+    swrite(s);
 }
 
 #[no_mangle]
@@ -120,6 +132,8 @@ pub extern "C" fn serial_write(s: *const u8) {
 }
 
 pub(crate) fn write_nolock_cstr(s: *const u8) {
+    // Caminho seguro para contexto de interrupção (IRQs desabilitadas):
+    // escrita direta na UART (0x3F8), sem lock e sem espera por IRQs.
     let mut p = s;
     loop {
         let c = unsafe { p.read() };
@@ -127,9 +141,9 @@ pub(crate) fn write_nolock_cstr(s: *const u8) {
             break;
         }
         if c == b'\n' {
-            write_char(b'\r');
+            write_char_nowait(b'\r');
         }
-        write_char(c);
+        write_char_nowait(c);
         p = unsafe { p.add(1) };
     }
 }
@@ -151,18 +165,23 @@ pub extern "C" fn serial_bootlog_size() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn serial_bootlog_read(off: u32, dst: *mut u8, len: u32, total_out: *mut u32) -> u32 {
-    unsafe {
+    let f = crate::spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(SERIAL_LOCK));
+    let r = unsafe {
+        let blen = BOOTLOG_LEN;
         if !total_out.is_null() {
-            total_out.write(BOOTLOG_LEN);
+            total_out.write(blen);
         }
-        if dst.is_null() || off >= BOOTLOG_LEN {
-            return 0;
+        if dst.is_null() || off >= blen {
+            0
+        } else {
+            let avail = blen - off;
+            let n = len.min(avail);
+            core::ptr::copy_nonoverlapping(BOOTLOG.as_ptr().add(off as usize), dst, n as usize);
+            n
         }
-        let avail = BOOTLOG_LEN - off;
-        let n = len.min(avail);
-        core::ptr::copy_nonoverlapping(BOOTLOG.as_ptr().add(off as usize), dst, n as usize);
-        n
-    }
+    };
+    crate::spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(SERIAL_LOCK), f);
+    r
 }
 
 #[no_mangle]

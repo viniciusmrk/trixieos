@@ -276,15 +276,8 @@ pub extern "C" fn smp_tlb_shootdown() {
     let my = lapic::lapic_id() as u8;
     let ids = acpi::acpi_lapic_ids();
     let n = acpi::acpi_cpu_count();
-    let mut targets = 0i32;
-    for i in 0..n as usize {
-        if unsafe { ids.add(i).read() } != my {
-            targets += 1;
-        }
-    }
-    if targets == 0 {
-        return;
-    }
+    // IPI assíncrono: envia TLB shootdown (vetor 0xFD) e retorna imediatamente.
+    // Evita deadlock quando a outra CPU está com IRQs desligadas segurando lock.
     TLB_ACK.store(0, Ordering::SeqCst);
     for i in 0..n as usize {
         let id = unsafe { ids.add(i).read() };
@@ -292,10 +285,5 @@ pub extern "C" fn smp_tlb_shootdown() {
             continue;
         }
         lapic::lapic_send_ipi(id, 0xFD);
-    }
-    let mut w = 0u32;
-    while w < 100_000 && TLB_ACK.load(Ordering::SeqCst) < targets {
-        unsafe { asm!("pause", options(nostack)) };
-        w += 1;
     }
 }
