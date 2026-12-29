@@ -133,7 +133,8 @@ pub extern "C" fn serial_write(s: *const u8) {
 
 pub(crate) fn write_nolock_cstr(s: *const u8) {
     // Caminho seguro para contexto de interrupção (IRQs desabilitadas):
-    // escrita direta na UART (0x3F8), sem lock e sem espera por IRQs.
+    // escrita direta na UART (0x3F8), sem lock; usa poll curto (write_char)
+    // para não descartar chars quando a TX não está pronta imediatamente.
     let mut p = s;
     loop {
         let c = unsafe { p.read() };
@@ -141,9 +142,9 @@ pub(crate) fn write_nolock_cstr(s: *const u8) {
             break;
         }
         if c == b'\n' {
-            write_char_nowait(b'\r');
+            write_char(b'\r');
         }
-        write_char_nowait(c);
+        write_char(c);
         p = unsafe { p.add(1) };
     }
 }
