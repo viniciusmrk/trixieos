@@ -801,6 +801,13 @@ pub extern "C" fn vmm_map_anon(pml4: *mut u64, addr_hint: u64, len: u64, prot: u
                     pmm::free_page_rust(phys as *mut u8);
                 }
             }
+            if addr_hint == 0 {
+                // Falha após a escolha da faixa (falta de página no meio):
+                // avança o cursor para além do fim da faixa tentada, com o
+                // mesmo wrap da arena [64MB,256MB) do caminho de sucesso,
+                // para a próxima chamada não repetir a região falhada.
+                MMAP_CURSOR = (base + npages * PAGE_SIZE).min(MMAP_END);
+            }
             return -1;
         }
         for k in 0..npages {
