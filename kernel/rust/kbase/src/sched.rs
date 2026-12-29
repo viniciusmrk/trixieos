@@ -165,6 +165,13 @@ static mut SIM_SAVE_DEPTH: [i32; 32] = [0; 32];
 static CPU_AVX2_STATE: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
 static CPU_SSE2_STATE: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
 
+const ZOMBIE_SLOTS: usize = 8;
+static mut ZOMBIE_CR3: [u64; ZOMBIE_SLOTS] = [0; ZOMBIE_SLOTS];
+static mut ZOMBIE_STACK_BASE: [*mut u8; ZOMBIE_SLOTS] = [core::ptr::null_mut(); ZOMBIE_SLOTS];
+static mut ZOMBIE_STACK_PAGES: [u32; ZOMBIE_SLOTS] = [0; ZOMBIE_SLOTS];
+static mut ZOMBIE_IDX: [usize; ZOMBIE_SLOTS] = [0; ZOMBIE_SLOTS];
+static mut ZOMBIE_N: usize = 0;
+
 fn lock_owner_track() {
     let ra: u64;
     unsafe { asm!("lea {r}, [rip]", r = out(reg) ra, options(nostack)) };
@@ -182,6 +189,54 @@ fn sched_lock_release(f: u64) {
     LOCK_OWNER_RIP.store(0, Ordering::Relaxed);
     LOCK_OWNER_CPU.store(-1, Ordering::Relaxed);
     spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(SCHED_LOCK), f);
+}
+
+/// Reap diferido de zumbis: coleta sob lock, solta o lock, libera memória
+/// com IRQs habilitadas (fora do SCHED_LOCK) e re-adquire o lock.
+/// Evita deadlock do TLB shootdown dentro do tick.
+unsafe fn sched_reap_zombies(fl: &mut u64) {
+    if ZOMBIE_N == 0 {
+        return;
+    }
+    let n = ZOMBIE_N;
+    let mut cr3s = [0u64; ZOMBIE_SLOTS];
+    let mut bases = [core::ptr::null_mut::<u8>(); ZOMBIE_SLOTS];
+    let mut pages = [0u32; ZOMBIE_SLOTS];
+    let mut idxs = [0usize; ZOMBIE_SLOTS];
+    for i in 0..n {
+        cr3s[i] = ZOMBIE_CR3[i];
+        bases[i] = ZOMBIE_STACK_BASE[i];
+        pages[i] = ZOMBIE_STACK_PAGES[i];
+        idxs[i] = ZOMBIE_IDX[i];
+        ZOMBIE_CR3[i] = 0;
+        ZOMBIE_STACK_BASE[i] = core::ptr::null_mut();
+        ZOMBIE_STACK_PAGES[i] = 0;
+        ZOMBIE_IDX[i] = 0;
+    }
+    ZOMBIE_N = 0;
+
+    // Solta o SCHED_LOCK (restaura IRQs do chamador) antes de liberar memória.
+    sched_lock_release(*fl);
+
+    for i in 0..n {
+        if !bases[i].is_null() && pages[i] > 0 {
+            for p in 0..pages[i] {
+                pmm::free_page_rust(bases[i].add((p * 4096) as usize));
+            }
+        }
+        if cr3s[i] != 0 {
+            vmm::vmm_release_user_pml4(cr3s[i] as *mut u64);
+        }
+    }
+
+    // Re-adquire o lock e zera os slots de tarefa.
+    *fl = sched_lock_acquire();
+    for i in 0..n {
+        let ti = idxs[i];
+        if ti < MAX_TASKS {
+            TASKS[ti] = Task::ZERO;
+        }
+    }
 }
 
 /* ---------- Lazy FPU/SIMD ---------- */
@@ -846,6 +901,19 @@ fn log_dec(tag: *const u8, v_in: i32) {
     serial::write_raw_cstr(nb.as_ptr());
 }
 
+fn log_hex_nl(tag: *const u8, v_in: u64) {
+    let mut hx = [0u8; 17];
+    let mut v = v_in;
+    for i in (0..16).rev() {
+        let d = (v & 0xF) as i32;
+        hx[i] = if d < 10 { b'0' + d as u8 } else { b'a' + (d - 10) as u8 };
+        v >>= 4;
+    }
+    hx[16] = 0;
+    serial::write_nolock_cstr(tag);
+    serial::write_nolock_cstr(hx.as_ptr());
+}
+
 /// Frame de retorno plausivel? cs/ss coerentes, rflags com bit1,
 /// rip canonico. Um iretq com frame corrompido vira #GP no kernel
 /// (panic) -- melhor reconstruir a tarefa.
@@ -864,14 +932,125 @@ fn frame_valid(rsp: u64) -> bool {
 
 fn fix_frame(t: *mut Task) -> u64 {
     unsafe {
-        if t.is_null() || (*t).stack_base.is_null() || (*t).rsp == 0 || (*t).entry_rip == 0 {
-            return if t.is_null() { 0 } else { (*t).rsp };
+        if t.is_null() {
+            return 0;
         }
-        let lo = (*t).stack_base as u64;
-        let hi = lo + (((*t).stack_pages as u64) << 12); // + e' mais forte que <<
-        let in_range = ((*t).rsp >= lo && (*t).rsp < hi) || smp::smp_rsp_in_syscall_stack((*t).rsp) != 0;
-        if in_range && frame_valid((*t).rsp) {
-            return (*t).rsp;
+        let lo = if !(*t).stack_base.is_null() { (*t).stack_base as u64 } else { 0 };
+        let hi = if !(*t).stack_base.is_null() { lo + (((*t).stack_pages as u64) << 12) } else { 0 }; // + e' mais forte que <<
+        let in_range = if (*t).rsp != 0 && hi > lo {
+            ((*t).rsp >= lo && (*t).rsp < hi) || smp::smp_rsp_in_syscall_stack((*t).rsp) != 0
+        } else {
+            false
+        };
+        let mut old_cs = if in_range { (*((*t).rsp as *const InterruptFrame)).cs } else { 0 };
+        let old_rip = if in_range { (*((*t).rsp as *const InterruptFrame)).rip } else { 0 };
+        static FF_ENTRY_LEFT: AtomicI32 = AtomicI32::new(16);
+        if FF_ENTRY_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+            let rsp0 = (*t).rsp;
+            serial::write_nolock_cstr(b"[KLOG] fix_frame: cs=\0".as_ptr());
+            log_hex_nl(b"\0".as_ptr(), old_cs);
+            log_hex_nl(b" rip=\0".as_ptr(), old_rip);
+            log_hex_nl(b" rsp=\0".as_ptr(), rsp0);
+            serial::write_nolock_cstr(b"\n\0".as_ptr());
+        }
+        // Detecta tarefa de usuário: cs de usuário salvo, ou CR3 diferente do kernel.
+        // Critério extra: CR3 de user + entry_rip em faixa user => user mesmo com metadado corrompido.
+        let mut is_user = (*t).entry_cs == 0x23
+            || old_cs == 0x23
+            || ((*t).cr3 != 0 && (*t).cr3 != KERNEL_CR3);
+        if !is_user
+            && (*t).cr3 != 0
+            && (*t).cr3 != KERNEL_CR3
+            && old_rip < 0x0000_8000_0000_0000
+            && (*t).entry_rip != 0
+            && (*t).entry_rip == old_rip
+        {
+            is_user = true;
+        }
+        // Endurecimento: CR3 de user + entry_rip válido em faixa user => trata como user
+        // independentemente de entry_cs/old_cs (metadado pode estar corrompido).
+        if !is_user
+            && (*t).cr3 != 0
+            && (*t).cr3 != KERNEL_CR3
+            && (*t).entry_rip != 0
+            && (*t).entry_rip < 0x0000_8000_0000_0000
+        {
+            is_user = true;
+        }
+        // Critério agressivo (pedido): CR3 user + RIP em faixa user baixa => user,
+        // independentemente de entry_cs/old_cs (metadado pode estar corrompido).
+        if (*t).cr3 != 0 && (*t).cr3 != KERNEL_CR3 {
+            let rip_user_low = (in_range && old_rip < 0x0000_8000_0000_0000)
+                || ((*t).entry_rip != 0 && (*t).entry_rip < 0x0000_8000_0000_0000);
+            if rip_user_low {
+                is_user = true;
+            }
+        }
+        if is_user && (*t).entry_cs != 0x23 {
+            static FF_META_LEFT: AtomicI32 = AtomicI32::new(16);
+            if FF_META_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                serial::write_nolock_cstr(b"[KLOG] fix_frame: metadado corrompido entry_cs=\0".as_ptr());
+                log_hex_nl(b"\0".as_ptr(), (*t).entry_cs as u64);
+                log_hex_nl(b" cr3=\0".as_ptr(), (*t).cr3);
+                serial::write_nolock_cstr(b" forcando user\n\0".as_ptr());
+            }
+        }
+        // Frame válido e coerente: nada a fazer.
+        let invalid = (*t).rsp == 0
+            || !in_range
+            || !frame_valid((*t).rsp)
+            || (is_user && (old_cs == 0x08 || old_cs == 0x10));
+        // Diagnóstico: tarefa user com CS inesperado no frame.
+        if is_user && old_cs != 0x23 {
+            static FF_USER_CS_LEFT: AtomicI32 = AtomicI32::new(4);
+            if FF_USER_CS_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                serial::write_nolock_cstr(b"[KLOG] fix_frame: cs=\0".as_ptr());
+                log_hex_nl(b"\0".as_ptr(), old_cs);
+                serial::write_nolock_cstr(b" em tarefa user (cr3=\0".as_ptr());
+                log_hex_nl(b"\0".as_ptr(), (*t).cr3);
+                serial::write_nolock_cstr(b"), forcando cs=0x23\n\0".as_ptr());
+            }
+        }
+        if !invalid {
+            // Suspeito: frame com cs=0x08 mas tarefa parece user (cr3 user + rip em faixa baixa).
+            if !is_user
+                && (*t).cr3 != 0
+                && (*t).cr3 != KERNEL_CR3
+                && old_rip < 0x0000_8000_0000_0000
+            {
+                static FF_SUSP_LEFT: AtomicI32 = AtomicI32::new(16);
+                if FF_SUSP_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                    serial::write_nolock_cstr(
+                        b"[KLOG] fix_frame: cs=0x08 em tarefa user, reconstruindo\n\0".as_ptr(),
+                    );
+                }
+                // força reconstrução abaixo
+            } else {
+                return (*t).rsp;
+            }
+        }
+        // Sem dados mínimos para reconstruir: marca tarefa como morta.
+        if (*t).stack_base.is_null() || (*t).entry_rip == 0 {
+            serial::write_nolock_cstr(
+                b"[KLOG] fix_frame: metadado nulo, marcando tarefa como morta\n\0".as_ptr(),
+            );
+            (*t).state = TASK_DEAD;
+            (*t).rsp = 0;
+            return 0;
+        }
+        if is_user && old_cs == 0x08 {
+            static FF_USER_CS08_LEFT: AtomicI32 = AtomicI32::new(16);
+            if FF_USER_CS08_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                serial::write_nolock_cstr(
+                    b"[KLOG] fix_frame: cs=0x08 em tarefa user, reconstruindo com cs=0x23\n\0".as_ptr(),
+                );
+            }
+        }
+        if is_user && old_cs == 0x08 {
+            static FF_INV_LEFT: AtomicI32 = AtomicI32::new(16);
+            if FF_INV_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                serial::write_nolock_cstr(b"[KLOG] fix_frame: frame invalido cs=0x08, reconstruindo\n\0".as_ptr());
+            }
         }
         static FF_LEFT: AtomicI32 = AtomicI32::new(12);
         if FF_LEFT.fetch_sub(1, Ordering::Relaxed) >= 0 {
@@ -882,19 +1061,47 @@ fn fix_frame(t: *mut Task) -> u64 {
             log_hex(b" rsp=\0".as_ptr(), (*t).rsp);
             log_hex(b" stack=\0".as_ptr(), lo);
             if in_range { serial::write_raw_cstr(b" motivo=frame invalido\0".as_ptr()); }
+            if (*t).rsp == 0 { serial::write_raw_cstr(b" motivo=rsp_zero\0".as_ptr()); }
+            if is_user && (old_cs == 0x08 || old_cs == 0x10) {
+                serial::write_raw_cstr(b" aviso=cs_kernel_em_tarefa_user;forcando_cs=0x23\0".as_ptr());
+            }
             serial::write_raw_cstr(b"\n\0".as_ptr());
             serial::serial_lock_end(sfl);
+        }
+        // Defesa: nunca reconstruir frame de user com CS kernel residual.
+        if is_user && (old_cs == 0x08 || old_cs == 0x10) {
+            old_cs = 0x23;
         }
         let nf = (hi - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
         kstring::memset(nf as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
         (*nf).rip = (*t).entry_rip;
-        (*nf).cs = if (*t).entry_cs != 0 { (*t).entry_cs as u64 } else { 0x08 };
+        if is_user {
+            // Tarefa de usuário: nunca reconstruir com segmentos de kernel.
+            (*nf).cs = 0x23;
+            (*nf).ss = 0x1b;
+            (*nf).rsp = if (*t).entry_rsp != 0 {
+                (*t).entry_rsp
+            } else {
+                ((*t).stack_base as u64) + (((*t).stack_pages as u64) << 12)
+                    - (core::mem::size_of::<InterruptFrame>() as u64)
+            };
+        } else {
+            (*nf).cs = if (*t).entry_cs != 0 { (*t).entry_cs as u64 } else { 0x08 };
+            (*nf).ss = if (*nf).cs == 0x23 { 0x1b } else if (*t).entry_ss != 0 { (*t).entry_ss as u64 } else { 0x10 };
+            (*nf).rsp = if (*nf).cs == 0x23 { (*t).entry_rsp } else { hi };
+        }
         (*nf).rflags = 0x202;
-        (*nf).ss = if (*nf).cs == 0x23 { 0x1b } else if (*t).entry_ss != 0 { (*t).entry_ss as u64 } else { 0x10 };
-        (*nf).rsp = if (*nf).cs == 0x23 { (*t).entry_rsp } else { hi };
         (*nf).rdi = (*t).entry_arg;
         (*nf).int_no = 48;
         (*t).rsp = nf as u64;
+        static FF_REBUILD_LEFT: AtomicI32 = AtomicI32::new(16);
+        if FF_REBUILD_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+            serial::write_nolock_cstr(b"[KLOG] fix_frame: reconstruido cs=\0".as_ptr());
+            log_hex_nl(b"\0".as_ptr(), (*nf).cs);
+            log_hex_nl(b" rip=\0".as_ptr(), (*nf).rip);
+            log_hex_nl(b" rsp=\0".as_ptr(), (*nf).rsp);
+            serial::write_nolock_cstr(b"\n\0".as_ptr());
+        }
         (*t).rsp
     }
 }
@@ -940,9 +1147,20 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
         return frame_addr;
     }
     let cu = cpu as usize;
+    static T0_LEFT: AtomicI32 = AtomicI32::new(16);
+    if T0_LEFT.fetch_sub(1, Ordering::Relaxed) >= 0 {
+        let mut sfl: u64 = 0;
+        serial::serial_lock_begin(&mut sfl);
+        serial::write_raw_cstr(b"[KLOG] tick 0: tick_common chamado cpu=\0".as_ptr());
+        let mut d = [b'0', 0u8];
+        d[0] = b'0' + ((cu as u8) % 10);
+        serial::write_raw_cstr(d.as_ptr());
+        serial::write_raw_cstr(b"\n\0".as_ptr());
+        serial::serial_lock_end(sfl);
+    }
     let mut slf0: u64 = 0;
     if spinlock::spinlock_try_acquire_irqsave(core::ptr::addr_of_mut!(SCHED_LOCK), &mut slf0) == 0 {
-        static BUSY_LOG_LEFT: AtomicI32 = AtomicI32::new(6);
+        static BUSY_LOG_LEFT: AtomicI32 = AtomicI32::new(16);
         if BUSY_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) >= 0 {
             let mut sfl: u64 = 0;
             serial::serial_lock_begin(&mut sfl);
@@ -1005,6 +1223,9 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                 rq_push(target, core::ptr::addr_of_mut!(TASKS[i]));
             }
         }
+        // Reap diferido: NÃO liberar memória dentro do tick (pode chamar
+        // vmm_destroy_user_space -> smp_tlb_shootdown e deadlockar com SCHED_LOCK).
+        // Apenas marca TASK_DEAD como TASK_ZOMBIE e coleta em slots globais.
         for i in 0..MAX_TASKS {
             if TASKS[i].state != TASK_DEAD || TASKS[i].id == 0 {
                 continue;
@@ -1022,15 +1243,20 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
             if rq_contains_any(core::ptr::addr_of_mut!(TASKS[i])) {
                 continue;
             }
-            if !TASKS[i].stack_base.is_null() {
-                for p in 0..TASKS[i].stack_pages {
-                    pmm::free_page_rust((TASKS[i].stack_base as *mut u8).add((p * 4096) as usize));
-                }
+            if ZOMBIE_N < ZOMBIE_SLOTS {
+                let zn = ZOMBIE_N;
+                ZOMBIE_CR3[zn] = TASKS[i].cr3;
+                ZOMBIE_STACK_BASE[zn] = TASKS[i].stack_base;
+                ZOMBIE_STACK_PAGES[zn] = TASKS[i].stack_pages;
+                ZOMBIE_IDX[zn] = i;
+                ZOMBIE_N = zn + 1;
+                // Marca como ZOMBIE pendente de reap; recursos movidos para slots.
+                TASKS[i].state = TASK_ZOMBIE;
+                TASKS[i].cr3 = 0;
+                TASKS[i].stack_base = core::ptr::null_mut();
+                TASKS[i].stack_pages = 0;
             }
-            if TASKS[i].cr3 != 0 {
-                vmm::vmm_release_user_pml4(TASKS[i].cr3 as *mut u64);
-            }
-            TASKS[i] = Task::ZERO;
+            // Sem slot livre: tenta novamente no próximo tick.
         }
         let cur = CURRENT_CPU[cu];
         if cur.is_null() {
@@ -1089,10 +1315,44 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                     STAT_SWITCHES[cu].fetch_add(1, Ordering::Relaxed);
                     sched_fpu_set_ts();
                 }
+                {
+                    static TICK_SEL_LEFT: AtomicI32 = AtomicI32::new(16);
+                    if TICK_SEL_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                        serial::write_nolock_cstr(b"[KLOG] tick: selecionado tid=\0".as_ptr());
+                        log_dec(b"\0".as_ptr(), (*next).id);
+                        log_hex(b" entry_cs=\0".as_ptr(), (*next).entry_cs as u64);
+                        log_hex(b" cr3=\0".as_ptr(), (*next).cr3);
+                        log_hex(b" rsp=\0".as_ptr(), (*next).rsp);
+                        serial::write_nolock_cstr(b"\n\0".as_ptr());
+                    }
+                }
                 switch_to(next, cu);
-                sched_lock_release(slf0);
                 fix_frame(next);
-                return if (*next).rsp != 0 { (*next).rsp } else { frame_addr };
+                let mut next_ok = (*next).rsp != 0;
+                if next_ok && (*next).entry_cs == 0x23 {
+                    let frame_cs = (*((*next).rsp as *const InterruptFrame)).cs;
+                    if frame_cs != 0x23 {
+                        next_ok = false;
+                    }
+                }
+                if next_ok {
+                    sched_lock_release(slf0);
+                    return (*next).rsp;
+                }
+                // next sem frame utilizável/consistente: reverte para cur.
+                // Não usar frame_addr aqui (frame pertence a cur, mas RSP0/CR3 já eram de next).
+                static BADNEXT1_LEFT: AtomicI32 = AtomicI32::new(16);
+                if BADNEXT1_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                    serial::write_nolock_cstr(
+                        b"[KLOG] tick: next frame invalido, revertendo para cur\n\0".as_ptr(),
+                    );
+                }
+                CURRENT_CPU[cu] = cur;
+                (*cur).state = TASK_RUNNING;
+                switch_to(cur, cu);
+                fix_frame(cur);
+                sched_lock_release(slf0);
+                return if (*cur).rsp != 0 { (*cur).rsp } else { frame_addr };
             }
         }
         if (*cur).state == TASK_RUNNING {
@@ -1112,14 +1372,44 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
             STAT_SWITCHES[cu].fetch_add(1, Ordering::Relaxed);
             sched_fpu_set_ts();
         }
-        switch_to(next, cu);
-        sched_lock_release(slf0);
-        fix_frame(next);
-        if (*next).rsp != 0 {
-            (*next).rsp
-        } else {
-            frame_addr
+        {
+            static TICK_SEL_LEFT2: AtomicI32 = AtomicI32::new(16);
+            if TICK_SEL_LEFT2.fetch_sub(1, Ordering::Relaxed) > 0 {
+                serial::write_nolock_cstr(b"[KLOG] tick: selecionado tid=\0".as_ptr());
+                log_dec(b"\0".as_ptr(), (*next).id);
+                log_hex(b" entry_cs=\0".as_ptr(), (*next).entry_cs as u64);
+                log_hex(b" cr3=\0".as_ptr(), (*next).cr3);
+                log_hex(b" rsp=\0".as_ptr(), (*next).rsp);
+                serial::write_nolock_cstr(b"\n\0".as_ptr());
+            }
         }
+        switch_to(next, cu);
+        fix_frame(next);
+        let mut next_ok = (*next).rsp != 0;
+        if next_ok && (*next).entry_cs == 0x23 {
+            let frame_cs = (*((*next).rsp as *const InterruptFrame)).cs;
+            if frame_cs != 0x23 {
+                next_ok = false;
+            }
+        }
+        if next_ok {
+            sched_lock_release(slf0);
+            return (*next).rsp;
+        }
+        // next sem frame utilizável/consistente: reverte para cur.
+        // Não usar frame_addr aqui (frame pertence a cur, mas RSP0/CR3 já eram de next).
+        static BADNEXT2_LEFT: AtomicI32 = AtomicI32::new(16);
+        if BADNEXT2_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+            serial::write_nolock_cstr(
+                b"[KLOG] tick: next frame invalido, revertendo para cur\n\0".as_ptr(),
+            );
+        }
+        CURRENT_CPU[cu] = cur;
+        (*cur).state = TASK_RUNNING;
+        switch_to(cur, cu);
+        fix_frame(cur);
+        sched_lock_release(slf0);
+        if (*cur).rsp != 0 { (*cur).rsp } else { frame_addr }
     }
 }
 
@@ -1128,12 +1418,50 @@ unsafe fn switch_to(next: *mut Task, cpu: usize) {
         let target_cr3 = if (*next).cr3 != 0 { (*next).cr3 } else { KERNEL_CR3 };
         let cur_cr3v = vmm::vmm_get_cr3();
         if target_cr3 != 0 && target_cr3 != cur_cr3v {
+            // Valida CR3 antes de qualquer dereferência (evita #PF em seção crítica).
+            if target_cr3 == 0
+                || (target_cr3 & 0xFFF) != 0
+                || target_cr3 >= 0x0000_0000_8000_0000
+            {
+                serial::write_nolock_cstr(
+                    b"[KLOG] switch_to: CR3 invalido, abortando\n\0".as_ptr(),
+                );
+                return;
+            }
+            // Proteção: garante que entradas superiores do kernel (256..512) estejam mapeadas.
+            // Compara com KERNEL_CR3 (PML4 do kernel). Se faltar mapeamento, não troca CR3.
+            if KERNEL_CR3 != 0 && target_cr3 != KERNEL_CR3 {
+                let kp = KERNEL_CR3 as *const u64;
+                let tp = target_cr3 as *const u64;
+                let mut upper_ok = true;
+                for i in 256..512 {
+                    let ke = kp.add(i).read();
+                    if (ke & 1) != 0 && (tp.add(i).read() & 1) == 0 {
+                        upper_ok = false;
+                        break;
+                    }
+                }
+                if !upper_ok {
+                    serial::write_nolock_cstr(
+                        b"[KLOG] switch_to: CR3 invalido, abortando\n\0".as_ptr(),
+                    );
+                    return;
+                }
+            }
             let p = target_cr3 as *mut u64;
             for i in 0..256 {
                 let e = p.add(i).read();
                 if e & 1 != 0 {
                     p.add(i).write(e | 4);
                 }
+            }
+            static SW_LEFT: AtomicI32 = AtomicI32::new(16);
+            if SW_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                let cs_next = if (*next).rsp != 0 { (*((*next).rsp as *const InterruptFrame)).cs } else { 0 };
+                serial::write_nolock_cstr(b"[KLOG] switch_to: cs=\0".as_ptr());
+                log_hex_nl(b"\0".as_ptr(), cs_next);
+                log_hex_nl(b" cr3=\0".as_ptr(), target_cr3);
+                serial::write_nolock_cstr(b"\n\0".as_ptr());
             }
             asm!("mov cr3, {v}", v = in(reg) target_cr3, options(nostack));
         }
@@ -1337,7 +1665,36 @@ pub extern "C" fn sched_spawn_user(
     if stack.is_null() {
         return -1;
     }
-    let fl = sched_lock_acquire();
+    // Zera a kstack inteira recém-alocada: evita frame residual (ex.: cs=0x08)
+    // caso o PMM devolva páginas previamente usadas por outra tarefa.
+    unsafe {
+        kstring::memset(stack, 0, (ksp as usize) * 4096);
+    }
+    let mut fl = sched_lock_acquire();
+    // Reap diferido de zumbis fora do tick (libera lock + IRQs habilitadas).
+    unsafe { sched_reap_zombies(&mut fl); }
+    // validações mínimas: evita enfileirar tarefa com RIP/CR3 inválidos (ex.: #UD por RIP=0x10)
+    if entry == 0 || entry < 0x1000 {
+        sched_lock_release(fl);
+        for i in 0..ksp {
+            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
+        }
+        return -1;
+    }
+    if user_rsp == 0 {
+        sched_lock_release(fl);
+        for i in 0..ksp {
+            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
+        }
+        return -1;
+    }
+    if cr3 == 0 || cr3 == unsafe { KERNEL_CR3 } {
+        sched_lock_release(fl);
+        for i in 0..ksp {
+            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
+        }
+        return -1;
+    }
     let t = unsafe { alloc_task() };
     if t.is_null() {
         sched_lock_release(fl);
@@ -1350,12 +1707,33 @@ pub extern "C" fn sched_spawn_user(
         let mut top = stack as u64 + ksp as u64 * 4096;
         top -= core::mem::size_of::<InterruptFrame>() as u64;
         let f = top as *mut InterruptFrame;
+        // Zera explicitamente o frame antes de preencher (defesa dupla).
         kstring::memset(f as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
-        (*f).rip = entry;
+        // Seletores de usuário DEVEM ser escritos IMEDIATAMENTE após o zeroing:
+        // se uma interrupção ocorrer antes de preencher o resto, o frame já é
+        // reconhecível como ring-3 (evita cs=0x08/0x00 residual -> #UD em RIP baixo).
         (*f).cs = 0x23;
+        (*f).ss = 0x1b;
+        static SPAWN_LOG_LEFT: AtomicI32 = AtomicI32::new(16);
+        if SPAWN_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+            serial::write_nolock_cstr(b"[KLOG] spawn: cs=0x23\0".as_ptr());
+            log_hex_nl(b" rip=\0".as_ptr(), entry);
+            log_hex_nl(b" rsp=\0".as_ptr(), user_rsp);
+            log_hex_nl(b" cr3=\0".as_ptr(), cr3);
+            serial::write_nolock_cstr(b"\n\0".as_ptr());
+        }
+        (*f).rip = entry;
         (*f).rflags = 0x202;
         (*f).rsp = user_rsp;
-        (*f).ss = 0x1b;
+        // Confirmação defensiva: nunca aceitar cs kernel em frame de user spawn.
+        if (*f).cs != 0x23 {
+            serial::write_raw_cstr(b"[KLOG] AVISO sched_spawn_user: cs!=0x23 apos setup, forcando\n\0".as_ptr());
+            (*f).cs = 0x23;
+        }
+        if (*f).ss != 0x1b {
+            serial::write_raw_cstr(b"[KLOG] AVISO sched_spawn_user: ss!=0x1b apos setup, forcando\n\0".as_ptr());
+            (*f).ss = 0x1b;
+        }
         (*t).rsp = top;
         (*t).cr3 = cr3;
         (*t).state = TASK_READY;
@@ -1387,6 +1765,16 @@ pub extern "C" fn sched_spawn_user(
         (*t).entry_arg = 0;
         (*t).entry_cs = 0x23;
         (*t).entry_ss = 0x1b;
+        static SPAWN_USER_LOG_LEFT: AtomicI32 = AtomicI32::new(16);
+        if SPAWN_USER_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+            serial::write_nolock_cstr(b"[KLOG] spawn_user: tid=\0".as_ptr());
+            log_dec(b"\0".as_ptr(), (*t).id);
+            serial::write_nolock_cstr(b" cs=0x23\0".as_ptr());
+            log_hex(b" rip=\0".as_ptr(), entry);
+            log_hex(b" rsp=\0".as_ptr(), user_rsp);
+            log_hex(b" cr3=\0".as_ptr(), cr3);
+            serial::write_nolock_cstr(b"\n\0".as_ptr());
+        }
         if !name.is_null() {
             let mut bn = name;
             let mut q = name;
@@ -1542,6 +1930,16 @@ pub extern "C" fn sched_cpu_usage(cpu: i32, total_ticks: *mut u64, idle_ticks: *
         if !idle_ticks.is_null() {
             idle_ticks.write(STAT_IDLE[cpu as usize].load(Ordering::Relaxed));
         }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sched_lock_held_by_current_cpu() -> i32 {
+    let cpu = smp::smp_cpu_index_rust();
+    if LOCK_OWNER_CPU.load(Ordering::Relaxed) == cpu {
+        1
+    } else {
+        0
     }
 }
 
