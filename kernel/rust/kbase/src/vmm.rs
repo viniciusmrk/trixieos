@@ -491,7 +491,7 @@ unsafe fn clone_table_level(src: *mut u64) -> *mut u64 {
     dst
 }
 
-unsafe fn clone_user_pt(pd2: *mut u64, pd_idx: usize) {
+unsafe fn clone_user_pt(pd2: *mut u64, pd_idx: usize, pml4_i: usize, pdpti: usize) {
     let pde = pd2.add(pd_idx).read();
     if pde & FLAG_PRESENT == 0 || pde & (1 << 7) != 0 {
         return;
@@ -500,6 +500,19 @@ unsafe fn clone_user_pt(pd2: *mut u64, pd_idx: usize) {
     let pt2 = clone_table_level(pt);
     if pt2.is_null() {
         return;
+    }
+    for i in 0..512usize {
+        let leaf = pt2.add(i).read();
+        if leaf & FLAG_PRESENT == 0 { continue; }
+        if leaf & FLAG_WRITE != 0 {
+            let phys = leaf & PTE_ADDR_MASK;
+            let va = ((pml4_i as u64) << 39) | ((pdpti as u64) << 30) | ((pd_idx as u64) << 21) | ((i as u64) << 12);
+            if phys != va {
+                // Página de usuário (phys!=va): COW para fork futuro.
+                pt2.add(i).write((leaf & !FLAG_WRITE) | PRIV_BIT);
+            }
+            // phys == va: identity-map do kernel, preserva flags originais (inclusive WRITE).
+        }
     }
     pd2.add(pd_idx).write((pt2 as u64 & PTE_ADDR_MASK) | (pde & 0xFFF) | PRIV_BIT);
 }
@@ -545,13 +558,13 @@ pub extern "C" fn vmm_new_user_pml4() -> *mut u64 {
                 if pdpti == 0 {
                     // ELF em 0x1000000 = PD index 8; clona 0..15.
                     for k in 0..16 {
-                        clone_user_pt(pd2, k);
+                        clone_user_pt(pd2, k, i, pdpti);
                     }
                 } else if pdpti == 1 {
-                    clone_user_pt(pd2, 508);
-                    clone_user_pt(pd2, 509);
-                    clone_user_pt(pd2, 510);
-                    clone_user_pt(pd2, 511);
+                    clone_user_pt(pd2, 508, i, pdpti);
+                    clone_user_pt(pd2, 509, i, pdpti);
+                    clone_user_pt(pd2, 510, i, pdpti);
+                    clone_user_pt(pd2, 511, i, pdpti);
                 }
                 pdpt2.add(pdpti).write((pd2 as u64 & PTE_ADDR_MASK) | (pe & 0xFFF) | PRIV_BIT);
             }
@@ -567,6 +580,15 @@ pub extern "C" fn vmm_switch_pml4(pml4: *mut u64) {
         return;
     }
     unsafe {
+        // Garante que o espaço superior (kernel) esteja mapeado no PML4 do processo.
+        if !KERNEL_PML4.is_null() {
+            for i in 256..512 {
+                let ke = KERNEL_PML4.add(i).read();
+                if ke & FLAG_PRESENT != 0 {
+                    pml4.add(i).write(ke);
+                }
+            }
+        }
         for i in 0..256 {
             let e = pml4.add(i).read();
             if e & FLAG_PRESENT != 0 {
