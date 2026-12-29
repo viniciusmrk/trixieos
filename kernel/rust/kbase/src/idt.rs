@@ -10,6 +10,7 @@ use crate::serial;
 use crate::timer;
 use crate::console;
 use core::arch::asm;
+use core::sync::atomic::{AtomicI32, Ordering};
 
 #[repr(C, packed)]
 pub struct InterruptFrame {
@@ -77,6 +78,9 @@ extern "C" {
     fn sched_current_cr3() -> u64;
     fn sched_current_id() -> i32;
     fn sched_lock_held_by_current_cpu() -> i32;
+    fn sched_mark_current_dead_nolock(code: i32);
+    fn sched_idle_rsp_current_cpu() -> u64;
+    fn sched_force_release_sched_lock_nolock();
     fn keyboard_handle_irq();
     fn ps2mouse_handle_irq();
     fn igpu_handle_irq();
@@ -109,6 +113,21 @@ fn serial_hex64(v: u64) {
     serial::write_nolock_cstr(buf.as_ptr());
 }
 
+/// Hex para serial assumindo SERIAL_LOCK já segurado (usa write_raw_cstr).
+fn serial_hex64_raw(v: u64) {
+    let hx = b"0123456789ABCDEF";
+    let mut buf = [0u8; 19];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut i = 15i32;
+    while i >= 0 {
+        buf[(2 + (15 - i)) as usize] = hx[((v >> (i as u32 * 4)) & 0xF) as usize];
+        i -= 1;
+    }
+    buf[18] = 0;
+    serial::write_raw_cstr(buf.as_ptr());
+}
+
 fn read_cr2() -> u64 {
     let v: u64;
     unsafe { asm!("mov {v}, cr2", v = out(reg) v, options(nostack)) };
@@ -138,13 +157,108 @@ fn console_hex64(v: u64) {
 #[no_mangle]
 pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
     let frame_addr = f as u64;
+    let int_no = unsafe { (*f).int_no };
+    let cs = unsafe { (*f).cs };
+    let rip = unsafe { (*f).rip };
+    // Marcador #UD (int==6): nolock + contador próprio (não esgota com #NM etc.).
+    // Sem lock bloqueante: poderia deadlockar se a exceção interrompeu CPU
+    // segurando SERIAL_LOCK (ex.: prints do tick_common).
+    if int_no == 6 {
+        static UD_LOG_LEFT: AtomicI32 = AtomicI32::new(8);
+        if UD_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+            serial::write_nolock_cstr(b"[KLOG] #UD: tid=\0".as_ptr());
+            serial_hex64(unsafe { sched_current_id() } as u32 as u64);
+            serial::write_nolock_cstr(b" cs=\0".as_ptr());
+            serial_hex64(cs);
+            serial::write_nolock_cstr(b" rip=\0".as_ptr());
+            serial_hex64(rip);
+            serial::write_nolock_cstr(b"\n\0".as_ptr());
+        }
+    }
+    static ISR_LOG_LEFT: AtomicI32 = AtomicI32::new(8);
+    if ISR_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+        serial::write_nolock_cstr(b"[KLOG] isr: int=\0".as_ptr());
+        serial_hex64(int_no);
+        serial::write_nolock_cstr(b" cs=\0".as_ptr());
+        serial_hex64(cs);
+        serial::write_nolock_cstr(b" rip=\0".as_ptr());
+        serial_hex64(rip);
+        serial::write_nolock_cstr(b"\n\0".as_ptr());
+    }
     // #NM: lazy FPU/SIMD — carrega o estado da tarefa e retorna.
-    if unsafe { (*f).int_no } == 7 {
+    if int_no == 7 {
         unsafe { sched_fpu_nm(f) };
         return frame_addr;
     }
-    let int_no = unsafe { (*f).int_no };
     if int_no < 32 {
+        // Guard: frame corrompido (CS kernel + RIP canônico de usuário).
+        // Não fazer iretq nesse frame (RSP/SS vindos de ring0 são lixo).
+        // Tratar como falha ISOLADA da tarefa corrente (modelo NT): matar a
+        // tarefa e deixar o scheduler despachar a próxima, sem panic global.
+        let cs = unsafe { (*f).cs };
+        let rip = unsafe { (*f).rip };
+        if int_no == 6 {
+            static UD_GUARD_LOG_LEFT: AtomicI32 = AtomicI32::new(8);
+            if UD_GUARD_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                let c_cs = cs == 0x08;
+                let c_lim = rip < 0x0000_8000_0000_0000;
+                let c_nz = rip != 0;
+                serial::write_nolock_cstr(b"[KLOG] #UD guard: cs=\0".as_ptr());
+                serial_hex64(cs);
+                serial::write_nolock_cstr(b" rip=\0".as_ptr());
+                serial_hex64(rip);
+                serial::write_nolock_cstr(b" cs==8=\0".as_ptr());
+                serial_hex64(c_cs as u64);
+                serial::write_nolock_cstr(b" rip<lim=\0".as_ptr());
+                serial_hex64(c_lim as u64);
+                serial::write_nolock_cstr(b" rip!=0=\0".as_ptr());
+                serial_hex64(c_nz as u64);
+                serial::write_nolock_cstr(b"\n\0".as_ptr());
+            }
+        }
+        if cs == 0x08 && rip < 0x0000_8000_0000_0000 && rip != 0 {
+            static BADFRAME_LOG_LEFT: AtomicI32 = AtomicI32::new(8);
+            if BADFRAME_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                // nolock sempre: lock bloqueante da serial pode deadlockar se a
+                // exceção interrompeu esta CPU segurando SERIAL_LOCK; SERIAL_LOCK
+                // não é acessível aqui para try-acquire (ver ajuste int==6).
+                serial::write_nolock_cstr(
+                    b"[KLOG] isr: frame corrompido (cs=0x08,rip user), matando tarefa tid=\0"
+                        .as_ptr(),
+                );
+                serial_hex64(unsafe { sched_current_id() } as u32 as u64);
+                serial::write_nolock_cstr(b" int=\0".as_ptr());
+                serial_hex64(int_no);
+                serial::write_nolock_cstr(b" cs=\0".as_ptr());
+                serial_hex64(cs);
+                serial::write_nolock_cstr(b" rip=\0".as_ptr());
+                serial_hex64(rip);
+                serial::write_nolock_cstr(b" err=\0".as_ptr());
+                serial_hex64(unsafe { (*f).err_code });
+                serial::write_nolock_cstr(b" cr2=\0".as_ptr());
+                serial_hex64(read_cr2());
+                serial::write_nolock_cstr(b"\n\0".as_ptr());
+            }
+            let lock_held = unsafe { sched_lock_held_by_current_cpu() } != 0;
+            if !lock_held {
+                // Caminho normal: mesmo mecanismo das exceções de usuário não tratadas
+                // (marca TASK_ZOMBIE e faz yield/despacha próxima). Não retorna.
+                unsafe { sched_kill_current(128 + int_no as i32) };
+            }
+            // SCHED_LOCK preso por esta CPU: não pode tomar lock nem fazer yield.
+            // NÃO libera o lock à força: isso deixaria o scheduler em estado
+            // parcialmente mutado (CURRENT_CPU ainda aponta para a tarefa morta,
+            // estruturas do tick/schedule pela metade) -> corrupção em cascata.
+            // Marca a tarefa morta sem lock (best-effort) e estaciona esta CPU.
+            // Isso evita iretq no frame corrompido sem corromper o scheduler global.
+            unsafe { sched_mark_current_dead_nolock(128 + int_no as i32) };
+            serial::write_nolock_cstr(
+                b"[KLOG] #UD badframe: lock-held, cpu estacionada (sem iretq)\n\0".as_ptr(),
+            );
+            loop {
+                unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
+            }
+        }
         let from_user = unsafe { ((*f).cs & 3) == 3 };
         if int_no == 14 {
             // #PF: caminho lock-free (pode ocorrer com SCHED_LOCK preso no tick).
