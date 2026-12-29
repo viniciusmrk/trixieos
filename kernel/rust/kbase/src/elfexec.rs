@@ -148,8 +148,12 @@ pub extern "C" fn elf_load_user(
                 heap::kfree(buf);
                 return -1;
             }
-            if p_vaddr % 0x1000 != 0 {
-                serial::swrite(b"[KLOG] elf: p_vaddr desalinhado\n\0".as_ptr());
+            // ELF legitimo: p_vaddr pode nao ser page-aligned, mas deve ser
+            // congruente a p_offset mod PAGE_SIZE. O mapeamento/copia abaixo
+            // ja alinha para baixo (seg_start = p_vaddr & !0xFFF) e copia a
+            // partir de (p_vaddr - seg_start) no destino.
+            if (p_vaddr % 0x1000) != (p_offset % 0x1000) {
+                serial::swrite(b"[KLOG] elf: p_vaddr nao congrue com p_offset\n\0".as_ptr());
                 heap::kfree(buf);
                 return -1;
             }
