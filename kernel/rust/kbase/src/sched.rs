@@ -1075,8 +1075,10 @@ fn fix_frame(t: *mut Task) -> u64 {
         let nf = (hi - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
         kstring::memset(nf as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
         (*nf).rip = (*t).entry_rip;
-        if is_user {
-            // Tarefa de usuário: nunca reconstruir com segmentos de kernel.
+        // Critério pelo RIP: faixa user baixa (< 0x0000_8000_0000_0000) nunca usa CS kernel.
+        // Evita iretq em ring0 para entry user (causa #UD quando rip=0x1064, cs=0x08).
+        let entry_in_user_range = (*t).entry_rip < 0x0000_8000_0000_0000;
+        if entry_in_user_range {
             (*nf).cs = 0x23;
             (*nf).ss = 0x1b;
             (*nf).rsp = if (*t).entry_rsp != 0 {
@@ -1086,6 +1088,7 @@ fn fix_frame(t: *mut Task) -> u64 {
                     - (core::mem::size_of::<InterruptFrame>() as u64)
             };
         } else {
+            // Faixa kernel alta: mantém segmento kernel.
             (*nf).cs = if (*t).entry_cs != 0 { (*t).entry_cs as u64 } else { 0x08 };
             (*nf).ss = if (*nf).cs == 0x23 { 0x1b } else if (*t).entry_ss != 0 { (*t).entry_ss as u64 } else { 0x10 };
             (*nf).rsp = if (*nf).cs == 0x23 { (*t).entry_rsp } else { hi };
@@ -1093,7 +1096,14 @@ fn fix_frame(t: *mut Task) -> u64 {
         (*nf).rflags = 0x202;
         (*nf).rdi = (*t).entry_arg;
         (*nf).int_no = 48;
-        (*t).rsp = nf as u64;
+        let nf_u = nf as u64;
+        let kstack_base = (*t).stack_base as u64;
+        let kstack_end = kstack_base + (((*t).stack_pages as u64) << 12);
+        if (*t).stack_base.is_null() || nf_u < kstack_base || nf_u >= kstack_end {
+            serial::write_nolock_cstr(b"[KLOG] fix_frame: rsp invalido, abortando\n\0".as_ptr());
+            return 0;
+        }
+        (*t).rsp = nf_u;
         static FF_REBUILD_LEFT: AtomicI32 = AtomicI32::new(16);
         if FF_REBUILD_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
             serial::write_nolock_cstr(b"[KLOG] fix_frame: reconstruido cs=\0".as_ptr());
@@ -1326,12 +1336,27 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                         serial::write_nolock_cstr(b"\n\0".as_ptr());
                     }
                 }
-                switch_to(next, cu);
+                if !switch_to(next, cu) {
+                    (*next).state = TASK_READY;
+                    CURRENT_CPU[cu] = cur;
+                    (*cur).state = TASK_RUNNING;
+                    let _ = switch_to(cur, cu);
+                    fix_frame(cur);
+                    sched_lock_release(slf0);
+                    return if (*cur).rsp != 0 { (*cur).rsp } else { frame_addr };
+                }
                 fix_frame(next);
                 let mut next_ok = (*next).rsp != 0;
-                if next_ok && (*next).entry_cs == 0x23 {
-                    let frame_cs = (*((*next).rsp as *const InterruptFrame)).cs;
-                    if frame_cs != 0x23 {
+                if next_ok {
+                    let f = &*((*next).rsp as *const InterruptFrame);
+                    let frame_cs = f.cs;
+                    let frame_rip = f.rip;
+                    // RIP user-range com CS não-user => rejeita (evita #UD por iretq com CS=0x08)
+                    if frame_rip != 0 && frame_rip < 0x0000_8000_0000_0000 && frame_cs != 0x23 {
+                        next_ok = false;
+                    }
+                    // Inconsistente: CS user com RIP kernel-range => rejeita
+                    if frame_cs == 0x23 && frame_rip >= 0x0000_8000_0000_0000 {
                         next_ok = false;
                     }
                 }
@@ -1349,7 +1374,7 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                 }
                 CURRENT_CPU[cu] = cur;
                 (*cur).state = TASK_RUNNING;
-                switch_to(cur, cu);
+                let _ = switch_to(cur, cu);
                 fix_frame(cur);
                 sched_lock_release(slf0);
                 return if (*cur).rsp != 0 { (*cur).rsp } else { frame_addr };
@@ -1383,12 +1408,28 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                 serial::write_nolock_cstr(b"\n\0".as_ptr());
             }
         }
-        switch_to(next, cu);
+        if !switch_to(next, cu) {
+            // CR3 inválido em next: não tocar frame de next; reverter para cur.
+            (*next).state = TASK_READY;
+            CURRENT_CPU[cu] = cur;
+            (*cur).state = TASK_RUNNING;
+            let _ = switch_to(cur, cu);
+            fix_frame(cur);
+            sched_lock_release(slf0);
+            return if (*cur).rsp != 0 { (*cur).rsp } else { frame_addr };
+        }
         fix_frame(next);
         let mut next_ok = (*next).rsp != 0;
-        if next_ok && (*next).entry_cs == 0x23 {
-            let frame_cs = (*((*next).rsp as *const InterruptFrame)).cs;
-            if frame_cs != 0x23 {
+        if next_ok {
+            let f = &*((*next).rsp as *const InterruptFrame);
+            let frame_cs = f.cs;
+            let frame_rip = f.rip;
+            // RIP user-range com CS não-user => rejeita (evita #UD por iretq com CS=0x08)
+            if frame_rip != 0 && frame_rip < 0x0000_8000_0000_0000 && frame_cs != 0x23 {
+                next_ok = false;
+            }
+            // Inconsistente: CS user com RIP kernel-range => rejeita
+            if frame_cs == 0x23 && frame_rip >= 0x0000_8000_0000_0000 {
                 next_ok = false;
             }
         }
@@ -1406,27 +1447,41 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
         }
         CURRENT_CPU[cu] = cur;
         (*cur).state = TASK_RUNNING;
-        switch_to(cur, cu);
+        let _ = switch_to(cur, cu);
         fix_frame(cur);
         sched_lock_release(slf0);
         if (*cur).rsp != 0 { (*cur).rsp } else { frame_addr }
     }
 }
 
-unsafe fn switch_to(next: *mut Task, cpu: usize) {
+unsafe fn switch_to(next: *mut Task, cpu: usize) -> bool {
     unsafe {
         let target_cr3 = if (*next).cr3 != 0 { (*next).cr3 } else { KERNEL_CR3 };
         let cur_cr3v = vmm::vmm_get_cr3();
         if target_cr3 != 0 && target_cr3 != cur_cr3v {
             // Valida CR3 antes de qualquer dereferência (evita #PF em seção crítica).
-            if target_cr3 == 0
-                || (target_cr3 & 0xFFF) != 0
-                || target_cr3 >= 0x0000_0000_8000_0000
-            {
+            let mut cr3_ok = target_cr3 != 0
+                && (target_cr3 & 0xFFF) == 0
+                && target_cr3 < 0x0000_0000_8000_0000;
+            if cr3_ok {
+                // Só aceita CR3 conhecido (KERNEL_CR3 ou de alguma task).
+                let mut known = target_cr3 == KERNEL_CR3;
+                if !known {
+                    for i in 0..MAX_TASKS {
+                        let c = TASKS[i].cr3;
+                        if c != 0 && c == target_cr3 {
+                            known = true;
+                            break;
+                        }
+                    }
+                }
+                cr3_ok = known;
+            }
+            if !cr3_ok {
                 serial::write_nolock_cstr(
                     b"[KLOG] switch_to: CR3 invalido, abortando\n\0".as_ptr(),
                 );
-                return;
+                return false;
             }
             // Proteção: garante que entradas superiores do kernel (256..512) estejam mapeadas.
             // Compara com KERNEL_CR3 (PML4 do kernel). Se faltar mapeamento, não troca CR3.
@@ -1445,7 +1500,7 @@ unsafe fn switch_to(next: *mut Task, cpu: usize) {
                     serial::write_nolock_cstr(
                         b"[KLOG] switch_to: CR3 invalido, abortando\n\0".as_ptr(),
                     );
-                    return;
+                    return false;
                 }
             }
             let p = target_cr3 as *mut u64;
@@ -1457,13 +1512,23 @@ unsafe fn switch_to(next: *mut Task, cpu: usize) {
             }
             static SW_LEFT: AtomicI32 = AtomicI32::new(16);
             if SW_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
-                let cs_next = if (*next).rsp != 0 { (*((*next).rsp as *const InterruptFrame)).cs } else { 0 };
-                serial::write_nolock_cstr(b"[KLOG] switch_to: cs=\0".as_ptr());
-                log_hex_nl(b"\0".as_ptr(), cs_next);
-                log_hex_nl(b" cr3=\0".as_ptr(), target_cr3);
-                serial::write_nolock_cstr(b"\n\0".as_ptr());
+                let mut sfl: u64 = 0;
+                serial::serial_lock_begin(&mut sfl);
+                serial::write_raw_cstr(b"[KLOG] switch_to: antes de mov cr3 tid=\0".as_ptr());
+                log_dec(b"\0".as_ptr(), (*next).id as i32);
+                serial::write_raw_cstr(b" cr3=\0".as_ptr());
+                log_hex(b"\0".as_ptr(), target_cr3);
+                serial::write_raw_cstr(b"\n\0".as_ptr());
+                serial::serial_lock_end(sfl);
             }
             asm!("mov cr3, {v}", v = in(reg) target_cr3, options(nostack));
+            static SW2_LEFT: AtomicI32 = AtomicI32::new(16);
+            if SW2_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                let mut sfl: u64 = 0;
+                serial::serial_lock_begin(&mut sfl);
+                serial::write_raw_cstr(b"[KLOG] switch_to: depois de mov cr3 ok\n\0".as_ptr());
+                serial::serial_lock_end(sfl);
+            }
         }
         let rsp0_val = if !(*next).stack_base.is_null() {
             (*next).stack_base as u64 + (*next).stack_pages as u64 * 4096
@@ -1474,6 +1539,7 @@ unsafe fn switch_to(next: *mut Task, cpu: usize) {
             gdt::set_rsp0_rust(cpu, rsp0_val);
             smp::local_syscall_rsp_set(cpu, rsp0_val);
         }
+        true
     }
 }
 
@@ -1823,6 +1889,53 @@ pub extern "C" fn sched_kill_current(code: i32) {
     sched_yield();
     loop {
         unsafe { asm!("hlt", options(nostack)) };
+    }
+}
+
+/// Marca a tarefa atual como morta sem tomar SCHED_LOCK.
+/// Uso exclusivo em caminho de exceção quando SCHED_LOCK já pertence a esta CPU
+/// (não pode bloquear). Não faz yield; o chamador deve devolver um frame seguro.
+#[no_mangle]
+pub extern "C" fn sched_mark_current_dead_nolock(code: i32) {
+    let cpu = smp::smp_cpu_index_rust();
+    unsafe {
+        if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+            let cur = CURRENT_CPU[cpu as usize];
+            if !cur.is_null() && cur != IDLE_TASK[cpu as usize] {
+                (*cur).exit_code = code;
+                (*cur).state = TASK_DEAD;
+                fpu_forget(cur);
+                TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Retorna o RSP salvo da tarefa idle da CPU atual (frame seguro para iretq),
+/// ou 0 se indisponível. Lock-free (somente leitura).
+#[no_mangle]
+pub extern "C" fn sched_idle_rsp_current_cpu() -> u64 {
+    let cpu = smp::smp_cpu_index_rust();
+    unsafe {
+        if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+            let idle = IDLE_TASK[cpu as usize];
+            if !idle.is_null() {
+                return (*idle).rsp;
+            }
+        }
+    }
+    0
+}
+
+/// Libera SCHED_LOCK em caminho de emergência quando a CPU atual é a dona.
+/// Não restaura RFLAGS; o chamador deve iretq para frame seguro (que restaura RFLAGS).
+#[no_mangle]
+pub extern "C" fn sched_force_release_sched_lock_nolock() {
+    let cpu = smp::smp_cpu_index_rust();
+    if LOCK_OWNER_CPU.load(Ordering::Relaxed) == cpu {
+        LOCK_OWNER_RIP.store(0, Ordering::Relaxed);
+        LOCK_OWNER_CPU.store(-1, Ordering::Relaxed);
+        spinlock::spinlock_release(core::ptr::addr_of_mut!(SCHED_LOCK));
     }
 }
 
