@@ -1029,11 +1029,22 @@ fn fix_frame(t: *mut Task) -> u64 {
                 return (*t).rsp;
             }
         }
-        // Sem dados mínimos para reconstruir: marca tarefa como morta.
+        // Sem dados mínimos para reconstruir.
         if (*t).stack_base.is_null() || (*t).entry_rip == 0 {
-            serial::write_nolock_cstr(
-                b"[KLOG] fix_frame: metadado nulo, marcando tarefa como morta\n\0".as_ptr(),
-            );
+            // Idle/kernel sem stack esperada (ex.: kernel-main BSP, idle, ou
+            // tarefa kernel sem metadado gerenciado): não logar nem matar.
+            // Critério sem lock novo: user se entry_cs==0x23 ou CR3 de usuário.
+            let is_user_task = (*t).entry_cs == 0x23
+                || ((*t).cr3 != 0 && (*t).cr3 != KERNEL_CR3);
+            if !is_user_task {
+                return (*t).rsp;
+            }
+            static FF_NULL_META_DEAD_LEFT: AtomicI32 = AtomicI32::new(8);
+            if FF_NULL_META_DEAD_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                serial::write_nolock_cstr(
+                    b"[KLOG] fix_frame: metadado nulo, marcando tarefa como morta\n\0".as_ptr(),
+                );
+            }
             (*t).state = TASK_DEAD;
             (*t).rsp = 0;
             return 0;
@@ -1075,10 +1086,9 @@ fn fix_frame(t: *mut Task) -> u64 {
         let nf = (hi - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
         kstring::memset(nf as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
         (*nf).rip = (*t).entry_rip;
-        // Critério pelo RIP: faixa user baixa (< 0x0000_8000_0000_0000) nunca usa CS kernel.
-        // Evita iretq em ring0 para entry user (causa #UD quando rip=0x1064, cs=0x08).
-        let entry_in_user_range = (*t).entry_rip < 0x0000_8000_0000_0000;
-        if entry_in_user_range {
+        // Critério pela identidade da tarefa (entry_cs/cr3), não pela faixa de RIP:
+        // o kernel é identity-mapped baixo, então RIP de kernel também pode ser < 2^47.
+        if is_user {
             (*nf).cs = 0x23;
             (*nf).ss = 0x1b;
             (*nf).rsp = if (*t).entry_rsp != 0 {
@@ -1088,7 +1098,7 @@ fn fix_frame(t: *mut Task) -> u64 {
                     - (core::mem::size_of::<InterruptFrame>() as u64)
             };
         } else {
-            // Faixa kernel alta: mantém segmento kernel.
+            // Tarefa de kernel: mantém segmento kernel conforme metadado.
             (*nf).cs = if (*t).entry_cs != 0 { (*t).entry_cs as u64 } else { 0x08 };
             (*nf).ss = if (*nf).cs == 0x23 { 0x1b } else if (*t).entry_ss != 0 { (*t).entry_ss as u64 } else { 0x10 };
             (*nf).rsp = if (*nf).cs == 0x23 { (*t).entry_rsp } else { hi };
@@ -1350,13 +1360,17 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                 if next_ok {
                     let f = &*((*next).rsp as *const InterruptFrame);
                     let frame_cs = f.cs;
-                    let frame_rip = f.rip;
-                    // RIP user-range com CS não-user => rejeita (evita #UD por iretq com CS=0x08)
-                    if frame_rip != 0 && frame_rip < 0x0000_8000_0000_0000 && frame_cs != 0x23 {
-                        next_ok = false;
-                    }
-                    // Inconsistente: CS user com RIP kernel-range => rejeita
-                    if frame_cs == 0x23 && frame_rip >= 0x0000_8000_0000_0000 {
+                    // Critério por identidade (entry_cs/cr3), não por faixa de RIP:
+                    // kernel é identity-mapped baixo, então RIP kernel também é < 2^47.
+                    let ecs = (*next).entry_cs as u64;
+                    let esperado = if ecs == 0x23 || ecs == 0x08 || ecs == 0x10 {
+                        ecs
+                    } else if (*next).cr3 != 0 && (*next).cr3 != KERNEL_CR3 {
+                        0x23
+                    } else {
+                        0x08
+                    };
+                    if frame_cs != esperado {
                         next_ok = false;
                     }
                 }
@@ -1423,13 +1437,17 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
         if next_ok {
             let f = &*((*next).rsp as *const InterruptFrame);
             let frame_cs = f.cs;
-            let frame_rip = f.rip;
-            // RIP user-range com CS não-user => rejeita (evita #UD por iretq com CS=0x08)
-            if frame_rip != 0 && frame_rip < 0x0000_8000_0000_0000 && frame_cs != 0x23 {
-                next_ok = false;
-            }
-            // Inconsistente: CS user com RIP kernel-range => rejeita
-            if frame_cs == 0x23 && frame_rip >= 0x0000_8000_0000_0000 {
+            // Critério por identidade (entry_cs/cr3), não por faixa de RIP:
+            // kernel é identity-mapped baixo, então RIP kernel também é < 2^47.
+            let ecs = (*next).entry_cs as u64;
+            let esperado = if ecs == 0x23 || ecs == 0x08 || ecs == 0x10 {
+                ecs
+            } else if (*next).cr3 != 0 && (*next).cr3 != KERNEL_CR3 {
+                0x23
+            } else {
+                0x08
+            };
+            if frame_cs != esperado {
                 next_ok = false;
             }
         }
@@ -1921,6 +1939,28 @@ pub extern "C" fn sched_idle_rsp_current_cpu() -> u64 {
             let idle = IDLE_TASK[cpu as usize];
             if !idle.is_null() {
                 return (*idle).rsp;
+            }
+        }
+    }
+    0
+}
+
+/// Retorna 1 se a tarefa corrente desta CPU é de usuário, 0 caso contrário.
+/// Lock-free (leitura direta de CURRENT_CPU/entry_cs/cr3). Seguro em contexto de exceção.
+#[no_mangle]
+pub extern "C" fn sched_current_is_user_nolock() -> i32 {
+    let cpu = smp::smp_cpu_index_rust();
+    unsafe {
+        if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+            let cur = CURRENT_CPU[cpu as usize];
+            if !cur.is_null() && cur != IDLE_TASK[cpu as usize] {
+                if (*cur).entry_cs == 0x23 {
+                    return 1;
+                }
+                let cr3 = (*cur).cr3;
+                if cr3 != 0 && cr3 != KERNEL_CR3 {
+                    return 1;
+                }
             }
         }
     }

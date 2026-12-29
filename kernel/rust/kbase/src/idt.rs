@@ -81,6 +81,7 @@ extern "C" {
     fn sched_mark_current_dead_nolock(code: i32);
     fn sched_idle_rsp_current_cpu() -> u64;
     fn sched_force_release_sched_lock_nolock();
+    fn sched_current_is_user_nolock() -> i32;
     fn keyboard_handle_irq();
     fn ps2mouse_handle_irq();
     fn igpu_handle_irq();
@@ -191,12 +192,18 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
         return frame_addr;
     }
     if int_no < 32 {
-        // Guard: frame corrompido (CS kernel + RIP canônico de usuário).
+        // Guard: frame corrompido (cs kernel em tarefa de USUÁRIO).
+        // No layout TrixieOS (kernel identity-mapped baixo, linker ~1MiB), RIP de
+        // kernel também é < 2^47 — então rip<lim NÃO discrimina usuário/kernel.
+        // O discriminador é a identidade da tarefa corrente (user) + cs do frame==0x08.
         // Não fazer iretq nesse frame (RSP/SS vindos de ring0 são lixo).
         // Tratar como falha ISOLADA da tarefa corrente (modelo NT): matar a
         // tarefa e deixar o scheduler despachar a próxima, sem panic global.
+        // Se a tarefa corrente NÃO for de usuário, segue para o caminho normal
+        // de exceção/panic de kernel (não toca neste guard).
         let cs = unsafe { (*f).cs };
         let rip = unsafe { (*f).rip };
+        let cur_user = unsafe { sched_current_is_user_nolock() != 0 };
         if int_no == 6 {
             static UD_GUARD_LOG_LEFT: AtomicI32 = AtomicI32::new(8);
             if UD_GUARD_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
@@ -213,17 +220,19 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                 serial_hex64(c_lim as u64);
                 serial::write_nolock_cstr(b" rip!=0=\0".as_ptr());
                 serial_hex64(c_nz as u64);
+                serial::write_nolock_cstr(b" cur_user=\0".as_ptr());
+                serial_hex64(cur_user as u64);
                 serial::write_nolock_cstr(b"\n\0".as_ptr());
             }
         }
-        if cs == 0x08 && rip < 0x0000_8000_0000_0000 && rip != 0 {
+        if cs == 0x08 && rip < 0x0000_8000_0000_0000 && rip != 0 && cur_user {
             static BADFRAME_LOG_LEFT: AtomicI32 = AtomicI32::new(8);
             if BADFRAME_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
                 // nolock sempre: lock bloqueante da serial pode deadlockar se a
                 // exceção interrompeu esta CPU segurando SERIAL_LOCK; SERIAL_LOCK
                 // não é acessível aqui para try-acquire (ver ajuste int==6).
                 serial::write_nolock_cstr(
-                    b"[KLOG] isr: frame corrompido (cs=0x08,rip user), matando tarefa tid=\0"
+                    b"[KLOG] isr: frame corrompido (cs=0x08,tarefa user), matando tarefa tid=\0"
                         .as_ptr(),
                 );
                 serial_hex64(unsafe { sched_current_id() } as u32 as u64);
