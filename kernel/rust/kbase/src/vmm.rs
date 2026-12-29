@@ -598,3 +598,339 @@ pub extern "C" fn vmm_switch_pml4(pml4: *mut u64) {
         write_cr3(pml4 as u64);
     }
 }
+
+// =====================================================================
+// Primitivas de memória anônima (preparação para mmap/munmap/OOM):
+//   - vmm_map_anon:          mapeia região anônima zeroada em user.
+//   - vmm_unmap_user_range:  desmapeia/libera range (só folhas próprias).
+//   - vmm_rss_pages:         RSS do espaço usuário em páginas.
+//   - vmm_oom_check:         rss+extra vs limite e páginas livres do PMM.
+// Layout de user (elfexec/sched/syscall): ELF ~0x1000000 (16MB),
+// arena IronGFX [0x10000000,0x40000000), heap/sbrk [0x40000000,
+// 0x7F800000), pilha top 0x80000000. A faixa de mmap anônimo usa o
+// vão [64MB, 256MB) para não colidir com nada acima.
+// =====================================================================
+
+const PROT_READ: u32 = 1;
+const PROT_WRITE: u32 = 2;
+const PROT_EXEC: u32 = 4;
+
+const MMAP_BASE: u64 = 0x0400_0000;          // 64MB: logo após ELF/apps.
+const MMAP_END: u64 = 0x1000_0000;           // 256MB: início da arena FX.
+const MMAP_MAX_LEN: u64 = 64 * 1024 * 1024;  // teto 64MiB por mmap.
+const USER_MAX: u64 = 0x0000_8000_0000;      // pilha user termina aqui.
+
+/// Cursor estático de alocação (single-threaded por vez; mmap é raro).
+static mut MMAP_CURSOR: u64 = MMAP_BASE;
+
+/// Limpa a folha PT de `va` em `pml4` e retorna o phys mapeado (0 se
+/// ausente/huge). Não toca em tabelas intermediárias.
+unsafe fn user_pt_clear(pml4: *mut u64, va: u64) -> u64 {
+    unsafe {
+        let pml4_i = ((va >> 39) & 0x1FF) as usize;
+        let pdpt_i = ((va >> 30) & 0x1FF) as usize;
+        let pd_i = ((va >> 21) & 0x1FF) as usize;
+        let pt_i = ((va >> 12) & 0x1FF) as usize;
+        let pml4e = pml4.add(pml4_i).read();
+        if pml4e & FLAG_PRESENT == 0 {
+            return 0;
+        }
+        let pdpt = (pml4e & PTE_ADDR_MASK) as *mut u64;
+        let pdpte = pdpt.add(pdpt_i).read();
+        if pdpte & FLAG_PRESENT == 0 {
+            return 0;
+        }
+        let pd = (pdpte & PTE_ADDR_MASK) as *mut u64;
+        let pde = pd.add(pd_i).read();
+        if pde & FLAG_PRESENT == 0 || pde & (1 << 7) != 0 {
+            return 0; // huge page: não desmapeia por aqui.
+        }
+        let pt = (pde & PTE_ADDR_MASK) as *mut u64;
+        let le = pt.add(pt_i).read();
+        if le & FLAG_PRESENT == 0 {
+            return 0;
+        }
+        pt.add(pt_i).write(0);
+        le & PTE_ADDR_MASK
+    }
+}
+
+/// A true se [va, va+PAGE_SIZE) tem folha presente em `pml4`.
+unsafe fn user_pt_present(pml4: *mut u64, va: u64) -> bool {
+    unsafe {
+        let pml4_i = ((va >> 39) & 0x1FF) as usize;
+        let pdpt_i = ((va >> 30) & 0x1FF) as usize;
+        let pd_i = ((va >> 21) & 0x1FF) as usize;
+        let pt_i = ((va >> 12) & 0x1FF) as usize;
+        let pml4e = pml4.add(pml4_i).read();
+        if pml4e & FLAG_PRESENT == 0 {
+            return false;
+        }
+        let pdpt = (pml4e & PTE_ADDR_MASK) as *mut u64;
+        let pdpte = pdpt.add(pdpt_i).read();
+        if pdpte & FLAG_PRESENT == 0 {
+            return false;
+        }
+        let pd = (pdpte & PTE_ADDR_MASK) as *mut u64;
+        let pde = pd.add(pd_i).read();
+        if pde & FLAG_PRESENT == 0 || pde & (1 << 7) != 0 {
+            return false;
+        }
+        let pt = (pde & PTE_ADDR_MASK) as *mut u64;
+        pt.add(pt_i).read() & FLAG_PRESENT != 0
+    }
+}
+
+/// true se a região reservada [va, va+len) intersecta arena FX,
+/// heap/sbrk ou pilha (nunca alocar mmap anônimo neles).
+fn anon_region_reserved(va: u64, len: u64) -> bool {
+    // Arena IronGFX: [0x10000000, 0x40000000).
+    if va < 0x4000_0000 && va + len > 0x1000_0000 {
+        return true;
+    }
+    // Heap (0x40000000) e acima até o topo da pilha (0x80000000).
+    if va >= 0x4000_0000 && va < USER_MAX {
+        return true;
+    }
+    va + len > USER_MAX
+}
+
+/// Mapeia `len` bytes (arredondados para páginas) de memória anônima
+/// zeroada no espaço de usuário `pml4`.
+///
+/// - `addr_hint == 0`: procura faixa livre a partir de `MMAP_CURSOR`
+///   (vão [64MB,256MB)), pulando páginas já presentes.
+/// - `addr_hint != 0`: respeita o hint se for página alinhada, livre
+///   e fora das regiões reservadas; senão -1.
+/// - `prot`: PROT_READ/WRITE/EXEC; nunca W+X (retorna -1). PROT_EXEC
+///   limpa NX; páginas são sempre USER.
+/// - Retorna o VA base (>=0) ou -1; em falha parcial faz rollback
+///   total (desmapeia e libera os frames já alocados).
+#[no_mangle]
+pub extern "C" fn vmm_map_anon(pml4: *mut u64, addr_hint: u64, len: u64, prot: u32) -> i64 {
+    unsafe {
+        if pml4.is_null() || pml4 == KERNEL_PML4 || len == 0 {
+            return -1;
+        }
+        if len > MMAP_MAX_LEN {
+            return -1;
+        }
+        let prot = prot & (PROT_READ | PROT_WRITE | PROT_EXEC);
+        if prot == 0 {
+            return -1; // sem permissão: nada a mapear.
+        }
+        if prot & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
+            return -1; // W^X: nunca WRITE+EXEC juntos.
+        }
+        let npages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+        let mut flags = FLAG_PRESENT | FLAG_USER | FLAG_NX;
+        if prot & PROT_WRITE != 0 {
+            flags |= FLAG_WRITE;
+        }
+        if prot & PROT_EXEC != 0 {
+            flags &= !FLAG_NX;
+        }
+        // Escolhe a faixa base.
+        let start: u64;
+        if addr_hint != 0 {
+            if addr_hint & (PAGE_SIZE - 1) != 0 || anon_region_reserved(addr_hint, npages * PAGE_SIZE)
+            {
+                return -1;
+            }
+            let mut ok = true;
+            for i in 0..npages {
+                if user_pt_present(pml4, addr_hint + i * PAGE_SIZE) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                return -1; // faixa ocupada: hint não respeitado.
+            }
+            start = addr_hint;
+        } else {
+            // Varredura linear no vão [MMAP_BASE, MMAP_END), a partir do
+            // cursor estático; uma segunda passada cobre runs que cruzam
+            // o fim do vão. Duas passagens no máximo (termina sempre).
+            let mut va = if MMAP_CURSOR < MMAP_END { MMAP_CURSOR } else { MMAP_BASE };
+            let mut found = 0u64;
+            let mut pass = 0u32;
+            'scan: loop {
+                while va < MMAP_END {
+                    if !user_pt_present(pml4, va) {
+                        found += 1;
+                        if found == npages {
+                            start = va - (npages - 1) * PAGE_SIZE;
+                            break 'scan;
+                        }
+                    } else {
+                        found = 0;
+                    }
+                    va += PAGE_SIZE;
+                }
+                pass += 1;
+                if pass >= 2 {
+                    return -1; // sem faixa livre no vão.
+                }
+                va = MMAP_BASE;
+                found = 0;
+            }
+            MMAP_CURSOR = (start + npages * PAGE_SIZE).min(MMAP_END);
+        }
+        // Aloca e mapeia página a página (alloc_page_rust já zera).
+        let base = start;
+        let mut mapped = 0u64;
+        let mut i = 0u64;
+        while i < npages {
+            let pg = pmm::alloc_page_rust();
+            if pg.is_null() {
+                break;
+            }
+            if map_page_in_raw(pml4, base + i * PAGE_SIZE, pg as u64, flags) != 0 {
+                pmm::free_page_rust(pg);
+                break;
+            }
+            mapped += 1;
+            i += 1;
+        }
+        if mapped != npages {
+            // Rollback total: limpa PTEs e libera os frames já alocados.
+            for k in 0..mapped {
+                let phys = user_pt_clear(pml4, base + k * PAGE_SIZE);
+                if phys != 0 {
+                    pmm::free_page_rust(phys as *mut u8);
+                }
+            }
+            return -1;
+        }
+        for k in 0..npages {
+            invlpg(base + k * PAGE_SIZE);
+        }
+        smp_tlb_shootdown();
+        base as i64
+    }
+}
+
+/// Desmapeia `len` bytes (arredondados) a partir de `addr` no espaço
+/// de usuário `pml4`: limpa as PTEs folha e libera os frames físicos,
+/// seguindo o padrão de vmm_release_user_pml4 — só libera folha com
+/// phys != va (identity-map do kernel fica) e nunca toca a arena FX
+/// [0x10000000,0x40000000). Sem refcount: folhas COW (clones de
+/// fork, phys != va) são liberadas junto; o chamador não deve
+/// munmap-parcial de regiões compartilhadas. Huge pages e tabelas
+/// intermediárias não são liberadas. Retorna 0 ok / -1 erro.
+#[no_mangle]
+pub extern "C" fn vmm_unmap_user_range(pml4: *mut u64, addr: u64, len: u64) -> i32 {
+    unsafe {
+        if pml4.is_null() || pml4 == KERNEL_PML4 || len == 0 {
+            return -1;
+        }
+        let start = addr & !(PAGE_SIZE - 1);
+        if anon_region_reserved(start, len) {
+            return -1; // pilha/heap/arena FX: fora da política.
+        }
+        let npages = ((addr + len) - start + PAGE_SIZE - 1) / PAGE_SIZE;
+        let cur_cr3 = read_cr3() & PTE_ADDR_MASK;
+        let mine = (pml4 as u64 & PTE_ADDR_MASK) == cur_cr3;
+        let mut any = false;
+        for k in 0..npages {
+            let va = start + k * PAGE_SIZE;
+            let phys = user_pt_clear(pml4, va);
+            if phys == 0 {
+                continue;
+            }
+            any = true;
+            if phys != va && !(va >= 0x1000_0000 && va < 0x4000_0000) {
+                pmm::free_page_rust(phys as *mut u8);
+            }
+            if mine {
+                invlpg(va);
+            }
+        }
+        if any {
+            smp_tlb_shootdown();
+        }
+        0
+    }
+}
+
+/// Conta o RSS do espaço usuário em páginas: varre PML4[0..256]
+/// (metade baixa, onde vive user), contando folhas presentes com
+/// phys != va (exclui identity-map do kernel). Huge pages 2MiB
+/// próprias contam 512 páginas. PML4 do kernel retorna 0.
+#[no_mangle]
+pub extern "C" fn vmm_rss_pages(pml4: *mut u64) -> u64 {
+    unsafe {
+        if pml4.is_null() || pml4 == KERNEL_PML4 {
+            return 0;
+        }
+        let mut rss = 0u64;
+        for pml4_i in 0..256usize {
+            let pe = pml4.add(pml4_i).read();
+            if pe & FLAG_PRESENT == 0 {
+                continue;
+            }
+            let pdpt = (pe & PTE_ADDR_MASK) as *mut u64;
+            for pdpti in 0..512usize {
+                let pe2 = pdpt.add(pdpti).read();
+                if pe2 & FLAG_PRESENT == 0 {
+                    continue;
+                }
+                let pdpt_va = (pml4_i as u64) << 39 | (pdpti as u64) << 30;
+                if pe2 & (1 << 7) != 0 {
+                    // Huge 1GiB: só conta se não for identity.
+                    if (pe2 & PTE_ADDR_MASK) != pdpt_va {
+                        rss += 512 * 512;
+                    }
+                    continue;
+                }
+                let pd = (pe2 & PTE_ADDR_MASK) as *mut u64;
+                for pdi in 0..512usize {
+                    let pde = pd.add(pdi).read();
+                    if pde & FLAG_PRESENT == 0 {
+                        continue;
+                    }
+                    let pd_va = pdpt_va | (pdi as u64) << 21;
+                    if pde & (1 << 7) != 0 {
+                        if (pde & PTE_ADDR_MASK) != pd_va {
+                            rss += 512;
+                        }
+                        continue;
+                    }
+                    let pt = (pde & PTE_ADDR_MASK) as *mut u64;
+                    for pti in 0..512usize {
+                        let le = pt.add(pti).read();
+                        if le & FLAG_PRESENT == 0 {
+                            continue;
+                        }
+                        let va = pd_va | (pti as u64) << 12;
+                        if (le & PTE_ADDR_MASK) != va {
+                            rss += 1;
+                        }
+                    }
+                }
+            }
+        }
+        rss
+    }
+}
+
+/// Checagem de OOM para o chamador (política é do chamador: matar a
+/// tarefa e/ou retornar ENOMEM). Retorna 1 se o RSS atual de `pml4`
+/// + `extra_pages` excede `limit_pages`, OU se o PMM tem menos de
+/// `extra_pages` páginas livres; senão 0.
+#[no_mangle]
+pub extern "C" fn vmm_oom_check(pml4: *mut u64, extra_pages: u64, limit_pages: u64) -> i32 {
+    if pml4.is_null() {
+        return 1;
+    }
+    let rss = vmm_rss_pages(pml4);
+    if rss.saturating_add(extra_pages) > limit_pages {
+        return 1;
+    }
+    let free_pages = pmm::pmm_free_memory() / PAGE_SIZE;
+    if free_pages < extra_pages {
+        return 1;
+    }
+    0
+}
