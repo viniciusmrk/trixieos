@@ -76,6 +76,7 @@ extern "C" {
     fn sched_kill_current(code: i32);
     fn sched_current_cr3() -> u64;
     fn sched_current_id() -> i32;
+    fn sched_lock_held_by_current_cpu() -> i32;
     fn keyboard_handle_irq();
     fn ps2mouse_handle_irq();
     fn igpu_handle_irq();
@@ -114,6 +115,12 @@ fn read_cr2() -> u64 {
     v
 }
 
+fn read_cr3() -> u64 {
+    let v: u64;
+    unsafe { asm!("mov {v}, cr3", v = out(reg) v, options(nostack)) };
+    v
+}
+
 fn console_hex64(v: u64) {
     let hx = b"0123456789ABCDEF";
     let mut buf = [0u8; 19];
@@ -138,13 +145,59 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
     }
     let int_no = unsafe { (*f).int_no };
     if int_no < 32 {
-        // Falha de usuário: encerra só a tarefa. Falha de kernel: panic.
-        let user_ctx = unsafe { ((*f).cs & 3) == 3 }
-            || (int_no == 14 && unsafe { sched_current_cr3() } != 0);
-        if user_ctx && int_no != 8 {
-            if int_no == 14 && unsafe { sched_user_demand_grow(read_cr2()) } != 0 {
+        let from_user = unsafe { ((*f).cs & 3) == 3 };
+        if int_no == 14 {
+            // #PF: caminho lock-free (pode ocorrer com SCHED_LOCK preso no tick).
+            let cr2 = read_cr2();
+            let _cr3_now = read_cr3();
+            if !from_user {
+                let cpu = smp::smp_cpu_index_rust();
+                let lock_held = unsafe { sched_lock_held_by_current_cpu() } != 0;
+                if lock_held {
+                    serial::write_nolock_cstr(b"[KLOG] #PF em secao critica cpu=\0".as_ptr());
+                    serial_hex64(cpu as u64);
+                    serial::write_nolock_cstr(b" rip=\0".as_ptr());
+                    serial_hex64(unsafe { (*f).rip });
+                    serial::write_nolock_cstr(b" cr2=\0".as_ptr());
+                    serial_hex64(cr2);
+                    serial::write_nolock_cstr(b" err=\0".as_ptr());
+                    serial_hex64(unsafe { (*f).err_code });
+                    serial::write_nolock_cstr(b"\n\0".as_ptr());
+                } else {
+                    serial::write_nolock_cstr(b"[KLOG] #PF kernel cpu=\0".as_ptr());
+                    serial_hex64(cpu as u64);
+                    serial::write_nolock_cstr(b" rip=\0".as_ptr());
+                    serial_hex64(unsafe { (*f).rip });
+                    serial::write_nolock_cstr(b" cr2=\0".as_ptr());
+                    serial_hex64(cr2);
+                    serial::write_nolock_cstr(b" err=\0".as_ptr());
+                    serial_hex64(unsafe { (*f).err_code });
+                    serial::write_nolock_cstr(b" cr3=\0".as_ptr());
+                    serial_hex64(_cr3_now);
+                    serial::write_nolock_cstr(b"\n\0".as_ptr());
+                }
+                // Nunca tomar SCHED_LOCK em #PF de kernel: panic seguro.
+                kpanic::panic(b"[PANIC] #PF em kernel\0".as_ptr());
+            }
+            // #PF em modo usuário: demand grow ou mata tarefa.
+            if unsafe { sched_user_demand_grow(cr2) } != 0 {
                 return frame_addr;
             }
+            serial::write_nolock_cstr(b"[KLOG] tarefa morta por excecao tid=\0".as_ptr());
+            serial_hex64(unsafe { sched_current_id() } as u32 as u64);
+            serial::write_nolock_cstr(b" int=\0".as_ptr());
+            serial_hex64(int_no);
+            serial::write_nolock_cstr(b" rip=\0".as_ptr());
+            serial_hex64(unsafe { (*f).rip });
+            serial::write_nolock_cstr(b" cr2=\0".as_ptr());
+            serial_hex64(cr2);
+            serial::write_nolock_cstr(b"\n\0".as_ptr());
+            unsafe { sched_kill_current(128 + int_no as i32) };
+            return frame_addr;
+        }
+        // Falha de usuário (não-PF): encerra só a tarefa. Falha de kernel: panic.
+        let user_ctx = from_user;
+        if user_ctx && int_no != 8 {
             serial::write_nolock_cstr(b"[KLOG] tarefa morta por excecao tid=\0".as_ptr());
             serial_hex64(unsafe { sched_current_id() } as u32 as u64);
             serial::write_nolock_cstr(b" int=\0".as_ptr());

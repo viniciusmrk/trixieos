@@ -105,22 +105,78 @@ pub extern "C" fn elf_load_user(
             heap::kfree(buf);
             return -1;
         }
+        let entry = (*eh).e_entry;
+        if entry == 0 || entry < 0x1000 {
+            serial::swrite(b"[KLOG] elf: entry invalido\n\0".as_ptr());
+            heap::kfree(buf);
+            return -1;
+        }
         let pml4 = vmm::vmm_new_user_pml4();
         if pml4.is_null() {
             heap::kfree(buf);
             return -1;
         }
+        let mut entry_ok = false;
         for i in 0..(*eh).e_phnum {
             let ph = (buf.add((*eh).e_phoff as usize + i as usize * (*eh).e_phentsize as usize))
                 as *const Elf64Phdr;
             if (*ph).p_type != PT_LOAD {
                 continue;
             }
-            let seg_start = (*ph).p_vaddr & !0xFFFu64;
-            let seg_end = ((*ph).p_vaddr + (*ph).p_memsz + 0xFFF) & !0xFFFu64;
-            let mut file_end = ((*ph).p_vaddr + (*ph).p_filesz + 0xFFF) & !0xFFFu64;
+            let p_vaddr = (*ph).p_vaddr;
+            let p_memsz = (*ph).p_memsz;
+            let p_filesz = (*ph).p_filesz;
+            let p_offset = (*ph).p_offset;
+            let user_limit: u64 = 0x0000_7fff_ffff_ffff;
+
+            // validações de segmento
+            if p_filesz > p_memsz {
+                serial::swrite(b"[KLOG] elf: p_filesz > p_memsz\n\0".as_ptr());
+                heap::kfree(buf);
+                return -1;
+            }
+            let file_end_off = match (p_offset as usize).checked_add(p_filesz as usize) {
+                Some(v) => v,
+                None => {
+                    serial::swrite(b"[KLOG] elf: overflow offset+filesz\n\0".as_ptr());
+                    heap::kfree(buf);
+                    return -1;
+                }
+            };
+            if file_end_off > st.size as usize {
+                serial::swrite(b"[KLOG] elf: segmento fora do arquivo\n\0".as_ptr());
+                heap::kfree(buf);
+                return -1;
+            }
+            if p_vaddr % 0x1000 != 0 {
+                serial::swrite(b"[KLOG] elf: p_vaddr desalinhado\n\0".as_ptr());
+                heap::kfree(buf);
+                return -1;
+            }
+            let seg_vend = match p_vaddr.checked_add(p_memsz) {
+                Some(v) => v,
+                None => {
+                    serial::swrite(b"[KLOG] elf: overflow vaddr+memsz\n\0".as_ptr());
+                    heap::kfree(buf);
+                    return -1;
+                }
+            };
+            if seg_vend > user_limit {
+                serial::swrite(b"[KLOG] elf: segmento acima do USER_LIMIT\n\0".as_ptr());
+                heap::kfree(buf);
+                return -1;
+            }
+
+            let seg_start = p_vaddr & !0xFFFu64;
+            let seg_end = ((p_vaddr + p_memsz) + 0xFFF) & !0xFFFu64;
+            let mut file_end = ((p_vaddr + p_filesz) + 0xFFF) & !0xFFFu64;
             if file_end > seg_end {
                 file_end = seg_end;
+            }
+
+            // entry deve cair dentro de algum PT_LOAD mapeado
+            if entry >= p_vaddr && entry < seg_vend {
+                entry_ok = true;
             }
             let mut flags = vmm::FLAG_PRESENT | vmm::FLAG_USER;
             if (*ph).p_flags & PF_W != 0 {
@@ -183,6 +239,13 @@ pub extern "C" fn elf_load_user(
                 off += chunk;
             }
         }
+        if !entry_ok {
+            serial::swrite(b"[KLOG] elf: entry fora de PT_LOAD\n\0".as_ptr());
+            heap::kfree(buf);
+            // pml4 fica órfão aqui (sem free dedicado exposto), mas o load falha
+            // e evita spawnar tarefa com RIP inválido.
+            return -1;
+        }
         let stack_top = 0x0000_0000_8000_0000u64;
         let mut va = stack_top - 16 * 0x1000;
         while va < stack_top {
@@ -196,7 +259,7 @@ pub extern "C" fn elf_load_user(
                 pml4,
                 va,
                 pg as u64,
-                vmm::FLAG_PRESENT | vmm::FLAG_WRITE | vmm::FLAG_USER,
+                vmm::FLAG_PRESENT | vmm::FLAG_WRITE | vmm::FLAG_USER | vmm::FLAG_NX,
             );
             va += 0x1000;
         }
