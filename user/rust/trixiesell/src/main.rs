@@ -91,6 +91,9 @@ struct WinInfo {
     rw: i32,
     rh: i32,
 }
+const _: () = assert!(core::mem::size_of::<WinInfo>() == 112);
+const _: () = assert!(core::mem::offset_of!(WinInfo, title) == 36);
+const _: () = assert!(core::mem::offset_of!(WinInfo, rx) == 96);
 
 // ---- formato do blob do dock ----
 // [u32 seq LE][u32 n LE][n x (title[48] path[128] icon[128])]
