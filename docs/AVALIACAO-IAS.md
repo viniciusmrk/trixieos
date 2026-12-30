@@ -135,6 +135,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Viabilidade port NXEngine-Evo | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Inspeção do repo upstream (284 arqs, CMake, SDL2/mixer/image, ~56k linhas C++ c/ STL+exceções) cruzada com a plataforma real (sem toolchain C++ de userland, libc mínima sem FILE*, áudio push HDA-only 44.1k, IronGFX CPU-blit, GPL engine ok vs assets freeware do jogo fora da imagem): caminho A (C++ como está + backend SDL subset + mini-STL) G 2–4 meses, B reescrita G++, C toolchain Linux G++; recomendou PoC NXE-0 (asset viewer Rust) como gate. Sem erros. |
 
+| Frente C heap kernel + loader Web | explore (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 10 | 10 | **10,0** | Mecanismo do flood provado (magic do 1º bloco em PA 0x4000000, re-deteccao por kmalloc sem rate-limit) + assinatura de flakiness (coalesce viu limpo entre corrupções = frame com dois donos ou shootdown assíncrono); colisão tripla de 0x4000000 quantificada; H1 alias identidade/H2 COW silencioso/H3 double-free no reap com escritores nomeados e instrumentacao decisiva em 1 boot. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -145,7 +147,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
 | general | OpenCode Go / GLM-5.3-flash | 8 | 9,7 | Média (amostra 8) |
-| explore | OpenCode Go / GLM-5.3-flash | 2 | 9,9 | Média (amostra 2) |
+| explore | OpenCode Go / GLM-5.3-flash | 3 | 9,9 | Média (amostra 3) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
