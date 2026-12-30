@@ -1534,9 +1534,14 @@ pub extern "C" fn _start() -> ! {
                             break;
                         }
                         if hit == 4 || hit == 5 {
-                            focused_tid = wn.tid;
-                            sys_win_focus(wn.tid);
-                            sys_win_front(wn.tid);
+                            /* Foco no clique interior/titulo: com shell
+                             * delegado o CMD_WIN_HINT(act=4) do shell ja
+                             * faz focus/front (l.1115-1118) — nao duplicar. */
+                            if !SHELL_DELEGATED {
+                                focused_tid = wn.tid;
+                                sys_win_focus(wn.tid);
+                                sys_win_front(wn.tid);
+                            }
                             if hit == 5 {
                                 let now = sys_ticks();
                                 if wn.tid == last_title_tid && now - last_title_tick < 120 {
