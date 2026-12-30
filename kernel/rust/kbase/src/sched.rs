@@ -914,9 +914,34 @@ fn log_hex_nl(tag: *const u8, v_in: u64) {
     serial::write_nolock_cstr(hx.as_ptr());
 }
 
-/// Frame de retorno plausivel? cs/ss coerentes, rflags com bit1,
-/// rip canonico. Um iretq com frame corrompido vira #GP no kernel
-/// (panic) -- melhor reconstruir a tarefa.
+extern "C" {
+    static _kernel_start: u8;
+    static _kernel_end: u8;
+}
+
+#[inline(always)]
+fn kernel_text_bounds() -> (u64, u64) {
+    unsafe {
+        (
+            core::ptr::addr_of!(_kernel_start) as u64,
+            core::ptr::addr_of!(_kernel_end) as u64,
+        )
+    }
+}
+
+#[inline(always)]
+fn rip_in_kernel_text(rip: u64) -> bool {
+    let (lo, hi) = kernel_text_bounds();
+    rip >= lo && rip < hi
+}
+
+/// Frame de retorno plausível? Par cs/ss coerente, rflags com bit1,
+/// rip canônico e não-nulo. Um iretq com frame corrompido vira #GP
+/// no kernel (panic) -- melhor reconstruir a tarefa.
+/// Coerente: (cs==0x08 && ss==0x10) OU (cs==0x23 && ss==0x1b).
+/// Obs.: a faixa de texto do kernel para cs==0x08 é exigida SOMENTE para
+/// tarefa de usuário (ver fix_frame/tick_common); tarefa de kernel/AP pode ter
+/// rip legítimo fora do texto (trampolim/stub abaixo de _kernel_start).
 fn frame_valid(rsp: u64) -> bool {
     if rsp == 0 {
         return false;
@@ -924,9 +949,8 @@ fn frame_valid(rsp: u64) -> bool {
     let f = rsp as *const InterruptFrame;
     unsafe {
         let (cs, ss, rf, rip) = ((*f).cs, (*f).ss, (*f).rflags, (*f).rip);
-        let cs_ok = cs == 0x08 || cs == 0x23;
-        let ss_ok = if cs == 0x23 { ss == 0x1b } else { ss == 0x10 };
-        cs_ok && ss_ok && (rf & 2) != 0 && rip < 0x0000_8000_0000_0000
+        let pair_ok = (cs == 0x08 && ss == 0x10) || (cs == 0x23 && ss == 0x1b);
+        pair_ok && rip != 0 && (rf & 2) != 0 && rip < 0x0000_8000_0000_0000
     }
 }
 
@@ -942,8 +966,12 @@ fn fix_frame(t: *mut Task) -> u64 {
         } else {
             false
         };
-        let mut old_cs = if in_range { (*((*t).rsp as *const InterruptFrame)).cs } else { 0 };
-        let old_rip = if in_range { (*((*t).rsp as *const InterruptFrame)).rip } else { 0 };
+        let (old_cs, old_ss, old_rip) = if in_range {
+            let fr = &*((*t).rsp as *const InterruptFrame);
+            (fr.cs, fr.ss, fr.rip)
+        } else {
+            (0u64, 0u64, 0u64)
+        };
         static FF_ENTRY_LEFT: AtomicI32 = AtomicI32::new(16);
         if FF_ENTRY_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
             let rsp0 = (*t).rsp;
@@ -953,22 +981,11 @@ fn fix_frame(t: *mut Task) -> u64 {
             log_hex_nl(b" rsp=\0".as_ptr(), rsp0);
             serial::write_nolock_cstr(b"\n\0".as_ptr());
         }
-        // Detecta tarefa de usuário: cs de usuário salvo, ou CR3 diferente do kernel.
-        // Critério extra: CR3 de user + entry_rip em faixa user => user mesmo com metadado corrompido.
+
+        // Detecta tarefa de usuário pela identidade (metadado/CR3), não pelo CS do frame:
+        // tarefa user preemptada dentro de syscall tem frame de kernel (cs=0x08/ss=0x10) legítimo.
         let mut is_user = (*t).entry_cs == 0x23
-            || old_cs == 0x23
             || ((*t).cr3 != 0 && (*t).cr3 != KERNEL_CR3);
-        if !is_user
-            && (*t).cr3 != 0
-            && (*t).cr3 != KERNEL_CR3
-            && old_rip < 0x0000_8000_0000_0000
-            && (*t).entry_rip != 0
-            && (*t).entry_rip == old_rip
-        {
-            is_user = true;
-        }
-        // Endurecimento: CR3 de user + entry_rip válido em faixa user => trata como user
-        // independentemente de entry_cs/old_cs (metadado pode estar corrompido).
         if !is_user
             && (*t).cr3 != 0
             && (*t).cr3 != KERNEL_CR3
@@ -976,15 +993,6 @@ fn fix_frame(t: *mut Task) -> u64 {
             && (*t).entry_rip < 0x0000_8000_0000_0000
         {
             is_user = true;
-        }
-        // Critério agressivo (pedido): CR3 user + RIP em faixa user baixa => user,
-        // independentemente de entry_cs/old_cs (metadado pode estar corrompido).
-        if (*t).cr3 != 0 && (*t).cr3 != KERNEL_CR3 {
-            let rip_user_low = (in_range && old_rip < 0x0000_8000_0000_0000)
-                || ((*t).entry_rip != 0 && (*t).entry_rip < 0x0000_8000_0000_0000);
-            if rip_user_low {
-                is_user = true;
-            }
         }
         if is_user && (*t).entry_cs != 0x23 {
             static FF_META_LEFT: AtomicI32 = AtomicI32::new(16);
@@ -995,45 +1003,44 @@ fn fix_frame(t: *mut Task) -> u64 {
                 serial::write_nolock_cstr(b" forcando user\n\0".as_ptr());
             }
         }
-        // Frame válido e coerente: nada a fazer.
-        let invalid = (*t).rsp == 0
-            || !in_range
-            || !frame_valid((*t).rsp)
-            || (is_user && (old_cs == 0x08 || old_cs == 0x10));
-        // Diagnóstico: tarefa user com CS inesperado no frame.
-        if is_user && old_cs != 0x23 {
-            static FF_USER_CS_LEFT: AtomicI32 = AtomicI32::new(4);
-            if FF_USER_CS_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
-                serial::write_nolock_cstr(b"[KLOG] fix_frame: cs=\0".as_ptr());
-                log_hex_nl(b"\0".as_ptr(), old_cs);
-                serial::write_nolock_cstr(b" em tarefa user (cr3=\0".as_ptr());
-                log_hex_nl(b"\0".as_ptr(), (*t).cr3);
-                serial::write_nolock_cstr(b"), forcando cs=0x23\n\0".as_ptr());
-            }
+
+        // Frame salvo válido: par cs/ss coerente + rip!=0 + rsp em range.
+        // Aceito como está, independente de a tarefa ser user ou kernel
+        // (user preemptada em syscall tem cs=0x08/ss=0x10 legítimo).
+        // EXCETO: frame inicial de tarefa user (rip == entry_rip, nunca executou)
+        // com cs!=0x23 é frame corrompido de spawn (ex.: cs=0x08/ss=0x10) — deve
+        // ser reconstruído como ring3. Frame de user preemptada em syscall tem
+        // rip no kernel (syscall handler), diferente de entry_rip, então segue aceito.
+        // EXCETO (SOMENTE user, cs==0x08): rip deve ser entry_rip (1º dispatch) OU
+        // estar no texto do kernel. Fora disso (ex.: rip stale) o frame de user é
+        // corrompido e reconstruído por entry_*. Para tarefa de KERNEL, aceitar
+        // frame com par coerente + rip!=0 + rsp em range, qualquer que seja o rip
+        // (trampolim SMP 0x7000, stubs de AP abaixo de _kernel_start etc.).
+        let pair_ok = (old_cs == 0x08 && old_ss == 0x10) || (old_cs == 0x23 && old_ss == 0x1b);
+        let initial_user_bad = is_user
+            && (*t).entry_rip != 0
+            && old_rip == (*t).entry_rip
+            && old_cs != 0x23;
+        // Regra de rip no texto do kernel aplica-se SOMENTE a tarefa de usuário.
+        let user_kernelcs_rip_bad = is_user
+            && old_cs == 0x08
+            && old_rip != (*t).entry_rip
+            && !rip_in_kernel_text(old_rip);
+        let frame_ok = (*t).rsp != 0
+            && in_range
+            && pair_ok
+            && old_rip != 0
+            && frame_valid((*t).rsp)
+            && !initial_user_bad
+            && !user_kernelcs_rip_bad;
+        if frame_ok {
+            return (*t).rsp;
         }
-        if !invalid {
-            // Suspeito: frame com cs=0x08 mas tarefa parece user (cr3 user + rip em faixa baixa).
-            if !is_user
-                && (*t).cr3 != 0
-                && (*t).cr3 != KERNEL_CR3
-                && old_rip < 0x0000_8000_0000_0000
-            {
-                static FF_SUSP_LEFT: AtomicI32 = AtomicI32::new(16);
-                if FF_SUSP_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
-                    serial::write_nolock_cstr(
-                        b"[KLOG] fix_frame: cs=0x08 em tarefa user, reconstruindo\n\0".as_ptr(),
-                    );
-                }
-                // força reconstrução abaixo
-            } else {
-                return (*t).rsp;
-            }
-        }
+
         // Sem dados mínimos para reconstruir.
         if (*t).stack_base.is_null() || (*t).entry_rip == 0 {
             // Idle/kernel sem stack esperada (ex.: kernel-main BSP, idle, ou
             // tarefa kernel sem metadado gerenciado): não logar nem matar.
-            // Critério sem lock novo: user se entry_cs==0x23 ou CR3 de usuário.
             let is_user_task = (*t).entry_cs == 0x23
                 || ((*t).cr3 != 0 && (*t).cr3 != KERNEL_CR3);
             if !is_user_task {
@@ -1049,20 +1056,7 @@ fn fix_frame(t: *mut Task) -> u64 {
             (*t).rsp = 0;
             return 0;
         }
-        if is_user && old_cs == 0x08 {
-            static FF_USER_CS08_LEFT: AtomicI32 = AtomicI32::new(16);
-            if FF_USER_CS08_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
-                serial::write_nolock_cstr(
-                    b"[KLOG] fix_frame: cs=0x08 em tarefa user, reconstruindo com cs=0x23\n\0".as_ptr(),
-                );
-            }
-        }
-        if is_user && old_cs == 0x08 {
-            static FF_INV_LEFT: AtomicI32 = AtomicI32::new(16);
-            if FF_INV_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
-                serial::write_nolock_cstr(b"[KLOG] fix_frame: frame invalido cs=0x08, reconstruindo\n\0".as_ptr());
-            }
-        }
+
         static FF_LEFT: AtomicI32 = AtomicI32::new(12);
         if FF_LEFT.fetch_sub(1, Ordering::Relaxed) >= 0 {
             let mut sfl: u64 = 0;
@@ -1071,18 +1065,17 @@ fn fix_frame(t: *mut Task) -> u64 {
             log_dec(b"\0".as_ptr(), (*t).id);
             log_hex(b" rsp=\0".as_ptr(), (*t).rsp);
             log_hex(b" stack=\0".as_ptr(), lo);
-            if in_range { serial::write_raw_cstr(b" motivo=frame invalido\0".as_ptr()); }
             if (*t).rsp == 0 { serial::write_raw_cstr(b" motivo=rsp_zero\0".as_ptr()); }
-            if is_user && (old_cs == 0x08 || old_cs == 0x10) {
-                serial::write_raw_cstr(b" aviso=cs_kernel_em_tarefa_user;forcando_cs=0x23\0".as_ptr());
-            }
+            else if !in_range { serial::write_raw_cstr(b" motivo=rsp_fora_de_range\0".as_ptr()); }
+            else if !pair_ok { serial::write_raw_cstr(b" motivo=par_cs_ss_incoerente\0".as_ptr()); }
+            else if old_rip == 0 { serial::write_raw_cstr(b" motivo=rip_zero\0".as_ptr()); }
+            else if initial_user_bad { serial::write_raw_cstr(b" motivo=initial_user_cs_invalido\0".as_ptr()); }
+            else if user_kernelcs_rip_bad { serial::write_raw_cstr(b" motivo=user_rip_kernel_cs_fora_texto_ou_entry\0".as_ptr()); }
+            else { serial::write_raw_cstr(b" motivo=frame_invalido\0".as_ptr()); }
             serial::write_raw_cstr(b"\n\0".as_ptr());
             serial::serial_lock_end(sfl);
         }
-        // Defesa: nunca reconstruir frame de user com CS kernel residual.
-        if is_user && (old_cs == 0x08 || old_cs == 0x10) {
-            old_cs = 0x23;
-        }
+
         let nf = (hi - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
         kstring::memset(nf as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
         (*nf).rip = (*t).entry_rip;
@@ -1358,19 +1351,31 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                 fix_frame(next);
                 let mut next_ok = (*next).rsp != 0;
                 if next_ok {
-                    let f = &*((*next).rsp as *const InterruptFrame);
-                    let frame_cs = f.cs;
-                    // Critério por identidade (entry_cs/cr3), não por faixa de RIP:
-                    // kernel é identity-mapped baixo, então RIP kernel também é < 2^47.
-                    let ecs = (*next).entry_cs as u64;
-                    let esperado = if ecs == 0x23 || ecs == 0x08 || ecs == 0x10 {
-                        ecs
-                    } else if (*next).cr3 != 0 && (*next).cr3 != KERNEL_CR3 {
-                        0x23
-                    } else {
-                        0x08
-                    };
-                    if frame_cs != esperado {
+                    let fr = &*((*next).rsp as *const InterruptFrame);
+                    let (cs, ss, rip) = (fr.cs, fr.ss, fr.rip);
+                    // Validade por frame (após fix_frame): par cs/ss coerente e rip!=0.
+                    // Aceita cs=0x08/ss=0x10 mesmo para tarefa user (preemptada em syscall)
+                    // e cs=0x23/ss=0x1b (em user). Rejeita só par incoerente / rip==0.
+                    // Rejeita também frame inicial de tarefa user (rip==entry_rip) que
+                    // escapou com cs!=0x23 (corrompido); user preemptada em syscall tem
+                    // rip!=entry_rip, logo continua aceita.
+                    // cs==0x08: a regra de rip no texto/entry aplica-se SOMENTE a tarefa de
+                    // USUÁRIO (previne frame stale de user). Para tarefa de KERNEL, aceitar
+                    // par coerente + rip!=0 + rsp em range, qualquer rip (trampolim SMP 0x7000,
+                    // stubs de AP abaixo de _kernel_start etc.). initial_user_bad cobre
+                    // user rip==entry_rip com cs!=0x23 (não afrouxado).
+                    let is_user_next = (*next).entry_cs == 0x23
+                        || ((*next).cr3 != 0 && (*next).cr3 != KERNEL_CR3);
+                    let pair_ok = (cs == 0x08 && ss == 0x10) || (cs == 0x23 && ss == 0x1b);
+                    let initial_user_bad = (*next).entry_cs == 0x23
+                        && (*next).entry_rip != 0
+                        && rip == (*next).entry_rip
+                        && cs != 0x23;
+                    let user_kernelcs_rip_bad = is_user_next
+                        && cs == 0x08
+                        && rip != (*next).entry_rip
+                        && !rip_in_kernel_text(rip);
+                    if !pair_ok || rip == 0 || initial_user_bad || user_kernelcs_rip_bad {
                         next_ok = false;
                     }
                 }
@@ -1435,19 +1440,31 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
         fix_frame(next);
         let mut next_ok = (*next).rsp != 0;
         if next_ok {
-            let f = &*((*next).rsp as *const InterruptFrame);
-            let frame_cs = f.cs;
-            // Critério por identidade (entry_cs/cr3), não por faixa de RIP:
-            // kernel é identity-mapped baixo, então RIP kernel também é < 2^47.
-            let ecs = (*next).entry_cs as u64;
-            let esperado = if ecs == 0x23 || ecs == 0x08 || ecs == 0x10 {
-                ecs
-            } else if (*next).cr3 != 0 && (*next).cr3 != KERNEL_CR3 {
-                0x23
-            } else {
-                0x08
-            };
-            if frame_cs != esperado {
+            let fr = &*((*next).rsp as *const InterruptFrame);
+            let (cs, ss, rip) = (fr.cs, fr.ss, fr.rip);
+            // Validade por frame (após fix_frame): par cs/ss coerente e rip!=0.
+            // Aceita cs=0x08/ss=0x10 mesmo para tarefa user (preemptada em syscall)
+            // e cs=0x23/ss=0x1b (em user). Rejeita só par incoerente / rip==0.
+            // Rejeita também frame inicial de tarefa user (rip==entry_rip) que
+            // escapou com cs!=0x23 (corrompido); user preemptada em syscall tem
+            // rip!=entry_rip, logo continua aceita.
+            // cs==0x08: a regra de rip no texto/entry aplica-se SOMENTE a tarefa de
+            // USUÁRIO (previne frame stale de user). Para tarefa de KERNEL, aceitar
+            // par coerente + rip!=0 + rsp em range, qualquer rip (trampolim SMP 0x7000,
+            // stubs de AP abaixo de _kernel_start etc.). initial_user_bad cobre
+            // user rip==entry_rip com cs!=0x23 (não afrouxado).
+            let is_user_next = (*next).entry_cs == 0x23
+                || ((*next).cr3 != 0 && (*next).cr3 != KERNEL_CR3);
+            let pair_ok = (cs == 0x08 && ss == 0x10) || (cs == 0x23 && ss == 0x1b);
+            let initial_user_bad = (*next).entry_cs == 0x23
+                && (*next).entry_rip != 0
+                && rip == (*next).entry_rip
+                && cs != 0x23;
+            let user_kernelcs_rip_bad = is_user_next
+                && cs == 0x08
+                && rip != (*next).entry_rip
+                && !rip_in_kernel_text(rip);
+            if !pair_ok || rip == 0 || initial_user_bad || user_kernelcs_rip_bad {
                 next_ok = false;
             }
         }
@@ -1472,7 +1489,10 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
     }
 }
 
-unsafe fn switch_to(next: *mut Task, cpu: usize) -> bool {
+/// Troca contexto de endereço/stack de kernel para `next` (CR3 + RSP0/TSS).
+/// NÃO adquire SCHED_LOCK; seguro chamar com lock já liberado (recovery path).
+/// Requer que `next` seja um ponteiro de task válido/idle conhecido.
+pub(crate) unsafe fn switch_to(next: *mut Task, cpu: usize) -> bool {
     unsafe {
         let target_cr3 = if (*next).cr3 != 0 { (*next).cr3 } else { KERNEL_CR3 };
         let cur_cr3v = vmm::vmm_get_cr3();
@@ -1945,6 +1965,64 @@ pub extern "C" fn sched_idle_rsp_current_cpu() -> u64 {
     0
 }
 
+/// Recupera a idle da CPU atual para retomada segura no caminho de exceção
+/// lock-held (#UD badframe). Chamado APÓS mark_dead + set_current_to_idle +
+/// force_release já feitos pelo handler (SCHED_LOCK livre neste ponto).
+/// Adquire SCHED_LOCK normalmente (curta contenção possível de outra CPU) para
+/// manipular RUNQ/estado com segurança. Marca idle TASK_RUNNING e remove de
+/// todas as runqs. Em vez de depender de fix_frame aceitar/reconstruir frame
+/// stale, FORCE-RECONSTRÓI o frame da idle do zero a partir dos entry_*
+/// (como setup_idle), garantindo estado limpo mesmo se o frame salvo estiver
+/// corrompido/stale. Retorna RSP do frame da idle (0 se indisponível).
+#[no_mangle]
+pub extern "C" fn sched_resume_idle_nolock() -> u64 {
+    let cpu = smp::smp_cpu_index_rust();
+    if cpu < 0 || (cpu as usize) >= MAX_CPUS {
+        return 0;
+    }
+    unsafe {
+        let idle = IDLE_TASK[cpu as usize];
+        if idle.is_null() {
+            return 0;
+        }
+        // SCHED_LOCK foi liberado à força pelo handler antes desta chamada;
+        // aquisição normal é segura aqui (contenção curta se outra CPU entrar).
+        let fl = sched_lock_acquire();
+        if (*idle).entry_rip == 0 || (*idle).stack_base.is_null() || (*idle).stack_pages == 0 {
+            sched_lock_release(fl);
+            return 0;
+        }
+        // Reconstrói frame do zero no topo da kstack da idle (espelha setup_idle).
+        let mut top = (*idle).stack_base as u64 + ((*idle).stack_pages as u64) * 4096;
+        top -= core::mem::size_of::<InterruptFrame>() as u64;
+        let f = top as *mut InterruptFrame;
+        kstring::memset(f as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
+        (*f).rip = (*idle).entry_rip;
+        (*f).cs = 0x08;
+        (*f).ss = 0x10;
+        (*f).rflags = 0x202;
+        (*f).rsp = top + core::mem::size_of::<InterruptFrame>() as u64;
+        (*f).int_no = 48;
+        (*idle).rsp = top;
+        (*idle).state = TASK_RUNNING;
+        rq_remove_all(idle);
+        sched_lock_release(fl);
+        (*idle).rsp
+    }
+}
+
+/// Retorna a tarefa idle da CPU atual, ou null se ausente. Lock-free (somente leitura).
+#[no_mangle]
+pub extern "C" fn sched_idle_task_current_cpu() -> *mut Task {
+    let cpu = smp::smp_cpu_index_rust();
+    unsafe {
+        if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+            return IDLE_TASK[cpu as usize];
+        }
+    }
+    core::ptr::null_mut()
+}
+
 /// Retorna 1 se a tarefa corrente desta CPU é de usuário, 0 caso contrário.
 /// Lock-free (leitura direta de CURRENT_CPU/entry_cs/cr3). Seguro em contexto de exceção.
 #[no_mangle]
@@ -1965,6 +2043,38 @@ pub extern "C" fn sched_current_is_user_nolock() -> i32 {
         }
     }
     0
+}
+
+/// Entry RIP da tarefa corrente (nolock). 0 se idle/null.
+/// Usado pelo guard #UD para detectar frame inicial corrompido (rip==entry_rip).
+#[no_mangle]
+pub extern "C" fn sched_current_entry_rip_nolock() -> u64 {
+    let cpu = smp::smp_cpu_index_rust();
+    unsafe {
+        if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+            let cur = CURRENT_CPU[cpu as usize];
+            if !cur.is_null() && cur != IDLE_TASK[cpu as usize] {
+                return (*cur).entry_rip;
+            }
+        }
+    }
+    0
+}
+
+/// Aponta CURRENT_CPU desta CPU para a tarefa idle, sem lock.
+/// Recuperação de exceção: evita deixar CURRENT_CPU apontando para tarefa morta
+/// quando SCHED_LOCK está preso e o fluxo normal de kill/yield não pode rodar.
+#[no_mangle]
+pub extern "C" fn sched_set_current_to_idle_nolock() {
+    let cpu = smp::smp_cpu_index_rust();
+    unsafe {
+        if cpu >= 0 && (cpu as usize) < MAX_CPUS {
+            let idle = IDLE_TASK[cpu as usize];
+            if !idle.is_null() {
+                CURRENT_CPU[cpu as usize] = idle;
+            }
+        }
+    }
 }
 
 /// Libera SCHED_LOCK em caminho de emergência quando a CPU atual é a dona.
