@@ -95,6 +95,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Desenho do formato .txe v1 | explore (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 10 | 10 | **10,0** | Header 128B campo a campo justificado por dor atual com arquivo:linha, loader com guarda RAII/CRC const/blocos de 64 págs, pipeline mk_txe.py estilo mk_drv com --verify-elf host-side, migração por magic em waves com lista exata de 20 refs de path; pegadinhas reais capturadas (web 132MiB > janela 64MiB originalmente proposta → 240MiB; stage sujo mascarando ELF; flag GFX_SERVER anti-escalonamento) e achado-bônus grave no reap de zumbis do sched.rs. Sem erros. |
 
+| Caça ao escritor da corrupção de .text | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou que `F0 82 28 5F` não existe em nenhum byte de disco/binário/imagens (busca exaustiva) e eliminou por aritmética de destino todos os caminhos nominais das syscalls do shell; timing indeterminado por desenho (boot vs syscall) e experimento decisivo desenhado (.text RO → #PF com RIP do escritor). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -110,7 +112,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 7 | 9,4 | Média (amostra 7) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 2 | 10,0 | Média (amostra 2) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 3 | 10,0 | Média (amostra 3) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 9 | 9,7 | Média (amostra 9) |
 | explore | OpenCode Go / kimi-k3.2-flash | 2 | 10,0 | Média (amostra 2) |
