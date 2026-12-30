@@ -172,6 +172,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Wave1 .txe arquivos+instalador+editor | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | Mesmo padrão do piloto nos 3 apps (GUI, geometria default preservada), paths do Arquivos atualizados p/ instalador.txe e editor.txe (corrigindo o path inconsistente do editor), manifests/exemplo coerentes; build completo exit 0, stage só com .txe (magic conferido pelo gerente), grep de refs antigas zerado fora docs históricos. Sem erros. |
 
+| Bug 2ª janela: win_current adota pendente | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Cadeia completa provada por contabilidade de VAs: 2º winbuf em 0x180125000 (bump WINBUF_VA_NEXT, só KERNEL_PML4), txserver sem janela adota PENDING_WIN_SLOT no render, fill de vinheta 0x121B38 clipado a 638 executa sob CR3 antigo → #PF. Não é regressão .txe (geometria idêntica ELF). Fix mínimo em 2 guardas. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
