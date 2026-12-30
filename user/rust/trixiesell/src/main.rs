@@ -122,11 +122,11 @@ static mut PREV_N: usize = 0;
 static mut PREV_VALID: bool = false;
 static mut DOCK_SEQ: u32 = 0;
 
-/* Grace period apos o registro: o kernel entrega eventos LIXO/espurios
- * no boot (ring de input nao zerado); sem isto o hit-test processa
- * "cliques fantasma" assim que o compositor comeca a espelhar. */
-static mut REG_TICK: i64 = 0;
-const INPUT_GRACE_TICKS: i64 = 500; /* ~5s (ticks de 10ms) */
+/* Habilita o processamento de EV_INPUT somente depois do handshake do
+ * dock (CMD_DOCK_SET aceito pelo TXServer): antes disso o compositor
+ * nem espelha input (SHELL_DELEGATED=false), entao eventos residuais
+ * de boot/encarnacao anterior sao descartados no dreno do _start. */
+static mut INPUT_READY: bool = false;
 /* Log de erro de publicacao (one-shot): set_blob/send falhando. */
 static mut DIAG_PUB_RC: i64 = 0;
 static mut DIAG_PUB_LOGGED: bool = false;
@@ -713,14 +713,11 @@ unsafe fn handle_click(mx: i32, my: i32) {
 /// no rising edge do clique, dispara o hit-test.
 unsafe fn handle_input(ty: i32, key: i32, emx: i32, emy: i32, emb: i32) {
     let _ = (ty, key); /* teclado segue no compositor (app focado) */
-    /* Grace period: descarta eventos espurios do boot (ring de input
-     * nao zerado do kernel) — sem isto, "cliques fantasma" disparam
-     * hit-tests assim que o compositor comeca a espelhar. */
-    if !GRACE_DONE {
-        if sc(SC_TICKS, 0, 0, 0, 0, 0, 0) - REG_TICK < INPUT_GRACE_TICKS {
-            return;
-        }
-        GRACE_DONE = true; // sem syscall de ticks por evento daqui em diante
+    /* Sem handshake do dock ainda nao ha delegacao no compositor:
+     * qualquer EV_INPUT aqui e' residual (boot ou vida anterior do
+     * shell) e nao pode disparar hit-test ("clique fantasma"). */
+    if !INPUT_READY {
+        return;
     }
     if emx != 0 || emy != 0 {
         IN_MX = emx;
@@ -737,7 +734,6 @@ unsafe fn handle_input(ty: i32, key: i32, emx: i32, emy: i32, emb: i32) {
 static mut IN_MX: i32 = 0;
 static mut IN_MY: i32 = 0;
 static mut IN_MB: i32 = 0;
-static mut GRACE_DONE: bool = false;
 static mut MENU_OPEN: bool = false;
 static mut VOL_MENU_OPEN: bool = false;
 // Estado de janelas e tick recebido do compositor (Etapa 4.2)
@@ -776,18 +772,29 @@ pub extern "C" fn _start() -> ! {
             wnum(reg_try as i64);
             wlog(b" tentativas\n");
         }
-        REG_TICK = sc(SC_TICKS, 0, 0, 0, 0, 0, 0);
         wlog(b"[trixiesell] shell registrado; IPC com TXServer via syscalls 129-135\n");
         // RESTART SAFETY: os statics PERSISTEM quando o kernel ressuscita
         // a task do entry_rip (fix_frame) — sem reset, PREV_VALID=true
         // diria "sem mudancas" e o shell nunca republicaria apos um
         // restart, deixando o txserver (que reseta SHELL_DOCK_OK no
         // watchdog de 10s) sem dock. Forcar republicacao a cada _start.
-        unsafe {
-            PREV_VALID = false;
+        PREV_VALID = false;
+        INPUT_READY = false;
+        // Dreno pre-handshake: descarta EV_INPUT residual de uma vida
+        // anterior do shell antes de o novo CMD_DOCK_SET delegar o input.
+        // No boot o anel nasce vazio; o TXServer so' empurra EV_INPUT
+        // depois de aceitar o dock (SHELL_DELEGATED), entao nada real
+        // deste shell e' perdido aqui.
+        loop {
+            let mut stale = [0i32; 6];
+            if sc(SC_SHELL_POLL_EV, stale.as_mut_ptr() as i64, 0, 0, 0, 0, 0) != 1 {
+                break;
+            }
         }
-        // Fase 2: primeiro scan do dock ja' no startup.
+        // Fase 2: primeiro scan do dock ja' no startup. Publicar o dock
+        // (CMD_DOCK_SET) e' o handshake que liga a delegacao no TXServer.
         dock_scan_publish();
+        INPUT_READY = true;
         // Fase 3: o compositor delega os cliques (menu/dock/botoes de
         // janela) — o shell drena o EV_INPUT rapido e decide.
         wlog(b"[trixiesell] fase 3: hit-tests do desktop ativos (menu/dock/janelas)\n");
