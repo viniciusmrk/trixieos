@@ -3059,7 +3059,7 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 0
             }
             92 => {
-                let o = (*f).r12 as *mut FxInfo;
+                let o = (*f).r10 as *mut FxInfo;
                 let (w, h) = ((*f).rdi as u32, (*f).rsi as u32);
                 if o.is_null() || w == 0 || h == 0 || w > 8192 || h > 8192 {
                     return u64::MAX;
