@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Gera o wallpaper do mascote (cara de raposa) do TrixieOS.
+"""Gera o wallpaper do TrixieOS (1366x768, BMP32 bottom-up BGRA).
 
 Uso: python3 assets/theme/gen_wallpaper.py [saida.bmp]
-Padrao: rootfs/sistema/temas/padrao/wallpaper.bmp (o build-disk.sh
-gera direto no stage). Desenho geometrico simetrico via poligonos
-do ImageMagick (AA nativo), empacotado em BMP32 como os demais
-assets do tema. Preview em build/qemu/wall-prew.png.
+Padrao: rootfs/system/temas/padrao/wallpaper.bmp (o build-disk.sh
+gera direto no stage). Se assets/theme/trixie-source.jpeg existir,
+faz cover/crop central dessa imagem; caso contrario usa o desenho
+geometrico simetrico procedural via poligonos do ImageMagick.
+Preview em build/qemu/wall-prew.png.
 """
 import os, struct, subprocess, sys
 
 W, H = 1366, 768
 CX, CY = 683, 350
+SOURCE = os.path.join(os.path.dirname(__file__), "trixie-source.jpeg")
 
 def P(dx, dy):
     return (CX + dx, CY + dy)
@@ -58,6 +60,11 @@ def build_args(output):
     args += ["-depth", "8", output]
     return args
 
+def build_source_args(output):
+    # cover proporcional (resize para cobrir + crop central) a 1366x768
+    return ["convert", SOURCE, "-resize", f"{W}x{H}^", "-gravity", "center",
+            "-extent", f"{W}x{H}", "-alpha", "set", "-depth", "8", output]
+
 def write_bmp32(path, rgba_top_down):
     row = W * 4
     img = row * H
@@ -76,18 +83,23 @@ def write_bmp32(path, rgba_top_down):
     with open(path, "wb") as f:
         f.write(out)
 
-def main():
-    repo = os.path.join(os.path.dirname(__file__), "..", "..")
-    dst = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        repo, "rootfs", "sistema", "temas", "padrao", "wallpaper.bmp")
-    raw = subprocess.check_output(build_args("rgba:-"))
+def make_bmp(builder, dst):
+    raw = subprocess.check_output(builder("rgba:-"))
     if len(raw) != W * H * 4:
         sys.exit(f"convert retornou {len(raw)} bytes, esperado {W*H*4}")
     write_bmp32(dst, raw)
-    print("ok:", dst, f"{W}x{H}")
+
+def main():
+    repo = os.path.join(os.path.dirname(__file__), "..", "..")
+    dst = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+        repo, "rootfs", "system", "temas", "padrao", "wallpaper.bmp")
+    using_source = os.path.isfile(SOURCE)
+    builder = build_source_args if using_source else build_args
+    make_bmp(builder, dst)
+    print("ok:", dst, f"{W}x{H}", "(jpeg)" if using_source else "(procedural)")
     prev_dir = os.path.join(repo, "build", "qemu")
     os.makedirs(prev_dir, exist_ok=True)
-    subprocess.check_call(build_args(os.path.join(prev_dir, "wall-prew.png")))
+    subprocess.check_call(builder(os.path.join(prev_dir, "wall-prew.png")))
     print("preview: build/qemu/wall-prew.png")
 
 if __name__ == "__main__":
