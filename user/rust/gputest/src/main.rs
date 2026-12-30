@@ -25,6 +25,10 @@
 use core::arch::asm;
 use trixie_irongfx::{FxOp, FxQueue, FxSurface, FX_FMT_ARGB8888, FX_FMT_DEPTH24, FX_OP_FILL};
 
+extern crate alloc;
+#[global_allocator]
+static GLOBAL_ALLOC: ironui::heap::SbrkAlloc = ironui::heap::SbrkAlloc;
+
 #[inline(always)]
 unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
     let ret: i64;
@@ -273,8 +277,7 @@ unsafe fn poll_quad(q: &mut FxQueue, b: &FxSurface, src_tid: i32, sx: i32, sy: i
     }
 }
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+fn app_main(_args: &[&str]) -> ! {
     unsafe {
         let mut fail = false;
         let mut a: FxSurface = core::mem::zeroed();
@@ -1754,3 +1757,6 @@ pub extern "C" fn _start() -> ! {
         }
     }
 }
+
+// Gera o `_start` naked (opt-in) ligado ao rt0 compartilhado da IronUI.
+ironui::entry!(app_main);

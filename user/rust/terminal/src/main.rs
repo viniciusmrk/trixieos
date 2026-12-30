@@ -6,6 +6,10 @@
 use core::arch::asm;
 use trixie_irongfx::{FxRect, FxSurface};
 
+extern crate alloc;
+#[global_allocator]
+static GLOBAL_ALLOC: ironui::heap::SbrkAlloc = ironui::heap::SbrkAlloc;
+
 const K_UP: i32 = 0x80;
 const K_DOWN: i32 = 0x81;
 const K_LEFT: i32 = 0x82;
@@ -2377,8 +2381,7 @@ fn term_hash_str(h_in: u32, s: &[u8]) -> u32 {
     term_hash_mix(h, 0xFF)
 }
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+fn app_main(_args: &[&str]) -> ! {
     unsafe {
         let mut fxs = ZERO_SURFACE;
         let mut fb = FbInfo { w: 0, h: 0, pitch: 0, bpp: 0 };
@@ -2697,3 +2700,6 @@ pub extern "C" fn _start() -> ! {
         }
     }
 }
+
+// Gera o `_start` naked (opt-in) ligado ao rt0 compartilhado da IronUI.
+ironui::entry!(app_main);
