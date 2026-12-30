@@ -164,13 +164,15 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | T2 Loader kernel .txe (txeexec) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Loader conforme o desenho: validações puras de prólogo, CRC const streaming, Pml4Guard RAII com liberação total em erro, map_span em blocos, dispatcher por magic com log ELF-legado rate-limited, heap_initial no spawn e cleanup pós-load nos dois formatos. Desvio frio do map_span justificado. Sem erros. |
 
+| DOM mínimo real (T2 v1) | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | Registro real de elementos no host (id/tag/classe/texto/input_idx) empurrado ao engine; getElementById/#id/.classe/tag devolvem elemento amarrado ao slot (dedupe ===), ausente→null, complexo→null honesto; value lê/escreve o InputField real, style.display esconde no draw (carry-over por id entre relayouts, preserva digitação). Limitações declaradas (innerText visual só no re-layout, 64 elementos). Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
-| general | OpenCode Go / GLM-5.3-flash | 11 | 9,7 | Média (amostra 11) |
+| general | OpenCode Go / GLM-5.3-flash | 12 | 9,7 | Média (amostra 12) |
 | explore | OpenCode Go / GLM-5.3-flash | 3 | 9,9 | Média (amostra 3) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
