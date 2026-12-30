@@ -214,6 +214,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Log por motivo de rejeição no loader .txe | general (OpenCode Go / mimo-v2.6-flash) | 9 | 10 | 9 | 10 | **9,5** | 24 `swrite` `[KLOG] txe: <motivo>` aditivos em txeexec.rs (magic/version/header_size separados com curto-circuito idêntico), nenhum Err/Ok/guarda/checksum alterado e dispatcher intocado; strings `mem_size`/`va` colidem entre overflow e alinhamento/teto (declarado). Sem erros. |
 
+| Conclusão do fix help/guards/uptime do terminal | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Retomou a edição parcial do agente anterior sem duplicar (help/df/free/aliases e 6 guards conferidos no diff); completou os 11 guards bare restantes e separou `uptime` (d/h/min, unidade de 10ms conferida) de `ticks` byte a byte. Entregue em ~1 min do ping, dentro da regra dos 5 min. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -225,7 +227,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 16 | 9,4 | Média (amostra 16) |
+| general | OpenCode Go / deepseek-v4.1-flash | 17 | 9,4 | Média (amostra 17) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
