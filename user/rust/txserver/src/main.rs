@@ -209,6 +209,136 @@ const ZERO_WIN: WinInfo = WinInfo {
 };
 const ZERO_BLK: BlkInfo = BlkInfo { name: [0; 16], sectors: 0, sector_size: 0, removable: 0, online: 0, pad: 0 };
 
+/* ---------- damage/posicionamento de janelas ---------- */
+
+const UI_DMG_MAX: usize = 12;
+const CASCADE_STEP: i32 = 24;
+
+fn push_dmg(arr: &mut [[i32; 4]; UI_DMG_MAX], n: &mut usize, x: i32, y: i32, w: i32, h: i32, w_scr: i32, h_scr: i32) {
+    if *n >= UI_DMG_MAX || w <= 0 || h <= 0 {
+        return;
+    }
+    let mut x0 = x;
+    let mut y0 = y;
+    let mut x1 = x + w;
+    let mut y1 = y + h;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > w_scr { x1 = w_scr; }
+    if y1 > h_scr { y1 = h_scr; }
+    if x1 > x0 && y1 > y0 {
+        arr[*n] = [x0, y0, x1 - x0, y1 - y0];
+        *n += 1;
+    }
+}
+
+fn push_win_damage(
+    arr: &mut [[i32; 4]; UI_DMG_MAX], n: &mut usize,
+    wins: &[WinInfo; 16], nwin: i32, tid: i32, w_scr: i32, h_scr: i32,
+) {
+    if tid <= 0 {
+        return;
+    }
+    for wi in 0..nwin as usize {
+        if wins[wi].tid == tid {
+            let wn = wins[wi];
+            push_dmg(arr, n, wn.wx - 31, wn.wy - 31, wn.ww + 62, wn.wh + 62, w_scr, h_scr);
+            return;
+        }
+    }
+}
+
+fn push_menu_damage(
+    arr: &mut [[i32; 4]; UI_DMG_MAX], n: &mut usize,
+    dyn_n: i32, w_scr: i32, h_scr: i32,
+) {
+    let mh = (dyn_n + 2) * 34 + 14;
+    push_dmg(arr, n, 7, TOPBAR_H + 3, 222, mh, w_scr, h_scr);
+}
+
+fn push_vol_menu_damage(
+    arr: &mut [[i32; 4]; UI_DMG_MAX], n: &mut usize,
+    w_scr: i32, h_scr: i32,
+) {
+    let x0 = w_scr - txsell::VOL_MENU_DX;
+    push_dmg(arr, n, x0, TOPBAR_H + 2, txsell::VOL_MENU_W, txsell::VOL_MENU_H, w_scr, h_scr);
+}
+
+/// Posiciona em cascata somente tids vistos pela primeira vez; tids que
+/// somem da lista sao podados. Preserva a geometria de quem ja foi visto.
+fn place_new_windows(
+    wins: &mut [WinInfo; 16], nwin: usize, placed: &mut [i32; 16],
+    w_scr: i32, h_scr: i32, dock_y: i32,
+) {
+    for pk in 0..placed.len() {
+        let tid = placed[pk];
+        if tid <= 0 {
+            continue;
+        }
+        let mut alive = false;
+        for wi in 0..nwin {
+            if wins[wi].tid == tid {
+                alive = true;
+                break;
+            }
+        }
+        if !alive {
+            placed[pk] = -1;
+        }
+    }
+    for wi in 0..nwin {
+        let tid = wins[wi].tid;
+        if tid <= 0 {
+            continue;
+        }
+        let mut seen = false;
+        for pk in 0..placed.len() {
+            if placed[pk] == tid {
+                seen = true;
+                break;
+            }
+        }
+        if seen {
+            continue;
+        }
+        let mut slot = 0i32;
+        for pk in 0..placed.len() {
+            if placed[pk] > 0 {
+                slot += 1;
+            }
+        }
+        let ww = if wins[wi].ww > 0 { wins[wi].ww } else { 1 };
+        let wh = if wins[wi].wh > 0 { wins[wi].wh } else { 1 };
+        let max_x = (w_scr - ww).max(0);
+        let min_y = TOPBAR_H;
+        let max_y = (dock_y - wh).min(h_scr - wh).max(min_y);
+        let mut bx = wins[wi].wx;
+        if bx < 0 { bx = 0; }
+        if bx > max_x { bx = max_x; }
+        let mut by = wins[wi].wy;
+        if by < min_y { by = min_y; }
+        if by > max_y { by = max_y; }
+        let off = slot.saturating_mul(CASCADE_STEP);
+        let span_x = max_x + 1;
+        let span_y = (max_y - min_y) + 1;
+        let nx = (bx + off) % span_x;
+        let ny = min_y + ((by - min_y + off) % span_y);
+        if nx != wins[wi].wx || ny != wins[wi].wy {
+            unsafe { sys_win_move(tid, nx, ny); }
+            wins[wi].wx = nx;
+            wins[wi].wy = ny;
+            wins[wi].x = nx + 1;
+            wins[wi].y = ny + 34;
+        }
+        for pk in 0..placed.len() {
+            if placed[pk] <= 0 {
+                placed[pk] = tid;
+                break;
+            }
+        }
+    }
+}
+
 // ---------- estado global (como os static do C) ----------
 
 static mut CUR_DRAWN_X: i32 = -999;
@@ -766,6 +896,8 @@ pub extern "C" fn _start() -> ! {
         let mut hov_prev: i32 = -2;
         let mut dock_force_full = false; /* rescan mudou a dock: redesenhar tudo 1x */
         let mut wins = [ZERO_WIN; 16];
+        let mut placed_tids = [-1i32; 16];
+        let mut last_drawn_focus: i32 = 0;
         let mut have_pos = false;
         let mut win_poll_cnt: i32 = 0;
         let mut last_nwin: i32 = 0;
@@ -788,6 +920,8 @@ pub extern "C" fn _start() -> ! {
 
 
         loop {
+            let mut ui_dmg = [[0i32; 4]; UI_DMG_MAX];
+            let mut nui_dmg = 0usize;
             let mut dock_cmd = false;
             let mut ev = AppEvent { ty: 0, key: 0, mx: 0, my: 0, mb: 0 };
             let mut keys = [0i32; 32];
@@ -951,7 +1085,7 @@ pub extern "C" fn _start() -> ! {
                         let open = cmd[1] != 0;
                         if open != menu_open {
                             menu_open = open;
-                            last_mx = -999; /* frame completo p/ abrir/fechar */
+                            push_menu_damage(&mut ui_dmg, &mut nui_dmg, DYN_N, w_scr, h_scr);
                         }
                     } else if cmd[0] == CMD_WIN_HINT {
                         /* Fase 3: acao sobre janela decidida pelo shell.
@@ -1062,12 +1196,13 @@ pub extern "C" fn _start() -> ! {
                         if a1 == 0 {
                             if vol_menu_open {
                                 vol_menu_open = false;
-                                last_mx = -999;
+                                push_vol_menu_damage(&mut ui_dmg, &mut nui_dmg, w_scr, h_scr);
                             }
                         } else if a1 == 1 {
                             let mut ch = false;
                             if menu_open {
                                 menu_open = false; /* exclusividade com o iniciar */
+                                push_menu_damage(&mut ui_dmg, &mut nui_dmg, DYN_N, w_scr, h_scr);
                                 ch = true;
                             }
                             if !vol_menu_open {
@@ -1075,7 +1210,7 @@ pub extern "C" fn _start() -> ! {
                                 ch = true;
                             }
                             if ch {
-                                last_mx = -999;
+                                push_vol_menu_damage(&mut ui_dmg, &mut nui_dmg, w_scr, h_scr);
                             }
                         } else if a1 == 2 {
                             let v = if a2 < 0 { 0 } else if a2 > 100 { 100 } else { a2 };
@@ -1085,7 +1220,10 @@ pub extern "C" fn _start() -> ! {
                             sc(136, v as i64, 0, 0, 0, 0, 0); /* audio core */
                             if v != vol {
                                 vol = v;
-                                last_mx = -999;
+                                push_dmg(&mut ui_dmg, &mut nui_dmg, 0, 0, w_scr, TOPBAR_H, w_scr, h_scr);
+                                if vol_menu_open {
+                                    push_vol_menu_damage(&mut ui_dmg, &mut nui_dmg, w_scr, h_scr);
+                                }
                             }
                         } else if a1 == 3 {
                             /* Toggle a partir do estado do core (139),
@@ -1093,7 +1231,10 @@ pub extern "C" fn _start() -> ! {
                             let cm = sc(139, 0, 0, 0, 0, 0, 0);
                             muted = if cm == 0 || cm == 1 { cm == 0 } else { !muted };
                             sc(138, muted as i64, 0, 0, 0, 0, 0); /* audio core */
-                            last_mx = -999;
+                            push_dmg(&mut ui_dmg, &mut nui_dmg, 0, 0, w_scr, TOPBAR_H, w_scr, h_scr);
+                            if vol_menu_open {
+                                push_vol_menu_damage(&mut ui_dmg, &mut nui_dmg, w_scr, h_scr);
+                            }
                         } else if a1 == 4 {
                             /* Alterna as saidas RECONHECIDAS — lista
                              * dinamica do audio core (syscalls 140/142):
@@ -1109,7 +1250,9 @@ pub extern "C" fn _start() -> ! {
                                 let next = (base + 1) % nd as i32;
                                 if sc(140, next as i64, 0, 0, 0, 0, 0) == 0 {
                                     vol_dev = next;
-                                    last_mx = -999;
+                                    if vol_menu_open {
+                                        push_vol_menu_damage(&mut ui_dmg, &mut nui_dmg, w_scr, h_scr);
+                                    }
                                 }
                             }
                         }
@@ -1151,6 +1294,7 @@ pub extern "C" fn _start() -> ! {
                         n = 0;
                     }
                     last_wl_tick = nowl;
+                    place_new_windows(&mut wins, n as usize, &mut placed_tids, w_scr, h_scr, dock_y);
                     nwin = n;
                 }
                 last_nwin = nwin;
@@ -1299,11 +1443,11 @@ pub extern "C" fn _start() -> ! {
                     if !SHELL_DELEGATED && mx < 130 {
                         menu_open = !menu_open;
                         handled = true;
-                        last_mx = -999;
+                        push_menu_damage(&mut ui_dmg, &mut nui_dmg, DYN_N, w_scr, h_scr);
                     } else if menu_open {
                         menu_open = false;
                         handled = true;
-                        last_mx = -999;
+                        push_menu_damage(&mut ui_dmg, &mut nui_dmg, DYN_N, w_scr, h_scr);
                     }
                 } else if menu_open && !SHELL_DELEGATED {
                     /* Fase 3: item do menu iniciar decidido pelo shell
@@ -1321,7 +1465,7 @@ pub extern "C" fn _start() -> ! {
                         handled = true;
                     }
                     menu_open = false;
-                    last_mx = -999;
+                    push_menu_damage(&mut ui_dmg, &mut nui_dmg, DYN_N, w_scr, h_scr);
                 }
                 {
                     /* Fase 3: clique em app do dock decidido pelo shell
@@ -1341,6 +1485,7 @@ pub extern "C" fn _start() -> ! {
                         if found_tid != 0 {
                             if was_min != 0 {
                                 sys_win_minimize(found_tid, 0);
+                                last_mx = -999; /* restauracao estrutural de janela */
                             }
                             focused_tid = found_tid;
                             sys_win_focus(found_tid);
@@ -1377,6 +1522,7 @@ pub extern "C" fn _start() -> ! {
                             if focused_tid == wn.tid {
                                 focused_tid = 0;
                             }
+                            last_mx = -999; /* fechamento estrutural de janela */
                             handled = true;
                             break;
                         }
@@ -1386,6 +1532,7 @@ pub extern "C" fn _start() -> ! {
                             if focused_tid == wn.tid {
                                 focused_tid = 0;
                             }
+                            last_mx = -999; /* minimizacao estrutural de janela */
                             handled = true;
                             break;
                         }
@@ -1400,6 +1547,7 @@ pub extern "C" fn _start() -> ! {
                             focused_tid = wn.tid;
                             sys_win_focus(wn.tid);
                             sys_win_front(wn.tid);
+                            last_mx = -999; /* mudanca estrutural de geometria */
                             handled = true;
                             break;
                         }
@@ -1424,6 +1572,7 @@ pub extern "C" fn _start() -> ! {
                                         let (mxx, myy, mw2, mh2) = srv_maximize_rect(w_scr, h_scr);
                                         sys_win_resize(wn.tid, mxx, myy, mw2, mh2, 1);
                                     }
+                                    last_mx = -999; /* maximize/restore por duplo clique */
                                 } else {
                                     last_title_tid = wn.tid;
                                     last_title_tick = now;
@@ -1457,13 +1606,11 @@ pub extern "C" fn _start() -> ! {
                                 resize_px = wn.wx;
                                 resize_py = wn.wy;
                                 drag_tid = 0;
+                                last_mx = -999; /* inicio de resize estrutural */
                                 handled = true;
                             }
                         }
                     }
-                }
-                if handled {
-                    last_mx = -999;
                 }
             }
 
@@ -1675,11 +1822,44 @@ pub extern "C" fn _start() -> ! {
             {
                 drive_scan();
                 let cur_sec = (sys_ticks() / 100) as i32;
+                // Marca como ja composta (dirty local = 0) a janela
+                // totalmente coberta por janela desenhada depois: o blit
+                // dela e' pulado, entao sem isto any_dirty ficaria aceso
+                // para sempre. Quando a de cima mover/sair, o damage dela
+                // (ou o full redraw) redesenha esta a partir do winbuf.
+                for wi in 0..nwin as usize {
+                    let wn = wins[wi];
+                    if wn.minimized != 0 || wn.dirty == 0 || wn.tid == focused_tid {
+                        continue;
+                    }
+                    let mut covered = false;
+                    for ej in 0..nwin as usize {
+                        if ej == wi { continue; }
+                        let w2 = &wins[ej];
+                        if w2.minimized != 0 { continue; }
+                        let w2foc = w2.tid == focused_tid;
+                        if !w2foc && ej < wi { continue; }
+                        if w2.wx - 1 <= wn.wx - 1 && w2.wy - 1 <= wn.wy - 1
+                            && w2.wx + w2.ww + 1 >= wn.wx + wn.ww + 1
+                            && w2.wy + w2.wh + 1 >= wn.wy + wn.wh + 1 {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if covered {
+                        wins[wi].dirty = 0;
+                    }
+                }
                 let mut any_dirty = false;
                 for wi in 0..nwin as usize {
                     if wins[wi].minimized == 0 && wins[wi].dirty != 0 {
                         any_dirty = true;
                     }
+                }
+                if focused_tid != last_drawn_focus {
+                    push_win_damage(&mut ui_dmg, &mut nui_dmg, &wins, nwin, last_drawn_focus, w_scr, h_scr);
+                    push_win_damage(&mut ui_dmg, &mut nui_dmg, &wins, nwin, focused_tid, w_scr, h_scr);
+                    last_drawn_focus = focused_tid;
                 }
                 let hov_now = srvlogic::rs_srv_dock_slot(mx, my, dock_x, dock_y, DYN_N);
                 let mut hov_changed = hov_now != hov_prev;
@@ -1751,7 +1931,7 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                     if moved {
-                        if nowt - last_drag_tick < 3 {
+                        if nowt - last_drag_tick < 3 && nui_dmg == 0 {
                             continue;
                         }
                         last_drag_tick = nowt;
@@ -1764,7 +1944,7 @@ pub extern "C" fn _start() -> ! {
                  * hover, tecla e drag nunca sao adiados. */
                 if mouse_changed && !hov_changed && mb == last_mb && nkeys == 0
                     && drag_tid <= 0 && !menu_open && !DRV_CHANGED && !dock_force_full
-                    && sys_ticks() - last_frame_tick < frame_budget
+                    && nui_dmg == 0 && sys_ticks() - last_frame_tick < frame_budget
                 {
                     continue;
                 }
@@ -1781,6 +1961,7 @@ pub extern "C" fn _start() -> ! {
                 }
                 if !any_dirty && drag_tid <= 0 && !menu_open && nwin == drawn_nwin
                     && !mouse_changed && !sec_changed && !DRV_CHANGED && !dock_force_full
+                    && nui_dmg == 0
                 {
                     continue;
                 }
@@ -1816,40 +1997,26 @@ pub extern "C" fn _start() -> ! {
                             ndmg += 1;
                         }
                     }
-                    let mut skipped_occluded = false;
                     for wi in 0..nwin as usize {
                         if ndmg >= 20 {
                             break;
                         }
-                        let wn = &wins[wi];
+                        let wn = wins[wi];
                         if wn.minimized != 0 || wn.dirty == 0 {
                             continue;
-                        }
-                        // Coberta por janela desenhada depois? Nem entra
-                        // no damage: o dirty nunca limpa (blit pulado) e
-                        // manteria o rect dela em todo frame. Quando a
-                        // de cima sair/mover, o rect volta a entrar.
-                        if wn.tid != focused_tid {
-                            let mut covered = false;
-                            for ej in 0..nwin as usize {
-                                if ej == wi { continue; }
-                                let w2 = &wins[ej];
-                                if w2.minimized != 0 { continue; }
-                                let w2foc = w2.tid == focused_tid;
-                                if !w2foc && ej < wi { continue; }
-                                if w2.wx - 1 <= wn.wx - 1 && w2.wy - 1 <= wn.wy - 1
-                                    && w2.wx + w2.ww + 1 >= wn.wx + wn.ww + 1
-                                    && w2.wy + w2.wh + 1 >= wn.wy + wn.wh + 1 {
-                                    covered = true; break;
-                                }
-                            }
-                            if covered { skipped_occluded = true; continue; }
                         }
                         let mut o = [0i32; 4];
                         if srvlogic::rs_srv_win_damage_rect(wn.wx, wn.wy, wn.ww, wn.wh, w_scr, h_scr, o.as_mut_ptr()) != 0 {
                             dmg_rects[ndmg] = o;
                             ndmg += 1;
                         }
+                    }
+                    for ui in 0..nui_dmg {
+                        if ndmg >= 20 {
+                            break;
+                        }
+                        dmg_rects[ndmg] = ui_dmg[ui];
+                        ndmg += 1;
                     }
                     if (drag_tid > 0 || drag_end_tid > 0) && ndmg < 20 {
                         let dtid = if drag_tid > 0 { drag_tid } else { drag_end_tid };
@@ -1939,14 +2106,9 @@ pub extern "C" fn _start() -> ! {
                             ndmg += 1;
                         }
                     }
-                    if ndmg == 0 {
-                        damage_only = false;
-                        // So tinha suja coberta: nada visivel a desenhar
-                        // (frame completo aqui redesenharia tudo a cada wake).
-                        if skipped_occluded {
-                            continue;
-                        }
-                    }
+                    // ndmg == 0: nada visivel mudou (ex.: clique sem hover/
+                    // dirty/cursor). Segue em damage_only com 0 passes em vez
+                    // de cair em full redraw.
                 }
                 drawn_nwin = nwin;
                 dock_force_full = false;
