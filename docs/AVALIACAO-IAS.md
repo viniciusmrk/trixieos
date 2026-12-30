@@ -133,6 +133,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Auditoria JS do navegador (T1–T7) | explore (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Inventário completo do engine (i32 sem float, arenas fixas), separando fato: fetch/TLS reais vs "Google fingido" (home desenhada localmente, busca→DuckDuckGo, scripts externos ignorados, DOM stub, timers consumidos sem agendar, sem eventos/fetch). Fila T1–T7 priorizada. Sem erros. |
 
+| Viabilidade port NXEngine-Evo | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Inspeção do repo upstream (284 arqs, CMake, SDL2/mixer/image, ~56k linhas C++ c/ STL+exceções) cruzada com a plataforma real (sem toolchain C++ de userland, libc mínima sem FILE*, áudio push HDA-only 44.1k, IronGFX CPU-blit, GPL engine ok vs assets freeware do jogo fora da imagem): caminho A (C++ como está + backend SDL subset + mini-STL) G 2–4 meses, B reescrita G++, C toolchain Linux G++; recomendou PoC NXE-0 (asset viewer Rust) como gate. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -149,7 +151,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 10 | 9,4 | Média (amostra 10) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 7 | 10,0 | Média (amostra 7) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 8 | 10,0 | Média (amostra 8) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 12 | 9,7 | Média (amostra 12) |
 | explore | OpenCode Go / kimi-k3.2-flash | 3 | 10,0 | Média (amostra 3) |
