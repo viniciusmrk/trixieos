@@ -12,6 +12,12 @@ use crate::vmm;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
+// Espelho de MODULE_LOAD_ADDR/MODULE_REGION_SIZE (module.rs). Um PT_LOAD
+// de usuário que cubra este range sobrescreve o identity-map do módulo no
+// CR3 do processo; o shim troca p/ CR3 kernel nas chamadas ao módulo, mas o
+// caso fica visível no bootlog para diagnóstico.
+const MODULE_REGION_START: u64 = 0x0200_0000;
+const MODULE_REGION_END: u64 = 0x0400_0000;
 
 fn serial_hex64_u(v: u64) {
     let mut n = v;
@@ -150,6 +156,7 @@ pub extern "C" fn elf_load_user(
             return -1;
         }
         let mut entry_ok = false;
+        let mut overlap_warned = false;
         for i in 0..(*eh).e_phnum {
             let ph = (buf.add((*eh).e_phoff as usize + i as usize * (*eh).e_phentsize as usize))
                 as *const Elf64Phdr;
@@ -209,6 +216,18 @@ pub extern "C" fn elf_load_user(
             let mut file_end = ((p_vaddr + p_filesz) + 0xFFF) & !0xFFFu64;
             if file_end > seg_end {
                 file_end = seg_end;
+            }
+            if !overlap_warned && seg_start < MODULE_REGION_END && seg_end > MODULE_REGION_START {
+                overlap_warned = true;
+                serial::swrite(b"[KLOG] elf: AVISO PT_LOAD sobrepoe regiao de modulos path=\0".as_ptr());
+                if !path.is_null() {
+                    serial::swrite(path);
+                }
+                serial::swrite(b" seg=0x\0".as_ptr());
+                serial_hex64_u(seg_start);
+                serial::swrite(b"..0x\0".as_ptr());
+                serial_hex64_u(seg_end);
+                serial::swrite(b"\n\0".as_ptr());
             }
 
             // entry deve cair dentro de algum PT_LOAD mapeado

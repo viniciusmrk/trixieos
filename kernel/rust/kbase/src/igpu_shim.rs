@@ -7,6 +7,8 @@
 use crate::driver::{DriverT, SUB_GPU};
 use crate::module;
 use crate::pci::PciDevice;
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -113,6 +115,84 @@ static mut G_EXP: IgpuExports = IgpuExports::ZERO;
 static mut G_DRV_OK: bool = false;
 static mut G_BLT_REPORTED: bool = false;
 static mut G_IGPU_BLT_TEST: i32 = 0;
+const MODEL_NAME_MAX: usize = 128;
+static mut G_MODEL_NAME: [u8; MODEL_NAME_MAX] = [0; MODEL_NAME_MAX];
+static G_CR3_DIAG_DONE: AtomicBool = AtomicBool::new(false);
+
+fn read_cr3() -> u64 {
+    let v: u64;
+    unsafe { asm!("mov {v}, cr3", v = out(reg) v, options(nostack)) };
+    v
+}
+
+fn write_cr3(v: u64) {
+    unsafe { asm!("mov cr3, {v}", v = in(reg) v, options(nostack)) };
+}
+
+fn irq_save() -> u64 {
+    let f: u64;
+    unsafe {
+        asm!("pushfq; pop {f}", f = out(reg) f, options(nostack));
+        asm!("cli", options(nostack));
+    }
+    f
+}
+
+fn irq_restore(f: u64) {
+    unsafe { asm!("push {f}; popfq", f = in(reg) f, options(nostack)) };
+}
+
+/// Executa um callback do módulo com o CR3 do kernel.
+///
+/// O VA do módulo (região [0x0200_0000, 0x0400_0000)) é identity-mapped no
+/// CR3 do kernel, mas o PT_LOAD de BSS de um processo grande (ex.: txserver)
+/// pode mapear páginas de usuário sobre esse mesmo range no CR3 do processo.
+/// Chamar `G_EXP.*` direto do contexto de syscall com o CR3 do chamador faz o
+/// `call *G_EXP.x` cair em BSS zerada do usuário. Aqui trocamos para o PML4 do
+/// kernel somente quando o CR3 atual não já é o do kernel (custo zero no caso
+/// comum/kernel) e restauramos o CR3 salvo ao voltar. Interrupções são
+/// desligadas durante a troca (mesmo padrão do syscall 47) e o RFLAGS original
+/// é restaurado, sem ligar IRQs em contexto que já estava com IF=0.
+///
+/// Seguro porque os callbacks de G_EXP só recebem ponteiros para memória do
+/// kernel (arrays de físicos em heap/estático, out params na stack do kernel)
+/// ou escalares; nenhum recebe ponteiro de usuário. A exceção é o retorno de
+/// `model_name`, que é copiado para buffer do kernel antes de restaurar o CR3.
+#[inline]
+unsafe fn module_call<R>(target: usize, f: impl FnOnce() -> R) -> R {
+    let kp = crate::vmm::vmm_kernel_pml4() as u64;
+    if kp == 0 {
+        return f();
+    }
+    let kp_page = kp & !0xFFFu64;
+    let cur = read_cr3();
+    if (cur & !0xFFFu64) == kp_page {
+        return f();
+    }
+    let flags = irq_save();
+    let saved = read_cr3();
+    if (saved & !0xFFFu64) == kp_page {
+        irq_restore(flags);
+        return f();
+    }
+    if target != 0 && !G_CR3_DIAG_DONE.swap(true, Ordering::Relaxed) {
+        let pa = crate::vmm::vmm_virt_to_phys_in(
+            (saved & !0xFFFu64) as *mut u64,
+            target as u64,
+        );
+        if pa != target as u64 {
+            crate::serial::swrite(
+                b"[KLOG] igpu_shim: modulo nao identity-mapped no CR3 do chamador; usando CR3 do kernel\n\0"
+                    .as_ptr(),
+            );
+        }
+    }
+    write_cr3(kp_page);
+    let r = f();
+    write_cr3(saved);
+    irq_restore(flags);
+    r
+}
 
 #[no_mangle]
 pub extern "C" fn igpu_module_register(t: *const IgpuExports) {
@@ -147,7 +227,7 @@ extern "C" fn igpu_probe(_dev: *const PciDevice) -> i32 {
             return -1;
         }
         let init: extern "C" fn(i32) = core::mem::transmute(G_EXP.init);
-        init(G_IGPU_BLT_TEST);
+        module_call(G_EXP.init, || init(G_IGPU_BLT_TEST));
         0
     }
 }
@@ -179,9 +259,9 @@ macro_rules! disp {
         #[no_mangle]
         pub extern "C" fn $name($($arg: $aty),*) -> $ret {
             unsafe {
-                if G_DRV_OK {
+                if G_DRV_OK && G_EXP.$field != 0 {
                     let f: extern "C" fn($($aty),*) -> $ret = core::mem::transmute(G_EXP.$field);
-                    return f($($arg),*);
+                    return module_call(G_EXP.$field, || f($($arg),*));
                 }
                 $def
             }
@@ -198,7 +278,6 @@ disp!(igpu_frame_counter, frame_counter, u32, 0,);
 disp!(igpu_wait_vblank, wait_vblank, i32, -1, f: u32);
 disp!(igpu_bar0, bar0, u64, 0,);
 disp!(igpu_mmio_read32, mmio_read32, u32, 0xFFFF_FFFF, r: u32);
-disp!(igpu_model_name, model_name, *const u8, core::ptr::null(),);
 disp!(igpu_mmio, mmio, *mut u32, core::ptr::null_mut(),);
 disp!(igpu_cursor_active, cursor_active, i32, 0,);
 disp!(irongfx_ready, ready, i32, 0,);
@@ -229,12 +308,64 @@ disp!(igpu_rcs_batches, rcs_batches, u32, 0,);
 disp!(igpu_rcs_fence_ok, rcs_fence_ok, u32, 0,);
 disp!(irongfx_copy_rect, copy_rect, i32, -1, d: u32, dp: u32, dx: i32, dy: i32, s: u32, sp: u32, sx: i32, sy: i32, w: i32, h: i32);
 
+/// Copia o nome do modelo (string do módulo, em memória do módulo) para
+/// `dst` (buffer do kernel, ex.: stack do syscall) enquanto o CR3 do kernel
+/// está ativo. Retorna o comprimento copiado (sem NUL) ou -1 se não houver
+/// módulo/GPU. `dst` precisa apontar para memória do kernel mapeada também no
+/// PML4 do kernel; nada de ponteiro de usuário aqui.
+#[no_mangle]
+pub extern "C" fn igpu_model_name_copy(dst: *mut u8, cap: u32) -> i32 {
+    unsafe {
+        if dst.is_null() || cap == 0 {
+            return -1;
+        }
+        if G_DRV_OK && G_EXP.model_name != 0 {
+            let f: extern "C" fn() -> *const u8 = core::mem::transmute(G_EXP.model_name);
+            let max = cap as usize;
+            let mut len = -1i32;
+            module_call(G_EXP.model_name, || {
+                let src = f();
+                if !src.is_null() {
+                    let mut i = 0usize;
+                    while i + 1 < max {
+                        let c = *src.add(i);
+                        *dst.add(i) = c;
+                        if c == 0 {
+                            len = i as i32;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if len < 0 {
+                        *dst.add(max - 1) = 0;
+                        len = (max - 1) as i32;
+                    }
+                }
+            });
+            return len;
+        }
+        -1
+    }
+}
+
+/// Compatibilidade com o contrato C (`igpu.h`): retorna ponteiro para um
+/// buffer estático do kernel (fora da região de módulos), não para o módulo.
+#[no_mangle]
+pub extern "C" fn igpu_model_name() -> *const u8 {
+    let dst = core::ptr::addr_of_mut!(G_MODEL_NAME) as *mut u8;
+    if igpu_model_name_copy(dst, MODEL_NAME_MAX as u32) >= 0 {
+        dst as *const u8
+    } else {
+        core::ptr::null()
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn igpu_power_well_put_display() {
     unsafe {
         if G_DRV_OK && G_EXP.pw_put != 0 {
             let f: extern "C" fn() = core::mem::transmute(G_EXP.pw_put);
-            f();
+            module_call(G_EXP.pw_put, || f());
         }
     }
 }
@@ -244,7 +375,7 @@ pub extern "C" fn igpu_mmio_write32(r: u32, v: u32) {
     unsafe {
         if G_DRV_OK && G_EXP.mmio_write32 != 0 {
             let f: extern "C" fn(u32, u32) = core::mem::transmute(G_EXP.mmio_write32);
-            f(r, v);
+            module_call(G_EXP.mmio_write32, || f(r, v));
         }
     }
 }
@@ -254,7 +385,7 @@ pub extern "C" fn igpu_cursor_set_pos(x: i32, y: i32) {
     unsafe {
         if G_DRV_OK && G_EXP.cursor_set_pos != 0 {
             let f: extern "C" fn(i32, i32) = core::mem::transmute(G_EXP.cursor_set_pos);
-            f(x, y);
+            module_call(G_EXP.cursor_set_pos, || f(x, y));
         }
     }
 }
@@ -264,7 +395,7 @@ pub extern "C" fn igpu_ggtt_unmap(g: u32, n: u32) {
     unsafe {
         if G_DRV_OK && G_EXP.ggtt_unmap != 0 {
             let f: extern "C" fn(u32, u32) = core::mem::transmute(G_EXP.ggtt_unmap);
-            f(g, n);
+            module_call(G_EXP.ggtt_unmap, || f(g, n));
         }
     }
 }
@@ -286,7 +417,7 @@ pub extern "C" fn irongfx_emit_copy(
         if G_DRV_OK && G_EXP.emit_copy != 0 {
             let f: extern "C" fn(u32, u32, i32, i32, u32, u32, i32, i32, i32, i32) =
                 core::mem::transmute(G_EXP.emit_copy);
-            f(d, dp, dx, dy, s, sp, sx, sy, w, h);
+            module_call(G_EXP.emit_copy, || f(d, dp, dx, dy, s, sp, sx, sy, w, h));
         }
     }
 }
@@ -297,7 +428,7 @@ pub extern "C" fn irongfx_emit_fill(d: u32, p: u32, x: i32, y: i32, w: i32, h: i
         if G_DRV_OK && G_EXP.emit_fill != 0 {
             let f: extern "C" fn(u32, u32, i32, i32, i32, i32, u32) =
                 core::mem::transmute(G_EXP.emit_fill);
-            f(d, p, x, y, w, h, c);
+            module_call(G_EXP.emit_fill, || f(d, p, x, y, w, h, c));
         }
     }
 }
@@ -307,7 +438,7 @@ pub extern "C" fn igpu_handle_irq() {
     unsafe {
         if G_DRV_OK && G_EXP.vblank_irq_handler != 0 {
             let f: extern "C" fn() = core::mem::transmute(G_EXP.vblank_irq_handler);
-            f();
+            module_call(G_EXP.vblank_irq_handler, || f());
         }
     }
 }
@@ -318,7 +449,9 @@ pub extern "C" fn igpu_ggtt_stats(free_slots: *mut u32, total_slots: *mut u32, s
         if G_DRV_OK && G_EXP.ggtt_stats != 0 {
             let f: extern "C" fn(*mut u32, *mut u32, *mut u32) =
                 core::mem::transmute(G_EXP.ggtt_stats);
-            f(free_slots, total_slots, stolen_mb);
+            module_call(G_EXP.ggtt_stats, || {
+                f(free_slots, total_slots, stolen_mb)
+            });
             return;
         }
         if !free_slots.is_null() {

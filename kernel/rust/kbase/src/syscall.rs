@@ -303,7 +303,7 @@ extern "C" {
     fn igpu_cursor_set_pos(x: i32, y: i32);
     fn igpu_backlight_set(p: i32) -> i32;
     fn igpu_backlight_get() -> i32;
-    fn igpu_model_name() -> *const u8;
+    fn igpu_model_name_copy(dst: *mut u8, cap: u32) -> i32;
     fn usb_mouse_report_count() -> u32;
     fn usb_mouse_get_delta(dx: *mut i32, dy: *mut i32);
     fn usb_mouse_btn() -> i32;
@@ -2863,7 +2863,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if !touch_user_range(buf as u64, len as u64) {
                     return u64::MAX;
                 }
-                let mut nm = igpu_model_name();
+                let mut mname = [0u8; 128];
+                let mut nm = if igpu_model_name_copy(mname.as_mut_ptr(), mname.len() as u32) >= 0 {
+                    mname.as_ptr() as *const u8
+                } else {
+                    core::ptr::null()
+                };
                 static mut GEN_NAME: [u8; 48] = [0; 48];
                 if nm.is_null() {
                     nm = b"Sem GPU detectada (software)\0".as_ptr();
