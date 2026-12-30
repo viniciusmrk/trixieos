@@ -7,13 +7,15 @@
 //! Downloads (links p/ arquivos nao-HTML, Content-Disposition
 //! ou extensao binaria) sao salvos em /usuario/trixie/downloads/.
 //! Paginas .php sao buscadas normalmente: o PHP roda no servidor
-//! e a resposta HTML e' renderizada aqui. Sem JS nesta versao.
+//! e a resposta HTML e' renderizada aqui. JS basico por pagina (scripts,
+//! timers/eventos e document.cookie isolado por host; ver js.rs).
 //! Veredito de cada navegacao vai para o serial (boot.log).
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
+use alloc::boxed::Box;
 use trixie_irongfx::FxSurface;
 
 // Panic handler: o da trixie-irongfx (spin `pause`, ring3-safe, sem
@@ -619,12 +621,17 @@ static mut N_SEGS: usize = 0;
 const MAX_LINKS: usize = 64;
 static mut LINK_URLS: [[u8; 256]; MAX_LINKS] = [[0; 256]; MAX_LINKS];
 static mut LINK_LENS: [usize; MAX_LINKS] = [0; MAX_LINKS];
+// id HTML (atributo id=, nao o indice do link) p/ alvo de eventos JS.
+static mut LINK_DOM_IDS: [[u8; 32]; MAX_LINKS] = [[0; 32]; MAX_LINKS];
+static mut LINK_DOM_ID_LENS: [u8; MAX_LINKS] = [0; MAX_LINKS];
 static mut N_LINKS: usize = 0;
 
 #[derive(Clone, Copy)]
 struct InputField {
     name: [u8; 48],
     name_len: u16,
+    dom_id: [u8; 32],
+    dom_id_len: u8,
     val: [u8; 256],
     val_len: u16,
     cursor: u16,
@@ -638,7 +645,8 @@ struct InputField {
     is_submit: bool,
 }
 const INPUT_ZERO: InputField = InputField {
-    name: [0; 48], name_len: 0, val: [0; 256], val_len: 0, cursor: 0,
+    name: [0; 48], name_len: 0, dom_id: [0; 32], dom_id_len: 0,
+    val: [0; 256], val_len: 0, cursor: 0,
     ph: [0; 64], ph_len: 0, action: [0; 256], action_len: 0, form_idx: -1, hidden: false, method_post: false, is_submit: false,
 };
 const MAX_INPUTS: usize = 8;
@@ -1062,6 +1070,49 @@ fn attr_val<'a>(attrs: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
         a += 1;
     }
     None
+}
+
+/// Atributo `id` HTML por tokens (nao confunde com `data-id`).
+fn elem_dom_id(attrs: &[u8]) -> &[u8] {
+    let is_sp = |c: u8| c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0c;
+    let mut p = 0usize;
+    while p < attrs.len() {
+        while p < attrs.len() && (is_sp(attrs[p]) || attrs[p] == b'/') { p += 1; }
+        if p >= attrs.len() { break; }
+        let ns = p;
+        while p < attrs.len() && !is_sp(attrs[p]) && attrs[p] != b'=' && attrs[p] != b'/' && attrs[p] != b'>' { p += 1; }
+        if p == ns { p += 1; continue; }
+        let aname = &attrs[ns..p];
+        while p < attrs.len() && is_sp(attrs[p]) { p += 1; }
+        let val: &[u8] = if p < attrs.len() && attrs[p] == b'=' {
+            p += 1;
+            while p < attrs.len() && is_sp(attrs[p]) { p += 1; }
+            if p < attrs.len() && (attrs[p] == b'"' || attrs[p] == b'\'') {
+                let q = attrs[p];
+                p += 1;
+                let vs = p;
+                while p < attrs.len() && attrs[p] != q { p += 1; }
+                let v = &attrs[vs..p];
+                if p < attrs.len() { p += 1; }
+                v
+            } else {
+                let vs = p;
+                while p < attrs.len() && !is_sp(attrs[p]) && attrs[p] != b'>' { p += 1; }
+                &attrs[vs..p]
+            }
+        } else {
+            &[]
+        };
+        if eq_ci(aname, b"id") { return val; }
+    }
+    &[]
+}
+
+fn copy_dom_id(attrs: &[u8], out: &mut [u8; 32]) -> u8 {
+    let v = elem_dom_id(attrs);
+    let n = v.len().min(32);
+    out[..n].copy_from_slice(&v[..n]);
+    n as u8
 }
 
 fn utf8_to_latin1(b: &[u8], i: usize) -> (u8, usize) {
@@ -2310,6 +2361,8 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                         if let Some((s0, e0)) = href {
                             let id = reg_link(&attrs[s0..e0]);
                             if id >= 0 {
+                                let dn = copy_dom_id(attrs, &mut LINK_DOM_IDS[id as usize]);
+                                LINK_DOM_ID_LENS[id as usize] = dn;
                                 lay.link_active = id;
                                 lay.seg_start = lay.cur_len;
                                 lay.seg_line = lay.cur_line;
@@ -2354,6 +2407,8 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                                     f.name[..n].copy_from_slice(&nm[..n]);
                                     f.name_len = n as u16;
                                 }
+                                let dn = copy_dom_id(attrs, &mut f.dom_id);
+                                f.dom_id_len = dn;
                                 let label = attr_val(attrs, b"value").or_else(|| attr_val(attrs, b"aria-label")).unwrap_or(b"Enviar");
                                 let n = label.len().min(255);
                                 f.val[..n].copy_from_slice(&label[..n]);
@@ -2389,6 +2444,8 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                                 f.name[..n].copy_from_slice(&nm[..n]);
                                 f.name_len = n as u16;
                             }
+                            let dn = copy_dom_id(attrs, &mut f.dom_id);
+                            f.dom_id_len = dn;
                             let phsrc = attr_val(attrs, b"placeholder")
                                 .or_else(|| attr_val(attrs, b"aria-label"))
                                 .or_else(|| attr_val(attrs, b"title"));
@@ -2463,6 +2520,8 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                                 f.name[..n].copy_from_slice(&nm[..n]);
                                 f.name_len = n as u16;
                             }
+                            let dn = copy_dom_id(attrs, &mut f.dom_id);
+                            f.dom_id_len = dn;
                             let phsrc = attr_val(attrs, b"placeholder")
                                 .or_else(|| attr_val(attrs, b"aria-label"))
                                 .or_else(|| attr_val(attrs, b"title"));
@@ -3556,6 +3615,11 @@ struct Browser {
     download_path: [u8; 160],
     download_path_len: usize,
     download_len: usize,
+    // Sessao JS viva so' para a pagina atual; Box no heap via GLOBAL_ALLOC.
+    // js_host e' o host exato usado p/ isolar cookies desta sessao.
+    js: Option<Box<js::Js>>,
+    js_host: [u8; 64],
+    js_host_len: usize,
 }
 impl Browser {
     fn new() -> Self {
@@ -3584,7 +3648,16 @@ impl Browser {
             download_path: [0; 160],
             download_path_len: 0,
             download_len: 0,
+            js: None,
+            js_host: [0; 64],
+            js_host_len: 0,
         }
+    }
+    /// Descarta a sessao JS da pagina anterior (drop do Box libera no heap).
+    fn clear_js(&mut self) {
+        self.js = None;
+        self.js_host = [0; 64];
+        self.js_host_len = 0;
     }
     fn set_title(&mut self, s: &[u8]) {
         let n = s.len().min(63);
@@ -4239,7 +4312,110 @@ static mut MR_DUE_TICK: i64 = 0;
 static mut MR_URL: [u8; 256] = [0; 256];
 static mut MR_URL_LEN: usize = 0;
 
-unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
+fn js_session_box() -> Box<js::Js> {
+    // Arena de ~431 KiB direto no heap do processo (GLOBAL_ALLOC/SbrkAlloc):
+    // nao infla BSS e nao fica presa num frame da app_main. O Box guarda o
+    // tempo de vida da sessao (drop libera na troca de pagina).
+    Box::new(js::Js::new())
+}
+
+fn js_now_ms() -> u64 {
+    // sys_ticks() do web e' 100 Hz (10 ms por tick), monotonico desde o boot.
+    let t = unsafe { sys_ticks() };
+    if t > 0 { (t as u64).saturating_mul(10) } else { 0 }
+}
+
+unsafe fn js_flush_out(js: &mut js::Js) {
+    // No engine out_len e' acumulativo: zera apos enviar ao serial para nao
+    // reenviar logs antigos nem saturar o buffer fixo de 2048 B.
+    if js.out_len > 0 {
+        sc(1, js.out.as_ptr() as i64, js.out_len.min(js.out.len()) as i64, 0, 0, 0, 0);
+        js.out_len = 0;
+    }
+}
+
+unsafe fn js_seed_cookies(js: &mut js::Js, host: &[u8]) {
+    // Semente somente com cookies do host exato da pagina (mesmo filtro do
+    // header HTTP). Cada pagina tem um Js/jar novo: document.cookie nao cruza
+    // origens pela sessao. Limitacao herdada: store do host e' por host (sem
+    // domain/path/secure) e o engine ignora atributos do Set-Cookie.
+    let mut cbuf = [0u8; 256];
+    let n = cookie_header_for(host, &mut cbuf);
+    let s = alloc::string::String::from_utf8_lossy(&cbuf[..n]);
+    js.set_cookie_jar(&s);
+}
+
+fn js_jar_snapshot(js: &js::Js, out: &mut [u8; 256]) -> usize {
+    let b = js.cookie_jar_bytes();
+    let n = b.len().min(out.len());
+    out[..n].copy_from_slice(&b[..n]);
+    n
+}
+
+unsafe fn js_sync_cookies(js: &js::Js, host: &[u8], before: &[u8]) {
+    // Devolve ao store do host SOMENTE pares que o JS criou ou mudou desde
+    // `before` (snapshot do jar antes dos scripts/callbacks), via
+    // cookie_store() + cookies_save() existentes (1 gravacao por lote).
+    // Comparar com `before` (e nao com o store) evita sobrescrever Set-Cookie
+    // recebido por HTTP durante scripts externos. Respeita limites do store
+    // (host<=63, nome<=31, valor<=95) e rejeita controles que quebrem cookies.txt.
+    if host.is_empty() || host.len() > 63 { return; }
+    let mut changed = false;
+    for raw in js.cookie_jar_bytes().split(|&c| c == b';') {
+        let pair = trim_b(raw);
+        let eq = match pair.iter().position(|&c| c == b'=') { Some(i) => i, None => continue };
+        let name = trim_b(&pair[..eq]);
+        let value = trim_b(&pair[eq + 1..]);
+        if name.is_empty() || name.len() > 31 || value.len() > 95 { continue; }
+        if name.iter().chain(value.iter()).any(|&c| c < 0x20 || c == 0x7f) { continue; }
+        let mut unchanged = false;
+        for old in before.split(|&c| c == b';') {
+            if trim_b(old) == pair { unchanged = true; break; }
+        }
+        if !unchanged {
+            cookie_store(host, pair);
+            changed = true;
+        }
+    }
+    if changed { cookies_save(); }
+}
+
+unsafe fn input_dom_id(fid: usize) -> ([u8; 32], usize) {
+    let mut out = [0u8; 32];
+    if fid >= N_INPUTS || fid >= MAX_INPUTS { return (out, 0); }
+    let n = (INPUTS[fid].dom_id_len as usize).min(32);
+    out[..n].copy_from_slice(&INPUTS[fid].dom_id[..n]);
+    (out, n)
+}
+
+// Despacha para o id HTML do elemento (string exata de getElementById) ou,
+// quando o alvo clicado nao tem id conhecido, para `fallback` ("document" em
+// click/input/submit e caixa da home; "window" no teclado geral da pagina).
+// O engine casa o alvo literalmente
+// (sem bubbling generico de DOM; querySelector guarda o seletor cru, ex. "#x").
+// CANCELAMENTO: inexistente nesta etapa. dispatch_event retorna "rodou >=1
+// handler" (nao "cancelado"); evento nao tem preventDefault/defaultPrevented e
+// retorno de handler nao cancela navegacao/edicao/submit nativos.
+fn js_dispatch_page(b: &mut Browser, dom_id: &[u8], ty: &str, fallback: &str) -> bool {
+    if b.js.is_none() { return false; }
+    let target = if dom_id.is_empty() {
+        fallback
+    } else {
+        core::str::from_utf8(dom_id).ok().filter(|s| !s.is_empty()).unwrap_or(fallback)
+    };
+    let js = b.js.as_deref_mut().unwrap();
+    let mut jar0 = [0u8; 256];
+    let j0n = js_jar_snapshot(js, &mut jar0);
+    js.set_now_ms(js_now_ms());
+    let ran = js.dispatch_event(target, ty);
+    unsafe {
+        js_flush_out(js);
+        if ran { js_sync_cookies(js, &b.js_host[..b.js_host_len], &jar0[..j0n]); }
+    }
+    ran
+}
+
+unsafe fn run_scripts(b: &mut Browser, html: &[u8], page_url: &[u8]) {
     // Limites prudentes (como CSS/imagens: contagem maxima e ate' 3 redirects por URL).
     // SCRIPT_MAX_BYTES acompanha MAX_SRC (64 KiB) de js::Js: script maior seria truncado no meio.
     const MAX_EXT_SCRIPTS: usize = 8;
@@ -4330,11 +4506,28 @@ unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
 
     JS_NAV_LEN = 0;
     let mut i = 0usize;
-    let mut js = js::Js::new();
+    let mut host = [0u8; 64];
+    let mut host_len = 0usize;
+    if let Some(u) = parse_url(page_url, None) {
+        let h = u.host_str();
+        let hn = h.len().min(63);
+        host[..hn].copy_from_slice(&h[..hn]);
+        host_len = hn;
+    }
+    // Uma sessao por pagina: substitui (e libera) qualquer sessao anterior.
+    b.js = Some(js_session_box());
+    b.js_host = host;
+    b.js_host_len = host_len;
+    let js = b.js.as_deref_mut().unwrap();
     let n = page_url.len().min(256);
     js.page_url[..n].copy_from_slice(&page_url[..n]);
     js.page_url_len = n;
-    js_storage_load(&mut js);
+    // Relogio coerente com o loop antes de registrar timers/ler Date.now().
+    js.set_now_ms(js_now_ms());
+    js_seed_cookies(js, &host[..host_len]);
+    let mut jar0 = [0u8; 256];
+    let j0n = js_jar_snapshot(js, &mut jar0);
+    js_storage_load(js);
     let base_parsed = parse_url(page_url, None);
     let mut ext_count = 0usize;
     // Buffer no heap alocado sob demanda e reutilizado entre scripts (liberado ao sair de run_scripts).
@@ -4386,10 +4579,9 @@ unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
                                         ln.dec(sl as u64);
                                         ln.s(b" ok");
                                         ln.emit();
+                                        js.set_now_ms(js_now_ms());
                                         js.run(&sbuf[..sl]);
-                                        if js.out_len > 0 {
-                                            sc(1, js.out.as_ptr() as i64, js.out_len as i64, 0, 0, 0, 0);
-                                        }
+                                        js_flush_out(js);
                                     }
                                     _ => {
                                         ln.s(b" skip/fail");
@@ -4401,11 +4593,10 @@ unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
                     } else {
                         let code = &html[open_end..end];
                         if !code.is_empty() {
+                            js.set_now_ms(js_now_ms());
                             js.run(code);
-                            // flush console output to serial
-                            if js.out_len > 0 {
-                                sc(1, js.out.as_ptr() as i64, js.out_len as i64, 0, 0, 0, 0);
-                            }
+                            // flush console output to serial (e limpa out_len)
+                            js_flush_out(js);
                         }
                     }
                 }
@@ -4418,7 +4609,12 @@ unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
         }
         i += 1;
     }
-    js_storage_save(&js);
+    js_flush_out(js);
+    js_storage_save(js);
+    js_sync_cookies(js, &host[..host_len], &jar0[..j0n]);
+    // Re-alinha o jar ao store do host (fonte da verdade): inclui Set-Cookie
+    // recebidos por HTTP em scripts externos junto com os cookies do JS.
+    js_seed_cookies(js, &host[..host_len]);
     // document.write: anexa ao PAGE (simples)
     if js.doc_write_len > 0 && PAGE_LEN + js.doc_write_len < PAGE_CAP {
         let need = PAGE_LEN + js.doc_write_len;
@@ -4452,6 +4648,9 @@ unsafe fn navigate_follow(b: &mut Browser, desk: &mut FxSurface, input: &[u8], f
 unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_hist: bool, post_body: Option<&[u8]>) {
     unsafe {
         MR_PENDING = false;
+        // Nova navegacao encerra a sessao JS anterior ja' na saida da pagina;
+        // run_scripts() criara' uma sessao nova se a resposta for HTML executavel.
+        b.clear_js();
         b.nav_error = false;
         // cadeado so' apos fetch bem-sucedido no esquema final (handshake concluido)
         b.secure = false;
@@ -4605,9 +4804,9 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                         b.set_title(t);
                     }
                 }
-                // JS basico: executa <script>...</script> (subset)
+                // JS da pagina: scripts inline/externos no MESMO Js, que segue vivo em b.js
                 if PAGE_LEN > 0 && !is_dl {
-                    run_scripts(page_slice(), &full[..fl2]);
+                    run_scripts(b, page_slice(), &full[..fl2]);
                     unsafe {
                         if JS_NAV_LEN > 0 {
                             let nn = JS_NAV_LEN;
@@ -5527,6 +5726,8 @@ fn app_main(_args: &[&str]) -> ! {
             input.end_frame();
             if key != 0 {
                 if HOME_Q_FOCUS && !b.addr_focus {
+                    let _ = js_dispatch_page(&mut b, b"", "keydown", "document");
+                    let mut q_edited = false;
                     if key == 10 || key == 13 {
                         HOME_Q_FOCUS = false;
                         if HOME_Q_LEN > 0 {
@@ -5560,10 +5761,10 @@ fn app_main(_args: &[&str]) -> ! {
                     } else if key == K_END {
                         HOME_Q_CURSOR = HOME_Q_LEN; HOME_Q_SEL = false;
                     } else if key == 8 {
-                        if HOME_Q_CURSOR > 0 { let c=HOME_Q_CURSOR; let mut k=c; while k<HOME_Q_LEN { HOME_Q[k-1]=HOME_Q[k]; k+=1; } HOME_Q_LEN-=1; HOME_Q_CURSOR-=1; HOME_Q[HOME_Q_LEN]=0; }
+                        if HOME_Q_CURSOR > 0 { let c=HOME_Q_CURSOR; let mut k=c; while k<HOME_Q_LEN { HOME_Q[k-1]=HOME_Q[k]; k+=1; } HOME_Q_LEN-=1; HOME_Q_CURSOR-=1; HOME_Q[HOME_Q_LEN]=0; q_edited = true; }
                         HOME_Q_SEL = false;
                     } else if key == 127 {
-                        let c=HOME_Q_CURSOR; if c < HOME_Q_LEN { let mut k=c+1; while k<HOME_Q_LEN { HOME_Q[k-1]=HOME_Q[k]; k+=1; } HOME_Q_LEN-=1; HOME_Q[HOME_Q_LEN]=0; }
+                        let c=HOME_Q_CURSOR; if c < HOME_Q_LEN { let mut k=c+1; while k<HOME_Q_LEN { HOME_Q[k-1]=HOME_Q[k]; k+=1; } HOME_Q_LEN-=1; HOME_Q[HOME_Q_LEN]=0; q_edited = true; }
                         HOME_Q_SEL = false;
                     } else if key == 1 {
                         HOME_Q_SEL = true; HOME_Q_CURSOR = HOME_Q_LEN;
@@ -5571,10 +5772,19 @@ fn app_main(_args: &[&str]) -> ! {
                         if HOME_Q_SEL { HOME_Q_LEN = 0; HOME_Q_CURSOR = 0; HOME_Q_SEL = false; }
                         let c = HOME_Q_CURSOR; let mut k = HOME_Q_LEN; while k > c { HOME_Q[k]=HOME_Q[k-1]; k-=1; }
                         HOME_Q[c] = key as u8; HOME_Q_LEN += 1; HOME_Q_CURSOR += 1;
+                        q_edited = true;
+                    }
+                    if q_edited {
+                        let _ = js_dispatch_page(&mut b, b"", "input", "document");
                     }
                 } else if FOCUSED_INPUT >= 0 && !b.addr_focus {
                     let fid = FOCUSED_INPUT as usize;
+                    let (idbuf, idlen) = input_dom_id(fid);
+                    let _ = js_dispatch_page(&mut b, &idbuf[..idlen], "keydown", "window");
+                    let mut value_edited = false;
                     if key == 10 || key == 13 {
+                        // ANTES do submit nativo: submit_input navega e troca b.js.
+                        let _ = js_dispatch_page(&mut b, &idbuf[..idlen], "submit", "document");
                         submit_input(&mut b, &mut desk, fid);
                         need_layout = true;
                     } else if key == 27 {
@@ -5598,6 +5808,7 @@ fn app_main(_args: &[&str]) -> ! {
                             f.val_len -= 1;
                             f.cursor -= 1;
                             f.val[f.val_len as usize] = 0;
+                            value_edited = true;
                         }
                     } else if key == 127 {
                         let f = &mut INPUTS[fid];
@@ -5607,6 +5818,7 @@ fn app_main(_args: &[&str]) -> ! {
                             while k < f.val_len as usize { f.val[k - 1] = f.val[k]; k += 1; }
                             f.val_len -= 1;
                             f.val[f.val_len as usize] = 0;
+                            value_edited = true;
                         }
                     } else if key >= 32 && key < 127 {
                         let f = &mut INPUTS[fid];
@@ -5617,7 +5829,11 @@ fn app_main(_args: &[&str]) -> ! {
                             f.val[c] = key as u8;
                             f.val_len += 1;
                             f.cursor += 1;
+                            value_edited = true;
                         }
+                    }
+                    if value_edited {
+                        let _ = js_dispatch_page(&mut b, &idbuf[..idlen], "input", "document");
                     }
                 } else if b.addr_focus {
                     if key == 10 || key == 13 {
@@ -5660,6 +5876,9 @@ fn app_main(_args: &[&str]) -> ! {
                         b.addr_insert(key as u8);
                     }
                 } else {
+                    // Teclas fora de campos (scroll/atalhos da pagina): sem alvo
+                    // de elemento especifico, fallback global "window".
+                    let _ = js_dispatch_page(&mut b, b"", "keydown", "window");
                     match key {
                         K_DOWN => b.scroll += 1,
                         K_UP => b.scroll -= 1,
@@ -5705,6 +5924,9 @@ fn app_main(_args: &[&str]) -> ! {
                 let clicked_home_lucky = on_home && mx >= home_bx0 + home_bw1 + home_gap && mx < home_bx0 + home_bw1 + home_gap + home_bw2 && my >= home_by && my < home_by + 34;
                 if !clicked_home_q { HOME_Q_FOCUS = false; HOME_Q_SEL = false; }
                 if clicked_home_search || clicked_home_lucky {
+                    // Botoes nativos da home nao tem id HTML: fallback "document".
+                    // Antes da navegacao porque ela descarta/substitui b.js.
+                    let _ = js_dispatch_page(&mut b, b"", "click", "document");
                     if HOME_Q_LEN > 0 {
                         let mut url = [0u8; 512];
                         let prefix = b"https://html.duckduckgo.com/html/?q=";
@@ -5732,6 +5954,7 @@ fn app_main(_args: &[&str]) -> ! {
                     b.addr_focus = false;
                     b.addr_sel = false;
                     FOCUSED_INPUT = -1;
+                    let _ = js_dispatch_page(&mut b, b"", "click", "document");
                 } else {
                     // layout chrome (deve bater com draw())
                     let nav_y = TAB_H + 6;
@@ -5799,8 +6022,9 @@ fn app_main(_args: &[&str]) -> ! {
                             need_layout = true;
                         }
                     } else if home_r.contains(mx,my) || bm_home.contains(mx,my) || plus_r.contains(mx,my) {
-                        // Inicio / Nova aba
+                        // Inicio / Nova aba: encerra timers/handlers/cookies da pagina
                         MR_PENDING = false;
+                        b.clear_js();
                         b.secure = false;
                         b.nav_error = false;
                         b.set_addr(b"");
@@ -5869,7 +6093,10 @@ fn app_main(_args: &[&str]) -> ! {
                             let seg = SEGS[si];
                             if seg.input_id >= 0 && seg.line == li && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
                                 let fid = seg.input_id as usize;
+                                let (idbuf, idlen) = input_dom_id(fid);
                                 if fid < N_INPUTS && INPUTS[fid].is_submit {
+                                    // click ANTES do submit nativo (que pode trocar b.js)
+                                    let _ = js_dispatch_page(&mut b, &idbuf[..idlen], "click", "document");
                                     submit_input(&mut b, &mut desk, fid);
                                     need_layout = true;
                                     break;
@@ -5880,6 +6107,7 @@ fn app_main(_args: &[&str]) -> ! {
                                 let base_x = lx_o + (seg.x0 / 8) * cw_o;
                                 let col = if mx > base_x { ((mx - base_x) / cw_o).max(0) } else { 0 };
                                 fld.cursor = (col as u16).min(fld.val_len);
+                                let _ = js_dispatch_page(&mut b, &idbuf[..idlen], "click", "document");
                             }
                         }
                         for si in 0..N_SEGS {
@@ -5887,6 +6115,12 @@ fn app_main(_args: &[&str]) -> ! {
                             if seg.line == li && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
                                 let id = seg.link as usize;
                                 if id < N_LINKS {
+                                    let mut lid = [0u8; 32];
+                                    let lln = (LINK_DOM_ID_LENS[id] as usize).min(32);
+                                    lid[..lln].copy_from_slice(&LINK_DOM_IDS[id][..lln]);
+                                    // click ANTES da navegacao nativa; retorno do handler
+                                    // nao cancela o link (sem preventDefault no engine).
+                                    let _ = js_dispatch_page(&mut b, &lid[..lln], "click", "document");
                                     let lu: [u8; 256] = LINK_URLS[id];
                                     let ll = LINK_LENS[id];
                                     b.addr_focus = false;
@@ -5943,6 +6177,22 @@ fn app_main(_args: &[&str]) -> ! {
                 navigate_follow(&mut b, &mut desk, &mru[..mrl], false, None);
                 need_layout = true;
             }
+            // Sessao JS viva: avanca relogio (ticks 100 Hz -> ms) e dispara timers
+            // vencidos uma vez por iteracao, ANTES do draw. Se rodou callback,
+            // invalida a assinatura (have_sig=false) para o bloco abaixo desenhar
+            // uma unica vez, sem segundo draw fora do mecanismo de dirty/sig.
+            if let Some(js) = b.js.as_mut() {
+                let mut jar0 = [0u8; 256];
+                let j0n = js_jar_snapshot(js, &mut jar0);
+                let now_ms = js_now_ms();
+                js.set_now_ms(now_ms);
+                let poll_usou = js.poll_timers(now_ms);
+                js_flush_out(js);
+                if poll_usou {
+                    js_sync_cookies(js, &b.js_host[..b.js_host_len], &jar0[..j0n]);
+                    have_sig = false;
+                }
+            }
             if w > 0 && h > 0 {
                 let sig = draw_sig(&b, w, h, mx, my);
                 if !have_sig || sig != last_sig {
@@ -5952,7 +6202,6 @@ fn app_main(_args: &[&str]) -> ! {
                     have_sig = true;
                 }
             }
-            // JS: desabilitado nesta build (placeholder).
             slp(30);
         }
     }
