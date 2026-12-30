@@ -196,6 +196,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | Fix Sobre: última ocorrência BUILD # | general (OpenCode Go / claude-haiku-5-5) | 9 | 9 | 9 | 10 | **9,2** | `build_pos` absoluto resolve a sobreposição de janelas (match remontado não regride); buffer vivo reseta posição e vence. Limite de leitura 128KB mantido e declarado (log maior que isso pode esconder o boot atual). Sem erros. |
 | Sonda parsers autostart txserver×shell | explore (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 9 | 10 | **9,5** | Clones exatos linha a linha (trim/comentário/limites/duplicatas), zero divergência hoje e dessincronia do EV_AUTOSTART só se manutenção futura editar um lado; custo de unificação estimado. Sem erros. |
 
+| Sonda sys.h vs kernel (catálogo) | explore (Nvidia / poolside-laguna-xs-2.1) | 6 | 8 | 5 | 10 | **7,1** | Inventário útil com achado real (syscall 92: kernel lê `o` de r12, wrappers passam em r10 — conferido pelo gerente no frame/asm), mas 2 falsos positivos (71/72 têm braço e wrapper com outro nome; 89 está correta a4=r10/a5=r8) e 46 inferido além do texto do header. Sem erros de escrita (somente leitura). |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -212,6 +214,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 1 | 9,5 | Baixa (amostra 1) |
+| explore | Nvidia / poolside-laguna-xs-2.1 | 1 | 7,1 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
