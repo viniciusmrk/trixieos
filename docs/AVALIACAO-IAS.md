@@ -141,6 +141,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Inventário JS falso (remoção planejada) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Itemizou cada stub/no-op de js.rs com comportamento atual e consequência da remoção (1a–5h): dom_stub consome a arena de objetos (4 consultas = metade), navigator.userAgent.indexOf()>-1 sempre true, writes descartados sem trace. Recomendações remover/tornar-real/manter por item, esforço S–M; provou que nada aborta (sem TypeError no subset). Sem erros. |
 
+| Gaps plataforma web moderna (roadmap) | explore (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 10 | 10 | **10,0** | Matriz requisito×estado com evidência por item (TLS sem autenticação real/RNG de ticks, cadeado falso, bugs P de URL/POST_MODE/show_err, sem DOM/layout/flex/grid/fontes/canvas/vídeo), roadmap Fases 1–4 ticketizado com tamanhos/dependências e gates de aceite honestos (busca nativa real antes de prometer “qualquer site”). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -160,7 +162,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / deepseek-v4.1-flash | 8 | 10,0 | Média (amostra 8) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 12 | 9,7 | Média (amostra 12) |
-| explore | OpenCode Go / kimi-k3.2-flash | 3 | 10,0 | Média (amostra 3) |
+| explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
 
