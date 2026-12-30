@@ -188,6 +188,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Diagnóstico overlap dock + flicker (clip reset) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Ordem de desenho mapeada e causa provada: sys_fb_reset_clip dentro do loop de janelas zera o clip global no meio do pass — janelas seguintes e dock desenham sem clip e atropelam a faixa da dock; topbar antes das janelas é o segundo vetor. Experimento de 1 boot desenhado. Sem erros. |
 
+| Fix clip reset + ordem topbar (H1/H2) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Removidos set/reset de clip dentro do loop de janelas (pass clipa do início ao reset final) e wrappers mortos; topbar+volume redesenhados depois das janelas e antes da dock, sem dependência da ordem antiga. Geometria invadindo a dock segue no ticket H3 paralelo. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
