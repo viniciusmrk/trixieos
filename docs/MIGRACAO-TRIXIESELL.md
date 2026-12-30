@@ -86,10 +86,12 @@ viola gating.
 | 4 | shell→comp | `CMD_TOPBAR_HINT` | a1: 0=fecha menu volume, 1=abre (e fecha o iniciar), 2=define volume (a2=0..100), 3=toggle mudo, 4=próxima saída de áudio. O compositor executa e propaga ao audio core (136 set vol / 138 set mute / 140 set device; lê 137/139/141/142). Relógio e ícone de rede da topbar **não** passam por aqui: o compositor os desenha do estado local |
 | 5 | shell→comp | `CMD_WIN_HINT` | a1=tid, a2: 1=fechar 2=min 3=max 4=foco (foco também p/ clique interior/título). act=5 (fullscreen toggle) existe no executor do compositor; o shell ainda não envia |
 | 6 | shell→comp | `CMD_LAUNCH` | a1=índice do app no dock (DYN) |
+| 7 | shell→comp | `CMD_LAUNCHED` | a1=idx+1 do autostart (índice da entrada recém-lançada pelo shell via syscall 47, mais 1 = prefixo concluído); o compositor avança `AUTOSTART_IDX` (se `a1` for maior, mantendo o fallback sincronizado sem relançar) e força poll/foco da janela mais nova |
 | 9 | comp→shell | `EV_DOCK_CMD` | dock.cfg mudou (Configuracoes) → shell varre o dock sob demanda |
 | 11 | comp→shell | `EV_INPUT` | a1=ty, a2=key, a3=mx, a4=my, a5=mb (input espelhado; só com shell delegado) |
 | 12 | comp→shell | `EV_WINS` | a1=nwin, a2=focused_tid — só quando nwin ou foco mudam (gate: delegado) |
 | 13 | comp→shell | `EV_TICK` | a1=sys_ticks() (10ms) — ~1 Hz (gate: delegado) |
+| 14 | comp→shell | `EV_AUTOSTART` | a1=índice do autostart já lançado pelo fallback do compositor (`AUTOSTART_IDX`, ou 0 se o cfg ainda não foi carregado); enviado ao aceitar `CMD_DOCK_SET` (handoff da etapa 4.3) para o shell continuar a partir desse índice sem duplicar |
 
 EV_WINS/EV_TICK: o shell coleta (`SHELL_NWINS`/`SHELL_FOCUSED_TID`/
 `SHELL_LAST_TICK`) mas ainda não renderiza nada com eles (etapa 4.2 —
@@ -99,7 +101,7 @@ ver "Lacunas conhecidas").
 
 | Valor | Direção | Tipo | Args (rascunho) |
 |-------|---------|------|-----------------|
-| 7 | shell→comp | `CMD_LOG` | texto packed (debug) |
+| 8 | shell→comp | `CMD_LOG` | texto packed (debug) — apenas rascunho, sem uso no código; renumerado de 7 para 8 (valor livre, já que 9/11/12/13/14 são eventos) porque `CMD_LAUNCHED` tomou o valor 7 |
 
 ## Fases
 
@@ -114,8 +116,8 @@ ver "Lacunas conhecidas").
   o desktop sobe **só com o TrixieSell**. O watchdog de mudez (10s sem
   heartbeat) é **log-only** (não rescaneia) e limpa `SHELL_DELEGATED`:
   o compositor retoma os cliques locais até o shell voltar. O
-  `scan_dock` do txserver ficou como **código morto** (remoção pendente
-  na fase 4). Varredura do dock é **event-driven** (startup +
+  `scan_dock` do txserver ficou como **código morto** (removido na
+  etapa 4.4). Varredura do dock é **event-driven** (startup +
   `EV_DOCK_CMD` do Configuracoes) — sem polling consumindo recursos.
 - [x] **Fase 3** — Input espelhado (`EV_INPUT`): o compositor repassa
   mouse/tecla; o shell faz **hit-tests** (funções puras copiadas para
@@ -143,8 +145,28 @@ ver "Lacunas conhecidas").
   - [x] D10 — foco local de clique interior/título gated por
     `!SHELL_DELEGATED` (antes duplicava o `CMD_WIN_HINT(act=4)` do
     shell; duplo-clique maximize e `handled` preservados).
-  - [ ] Autostart continua no compositor; `scan_dock` morto a remover;
-    lacunas de cutover em "Lacunas conhecidas".
+  - [ ] 4.3 (**parcial-concluída**) — Autostart no shell com **handoff +
+    fallback**: o compositor entrega `EV_AUTOSTART` (índice já lançado
+    pelo fallback) ao aceitar `CMD_DOCK_SET` e só dispara o fallback
+    local enquanto `!SHELL_DELEGATED`; o shell continua a partir desse
+    índice via syscall 47 e devolve `CMD_LAUNCHED` (a1=idx+1) para o
+    compositor avançar `AUTOSTART_IDX` e focar a janela nova sem
+    duplicar. Parcial porque, em config curta, o fallback do compositor
+    lança a maioria (ou a totalidade) dos apps antes do shell subir e
+    assumir (~5s), exercitando o caminho do shell só no restante.
+  - [ ] 4.4 (**em andamento**) — Limpeza pós-cutover e dívida técnica:
+    removidos do txserver `scan_dock` (morto desde a fase 2),
+    `DOCK_DEFAULT`, buffers `SCAN_*` e comentários obsoletos que ainda
+    descreviam o scan interno como fallback. **Resíduo aberto**:
+    geometria de volume duplicada no bin do shell (`VOL_ICON_DX`,
+    `VOL_MENU_DX`, `VOL_MENU_W`, `VOL_MENU_H`, `VOL_SLIDER_W` em
+    `trixiesell/src/main.rs` espelhando as constantes públicas da lib),
+    paridade de constantes entre compositor/shell/serverlogic (layout
+    `TOPBAR_H`/`DOCK_H`/`SLOT_W` e tipos `CMD_*`/`EV_*` declarados em
+    mais de um arquivo e mantidos iguais só por convenção/comentário,
+    sem fonte única compartilhada) e parser do `autostart.cfg` duplicado
+    no shell (~170 linhas, dívida herdada da 4.3). Demais lacunas de
+    cutover em "Lacunas conhecidas".
 
 ## Critério de cada fase
 
@@ -196,9 +218,6 @@ entraram — ver Fase 4):
 - **Overflow de EV_INPUT sem log**: anel de eventos cheio → 134 retorna
   -1 e o txserver descarta sem registrar (o anel de cmd tem o heartbeat
   como rede de segurança; o de eventos, não).
-- **`scan_dock` morto no txserver**: definido mas nunca chamado desde a
-  fase 2 (fallback removido); comentários antigos em `main.rs` ainda
-  descrevem o fallback.
 - **EV_WINS/EV_TICK sem consumo visual**: estado coletado no shell mas
   sem rendering próprio (etapa 4.2 "vazia funcionalmente" — topbar/
   dock/relogio seguem desenhados no compositor).
