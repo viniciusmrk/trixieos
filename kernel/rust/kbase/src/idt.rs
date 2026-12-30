@@ -167,9 +167,70 @@ fn kaddr_present(va: u64, cr3: u64) -> bool {
     crate::vmm::vmm_virt_to_phys_in(pml4, va) != 0
 }
 
+// Endereco do slot GOT de um simbolo via reloc GOTPCREL resolvida no link
+// (sem hardcode de endereco). No ELF atual (build/kernel.elf) os slots sao:
+//   memcpy=0x2418b0 (->0x118af7)  memset=0x241ea0 (->0x118cbf)
+//   basicgfx_width=0x241cb0 (->0x12b401)  irongfx_width=0x241d68 (->0x13a62b)
+// (conferido com nm -n + conteudo da .got; revalidar se o kernel for relinkado).
+macro_rules! got_slot_addr {
+    ($sym:literal) => {{
+        let p: *const u64;
+        unsafe {
+            asm!(
+                concat!("lea {p}, [rip + ", $sym, "@GOTPCREL]"),
+                p = out(reg) p,
+                options(nostack)
+            );
+        }
+        p
+    }};
+}
+
+/// Endereco direto do simbolo (PC32), independente do conteudo do slot GOT.
+macro_rules! sym_addr {
+    ($sym:literal) => {{
+        let p: u64;
+        unsafe {
+            asm!(
+                concat!("lea {p}, [rip + ", $sym, "]"),
+                p = out(reg) p,
+                options(nostack)
+            );
+        }
+        p
+    }};
+}
+
+/// Checagem H1: slot GOT deve apontar para o endereco real do simbolo.
+/// Leitura direta (sem lock/heap) so depois do walk kaddr_present no CR3 atual.
+fn dump_got_slot_diag(label: *const u8, slot: *const u64, expected: u64, cr3: u64) {
+    serial::write_nolock_cstr(b"[KLOG] kexc: got \0".as_ptr());
+    serial::write_nolock_cstr(label);
+    serial::write_nolock_cstr(b" slot=\0".as_ptr());
+    serial_hex64(slot as u64);
+    if !kaddr_present(slot as u64, cr3) {
+        serial::write_nolock_cstr(b" UNMAPPED expected=\0".as_ptr());
+        serial_hex64(expected);
+        serial::write_nolock_cstr(b"\n\0".as_ptr());
+        return;
+    }
+    let val = unsafe { core::ptr::read_volatile(slot) };
+    serial::write_nolock_cstr(b" val=\0".as_ptr());
+    serial_hex64(val);
+    serial::write_nolock_cstr(b" expected=\0".as_ptr());
+    serial_hex64(expected);
+    if val == expected {
+        serial::write_nolock_cstr(b" OK\0".as_ptr());
+    } else {
+        serial::write_nolock_cstr(b" MISMATCH\0".as_ptr());
+    }
+    serial::write_nolock_cstr(b"\n\0".as_ptr());
+}
+
 /// Dump serial nolock de diagnostico para excecao de kernel (int_no < 32):
 /// cpu/tid/cr3, registradores do frame, bytes [rip-8..rip+16] se a pagina
-/// estiver mapeada no CR3 corrente, e RAX (candidato a nr de syscall).
+/// estiver mapeada no CR3 corrente, RAX (candidato a nr de syscall), slots
+/// GOT de funcoes quentes (H1), e metadados lock-free da tarefa corrente.
 /// Em excecao vinda de ring0 (cs=0x08), rip/cs/rflags/err sao confiaveis;
 /// rsp/ss sao lixo stale (a CPU nao empilha SS/RSP em CPL0->CPL0).
 /// Para o RAX nao ha tabela de dispatch em syscall.rs (dispatch e' match),
@@ -183,6 +244,20 @@ fn dump_kernel_exception_diag(f: *mut InterruptFrame, int_no: u64, rip: u64, cs:
     let rsp = unsafe { (*f).rsp };
     let ss = unsafe { (*f).ss };
     let rax = unsafe { (*f).rax };
+    let rbx = unsafe { (*f).rbx };
+    let rcx = unsafe { (*f).rcx };
+    let rdx = unsafe { (*f).rdx };
+    let rsi = unsafe { (*f).rsi };
+    let rdi = unsafe { (*f).rdi };
+    let rbp = unsafe { (*f).rbp };
+    let r8 = unsafe { (*f).r8 };
+    let r9 = unsafe { (*f).r9 };
+    let r10 = unsafe { (*f).r10 };
+    let r11 = unsafe { (*f).r11 };
+    let r12 = unsafe { (*f).r12 };
+    let r13 = unsafe { (*f).r13 };
+    let r14 = unsafe { (*f).r14 };
+    let r15 = unsafe { (*f).r15 };
 
     serial::write_nolock_cstr(b"[KLOG] kexc: int=\0".as_ptr());
     serial_hex64(int_no);
@@ -200,6 +275,10 @@ fn dump_kernel_exception_diag(f: *mut InterruptFrame, int_no: u64, rip: u64, cs:
     serial_hex64(err);
     serial::write_nolock_cstr(b" rflags=\0".as_ptr());
     serial_hex64(rflags);
+    if int_no == 14 {
+        serial::write_nolock_cstr(b" cr2=\0".as_ptr());
+        serial_hex64(read_cr2());
+    }
     serial::write_nolock_cstr(b"\n\0".as_ptr());
 
     serial::write_nolock_cstr(b"[KLOG] kexc: rax=\0".as_ptr());
@@ -208,13 +287,61 @@ fn dump_kernel_exception_diag(f: *mut InterruptFrame, int_no: u64, rip: u64, cs:
         b" (rax cru/candidato a nr syscall; dispatch e match em syscall.rs, sem tabela para dumpar)\n\0"
             .as_ptr(),
     );
+    serial::write_nolock_cstr(b"[KLOG] kexc: rbx=\0".as_ptr());
+    serial_hex64(rbx);
+    serial::write_nolock_cstr(b" rcx=\0".as_ptr());
+    serial_hex64(rcx);
+    serial::write_nolock_cstr(b" rdx=\0".as_ptr());
+    serial_hex64(rdx);
+    serial::write_nolock_cstr(b" rsi=\0".as_ptr());
+    serial_hex64(rsi);
+    serial::write_nolock_cstr(b" rdi=\0".as_ptr());
+    serial_hex64(rdi);
+    serial::write_nolock_cstr(b" rbp=\0".as_ptr());
+    serial_hex64(rbp);
+    serial::write_nolock_cstr(b"\n\0".as_ptr());
+    serial::write_nolock_cstr(b"[KLOG] kexc: r8=\0".as_ptr());
+    serial_hex64(r8);
+    serial::write_nolock_cstr(b" r9=\0".as_ptr());
+    serial_hex64(r9);
+    serial::write_nolock_cstr(b" r10=\0".as_ptr());
+    serial_hex64(r10);
+    serial::write_nolock_cstr(b" r11=\0".as_ptr());
+    serial_hex64(r11);
+    serial::write_nolock_cstr(b" r12=\0".as_ptr());
+    serial_hex64(r12);
+    serial::write_nolock_cstr(b" r13=\0".as_ptr());
+    serial_hex64(r13);
+    serial::write_nolock_cstr(b" r14=\0".as_ptr());
+    serial_hex64(r14);
+    serial::write_nolock_cstr(b" r15=\0".as_ptr());
+    serial_hex64(r15);
+    serial::write_nolock_cstr(b"\n\0".as_ptr());
 
     serial::write_nolock_cstr(b"[KLOG] kexc: rsp=\0".as_ptr());
     serial_hex64(rsp);
     serial::write_nolock_cstr(b" ss=\0".as_ptr());
     serial_hex64(ss);
+    if (cs & 3) == 0 {
+        serial::write_nolock_cstr(
+            b" (em ring0 cs=0x08: rsp/ss sao stale; cs/rip/rflags/err confiaveis)\n\0".as_ptr(),
+        );
+    } else {
+        serial::write_nolock_cstr(b" (cs ring3: rsp/ss do frame)\n\0".as_ptr());
+    }
+
+    // (c) Metadados lock-free da tarefa corrente (nunca tomar SCHED_LOCK no panic).
+    let cur_entry_rip = unsafe { sched_current_entry_rip_nolock() };
+    let cur_is_user = unsafe { sched_current_is_user_nolock() } != 0;
+    let cur_is_idle = unsafe { sched_current_is_idle_nolock() } != 0;
+    serial::write_nolock_cstr(b"[KLOG] kexc: task entry_rip=\0".as_ptr());
+    serial_hex64(cur_entry_rip);
+    serial::write_nolock_cstr(b" is_user=\0".as_ptr());
+    serial_hex64(cur_is_user as u64);
+    serial::write_nolock_cstr(b" is_idle=\0".as_ptr());
+    serial_hex64(cur_is_idle as u64);
     serial::write_nolock_cstr(
-        b" (em ring0 cs=0x08: rsp/ss sao stale; cs/rip/rflags/err confiaveis)\n\0".as_ptr(),
+        b" saved_rsp_frame=UNAVAILABLE(no_nolock_getter; SCHED_LOCK nao tomado)\n\0".as_ptr(),
     );
 
     serial::write_nolock_cstr(b"[KLOG] kexc: bytes[rip-8..rip+16]=\0".as_ptr());
@@ -241,6 +368,32 @@ fn dump_kernel_exception_diag(f: *mut InterruptFrame, int_no: u64, rip: u64, cs:
         }
     }
     serial::write_nolock_cstr(b"\n\0".as_ptr());
+
+    // (b) Checagem H1: slots GOT das funcoes quentes (valores atuais vs esperado).
+    dump_got_slot_diag(
+        b"memcpy\0".as_ptr(),
+        got_slot_addr!("memcpy"),
+        sym_addr!("memcpy"),
+        cr3,
+    );
+    dump_got_slot_diag(
+        b"memset\0".as_ptr(),
+        got_slot_addr!("memset"),
+        sym_addr!("memset"),
+        cr3,
+    );
+    dump_got_slot_diag(
+        b"irongfx_width\0".as_ptr(),
+        got_slot_addr!("irongfx_width"),
+        sym_addr!("irongfx_width"),
+        cr3,
+    );
+    dump_got_slot_diag(
+        b"basicgfx_width\0".as_ptr(),
+        got_slot_addr!("basicgfx_width"),
+        sym_addr!("basicgfx_width"),
+        cr3,
+    );
 }
 
 fn console_hex64(v: u64) {
@@ -489,7 +642,7 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
         if int_no == 14 {
             // #PF: caminho lock-free (pode ocorrer com SCHED_LOCK preso no tick).
             let cr2 = read_cr2();
-            let _cr3_now = read_cr3();
+            let cr3_now = read_cr3();
             if !from_user {
                 let cpu = smp::smp_cpu_index_rust();
                 let lock_held = unsafe { sched_lock_held_by_current_cpu() } != 0;
@@ -513,11 +666,33 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                     serial::write_nolock_cstr(b" err=\0".as_ptr());
                     serial_hex64(unsafe { (*f).err_code });
                     serial::write_nolock_cstr(b" cr3=\0".as_ptr());
-                    serial_hex64(_cr3_now);
+                    serial_hex64(cr3_now);
                     serial::write_nolock_cstr(b"\n\0".as_ptr());
                 }
-                // Nunca tomar SCHED_LOCK em #PF de kernel: panic seguro.
-                kpanic::panic(b"[PANIC] #PF em kernel\0".as_ptr());
+                // NT2b: #PF de kernel tambem passa pelo dump + bugcheck
+                // estruturado (nunca tomar SCHED_LOCK aqui: caminho lock-free).
+                dump_kernel_exception_diag(f, int_no, rip, cs);
+                let name = EXCEPTION_NAMES[int_no as usize];
+                let mut nmbuf = [0u8; 41];
+                {
+                    let nb = name.as_bytes();
+                    let mut i = 0usize;
+                    while i < nb.len() && i < 40 {
+                        nmbuf[i] = nb[i];
+                        i += 1;
+                    }
+                    nmbuf[i] = 0;
+                }
+                let namep = nmbuf.as_ptr();
+                let tid = unsafe { sched_current_id() } as u32 as u64;
+                kpanic::bugcheck(
+                    kpanic::BUGCHECK_KERNEL_EXC,
+                    rip as usize,
+                    cs as usize,
+                    tid as usize,
+                    cr3_now as usize,
+                    namep,
+                );
             }
             // #PF em modo usuário: demand grow ou mata tarefa.
             if unsafe { sched_user_demand_grow(cr2) } != 0 {
