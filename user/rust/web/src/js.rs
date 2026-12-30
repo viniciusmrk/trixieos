@@ -10,20 +10,34 @@
 //! JSON.parse/JSON.stringify (objetos/arrays/strings/nums/bools/null),
 //! metodos de array: push/pop/join/indexOf/forEach/map/filter,
 //! metodos de string: charAt/indexOf/upper|LowerCase/substring/slice/
-//! trim/replace/split, .length, console.log, document.write,
-//! localStorage.getItem/setItem, location.href,
-//! timers (setTimeout/setInterval/clearTimeout/clearInterval), eventos
-//! (addEventListener, onclick/onload/oninput), document.cookie, Date.now().
+//! trim/replace/split, .length, console.log/error/warn/info/debug,
+//! document.write, localStorage (getItem/setItem/removeItem/clear),
+//! location.href, timers (setTimeout/setInterval/clearTimeout/
+//! clearInterval), eventos (addEventListener, onclick/onload/oninput),
+//! document.cookie, Date.now(), alert (canal [KLOG]).
 //! Sem GC real (arenas fixas), sem objetos/arrays completos.
 //! Cadeias em membros desconhecidos (ex.: el.style.display='none')
 //! sao consumidas e ignoradas (evita desalinhar o parser).
+//! SEMANTICA HONESTA (sem JS falso): consultas de elemento (getElementById/
+//! querySelector) devolvem objeto REAL VAZIO (1 slot, sem campos inventados
+//! value/innerText/innerHTML/id/style) — e' o minimo necessario para
+//! addEventListener/onclick registrarem; alvo fica so' na tabela lateral
+//! obj_targets. Seletor vazio/ausente -> null. createElement -> objeto
+//! vazio real (alvo via el.id). document.body -> elemento (alvo "body").
+//! querySelectorAll -> lista vazia real. new Object() -> objeto real vazio
+//! (envolve se o argumento ja' e' objeto). Outros construtores -> undefined
+//! (o engine nao os instancia). navigator/screen/performance, window.<x>
+//! (nao-href e nao-API do engine) e location.<nao-href> -> undefined
+//! (cadeia consumida). Nada inventa userAgent/telas/DOM.
 //!
 //! TIMERS/EVENTOS (lado engine): o tempo vem do HOST — o engine nunca le
 //! relogio sozinho. O host chama set_now_ms() e depois poll_timers(now_ms)
 //! para disparar vencidos, e dispatch_event(target, tipo) para eventos.
-//! Alvo do handler: id/seletor capturado na criacao do stub (getElementById,
-//! querySelector, createElement -> tag, body -> "body", window ->
-//! "window"); stubs anonimos (new Object(), navigator, ...) registram sob "".
+//! Alvo do handler: id/seletor capturado na consulta do elemento
+//! (getElementById/querySelector -> argumento; el.id setado pelo script
+//! serve de fallback; body -> "body"); window/document registram direto
+//! (sem objeto) sob "window"/"document"; objetos sem alvo capturado/id
+//! registram sob "".
 //! LIMITES DEFENSIVOS: fila de timers (64) e tabela de handlers (64) com
 //! teto fixo; estouro = no-op silencioso documentado (nunca panic, nunca
 //! crescimento ilimitado). Callback precisa ser function; string nao e'
@@ -992,34 +1006,23 @@ impl Js {
         }
         Val::Undef
     }
-    fn dom_stub(&mut self)->Val {
-        let o=self.obj_new();
-        if let Val::Obj(oi)=o {
-            let empty = Val::Str([0;MAX_STR],0);
-            self.obj_set(oi,b"value",empty);
-            self.obj_set(oi,b"innerText",empty);
-            self.obj_set(oi,b"innerHTML",empty);
-            self.obj_set(oi,b"id",empty);
-            let st=self.obj_new();
-            self.obj_set(oi,b"style",st);
-        }
-        o
-    }
-    /// Stub de DOM com alvo de evento capturado (ex.: getElementById("btn")
-    /// -> "btn"). O alvo fica em obj_targets[slot], fora do objeto. Chamadas
-    /// repetidas com o mesmo alvo REUSAM o mesmo stub (getElementById
-    /// devolve o mesmo "elemento"; sem GC, stubs novos por chamada
-    /// esgotariam MAX_OBJS).
-    fn dom_stub_target(&mut self, t:&[u8])->Val {
+    /// Elemento real minimo: objeto vazio (1 slot, SEM campos inventados
+    /// value/innerText/innerHTML/id/style). Escolha documentada: e' o
+    /// minimo honesto que preserva o registro de eventos — addEventListener/
+    /// onclick precisam de um objeto para ancorar o handler; o alvo fica
+    /// somente na tabela lateral obj_targets (nunca no objeto).
+    fn element_of_target(&mut self, t:&[u8])->Val {
         let n=t.len().min(32);
         if n>0 {
+            // mesmo alvo consultado de novo -> mesmo elemento (sem GC,
+            // elementos novos por chamada esgotariam MAX_OBJS)
             for i in 0..MAX_OBJS {
                 if self.objs[i].used && self.obj_targets_len[i] as usize==n && &self.obj_targets[i][..n]==t {
                     return Val::Obj(i as u16);
                 }
             }
         }
-        let o=self.dom_stub();
+        let o=self.obj_new();
         if let Val::Obj(oi)=o {
             if n>0 && (oi as usize)<MAX_OBJS {
                 self.obj_targets[oi as usize][..n].copy_from_slice(&t[..n]);
@@ -1028,8 +1031,9 @@ impl Js {
         }
         o
     }
-    /// Alvo de evento de um stub: alvo capturado na criacao; fallback para a
-    /// propriedade `id` (ex.: el.id="x" antes de el.onclick=f); "" se anonimo.
+    /// Alvo de evento de um objeto: alvo capturado na consulta do elemento;
+    /// fallback para a propriedade `id` SETADA PELO SCRIPT (ex.: el.id="x"
+    /// antes de el.onclick=f); "" se anonimo.
     fn obj_event_target(&self, oi:u16)->([u8;32],usize){
         let mut out=[0u8;32]; let mut n=0usize;
         if (oi as usize)<MAX_OBJS {
@@ -1225,6 +1229,60 @@ impl Js {
         Val::Num(self.timer_register(as_interval, cb, ms, extra))
     }
 
+    /// Faz parse de "(fn, ms, ...args)" a partir da posicao atual e registra
+    /// o timer. Usado pelo global setTimeout/setInterval e por window.*.
+    fn timer_parse_call(&mut self, as_interval:bool)->i32 {
+        self.skip_ws();
+        if self.peek()!=b'(' { return -1; }
+        self.pos+=1;
+        let mut a=[Val::Undef;6]; let mut an=0usize; // cb, ms, ate' 4 extras
+        loop {
+            self.skip_ws();
+            if self.peek()==b')' { self.pos+=1; break; }
+            if self.pos>=self.src_len { break; }
+            let v=self.assign();
+            if an<6 { a[an]=v; an+=1; }
+            self.skip_ws();
+            if self.peek()==b',' { self.pos+=1; continue; }
+            if self.peek()==b')' { self.pos+=1; break; }
+            break;
+        }
+        if an>=1 {
+            let ms = if an>=2 { a[1].num() } else { 0 };
+            return self.timer_register(as_interval, a[0], ms, &a[2..an]);
+        }
+        -1
+    }
+    /// Faz parse de "(id[, ...])" e remove o timer. Usado pelo global
+    /// clearTimeout/clearInterval e por window.*.
+    fn timer_parse_clear(&mut self){
+        self.skip_ws();
+        if self.peek()!=b'(' { return; }
+        self.pos+=1;
+        let mut idv=-1i32;
+        self.skip_ws();
+        if self.peek()!=b')' { idv=self.assign().num(); self.skip_ws(); }
+        while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+        if self.peek()==b')' { self.pos+=1; }
+        self.timer_clear(idv);
+    }
+    /// Faz parse de "(tipo, cb[, ...])" e registra handler no alvo fixo dado
+    /// (sem objeto real: window/document addEventListener sao registro
+    /// direto na tabela de handlers).
+    fn listener_parse(&mut self, target:&[u8]){
+        self.skip_ws();
+        if self.peek()!=b'(' { return; }
+        self.pos+=1;
+        let tyv=self.assign();
+        self.skip_ws();
+        let mut cb=Val::Undef;
+        if self.eat(b",") { cb=self.assign(); self.skip_ws(); }
+        while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+        if self.peek()==b')' { self.pos+=1; }
+        let mut tb=[0u8;24]; let tl=tyv.to_str(&mut tb);
+        if tl>0 { self.handler_register(target, &tb[..tl], cb); }
+    }
+
     fn primary(&mut self)->Val {
         self.skip_ws();
         let c=self.peek();
@@ -1389,10 +1447,31 @@ impl Js {
                         if let Val::Obj(oi)=o { self.obj_set(oi,b"time",Val::Num(self.now_ms as i32)); }
                         return o;
                     }
-                    if self.peek()==b'(' { self.skip_paren(); }
+                    // new <ctor>: Date/Error tem caminho proprio acima. Para
+                    // os demais: parse generico dos args (barato, caminho
+                    // existente) e resultado honesto:
+                    //  - Array -> array real vazio (comportamento mantido);
+                    //  - Object -> objeto real vazio; se o 1o arg ja' e'
+                    //    objeto, envolve (retorna o mesmo objeto);
+                    //  - outros construtores -> undefined: o engine nao
+                    //    instancia objetos arbitrarios e NENHUM caminho
+                    //    deste engine (eventos/timers/cookie/Date) depende
+                    //    de truthiness de new X() — undefined e' falsy, logo
+                    //    scripts que checam if (x) pulam de forma honesta.
+                    let mut arg=Val::Undef;
+                    if self.peek()==b'(' {
+                        self.pos+=1;
+                        self.skip_ws();
+                        if self.peek()!=b')' { arg=self.assign(); self.skip_ws(); }
+                        while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                        if self.peek()==b')' { self.pos+=1; }
+                    }
                     if cl==5 && &ctor[..5]==b"Array" { return self.arr_new(); }
-                    if cl==6 && &ctor[..6]==b"Object" { return self.dom_stub(); }
-                    return self.dom_stub();
+                    if cl==6 && &ctor[..6]==b"Object" {
+                        if let Val::Obj(oi)=arg { return Val::Obj(oi); }
+                        return self.obj_new();
+                    }
+                    return Val::Undef;
                 }
             }
             if kw==b"typeof" {
@@ -1402,12 +1481,19 @@ impl Js {
                 let mut b=[0u8;MAX_STR]; b[..t.len()].copy_from_slice(t);
                 return Val::Str(b,t.len() as u16);
             }
-            // console.log(...)
+            // console.log/error/warn/info/debug: mesmo canal [KLOG] com
+            // prefixo do nivel (log mantem o formato original "[KLOG] JS: ").
             if kw==b"console" {
                 let save=self.pos;
                 if self.eat(b".") {
                     let (m,ml)=self.ident();
-                    if ml==3 && &m[..3]==b"log" {
+                    let lvl: Option<&[u8]> = if ml==3 && &m[..3]==b"log" { Some(b"") }
+                        else if ml==5 && &m[..5]==b"error" { Some(b"error") }
+                        else if ml==4 && &m[..4]==b"warn" { Some(b"warn") }
+                        else if ml==4 && &m[..4]==b"info" { Some(b"info") }
+                        else if ml==5 && &m[..5]==b"debug" { Some(b"debug") }
+                        else { None };
+                    if let Some(lv)=lvl {
                         self.skip_ws();
                         if self.peek()==b'(' {
                             self.pos+=1;
@@ -1419,7 +1505,7 @@ impl Js {
                                 let v=self.assign();
                                 if !first { self.out_push(b' '); }
                                 first=false;
-                                self.log_val(v);
+                                self.log_val(v, lv);
                                 self.skip_ws();
                                 if self.peek()==b',' { self.pos+=1; continue; }
                                 if self.peek()==b')' { self.pos+=1; break; }
@@ -1460,47 +1546,38 @@ impl Js {
                         let mut sel=Val::Undef;
                         if self.peek()==b'(' { self.pos+=1; sel=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
                         let mut tb=[0u8;32]; let tl=sel.to_str(&mut tb).min(32);
-                        return self.dom_stub_target(&tb[..tl]);
+                        if tl==0 { return Val::Null; } // seletor vazio: ausencia honesta
+                        return self.element_of_target(&tb[..tl]);
                     }
                     if ml>=16 && &m[..16]==b"querySelectorAll" {
                         self.skip_ws();
                         if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
-                        return self.arr_new();
+                        return self.arr_new(); // lista vazia real (engine nao tem DOM)
                     }
                     if ml==13 && &m[..13]==b"querySelector" {
                         self.skip_ws();
                         let mut sel=Val::Undef;
                         if self.peek()==b'(' { self.pos+=1; sel=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
                         let mut tb=[0u8;32]; let tl=sel.to_str(&mut tb).min(32);
-                        return self.dom_stub_target(&tb[..tl]);
+                        if tl==0 { return Val::Null; } // seletor vazio: ausencia honesta
+                        return self.element_of_target(&tb[..tl]);
                     }
                     if ml==13 && &m[..13]==b"createElement" {
                         self.skip_ws();
                         if self.peek()==b'(' { self.pos+=1; let _tag=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
-                        // sem alvo capturado: quem setar el.id depois define
-                        // o alvo do handler (fallback em obj_event_target)
-                        return self.dom_stub();
+                        // objeto vazio real, sem alvo capturado: quem setar
+                        // el.id depois define o alvo (fallback em obj_event_target)
+                        return self.obj_new();
                     }
                     if ml==4 && &m[..4]==b"body" {
-                        return self.dom_stub_target(b"body");
+                        return self.element_of_target(b"body");
                     }
-                    if ml==8 && &m[..8]==b"documentElement" {
-                        return self.dom_stub_target(b"document");
-                    }
+                    // documentElement: check morto pre-existente (ml==8 !=
+                    // "documentElement".len()==15) removido; sem DOM real,
+                    // documentElement e' undefined honesto.
                     // document.addEventListener(type, fn): alvo fixo "document"
                     if ml==16 && &m[..16]==b"addEventListener" {
-                        self.skip_ws();
-                        if self.peek()==b'(' {
-                            self.pos+=1;
-                            let tyv=self.assign();
-                            self.skip_ws();
-                            let mut cb=Val::Undef;
-                            if self.eat(b",") { cb=self.assign(); self.skip_ws(); }
-                            while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
-                            if self.peek()==b')' { self.pos+=1; }
-                            let mut tb=[0u8;24]; let tl=tyv.to_str(&mut tb);
-                            if tl>0 { self.handler_register(b"document", &tb[..tl], cb); }
-                        }
+                        self.listener_parse(b"document");
                         return Val::Undef;
                     }
                     // document.cookie: getter devolve o jar; setter recebe
@@ -1537,20 +1614,42 @@ impl Js {
                         if self.peek()==b'(' { self.pos+=1; let k=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} return self.storage_get(k); }
                         return Val::Null;
                     }
+                    if ml==10 && &m[..10]==b"removeItem" {
+                        self.skip_ws();
+                        if self.peek()==b'(' { self.pos+=1; let k=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} self.storage_remove(k); }
+                        return Val::Undef;
+                    }
+                    if ml==5 && &m[..5]==b"clear" {
+                        self.skip_ws();
+                        if self.peek()==b'(' {
+                            self.pos+=1; self.skip_ws();
+                            while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                            if self.peek()==b')' { self.pos+=1; }
+                        }
+                        self.storage_clear();
+                        return Val::Undef;
+                    }
                 }
                 self.pos=save;
             }
-            // navigator/screen stubs
-            if kw==b"navigator" || kw==b"screen" || kw==b"performance" {
-                let save=self.pos;
-                if self.eat(b".") { let _=self.ident(); }
-                else { self.pos=save; }
-                return self.dom_stub();
-            }
-            // alert
+            // navigator/screen/performance: SEM stub — o engine nao inventa
+            // userAgent/telas/timing; ident cai no fluxo generico (undefined,
+            // cadeia de membros consumida pelo postfix).
+            // alert(msg): real minimo — nao existe UI modal no engine; repete
+            // no canal [KLOG] no formato do console.log, prefixo "alert:".
             if kw==b"alert" {
                 self.skip_ws();
-                if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                if self.peek()==b'(' {
+                    self.pos+=1;
+                    self.skip_ws();
+                    if self.peek()!=b')' {
+                        let v=self.assign();
+                        self.log_val(v, b"alert");
+                    }
+                    self.skip_ws();
+                    while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                    if self.peek()==b')' { self.pos+=1; }
+                }
                 return Val::Undef;
             }
             // location.href / window.location
@@ -1571,7 +1670,9 @@ impl Js {
                         return Val::Str(b,n as u16);
                     }
                     self.pos=save;
-                    return self.dom_stub();
+                    // location.<nao-href>: undefined honesto — posicao volta
+                    // para depois de "location" e o fluxo generico consome a
+                    // cadeia (postfix trata membro desconhecido).
                 }
                 self.skip_ws();
                 if self.eat(b"=") {
@@ -1610,52 +1711,59 @@ impl Js {
                             self.nav[..tn].copy_from_slice(&tmp[..tn]); self.nav_len=tn;
                             return Val::Undef;
                         }
-                        return self.dom_stub_target(b"window");
+                        // window.location sem .href/atribuicao: undefined
+                        // honesto; pos volta e o fluxo generico consome a cadeia
+                        self.pos=save;
                     }
-                    self.pos=save;
-                    return self.dom_stub_target(b"window");
+                    // API do engine via window: registro DIRETO (sem objeto
+                    // real) — timers/eventos continuam funcionando; qualquer
+                    // outro membro e' undefined honesto.
+                    else if ml==16 && &m[..16]==b"addEventListener" {
+                        self.listener_parse(b"window");
+                        return Val::Undef;
+                    }
+                    else if ml==10 && &m[..10]==b"setTimeout" {
+                        return Val::Num(self.timer_parse_call(false));
+                    }
+                    else if ml==11 && &m[..11]==b"setInterval" {
+                        return Val::Num(self.timer_parse_call(true));
+                    }
+                    else if ml==12 && &m[..12]==b"clearTimeout" {
+                        self.timer_parse_clear();
+                        return Val::Undef;
+                    }
+                    else if ml==13 && &m[..13]==b"clearInterval" {
+                        self.timer_parse_clear();
+                        return Val::Undef;
+                    }
+                    else if (ml==7 && &m[..7]==b"onclick") || (ml==6 && &m[..6]==b"onload") || (ml==7 && &m[..7]==b"oninput") {
+                        self.skip_ws();
+                        if self.peek()==b'=' && self.peek_at(1)!=b'=' {
+                            self.pos+=1;
+                            let cb=self.assign();
+                            let ty: &[u8] = if ml==6 { b"load" } else if &m[..7]==b"oninput" { b"input" } else { b"click" };
+                            self.handler_register(b"window", ty, cb);
+                            return Val::Undef;
+                        }
+                        // leitura window.onclick (sem =): undefined honesto
+                        self.pos=save;
+                    }
+                    else {
+                        // window.<x> (nao-API): undefined; cadeia consumida
+                        // pelo fluxo generico/postfix
+                        self.pos=save;
+                    }
                 }
             }
             // setTimeout/setInterval(fn, ms, ...args): registra timer e
             // devolve id numerico. Fila cheia ou callback nao-funcao: no-op
             // (id -1). Disparo so' acontece quando o host chama poll_timers().
             if kw==b"setTimeout" || kw==b"setInterval" {
-                let as_interval = kw==b"setInterval";
-                self.skip_ws();
-                let mut id=-1i32;
-                if self.peek()==b'(' {
-                    self.pos+=1;
-                    let mut a=[Val::Undef;6]; let mut an=0usize; // cb, ms, ate' 4 extras
-                    loop {
-                        self.skip_ws();
-                        if self.peek()==b')' { self.pos+=1; break; }
-                        if self.pos>=self.src_len { break; }
-                        let v=self.assign();
-                        if an<6 { a[an]=v; an+=1; }
-                        self.skip_ws();
-                        if self.peek()==b',' { self.pos+=1; continue; }
-                        if self.peek()==b')' { self.pos+=1; break; }
-                        break;
-                    }
-                    if an>=1 {
-                        let ms = if an>=2 { a[1].num() } else { 0 };
-                        id=self.timer_register(as_interval, a[0], ms, &a[2..an]);
-                    }
-                }
-                return Val::Num(id);
+                return Val::Num(self.timer_parse_call(kw==b"setInterval"));
             }
             // clearTimeout/clearInterval(id): remove timer por id
             if kw==b"clearTimeout" || kw==b"clearInterval" {
-                self.skip_ws();
-                if self.peek()==b'(' {
-                    self.pos+=1;
-                    let mut idv=-1i32;
-                    self.skip_ws();
-                    if self.peek()!=b')' { idv=self.assign().num(); self.skip_ws(); }
-                    while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
-                    if self.peek()==b')' { self.pos+=1; }
-                    self.timer_clear(idv);
-                }
+                self.timer_parse_clear();
                 return Val::Undef;
             }
             // Date.now(): retorna now_ms (setado pelo host via set_now_ms).
@@ -1750,7 +1858,6 @@ impl Js {
                                 Val::Num(((self.rng>>33)%1000) as i32)
                             }
                             b"sqrt"  => { let x=a.num(); let mut r=0; if x>0 { while (r+1)*(r+1)<=x { r+=1; } } Val::Num(r) },
-                            b"floor2"=> Val::Num(a.num()),
                             _=>Val::Undef,
                         };
                         return r;
@@ -2069,8 +2176,12 @@ impl Js {
     fn arr_join(&self, ai:u16, sep:&[u8], out:&mut [u8])->usize {
         arr_join_str_into(ai, sep, &self.arrs, out)
     }
-    fn log_val(&mut self, v:Val){
+    /// Escreve no canal [KLOG]: "[KLOG] JS: <valor>\n" (lvl vazio = log) ou
+    /// "[KLOG] JS: <nivel>: <valor>\n" (error/warn/info/debug/alert).
+    fn log_val(&mut self, v:Val, lvl:&[u8]){
         for &c in b"[KLOG] JS: " { self.out_push(c); }
+        for &c in lvl { self.out_push(c); }
+        if !lvl.is_empty() { self.out_push(b':'); self.out_push(b' '); }
         let mut b=[0u8;MAX_STR];
         let n = match v { Val::Arr(ai)=> self.arr_join(ai, b",", &mut b), _=>v.to_str(&mut b) };
         for &c in &b[..n] { self.out_push(c); }
@@ -2115,6 +2226,21 @@ impl Js {
             }
         }
         Val::Null
+    }
+    /// localStorage.removeItem: remove de verdade a chave do store do engine.
+    fn storage_remove(&mut self, k:Val){
+        let mut kb=[0u8;32]; let kn=self.val_to_bytes(k,&mut kb);
+        if kn==0 { return; }
+        for i in 0..32 {
+            if self.storage[i].used && self.storage[i].kl as usize==kn && self.storage[i].k[..kn]==kb[..kn] {
+                self.storage[i]=KV0; return;
+            }
+        }
+        // chave inexistente: no-op (semantica removeItem)
+    }
+    /// localStorage.clear: esvazia o store do engine.
+    fn storage_clear(&mut self){
+        for i in 0..32 { self.storage[i]=KV0; }
     }
 
     // ---------- timers (tempo vem do host) ----------
