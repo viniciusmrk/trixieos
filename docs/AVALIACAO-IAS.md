@@ -123,6 +123,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Frente A spawn Web #UD 0x1064 + heap flood | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou a cadeia: BSS do Web (~115MiB eager) sombreia módulos/heap/kstacks no CR3 dele; switch_to lê zeros da kstack sombreada e salta p/ string do GRUB (fingerprint rax=stack_base|1); HEAP CORRUPT é kmalloc sob CR3 sombreado lendo zeros, não corrupção física. rt0 inocente (pré-existente). Sem erros. |
 
+| W1 Guarda switch_to CR3 sombreado | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Antes do `mov cr3` p/ alvo user, compara tradução da kstack corrente (rsp→topo) entre CR3 alvo e kernel; sombreada → log + `terminate_task_locked`, sem tocar CR3, reversões de tick ajustadas p/ não reviver ZOMBIE. Txserver passa (kstacks acima do seu BSS), Web é contido. Premissa SCHED_LOCK documentada. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
