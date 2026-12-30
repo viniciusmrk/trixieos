@@ -158,13 +158,15 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Desenho upgrade engine JS (T0–T12) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Fatos estruturais verificados (sem AST/escopo/this, ||/&amp;&amp; ansiosos, src sobrescrito entre scripts), tabela feature×impacto×risco, ordem em lanes (T3/T4 ∥ T1/T2 → T5 intern → T6 frames → T7–T11) e decisão MAX_SRC em estágios via ScriptStore (streaming incompatível com rewind). Não-fazer justificado (JIT/Proxy/BigInt/RegExp completa). Sem erros. |
 
+| DIAG-HEAP instrumentação heap/PMM/VMM/elfexec | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,7** | Classificador de bloco corrupto (zeros/slab/ascii/data) + rate-limit 1/100 em kmalloc/coalesce/kfree, log de double-free e alloc na faixa do heap no PMM, fallthrough COW no VMM e cópia identidade no elfexec; baseline de warnings conferida via stash. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
-| general | OpenCode Go / GLM-5.3-flash | 10 | 9,7 | Média (amostra 10) |
+| general | OpenCode Go / GLM-5.3-flash | 11 | 9,7 | Média (amostra 11) |
 | explore | OpenCode Go / GLM-5.3-flash | 3 | 9,9 | Média (amostra 3) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
