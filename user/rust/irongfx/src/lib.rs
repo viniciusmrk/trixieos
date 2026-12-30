@@ -16,8 +16,15 @@ use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    // Panic em ring3 nao pode virar spin eterno (janela fantasma):
+    // loga no serial (syscall 1) e encerra a task via syscall 0 (exit 101).
+    unsafe {
+        sys_write(b"[PANIC] irongfx: exit(101)\n\0".as_ptr());
+        sc(0, 101, 0, 0, 0, 0, 0);
+    }
+    // Fallback inalcancavel se a syscall de exit retornar (pause e' legal em ring3).
     loop {
-        unsafe { asm!("pause") }
+        unsafe { asm!("pause", options(nomem, nostack)) }
     }
 }
 

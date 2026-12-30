@@ -19,13 +19,16 @@ use core::panic::PanicInfo;
 // required, but not found").
 //
 // NUNCA usar hlt aqui: hlt em ring 3 gera #GP e o kernel (fix_frame)
-// reinicia a task do entry_rip — cascata infinita de restart. pause e'
-// legal em ring 3 e segura o processo em silencio.
+// reinicia a task do entry_rip — cascata infinita de restart. Loga no
+// serial e sai via SC_EXIT (101 = panic, distingue de exit normal);
+// pause e' legal em ring 3 e fica so' como fallback inalcancavel.
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     unsafe {
+        wlog(b"[PANIC] trixiesell: exit(101)\n\0");
+        sc(SC_EXIT, 101, 0, 0, 0, 0, 0);
         loop {
-            asm!("pause", options(nostack));
+            asm!("pause", options(nomem, nostack));
         }
     }
 }
