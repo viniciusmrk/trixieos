@@ -486,8 +486,7 @@ unsafe fn ui_kv(s: &mut FxSurface, x0: i32, cw: i32, y: i32, label: &[u8], value
     ui_val(s, x0 + cw - 20, y + 10, &v, COL_TEXT2, COL_CARD);
 }
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+fn app_main(_args: &[&str]) -> ! {
     unsafe {
         let mut fxs = ZERO_SURFACE;
         let mut fb = FbInfo { w: 0, h: 0, pitch: 0, bpp: 0 };
@@ -1581,3 +1580,5 @@ pub extern "C" fn _start() -> ! {
         }
     }
 }
+
+ironui::entry!(app_main);
