@@ -2501,6 +2501,12 @@ pub extern "C" fn _start() -> ! {
                         if cur < ip {
                             cur += 1;
                         }
+                    } else if key == 0x15 {
+                        // Ctrl+U: limpa a linha atual (teclado PS/2 entrega 0x15)
+                        inp = [0u8; 128];
+                        ip = 0;
+                        cur = 0;
+                        term.hpos = term.hcount;
                     } else if key == K_HOME {
                         cur = 0;
                     } else if key == K_END {
