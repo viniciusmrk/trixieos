@@ -80,10 +80,6 @@ unsafe fn sys_launch_gui(path: *const u8, title: *const u8) -> i64 {
     unsafe { sc(47, path as i64, title as i64, 0, 0, 0, 0) }
 }
 unsafe fn sys_fb_info(o: *mut FbInfo) -> i64 { unsafe { sc(10, o as i64, 0, 0, 0, 0, 0) } }
-unsafe fn sys_fb_set_clip(x: i32, y: i32, w: i32, h: i32) -> i64 {
-    unsafe { sc(71, x as i64, y as i64, w as i64, h as i64, 0, 0) }
-}
-unsafe fn sys_fb_reset_clip() -> i64 { unsafe { sc(72, 0, 0, 0, 0, 0, 0) } }
 unsafe fn sys_cursor_set(x: i32, y: i32) -> i64 { unsafe { sc(76, x as i64, y as i64, 0, 0, 0, 0) } }
 unsafe fn sys_get_event(e: *mut AppEvent) -> i64 { unsafe { sc(16, e as i64, 0, 0, 0, 0, 0) } }
 unsafe fn sys_sleep_ms(ms: i64) { unsafe { sc(17, ms, 0, 0, 0, 0, 0) }; }
@@ -2060,21 +2056,6 @@ pub extern "C" fn _start() -> ! {
                     txsell::draw_wallpaper(&mut desk, w_scr, h_scr, THEME_WALLPAPER.as_ptr(), WALL_OK != 0, cull);
                 } // !wall_covered
 
-                if !damage_only || dry < TOPBAR_H {
-                    /* Topbar desenhada pelo shell (trixiesell); relogio e
-                     * status de rede chegam prontos (syscalls são do servidor) */
-                    let mut clk = [0u8; 6];
-                    {
-                        let ws = sys_wall_seconds();
-                        fmt_clock_str(&mut clk, if ws > 0 { ws as u32 } else { (sys_ticks() / 100) as u32 });
-                    }
-                    let (net_on, net_conn) = query_net_status();
-                    txsell::draw_topbar(&mut desk, w_scr, &clk, net_on, net_conn);
-                    /* Icone de volume (a esquerda do de rede); o menu
-                     * popup e desenhado no bloco do menu_open abaixo. */
-                    txsell::draw_volume_icon(&mut desk, w_scr, vol, muted);
-                }
-
                 for di in 0..NDRV {
                     if damage_only {
                         let ix = w_scr - 84;
@@ -2136,14 +2117,23 @@ pub extern "C" fn _start() -> ! {
                             txsell::draw_window_chrome(
                                 &mut desk, wn.wx, wn.wy, wn.ww, wn.wh,
                                 wn.title.as_ptr(), foc, wn.maximized != 0, hover_btn);
-                        if damage_only {
-                            sys_fb_set_clip(drx, dry, drw, drh);
-                        }
                         trixie_irongfx::fx_commit_window(wn.tid);
-                        if damage_only {
-                            sys_fb_reset_clip();
-                        }
                     }
+                }
+
+                if !damage_only || dry < TOPBAR_H {
+                    /* Topbar desenhada pelo shell (trixiesell); relogio e
+                     * status de rede chegam prontos (syscalls são do servidor) */
+                    let mut clk = [0u8; 6];
+                    {
+                        let ws = sys_wall_seconds();
+                        fmt_clock_str(&mut clk, if ws > 0 { ws as u32 } else { (sys_ticks() / 100) as u32 });
+                    }
+                    let (net_on, net_conn) = query_net_status();
+                    txsell::draw_topbar(&mut desk, w_scr, &clk, net_on, net_conn);
+                    /* Icone de volume (a esquerda do de rede); o menu
+                     * popup e desenhado no bloco do menu_open abaixo. */
+                    txsell::draw_volume_icon(&mut desk, w_scr, vol, muted);
                 }
 
                 if !damage_only || (drx < dock_x - 1 + dock_w + 2 && drx + drw > dock_x - 1
