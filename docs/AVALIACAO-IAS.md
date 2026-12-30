@@ -131,6 +131,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Correção de premissa + mecanismo switch_to (Web) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Corrigiu a premissa do gerente com artefatos (log BUILD1827/imagem antiga vs BUILD1828 webfix com WEB iniciado e navegação, zero #UD/HEAP CORRUPT) e provou o mecanismo antigo: pops do epílogo do switch_to na kstack da CURRENT sombreada pelo BSS do Web antigo. Sem erros. |
 
+| Auditoria JS do navegador (T1–T7) | explore (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Inventário completo do engine (i32 sem float, arenas fixas), separando fato: fetch/TLS reais vs "Google fingido" (home desenhada localmente, busca→DuckDuckGo, scripts externos ignorados, DOM stub, timers consumidos sem agendar, sem eventos/fetch). Fila T1–T7 priorizada. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -141,7 +143,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
 | general | OpenCode Go / GLM-5.3-flash | 8 | 9,7 | Média (amostra 8) |
-| explore | OpenCode Go / GLM-5.3-flash | 1 | 10,0 | Baixa (amostra 1) |
+| explore | OpenCode Go / GLM-5.3-flash | 2 | 9,9 | Média (amostra 2) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
