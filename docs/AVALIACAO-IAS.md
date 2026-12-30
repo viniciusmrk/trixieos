@@ -121,6 +121,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | T1 Packer mk_txe.py (.txe) | general (OpenCode Go / muse-ember-1.1) | 9 | 10 | 9 | 10 | **9,5** | Wrap estilo mk_drv (importa parse_elf), header 128B/CRC total, validações de pack-time completas, `--info`/`--verify-elf` round-trip byte a byte nos 15 ELFs (15/15 PASS) + teste negativo de corrupção rejeitado. Convenções de CLI declaradas (flags default 0, --abi-version extra). Verificação refeita pelo gerente (calc 45184B, verify OK, flip exit 1). Sem erros. |
 
+| Frente A spawn Web #UD 0x1064 + heap flood | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou a cadeia: BSS do Web (~115MiB eager) sombreia módulos/heap/kstacks no CR3 dele; switch_to lê zeros da kstack sombreada e salta p/ string do GRUB (fingerprint rax=stack_base|1); HEAP CORRUPT é kmalloc sob CR3 sombreado lendo zeros, não corrupção física. rt0 inocente (pré-existente). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -137,7 +139,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 10 | 9,4 | Média (amostra 10) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 5 | 10,0 | Média (amostra 5) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 6 | 10,0 | Média (amostra 6) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 11 | 9,7 | Média (amostra 11) |
 | explore | OpenCode Go / kimi-k3.2-flash | 2 | 10,0 | Média (amostra 2) |
