@@ -947,7 +947,18 @@ fn exec_elf_log_gate() -> u32 {
     }
 }
 
-fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> i32 {
+/// `from_kernel`: true SOMENTE quando o launch veio do caminho confiável do
+/// kernel (`proc_exec`, cujo único chamador é o launcher de boot em
+/// kmain.rs:479-542). As syscalls 46/47 (ring3) passam false — é essa
+/// distinção que sustenta a regra anti-escalonamento de TXE_FLAG_GFX_SERVER
+/// (docs/FORMATO-TXE.md §3.4): um bit de header lido do disco de um pacote
+/// de usuário não pode conferir papel privilegiado.
+fn proc_exec_tid(
+    path: *const u8,
+    argv: *const *const u8,
+    tid_out: *mut i32,
+    from_kernel: bool,
+) -> i32 {
     unsafe {
         let mut entry = 0u64;
         let mut pml4 = 0u64;
@@ -957,6 +968,9 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
         let mut bss_flat: *const u64 = core::ptr::null();
         let mut heap_initial = 0u64;
         let mut txe: Option<txeexec::TxeLoaded> = None;
+        // T3: TXE_FLAG_GFX_SERVER aceito neste launch (decidido abaixo,
+        // gravado em GFX_SERVER_TID só após spawn bem-sucedido).
+        let mut txe_gfx_server = false;
         serial::swrite(b"[KLOG] exec: load begin \0".as_ptr());
         serial::swrite(path);
         serial::swrite(b"\n\0".as_ptr());
@@ -1069,11 +1083,31 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
             return -1;
         }
         if let Some(m) = txe {
-            // Metadados .txe normalizados; consumo em política de janela/GFX
-            // fica para T3 (syscall 47 e TXE_FLAG_GFX_SERVER).
+            // T3 (docs/FORMATO-TXE.md §3.4): consumo de metadados .txe.
+            //
+            // TXE_FLAG_GFX_SERVER — regra anti-escalonamento: só é honrado
+            // quando o launch veio do caminho confiável do kernel
+            // (from_kernel=true; único caminho que chega aqui assim é
+            // `proc_exec` <- launchers de kmain.rs:479-542). Um .txe de
+            // pacote de usuário spawnado via syscall 46/47 (ring3,
+            // from_kernel=false) NUNCA se declara compositor via flag. O
+            // fallback strcmp de path (txserver ELF legado) permanece
+            // inalterado logo abaixo, para os dois formatos.
+            if from_kernel && (m.flags & txeexec::TXE_FLAG_GFX_SERVER) != 0 {
+                txe_gfx_server = true;
+            }
+            // TXE_FLAG_GUI / TXE_FLAG_NO_WINDOW: NENHUM comportamento novo
+            // nesta etapa — spawn seco (syscall 46 / proc_exec) continua sem
+            // janela automática; o roteamento de janela no spawn seco é o
+            // ticket de janela T5 (desenho §3.4). win_min_w/win_min_h são
+            // advisory (o kernel ainda não consulta mínimos no resize);
+            // stack_size/name permanecem metadados (título default vem do
+            // path, na syscall 47). `let _` mantém os campos "lidos" até os
+            // tickets seguintes (silencia dead_code dos campos de TxeLoaded).
+            // TODO(T5): se (m.flags & TXE_FLAG_GUI) != 0 e spawn seco,
+            // considerar criar janela com win_w/win_h/name.
             let _ = (
                 m.stack_size,
-                m.flags,
                 m.win_w,
                 m.win_h,
                 m.win_min_w,
@@ -1085,6 +1119,14 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
             *tid_out = tid;
         }
         PROC_LAST_TID = tid;
+        // .txe com TXE_FLAG_GFX_SERVER: gravado só após spawn bem-sucedido,
+        // e somente se o launch veio do caminho confiável do kernel
+        // (from_kernel — ver decisão no bloco de metadados acima e
+        // docs/FORMATO-TXE.md §3.4). Syscall 46/47 de ring3 nunca chega aqui
+        // com a flag aceita.
+        if txe_gfx_server {
+            syscall_set_gfx_server_tid(tid);
+        }
         {
             let srv_path = b"/system/txserver/bin/txserver\0";
             let mut issrv = true;
@@ -1130,7 +1172,11 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
 
 #[no_mangle]
 pub extern "C" fn proc_exec(path: *const u8, argv: *const *const u8) -> i32 {
-    proc_exec_tid(path, argv, core::ptr::null_mut())
+    // Caminho confiável do kernel (from_kernel=true): único chamador é o
+    // launcher de boot (kmain.rs launch_graphics_server:479 e serviços
+    // :504-542). Somente aqui TXE_FLAG_GFX_SERVER pode ser honrado
+    // (docs/FORMATO-TXE.md §3.4).
+    proc_exec_tid(path, argv, core::ptr::null_mut(), true)
 }
 
 static mut SEEN_USB: u32 = 0;
@@ -1939,6 +1985,7 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     pbuf.as_ptr(),
                     if ac != 0 { kav.as_ptr() } else { core::ptr::null() },
                     &mut child_tid,
+                    false, // ring3: regra anti-escalonamento GFX_SERVER (T3)
                 ) != 0
                 {
                     return u64::MAX;
@@ -2026,6 +2073,27 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     }
                 }
                 kav[ac] = core::ptr::null();
+                // ---- T3: geometria pelo header .txe (docs/FORMATO-TXE.md
+                // §3.2) ---- Decisão acontece AQUI, antes de criar o winbuf.
+                // Peek de 4 bytes: se o binário é .txe (magic "TXE\0"),
+                // lê o header de 128 B e extrai win_w/win_h (offsets
+                // 0x30/0x32, u16 LE, área CLIENTE). Fora do cli() de
+                // propósito: vfs_read_at espera IRQ de disco (o spawn com
+                // I/O no braço só acontece depois do sti() abaixo); os
+                // buffers estão na kstack do kernel (padrão provado do
+                // braço 46 / proc_exec_tid:964, sem troca de CR3).
+                let mut txe_w = 0i32;
+                let mut txe_h = 0i32;
+                let mut magic = [0u8; 4];
+                if ext2::vfs_read_at(pbuf.as_ptr(), magic.as_mut_ptr(), 4, 0) == 4
+                    && magic == txeexec::TXE_MAGIC
+                {
+                    let mut hdr = [0u8; 128];
+                    if ext2::vfs_read_at(pbuf.as_ptr(), hdr.as_mut_ptr(), 128, 0) == 128 {
+                        txe_w = hdr[0x30] as i32 | ((hdr[0x31] as i32) << 8);
+                        txe_h = hdr[0x32] as i32 | ((hdr[0x33] as i32) << 8);
+                    }
+                }
                 let saved_cr3 = sched::sched_current_cr3();
                 if saved_cr3 != 0 {
                     vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
@@ -2060,9 +2128,25 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                         break;
                     }
                 }
-                if is_calc {
-                    ww = 340;
-                    wh = 480;
+                if txe_w != 0 && txe_h != 0 {
+                    // Geometria DECLARADA no header .txe: área cliente é
+                    // exatamente (win_w, win_h) e a moldura externa usa o
+                    // inverso exato da criação abaixo — cliente é
+                    // (wx+1, wy+34, ww-2, wh-35), logo ww = win_w + 2 e
+                    // wh = win_h + 35. O hack de título "calc" NÃO se aplica
+                    // (a partir daqui a geometria é declarada, não
+                    // adivinhada); win_min_w/win_min_h seguem advisory (sem
+                    // política de resize no kernel nesta etapa).
+                    ww = txe_w + 2;
+                    wh = txe_h + 35;
+                } else {
+                    // Header .txe zerado em win_w/win_h OU binário ELF:
+                    // comportamento atual byte a byte (fórmula fixa acima +
+                    // hack "calc").
+                    if is_calc {
+                        ww = 340;
+                        wh = 480;
+                    }
                 }
                 let wx = (sw as i32 - ww) / 2;
                 let wy = 52;
@@ -2091,6 +2175,7 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     pbuf.as_ptr(),
                     if ac != 0 { kav.as_ptr() } else { core::ptr::null() },
                     &mut spawned_tid,
+                    false, // ring3: regra anti-escalonamento GFX_SERVER (T3)
                 ) != 0 {
                     cli();
                     if saved_cr3 != 0 {
