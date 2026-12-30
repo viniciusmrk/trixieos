@@ -53,7 +53,12 @@ este registro é a fonte dele daqui para frente.
   imagem) fica registrado neste repo — não só na conversa/sessão.
 - **Servidor preferido (decisão do usuário):** delegar primeiro para
   **Nvidia e Google** (não consomem o limite do OpenCode Go do
-  usuário). OpenCode Go só quando for muito necessário (ex.:
+  usuário; combos são por modelo+servidor — ex.: o GLM desclassificado
+  era o da Nvidia, o da Z.AI/OpenCode Go é outro combo). A **Z.AI**
+  entrou na preferência, mas em 30/dez os 3 modelos testados
+  (glm-5.4, glm-5.3-flash, glm-5.3 via provider `zai`) falharam com
+  `token expired or incorrect` — preferência suspensa até o token/
+  a autenticação do provider ser corrigido na configuração. OpenCode Go só quando for muito necessário (ex.:
   diagnóstico crítico de kernel sem equivalente disponível nesses
   servidores) — e o ticket registra o motivo. Combos suspensos/
   desclassificados (`docs/AVALIACAO-IAS.md`) continuam fora do pool,
