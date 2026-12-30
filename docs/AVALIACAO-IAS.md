@@ -168,6 +168,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | T3 Flags/geometria .txe na syscall 47 | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | Geometria do header (ww=win_w+2, wh=win_h+35) dispensa o hack "calc" via peek pré-CR3; GFX_SERVER só honrado com `from_kernel=true` (parâmetro novo, único caminho é o launcher do kmain), fallback strcmp p/ ELF preservado; GUI/NO_WINDOW adiados c/ TODO(T5). Peek sem validação completa declarado (janela lixo falha limpo). Sem erros. |
 
+| Pilot .txe no build-disk (Calculadora) | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | build_app_rs opt-in retrocompatível (9 apps seguem ELF), sidecar build/debug fora do stage, limpeza do ELF homônimo, mk_txe com GUI 338x445 no piloto, manifest+exemplo.txpk atualizados; build completo exit 0 e stage verificado (só .txe, magic/CRC ok, zero refs antigas fora do escopo). Runtime fica p/ QEMU do gerente. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
