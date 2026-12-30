@@ -89,20 +89,16 @@ mkdir -p "$STAGE/system/trixiesell/bin"
 (cd user/rust/trixiesell && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/trixiesell falhou" >&2; exit 1; }
 cp user/rust/trixiesell/target/x86_64-unknown-none/release/trixiesell "$STAGE/system/trixiesell/bin/trixiesell"
-# logsvc em Rust (user/rust/logsvc, no_std).
-(cd user/rust/logsvc && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
-  || { echo "ERRO: cargo build de user/rust/logsvc falhou" >&2; exit 1; }
-cp user/rust/logsvc/target/x86_64-unknown-none/release/logsvc "$STAGE/system/txserver/bin/logsvc"
+# logsvc em Rust (user/rust/logsvc, no_std): servico .txe (sem janela).
+build_app_rs logsvc logsvc "$STAGE/system/txserver/bin/logsvc.txe" NO_WINDOW 0 0 logsvc
 # dhcp-client: cliente DHCP em userspace, roda como servico no boot.
-build_app_rs dhcpclient dhcp-client "$STAGE/system/txserver/bin/dhcp-client"
+build_app_rs dhcpclient dhcp-client "$STAGE/system/txserver/bin/dhcp-client.txe" NO_WINDOW 0 0 dhcp-client
 # gputest: bateria da API IronGFX (roda 1x/boot, veredito no boot.log).
 (cd user/rust/gputest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
   || { echo "ERRO: cargo build de user/rust/gputest falhou" >&2; exit 1; }
 cp user/rust/gputest/target/x86_64-unknown-none/release/gputest "$STAGE/system/txserver/bin/gputest"
-# nettest: bateria do servico TCP/IP (roda 1x/boot, veredito no boot.log).
-(cd user/rust/nettest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
-  || { echo "ERRO: cargo build de user/rust/nettest falhou" >&2; exit 1; }
-cp user/rust/nettest/target/x86_64-unknown-none/release/nettest "$STAGE/system/txserver/bin/nettest"
+# nettest: bateria do servico TCP/IP (roda 1x/boot, veredito no boot.log): .txe.
+build_app_rs nettest nettest "$STAGE/system/txserver/bin/nettest.txe" NO_WINDOW 0 0 nettest
 # web: navegador GUI (HTML+CSS, HTTPS, downloads) — unico navegador, app em /aplicativos/Web
 # (manifest.txpk e resources/icon.bmp versionados em rootfs/aplicativos/Web).
 build_app_rs web web "$STAGE/aplicativos/Web/bin/web"
