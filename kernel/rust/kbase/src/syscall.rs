@@ -183,6 +183,13 @@ const FX_QUEUE_MAX: u32 = 8;
 const FX_ARENA_VA: u64 = 0x1000_0000;
 const FX_ARENA_PAGES: u32 = 16384;
 const MAX_APP_WINS: usize = 16;
+/// Reserva vertical da dock no desktop (TICKET H3): espelho documentado
+/// da constante do compositor — user/rust/serverlogic/src/lib.rs
+/// `rs_srv_dock_geom` (~:429): dock_y = H - DOCK_H - 10, com DOCK_H = 64
+/// (serverlogic lib.rs:21) e margem 10 → a dock ocupa a tela a partir de
+/// H - 74. Janelas criadas com geometria do header .txe não podem ter a
+/// moldura passando dessa linha (wy fixo 52 + wh <= dock_y).
+const DOCK_RESERVE_PX: i32 = 74;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2210,10 +2217,33 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     // política de resize no kernel nesta etapa).
                     ww = txe_w + 2;
                     wh = txe_h + 35;
+                    // Clamp de tela/dock (TICKET H3): a geometria do header
+                    // não tem clamp; uma janela alta nasce invadindo a dock
+                    // (ex.: Calculadora win 338x445 → moldura 480 em wy=52 →
+                    // base 532 > topo da dock 526 em 800x600). Limite: a
+                    // moldura termina no topo da dock — dock_y =
+                    // sh - DOCK_RESERVE_PX (espelho do serverlogic,
+                    // rs_srv_dock_geom: H - DOCK_H - 10) — e wy é o fixo 52
+                    // definido abaixo, então wh <= dock_y - 52. Se o espaço
+                    // clampado ficar abaixo do mínimo viável já existente
+                    // neste cálculo (wh >= 340, mesma trava da fórmula
+                    // default do ramo sem header), prevalece o mínimo 340 e
+                    // a janela pode tocar a dock (tela pequena demais para
+                    // topbar 52 + mínimo 340 + dock 74). ch = wh - 35 nunca
+                    // fica negativa: wh >= 340 > 35 em qualquer ramo.
+                    let dock_y = sh as i32 - DOCK_RESERVE_PX;
+                    let wh_max = dock_y - 52; // wy fixo (abaixo)
+                    if wh > wh_max {
+                        wh = if wh_max < 340 { 340 } else { wh_max };
+                    }
                 } else {
                     // Header .txe zerado em win_w/win_h OU binário ELF:
                     // comportamento atual byte a byte (fórmula fixa acima +
-                    // hack "calc").
+                    // hack "calc"). A fórmula default já clampa wh a
+                    // sh - 180 (com mín/máx 340/620), que em qualquer tela
+                    // com dock já reserva mais que os DOCK_RESERVE_PX
+                    // (74 px) da dock — o clamp da dock do ramo .txe não se
+                    // aplica aqui (base 52 + sh - 180 <= dock_y = sh - 74).
                     if is_calc {
                         ww = 340;
                         wh = 480;
