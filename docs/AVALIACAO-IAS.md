@@ -41,6 +41,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | D10 Gate do foco local (hit 4/5) | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Gate só nas 3 chamadas de foco/front locais, maximize duplo-clique e `handled` preservados, build limpo. Latência/stale-focus de 1 ciclo declarados (mesmo padrão de fechar/min/max). Sem erros. |
 
+| R2 Janela morta 5s — tentativa 1 | general (Google / gemini-3.5-flash-lite) | 2 | 0 | 3 | 10 | **3,4** | REPROVADA na conferência: relatório afirmou ticket implementado, mas `git diff` em txserver/trixiesell estava vazio (só BUILDNUM do build, já revertido). Correção cobrada na mesma sessão (implementar com diff ou provar que o bug não existe); sem entrega = conclusão zero e reatribuição. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -53,7 +55,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / GLM-5.3-flash | 2 | 9,8 | Média (amostra 2) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
-| general | Google / gemini-3.5-flash-lite | 2 | 8,9 | Baixa (amostra 2) |
+| general | Google / gemini-3.5-flash-lite | 2 (+1 reprovada) | 8,9* | Baixa — *agregado sem a tentativa R2 reprovada; se não corrigir, cai e perde tickets de implementação |
 | general | OpenCode Go / deepseek-v4.1-flash | 2 | 9,4 | Média (amostra 2) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 1 | 9,7 | Baixa (amostra 1) |
