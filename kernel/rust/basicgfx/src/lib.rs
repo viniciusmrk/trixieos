@@ -1489,11 +1489,11 @@ fn load_psf2(path: *const u8) -> i32 {
         let rd32o = |o: usize| u32::from_le_bytes([buf.add(o).read(), buf.add(o + 1).read(), buf.add(o + 2).read(), buf.add(o + 3).read()]);
         let magic = rd32o(0);
         let headersize = rd32o(8);
-        let flags = rd32o(16);
-        let length = rd32o(20);
-        let charsize = rd32o(24);
-        let height = rd32o(28);
-        let width = rd32o(32);
+        let flags = rd32o(12);
+        let length = rd32o(16);
+        let charsize = rd32o(20);
+        let height = rd32o(24);
+        let width = rd32o(28);
         if magic != 0x864ab572 || headersize < 32 {
             (gops().kfree)(buf);
             return -1;
@@ -1502,7 +1502,7 @@ fn load_psf2(path: *const u8) -> i32 {
             (gops().kfree)(buf);
             return -1;
         }
-        if charsize < height || length == 0 || length > 512 {
+        if charsize < height || charsize > 32 || length == 0 || length > 512 {
             (gops().kfree)(buf);
             return -1;
         }
