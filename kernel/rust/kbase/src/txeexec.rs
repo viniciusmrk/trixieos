@@ -6,6 +6,7 @@
 
 use crate::ext2;
 use crate::pmm;
+use crate::serial;
 use crate::vmm;
 
 pub const TXE_MAGIC: [u8; 4] = *b"TXE\0";
@@ -82,55 +83,84 @@ fn validate_header(h: &TxeHeader, file_size: u64) -> bool {
     let heap_initial = h.heap_initial;
     let reserved = h.reserved;
 
-    if magic != TXE_MAGIC || version != TXE_VERSION || header_size as usize != TXE_HEADER_SIZE {
+    // Cada rejeicao loga o motivo antes do `return false` (ordem e condicoes
+    // identicas as do `||` agregado original: bool inalterado).
+    if magic != TXE_MAGIC {
+        serial::swrite(b"[KLOG] txe: magic\n\0".as_ptr());
+        return false;
+    }
+    if version != TXE_VERSION {
+        serial::swrite(b"[KLOG] txe: version\n\0".as_ptr());
+        return false;
+    }
+    if header_size as usize != TXE_HEADER_SIZE {
+        serial::swrite(b"[KLOG] txe: header_size\n\0".as_ptr());
         return false;
     }
     if file_size != header_size as u64 + image_size as u64 {
+        serial::swrite(b"[KLOG] txe: size\n\0".as_ptr());
         return false;
     }
     if flags & !TXE_FLAGS_KNOWN != 0 {
+        serial::swrite(b"[KLOG] txe: flags\n\0".as_ptr());
         return false;
     }
     let mut i = 0usize;
     while i < reserved.len() {
         if reserved[i] != 0 {
+            serial::swrite(b"[KLOG] txe: reserved\n\0".as_ptr());
             return false;
         }
         i += 1;
     }
     if load_base != TXE_LOAD_BASE {
+        serial::swrite(b"[KLOG] txe: load_base\n\0".as_ptr());
         return false;
     }
     if image_size == 0 || image_size & 0xFFF != 0 {
+        serial::swrite(b"[KLOG] txe: image\n\0".as_ptr());
         return false;
     }
     if bss_size & 0xFFF != 0 {
+        serial::swrite(b"[KLOG] txe: bss\n\0".as_ptr());
         return false;
     }
     let mem_size = match image_size.checked_add(bss_size) {
         Some(m) => m,
-        None => return false,
+        None => {
+            serial::swrite(b"[KLOG] txe: mem_size\n\0".as_ptr());
+            return false;
+        }
     };
     if mem_size == 0 || mem_size & 0xFFF != 0 {
+        serial::swrite(b"[KLOG] txe: mem_size\n\0".as_ptr());
         return false;
     }
     let end_va = match load_base.checked_add(mem_size as u64) {
         Some(v) => v,
-        None => return false,
+        None => {
+            serial::swrite(b"[KLOG] txe: va\n\0".as_ptr());
+            return false;
+        }
     };
     if end_va > TXE_IMAGE_END {
+        serial::swrite(b"[KLOG] txe: va\n\0".as_ptr());
         return false;
     }
     if rx_size == 0 || rx_size & 0xFFF != 0 || rx_size > image_size {
+        serial::swrite(b"[KLOG] txe: rx_size\n\0".as_ptr());
         return false;
     }
     if entry_offset >= rx_size {
+        serial::swrite(b"[KLOG] txe: entry\n\0".as_ptr());
         return false;
     }
     if stack_size & 0xFFF != 0 || stack_size < 0x1_0000 || stack_size > 0x40_0000 {
+        serial::swrite(b"[KLOG] txe: stack\n\0".as_ptr());
         return false;
     }
     if heap_initial & 0xFFF != 0 || heap_initial > 0x0400_0000 {
+        serial::swrite(b"[KLOG] txe: heap\n\0".as_ptr());
         return false;
     }
     true
@@ -194,6 +224,7 @@ fn map_span(
                     pmm::free_page_rust(phys[f] as *mut u8);
                     f += 1;
                 }
+                serial::swrite(b"[KLOG] txe: oom page\n\0".as_ptr());
                 return Err(-1);
             }
             phys[j] = pg as u64;
@@ -212,6 +243,7 @@ fn map_span(
                 }
                 i += 1;
             }
+            serial::swrite(b"[KLOG] txe: map fail\n\0".as_ptr());
             return Err(-1);
         }
         if let Some(base_off) = file_off {
@@ -221,6 +253,7 @@ fn map_span(
                 let off = base_off + (done + i) * 4096;
                 let rd = ext2::vfs_read_at(path, pa as *mut u8, 4096, off);
                 if rd != 4096 {
+                    serial::swrite(b"[KLOG] txe: body read\n\0".as_ptr());
                     return Err(-1);
                 }
                 *crc_state = crc32_update(*crc_state, pa as *const u8, 4096);
@@ -240,20 +273,24 @@ pub fn txe_load_user(path: *const u8) -> Result<TxeLoaded, i32> {
             size: 0,
         };
         if ext2::vfs_stat(path, &mut st) != 0 {
+            serial::swrite(b"[KLOG] txe: stat io\n\0".as_ptr());
             return Err(-1);
         }
         let file_size = st.size as u64;
         if file_size < TXE_HEADER_SIZE as u64 || file_size > TXE_MAX_FILE_SIZE {
+            serial::swrite(b"[KLOG] txe: file size\n\0".as_ptr());
             return Err(-1);
         }
         let mut hdr_buf = [0u8; TXE_HEADER_SIZE];
         if ext2::vfs_read_at(path, hdr_buf.as_mut_ptr(), TXE_HEADER_SIZE, 0)
             != TXE_HEADER_SIZE as i32
         {
+            serial::swrite(b"[KLOG] txe: hdr read\n\0".as_ptr());
             return Err(-1);
         }
         let h = core::ptr::read_unaligned(hdr_buf.as_ptr() as *const TxeHeader);
         if !validate_header(&h, file_size) {
+            // O motivo especifico ja foi logado dentro de validate_header.
             return Err(-1);
         }
 
@@ -269,6 +306,7 @@ pub fn txe_load_user(path: *const u8) -> Result<TxeLoaded, i32> {
 
         let pml4 = vmm::vmm_new_user_pml4();
         if pml4.is_null() {
+            serial::swrite(b"[KLOG] txe: oom pml4\n\0".as_ptr());
             return Err(-1);
         }
         let guard = Pml4Guard(pml4);
@@ -324,6 +362,7 @@ pub fn txe_load_user(path: *const u8) -> Result<TxeLoaded, i32> {
 
         let crc = crc_state ^ 0xFFFF_FFFF;
         if crc != checksum {
+            serial::swrite(b"[KLOG] txe: crc\n\0".as_ptr());
             return Err(-1);
         }
 
