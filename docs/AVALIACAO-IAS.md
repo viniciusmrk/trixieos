@@ -125,6 +125,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | W1 Guarda switch_to CR3 sombreado | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Antes do `mov cr3` p/ alvo user, compara tradução da kstack corrente (rsp→topo) entre CR3 alvo e kernel; sombreada → log + `terminate_task_locked`, sem tocar CR3, reversões de tick ajustadas p/ não reviver ZOMBIE. Txserver passa (kstacks acima do seu BSS), Web é contido. Premissa SCHED_LOCK documentada. Sem erros. |
 
+| W2 Dieta BSS do Web (PAGE→heap) | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | PAGE 100MiB e buffers de 1MiB saíram de estáticos p/ heap sob demanda com semântica preservada (resize explícito nos pontos de capacidade); memsz 115,6→10,4MiB, seg_end 0x83d5719→0x1a93d79 (< 0x2000000, medido por readelf do gerente); warnings 67→49 sem novos. Pico de heap de 100MiB na 1ª navegação declarado. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -143,7 +145,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 6 | 10,0 | Média (amostra 6) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 11 | 9,7 | Média (amostra 11) |
+| general | OpenCode Go / kimi-k3.2-flash | 12 | 9,7 | Média (amostra 12) |
 | explore | OpenCode Go / kimi-k3.2-flash | 2 | 10,0 | Média (amostra 2) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
