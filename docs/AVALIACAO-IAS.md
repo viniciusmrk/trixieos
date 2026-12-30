@@ -103,6 +103,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Doc FORMATO-TXE.md (desenho v1) | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 10 | 10 | **9,7** | Transcrição fiel do desenho aceito em doc navegável (header, loader, pipeline, migração, aposentadoria, T1–T5); adaptações declaradas (teto VA unificado 240MiB, correções aritméticas de PD/stack, tratamento de falha em bloco no helper). Sem erros. |
 
+| Diagnóstico txserver não entra no desktop | explore (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 10 | 10 | **10,0** | Inventário 4 mortes/5 boots da tid 6 com rips em RQ/.bss do basicgfx (corrigindo "heap" do gerente por símbolo exato), mesma corrupção de controle do shell (primeiro quantum, cs=8, sem saída [fx]), H1 GOT refutada pelo dump NT2, guard que mata em .bss e panica em ktext; experimento NT2c desenhado (dump no badframe + syscall corrente). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -113,6 +115,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
 | general | OpenCode Go / muse-ember-1.1 | 5 | 9,7 | Média (amostra 5) |
 | general | OpenCode Go / GLM-5.3-flash | 7 | 9,6 | Média (amostra 7) |
+| explore | OpenCode Go / GLM-5.3-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
