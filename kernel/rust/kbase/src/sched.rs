@@ -1026,13 +1026,21 @@ fn fix_frame(t: *mut Task) -> u64 {
             && old_cs == 0x08
             && old_rip != (*t).entry_rip
             && !rip_in_kernel_text(old_rip);
+        // Tarefa kernel/idle: rejeita rip bogus fora do texto e abaixo do
+        // trampolim SMP (0x7000). Bloqueia frame corrompido (ex.: rip=0x1048
+        // de user) que passaria por par cs/ss coerente.
+        let kernel_rip_bad = !is_user
+            && old_cs == 0x08
+            && !rip_in_kernel_text(old_rip)
+            && old_rip < 0x0000_0000_0000_7000;
         let frame_ok = (*t).rsp != 0
             && in_range
             && pair_ok
             && old_rip != 0
             && frame_valid((*t).rsp)
             && !initial_user_bad
-            && !user_kernelcs_rip_bad;
+            && !user_kernelcs_rip_bad
+            && !kernel_rip_bad;
         if frame_ok {
             return (*t).rsp;
         }
@@ -1071,6 +1079,7 @@ fn fix_frame(t: *mut Task) -> u64 {
             else if old_rip == 0 { serial::write_raw_cstr(b" motivo=rip_zero\0".as_ptr()); }
             else if initial_user_bad { serial::write_raw_cstr(b" motivo=initial_user_cs_invalido\0".as_ptr()); }
             else if user_kernelcs_rip_bad { serial::write_raw_cstr(b" motivo=user_rip_kernel_cs_fora_texto_ou_entry\0".as_ptr()); }
+            else if kernel_rip_bad { serial::write_raw_cstr(b" motivo=kernel_rip_fora_texto_baixo\0".as_ptr()); }
             else { serial::write_raw_cstr(b" motivo=frame_invalido\0".as_ptr()); }
             serial::write_raw_cstr(b"\n\0".as_ptr());
             serial::serial_lock_end(sfl);
@@ -1078,7 +1087,16 @@ fn fix_frame(t: *mut Task) -> u64 {
 
         let nf = (hi - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
         kstring::memset(nf as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
-        (*nf).rip = (*t).entry_rip;
+        let mut rebuild_rip = (*t).entry_rip;
+        if !is_user {
+            // Kernel task: nunca reconstruir com RIP fora do texto do kernel.
+            if rebuild_rip == 0 || !rip_in_kernel_text(rebuild_rip) {
+                serial::write_nolock_cstr(b"[KLOG] fix_frame: kernel entry_rip invalido, abortando\n\0".as_ptr());
+                (*t).rsp = 0;
+                return 0;
+            }
+        }
+        (*nf).rip = rebuild_rip;
         // Critério pela identidade da tarefa (entry_cs/cr3), não pela faixa de RIP:
         // o kernel é identity-mapped baixo, então RIP de kernel também pode ser < 2^47.
         if is_user {
@@ -1375,7 +1393,13 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                         && cs == 0x08
                         && rip != (*next).entry_rip
                         && !rip_in_kernel_text(rip);
-                    if !pair_ok || rip == 0 || initial_user_bad || user_kernelcs_rip_bad {
+                    // Kernel/idle: rejeita rip bogus fora do texto e abaixo do
+                    // trampolim SMP (0x7000), ex.: rip=0x1048 vazado de user.
+                    let kernel_rip_bad = !is_user_next
+                        && cs == 0x08
+                        && !rip_in_kernel_text(rip)
+                        && rip < 0x0000_0000_0000_7000;
+                    if !pair_ok || rip == 0 || initial_user_bad || user_kernelcs_rip_bad || kernel_rip_bad {
                         next_ok = false;
                     }
                 }
@@ -1464,7 +1488,13 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                 && cs == 0x08
                 && rip != (*next).entry_rip
                 && !rip_in_kernel_text(rip);
-            if !pair_ok || rip == 0 || initial_user_bad || user_kernelcs_rip_bad {
+            // Kernel/idle: rejeita rip bogus fora do texto e abaixo do
+            // trampolim SMP (0x7000), ex.: rip=0x1048 vazado de user.
+            let kernel_rip_bad = !is_user_next
+                && cs == 0x08
+                && !rip_in_kernel_text(rip)
+                && rip < 0x0000_0000_0000_7000;
+            if !pair_ok || rip == 0 || initial_user_bad || user_kernelcs_rip_bad || kernel_rip_bad {
                 next_ok = false;
             }
         }
@@ -1984,10 +2014,15 @@ pub extern "C" fn sched_resume_idle_nolock() -> u64 {
         if idle.is_null() || (*idle).stack_base.is_null() || (*idle).stack_pages == 0 {
             return 0;
         }
-        // Fallback defensivo: entry_rip corrompido não pode contaminar a idle.
+        // Idle deve sempre retomar em idle_fn; qualquer outro RIP (incl.
+        // baixo como 0x1048 vazado de user) é corrupção.
         let idle_entry = idle_fn as usize as u64;
         let mut entry = (*idle).entry_rip;
-        if entry == 0 || entry >= 0x0000_8000_0000_0000 || !rip_in_kernel_text(entry) {
+        if entry == 0
+            || entry >= 0x0000_8000_0000_0000
+            || !rip_in_kernel_text(entry)
+            || entry != idle_entry
+        {
             entry = idle_entry;
             (*idle).entry_rip = idle_entry;
         }
