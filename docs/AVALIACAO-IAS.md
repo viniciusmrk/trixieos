@@ -240,6 +240,7 @@ modelo+servidor, mesmo sem culpa do conteúdo.
 | Agente (servidor/modelo) | Ticket | O que houve | Strikes |
 |---|---|---|---:|
 | kimi-k3.1-pro (Nvidia) | #13 terminal | Sem resposta/timeout de servidor; sessão interrompida pelo gerente; 0 edições entregues; ticket reatribuído ao DeepSeek | 1 — suspenso |
+| minimax-m3.1-flash (Nvidia) | Sonda loader .txe (catálogo) | Timeout esperando headers de resposta; 0 entrega; sonda reatribuída à Mimo/OpenCode Go | 1 — suspenso (reteste só com ticket P curto) |
 
 Regras:
 
