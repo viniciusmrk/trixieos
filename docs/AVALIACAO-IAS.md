@@ -186,6 +186,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Wave2 .txe configuracoes+monitor+player | general (OpenCode Go / qwen3.8-flash) | 10 | 10 | 10 | 10 | **10,0** | Mesmo padrão do piloto nos 3 apps (GUI 0x0 = geometria default), sidecars e limpeza pelo helper, manifests atualizados, grep de referências antigas zerado fora do escopo; build completo exit 0 com edições concorrentes presentes, stage só com .txe (magic conferido pelo gerente). Sem erros. |
 
+| Diagnóstico overlap dock + flicker (clip reset) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Ordem de desenho mapeada e causa provada: sys_fb_reset_clip dentro do loop de janelas zera o clip global no meio do pass — janelas seguintes e dock desenham sem clip e atropelam a faixa da dock; topbar antes das janelas é o segundo vetor. Experimento de 1 boot desenhado. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -199,7 +201,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 15 | 9,4 | Média (amostra 15) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 11 | 10,0 | Média (amostra 11) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
