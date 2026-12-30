@@ -184,6 +184,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fix ABI WinInfo 112B (fullscreen local) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | `fullscreen` removido da ABI do txserver (volta a 112B idêntico ao kernel); estado vira conjunto local por tid (`FS_TIDS`) com a mesma geometria de restore via rx/ry/rw/rh; const asserts size/offset(title=36,rx=96) nos três lados. Sem erros. |
 
+| Wave2 .txe configuracoes+monitor+player | general (OpenCode Go / qwen3.8-flash) | 10 | 10 | 10 | 10 | **10,0** | Mesmo padrão do piloto nos 3 apps (GUI 0x0 = geometria default), sidecars e limpeza pelo helper, manifests atualizados, grep de referências antigas zerado fora do escopo; build completo exit 0 com edições concorrentes presentes, stage só com .txe (magic conferido pelo gerente). Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -199,6 +201,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 11 | 10,0 | Média (amostra 11) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
+| general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
 
