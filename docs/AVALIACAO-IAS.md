@@ -73,6 +73,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | P1-C2 Runtime rt0 (ironui+editor) | general (OpenCode Go / kimi-k3.2-flash) | 10 | 9 | 9 | 10 | **9,5** | `rt0.rs` com macro `entry!` opt-in (sem `_start` na rlib → sem colisão sob LTO), naked entry salvando RSP original, parser defensivo de argc/argv no layout do kernel (`[rsp+8]`), API `args()/argv_raw()/argc()` sem alloc; editor adotado como prova (abre argv[1] via load_file). Não-migrados linkados sem regressão (calculadora/arquivos/config/monitor conferidos). Validação runtime pendente de QEMU (regra) e do C1 no kernel p/ passar argv[1] de verdade. Sem erros. |
 
+| P0-A2 Paths VFS restantes + syscall 133 | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Enumeração completa dos sites `*const u8` do syscall.rs: validação em 2/14/20/30/31/33-37/50/52/53/74/75/86/91/104 e — achado próprio além da lista — syscall 133 (escrita privilegiada de até 8192B em ptr cru), buffers de dados 52/53 via touch. Tetos derivados dos buffers de destino existentes, declarados. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -82,7 +84,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
 | general | OpenCode Go / muse-ember-1.1 | 3 | 9,9 | Média (3/3 sem erro) |
-| general | OpenCode Go / GLM-5.3-flash | 5 | 9,5 | Média (amostra 5) |
+| general | OpenCode Go / GLM-5.3-flash | 6 | 9,6 | Média (amostra 6) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
