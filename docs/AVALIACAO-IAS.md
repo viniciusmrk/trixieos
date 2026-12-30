@@ -49,6 +49,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | R2 Janela morta 5s — correção | general (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 9 | 10 | **9,8** | Substituiu grace por tempo (500 ticks) por prontidão por handshake (`INPUT_READY` pós `CMD_DOCK_SET`) + dreno pré-handshake; provou que o txserver só empurra EV_INPUT após delegar e que o ring nasce zerado. Só trixiesell, builds limpos dos dois crates. Sem erros. |
 
+| R4 Overflow EV_INPUT (contagem+resync) | general (OpenCode Go / kimi-k3.2-flash) | 10 | 9 | 10 | 10 | **9,8** | Wrapper `shell_push_ev` centraliza contagem/log throttled (~5s, custo zero no sucesso) p/ os 7 pushes; shell: resync explícito de IN_MB. Achado honesto: `IN_MB=emb` já era incondicional e `mb` é snapshot físico do kernel — o clique só se perde em press-sem-evento-mb0 intermediário; causa-raiz (pressão no anel) fica observável, coalescer movimento é ticket futuro (R5). Builds dos 2 crates limpos. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -65,7 +67,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / deepseek-v4.1-flash | 3 | 9,5 | Média (amostra 3) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 1 | 9,8 | Baixa (amostra 1) |
+| general | OpenCode Go / kimi-k3.2-flash | 2 | 9,8 | Média (amostra 2) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
 
