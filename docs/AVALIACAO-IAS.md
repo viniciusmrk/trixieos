@@ -30,6 +30,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | #3/#4-4.1 Emissão EV_WINS/EV_TICK | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Diff mínimo (21 linhas, só txserver), gate/throttle espelhados do código existente (`SHELL_DELEGATED`, ~1Hz), fontes reais (sys_win_list/focused_tid/sys_ticks). Incertezas bem declaradas (gate pós-DOCK_SET, unidade do tick vs relógio de parede, lag de 1 iteração). Sem erros. |
 
+| #3/#4-4.2 Consumo EV_WINS/EV_TICK no shell | general (Google / gemini-3.5-flash-lite) | 8 | 9 | 8 | 10 | **8,7** | Diff mínimo, build limpo, IDs/formato conferidos com a emissão 4.1. Estado (nwin/foco/tick) coletado mas ainda sem rendering próprio no shell (topbar/dock hoje no compositor, segundo o agente — a confirmar na auditoria DWM); nenhum UI inventado, conforme instruído. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -42,7 +44,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / GLM-5.3-flash | 1 | 9,8 | Baixa (amostra 1) |
 | general | Nvidia / kimi-k3.1-pro | 0 — terminal (#13) em andamento | — | Sem nota até a 1ª entrega |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
-| general | Google / gemini-3.5-flash-lite | 1 | 9,2 | Baixa (amostra 1) |
+| general | Google / gemini-3.5-flash-lite | 2 | 8,9 | Baixa (amostra 2) |
 | general | OpenCode Go / deepseek-v4.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 0 — spec UHCI (E0) em andamento | — | Sem nota até a 1ª entrega |
 
