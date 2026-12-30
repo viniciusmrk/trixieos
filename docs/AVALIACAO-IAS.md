@@ -105,6 +105,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Diagnóstico txserver não entra no desktop | explore (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 10 | 10 | **10,0** | Inventário 4 mortes/5 boots da tid 6 com rips em RQ/.bss do basicgfx (corrigindo "heap" do gerente por símbolo exato), mesma corrupção de controle do shell (primeiro quantum, cs=8, sem saída [fx]), H1 GOT refutada pelo dump NT2, guard que mata em .bss e panica em ktext; experimento NT2c desenhado (dump no badframe + syscall corrente). Sem erros. |
 
+| PANIC-NT2c Dump no badframe + syscall corrente | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | `SYSCALL_IN_FLIGHT` atômico na entrada do handler (sem limpeza documentada), dump badframe reutilizando helper de bytes do NT2b + regs completos + flag `rip_in_bss` via símbolos `_sbss/_ebss` do linker (sem hardcode); `kstack=UNAVAILABLE` sem getter nolock, declarado. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -114,7 +116,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
 | general | OpenCode Go / muse-ember-1.1 | 5 | 9,7 | Média (amostra 5) |
-| general | OpenCode Go / GLM-5.3-flash | 7 | 9,6 | Média (amostra 7) |
+| general | OpenCode Go / GLM-5.3-flash | 8 | 9,7 | Média (amostra 8) |
 | explore | OpenCode Go / GLM-5.3-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
