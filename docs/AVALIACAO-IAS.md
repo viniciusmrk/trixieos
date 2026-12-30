@@ -79,6 +79,10 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | P1-C3 Arquivos passa argv ao app/editor | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | Helper `sys_launch_gui_argv` (47 com rdx) + argv `[app, arquivo, NULL]` nos ramos mime.cfg e texto→Editor; demais ramos (txpk handshake, sem-extensão, imagem, fallback-final) deliberadamente intocados e justificados. Build limpo. Sem erros. |
 
+| Onda2 rt0: arquivos+config migrados, instalador parado | general (OpenCode Go / muse-ember-1.1) | 9 | 8 | 10 | 10 | **9,2** | Migração mínima e limpa nos 2 apps com dep de ironui (builds com baseline de warnings idêntico); parou corretamente no instalador por falta da dependência (registrado p/ follow-up com dep). Sem erros. |
+
+| Onda2 rt0: calculadora+player+monitor | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 9 | 10 | **9,5** | Migração mínima nos 3 (entry! + app_main(_args)), builds com baseline de warnings idêntico por crate. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -87,7 +91,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
-| general | OpenCode Go / muse-ember-1.1 | 3 | 9,9 | Média (3/3 sem erro) |
+| general | OpenCode Go / muse-ember-1.1 | 4 | 9,8 | Média (amostra 4) |
 | general | OpenCode Go / GLM-5.3-flash | 7 | 9,6 | Média (amostra 7) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
@@ -96,7 +100,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 7 | 9,7 | Média (amostra 7) |
+| general | OpenCode Go / kimi-k3.2-flash | 8 | 9,6 | Média (amostra 8) |
 | explore | OpenCode Go / kimi-k3.2-flash | 1 | 10,0 | Baixa (amostra 1) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
