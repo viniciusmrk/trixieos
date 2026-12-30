@@ -893,7 +893,13 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
         serial::swrite(b"[KLOG] exec: loaded \0".as_ptr());
         serial::swrite(path);
         serial::swrite(b"\n\0".as_ptr());
-        let mut rsp = stack_top - 8;
+        // Contrato RSP de entrada (i386/SysV x86_64, entrada _start via iretq):
+        //   RSP % 16 == 0
+        //   [RSP]   == 0        (sentinela de retorno: ret acidental -> fault em 0)
+        //   [RSP+8] == argc
+        //   [RSP+16..] = argv[0..argc-1], NULL, envp NULL
+        // O ponto que define o RSP real é aqui (não no loader).
+        let mut rsp = stack_top;
         let mut argc = 0usize;
         if !argv.is_null() {
             while argc < 16 && !argv.add(argc).read().is_null() {
@@ -906,8 +912,15 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
         }
         let prog_ptr = push_user_str(&mut rsp, pml4, path);
         rsp &= !15u64;
-        push_user_qword(&mut rsp, pml4, 0);
-        push_user_qword(&mut rsp, pml4, 0);
+        let argv_entries = if argc == 0 { 1usize } else { argc };
+        // Qwords empilhados após alinhamento: envp_null, argv_null, argv_entries, argc, sentinel = 4+argv_entries.
+        // Queremos RSP_final % 16 == 0: (rsp_alinhado - 8*n) % 16 == 0 => n par.
+        let frame_qwords = 1 + 1 + argv_entries + 1 + 1;
+        if frame_qwords % 2 != 0 {
+            rsp -= 8; // padding (stack já zerada)
+        }
+        push_user_qword(&mut rsp, pml4, 0); // envp terminator
+        push_user_qword(&mut rsp, pml4, 0); // argv terminator
         for i in (0..argc).rev() {
             push_user_qword(&mut rsp, pml4, arg_ptrs[i]);
         }
@@ -916,6 +929,7 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
         }
         let final_argc = if argc == 0 { 1 } else { argc as u64 };
         push_user_qword(&mut rsp, pml4, final_argc);
+        push_user_qword(&mut rsp, pml4, 0); // sentinel de retorno em [RSP]
         serial::swrite(b"[KLOG] exec: stack ready\n\0".as_ptr());
         {
             let p = pml4 as *mut u64;
@@ -1047,9 +1061,11 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
     unsafe {
         match (*f).rax {
             0 => {
+                let code = (*f).rdi as i32;
                 if sched::sched_current_cr3() != 0 {
                     vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
-                    return 0xC0DE_C0DE_0000_0002;
+                    sched::sched_kill_current(code);
+                    loop { core::arch::asm!("hlt", options(nomem, nostack)) };
                 }
                 vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
                 0xC0DE_C0DE_0000_0001

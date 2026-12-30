@@ -267,6 +267,10 @@ pub extern "C" fn elf_load_user(
             );
             va += 0x1000;
         }
+        // Topo da stack (16B-alinhado). O contrato REAL de RSP de entrada
+        // (RSP%16==0, [RSP]==0 sentinel, argc/argv acima) é montado por
+        // proc_exec_tid (syscall.rs), que é o ponto que define o RSP final.
+        let initial_rsp = stack_top & !0xFu64;
         if !entry_out.is_null() {
             *entry_out = (*eh).e_entry;
         }
@@ -274,7 +278,7 @@ pub extern "C" fn elf_load_user(
             *pml4_out = pml4 as u64;
         }
         if !stack_top_out.is_null() {
-            *stack_top_out = stack_top;
+            *stack_top_out = initial_rsp;
         }
         heap::kfree(buf);
         0

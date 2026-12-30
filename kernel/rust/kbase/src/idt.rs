@@ -81,7 +81,9 @@ extern "C" {
     fn sched_mark_current_dead_nolock(code: i32);
     fn sched_resume_idle_nolock() -> u64;
     fn sched_force_release_sched_lock_nolock();
+    fn sched_recover_idle_rsp_safe() -> u64;
     fn sched_current_is_user_nolock() -> i32;
+    fn sched_current_is_idle_nolock() -> i32;
     fn sched_current_entry_rip_nolock() -> u64;
     fn sched_set_current_to_idle_nolock();
     fn keyboard_handle_irq();
@@ -194,19 +196,19 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
         return frame_addr;
     }
     if int_no < 32 {
-        // Guard: frame corrompido (par cs/ss INCOERENTE para tarefa de USUÁRIO).
-        // Discriminador: tarefa corrente é user + cs==0x08 + rip canônico/baixo +
-        // (ss!=0x10 OU rip==entry_rip da corrente). O par coerente (cs=0x08,ss=0x10)
-        // de exceção legítima de kernel durante syscall de user NÃO dispara, pois
-        // nesse caso rip está no kernel (syscall handler) != entry_rip do user.
-        // Já o frame inicial corrompido do spawn chega com (cs=0x08,ss=0x10,rip==entry_rip)
-        // — par coerente mas é a 1ª entrega de tarefa user: deve ser morto/reconstruído.
+        // Guard: frame corrompido para tarefa de USUÁRIO.
+        // Discriminador forte: tarefa corrente é user + cs==0x08 + rip canônico +
+        // (rip==entry_rip da corrente OU rip fora do texto do kernel).
+        // NÃO usar ss!=0x10 como incoerência: quando int ocorre em ring0 (ex.: int 0x49
+        // durante syscall de tarefa user), a CPU NÃO empilha ss/rsp e o slot ss é lixo.
+        // Exceção legítima de kernel durante syscall de user: cs==0x08 mas rip está no
+        // texto do kernel e != entry_rip -> NÃO dispara.
+        // Frame inicial corrompido de spawn (cs==0x08,rip==entry_rip): deve ser morto.
         // Não fazer iretq nesse frame. Matar só a tarefa corrente.
         let cs = unsafe { (*f).cs };
         let rip = unsafe { (*f).rip };
         let ss = unsafe { (*f).ss };
         let cur_user = unsafe { sched_current_is_user_nolock() != 0 };
-        let incoherent_kernel_pair = cs == 0x08 && ss != 0x10;
         let cur_entry_rip = if cur_user { unsafe { sched_current_entry_rip_nolock() } } else { 0 };
         let initial_user_rip = cur_entry_rip != 0 && rip == cur_entry_rip;
         extern "C" {
@@ -240,8 +242,6 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                 serial_hex64(c_nz as u64);
                 serial::write_nolock_cstr(b" cur_user=\0".as_ptr());
                 serial_hex64(cur_user as u64);
-                serial::write_nolock_cstr(b" incoherent=\0".as_ptr());
-                serial_hex64(incoherent_kernel_pair as u64);
                 serial::write_nolock_cstr(b" initial_rip=\0".as_ptr());
                 serial_hex64(initial_user_rip as u64);
                 serial::write_nolock_cstr(b" rip_in_ktext=\0".as_ptr());
@@ -253,14 +253,14 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
             && cs == 0x08
             && rip != 0
             && rip < 0x0000_8000_0000_0000
-            && (ss != 0x10 || initial_user_rip || !rip_in_kernel_text);
+            && (initial_user_rip || !rip_in_kernel_text);
         if bad_user_frame {
             static BADFRAME_LOG_LEFT: AtomicI32 = AtomicI32::new(8);
             if BADFRAME_LOG_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
                 // nolock sempre: lock bloqueante da serial pode deadlockar se a
                 // exceção interrompeu esta CPU segurando SERIAL_LOCK.
                 serial::write_nolock_cstr(
-                    b"[KLOG] isr: frame corrompido (user cs=0x08 incoerente/initial_rip/rip_fora_texto), matando tarefa tid=\0"
+                    b"[KLOG] isr: frame corrompido (user cs=0x08 initial_rip/rip_fora_texto), matando tarefa tid=\0"
                         .as_ptr(),
                 );
                 serial_hex64(unsafe { sched_current_id() } as u32 as u64);
@@ -292,66 +292,96 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
             //   -> switch_to(idle) (CR3/RSP0) -> force_release_sched_lock_nolock
             //   -> valida frame reconstruído -> iretq para idle_rsp.
             // Nada reusa frame corrompido; o frame retornado é o recém-construído no topo da kstack da idle.
+            // Se inválido, reconstrói de novo para idle_fn (nunca despacha frame fora do ktext).
             unsafe { sched_mark_current_dead_nolock(128 + int_no as i32) };
             unsafe { sched_set_current_to_idle_nolock() };
+            static UD_IDLE_RECOV_LEFT: AtomicI32 = AtomicI32::new(16);
             let idle_task = crate::sched::sched_idle_task_current_cpu();
             if !idle_task.is_null() {
                 let cpu = smp::smp_cpu_index_rust();
                 // Reconstrói frame da idle do zero enquanto ainda detemos SCHED_LOCK.
-                let idle_rsp = unsafe { sched_resume_idle_nolock() };
+                let mut idle_rsp = unsafe { sched_resume_idle_nolock() };
                 if idle_rsp != 0 {
                     // switch_to não toma SCHED_LOCK; apenas valida/aplica CR3 e atualiza RSP0.
                     let switched = unsafe { crate::sched::switch_to(idle_task, cpu as usize) };
                     if !switched {
                         unsafe { sched_force_release_sched_lock_nolock() };
-                        serial::write_nolock_cstr(
-                            b"[KLOG] #UD badframe: switch_to(idle) falhou, cpu estacionada\n\0".as_ptr(),
-                        );
+                        if UD_IDLE_RECOV_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                            serial::write_nolock_cstr(
+                                b"[KLOG] #UD badframe: switch_to(idle) falhou, cpu estacionada\n\0".as_ptr(),
+                            );
+                        }
                         loop {
                             unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
                         }
                     }
+                    // Valida antes de liberar o lock; se inválido, reconstrói de novo.
+                    let mut ok = false;
+                    let mut ics: u64 = 0;
+                    let mut iss: u64 = 0;
+                    let mut irip: u64 = 0;
+                    let mut irflags: u64 = 0;
+                    for _ in 0..2 {
+                        let idle_f = idle_rsp as *const InterruptFrame;
+                        ics = unsafe { (*idle_f).cs };
+                        iss = unsafe { (*idle_f).ss };
+                        irip = unsafe { (*idle_f).rip };
+                        irflags = unsafe { (*idle_f).rflags };
+                        let cs_ok = ics == 0x08;
+                        let ss_ok = iss == 0x10;
+                        let rip_in_ktext_idle = irip >= ktext_start && irip < ktext_end;
+                        let rip_ok = irip != 0 && irip < 0x0000_8000_0000_0000 && rip_in_ktext_idle;
+                        let rflags_ok = (irflags & 2) != 0;
+                        if cs_ok && ss_ok && rip_ok && rflags_ok {
+                            ok = true;
+                            break;
+                        }
+                        // Reconstrói de novo para idle_fn e revalida.
+                        idle_rsp = unsafe { sched_resume_idle_nolock() };
+                        if idle_rsp == 0 {
+                            break;
+                        }
+                    }
                     unsafe { sched_force_release_sched_lock_nolock() };
-                    let idle_f = idle_rsp as *const InterruptFrame;
-                    let ics = unsafe { (*idle_f).cs };
-                    let iss = unsafe { (*idle_f).ss };
-                    let irip = unsafe { (*idle_f).rip };
-                    let irflags = unsafe { (*idle_f).rflags };
-                    let cs_ok = ics == 0x08;
-                    let ss_ok = iss == 0x10;
-                    let rip_in_ktext_idle = irip >= ktext_start && irip < ktext_end;
-                    let rip_ok = irip != 0 && irip < 0x0000_8000_0000_0000 && rip_in_ktext_idle;
-                    let rflags_ok = (irflags & 2) != 0;
-                    if cs_ok && ss_ok && rip_ok && rflags_ok {
-                        serial::write_nolock_cstr(
-                            b"[KLOG] #UD badframe: lock-held, recuperado para idle\n\0".as_ptr(),
-                        );
+                    if ok {
+                        if UD_IDLE_RECOV_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                            serial::write_nolock_cstr(
+                                b"[KLOG] #UD badframe: lock-held, recuperado para idle rip=\0".as_ptr(),
+                            );
+                            serial_hex64(irip);
+                            serial::write_nolock_cstr(b"\n\0".as_ptr());
+                        }
                         return idle_rsp;
                     }
-                    serial::write_nolock_cstr(
-                        b"[KLOG] #UD badframe: idle frame invalido, cpu estacionada\n\0".as_ptr(),
-                    );
-                    serial::write_nolock_cstr(b"[KLOG] #UD badframe: idle rip=\0".as_ptr());
-                    serial_hex64(irip);
-                    serial::write_nolock_cstr(b" cs=\0".as_ptr());
-                    serial_hex64(ics);
-                    serial::write_nolock_cstr(b" ss=\0".as_ptr());
-                    serial_hex64(iss);
-                    serial::write_nolock_cstr(b" rflags=\0".as_ptr());
-                    serial_hex64(irflags);
-                    serial::write_nolock_cstr(b"\n\0".as_ptr());
+                    if UD_IDLE_RECOV_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                        serial::write_nolock_cstr(
+                            b"[KLOG] #UD badframe: idle frame invalido, cpu estacionada rip=\0".as_ptr(),
+                        );
+                        serial_hex64(irip);
+                        serial::write_nolock_cstr(b" cs=\0".as_ptr());
+                        serial_hex64(ics);
+                        serial::write_nolock_cstr(b" ss=\0".as_ptr());
+                        serial_hex64(iss);
+                        serial::write_nolock_cstr(b" rflags=\0".as_ptr());
+                        serial_hex64(irflags);
+                        serial::write_nolock_cstr(b"\n\0".as_ptr());
+                    }
                 } else {
                     unsafe { sched_force_release_sched_lock_nolock() };
-                    serial::write_nolock_cstr(
-                        b"[KLOG] #UD badframe: idle_rsp==0, cpu estacionada\n\0".as_ptr(),
-                    );
+                    if UD_IDLE_RECOV_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                        serial::write_nolock_cstr(
+                            b"[KLOG] #UD badframe: idle_rsp==0, cpu estacionada\n\0".as_ptr(),
+                        );
+                    }
                 }
             } else {
                 // idle handle null: mantém park atual.
                 unsafe { sched_force_release_sched_lock_nolock() };
-                serial::write_nolock_cstr(
-                    b"[KLOG] #UD badframe: idle_task null, cpu estacionada\n\0".as_ptr(),
-                );
+                if UD_IDLE_RECOV_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                    serial::write_nolock_cstr(
+                        b"[KLOG] #UD badframe: idle_task null, cpu estacionada\n\0".as_ptr(),
+                    );
+                }
             }
             loop {
                 unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
@@ -406,6 +436,69 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
             serial::write_nolock_cstr(b"\n\0".as_ptr());
             unsafe { sched_kill_current(128 + int_no as i32) };
             return frame_addr;
+        }
+        // Idle-stale: frame corrompido (rip bogus baixo, fora do ktext) despachado
+        // para a idle. Não é bug real de kernel em ktext; recupera para idle_fn.
+        // Nunca mascarar #UD/#GP real de kernel com rip dentro do ktext.
+        let cur_idle = unsafe { sched_current_is_idle_nolock() } != 0;
+        let bad_kernel_stale_frame = !from_user
+            && cs == 0x08
+            && rip != 0
+            && rip < 0x0000_8000_0000_0000
+            && !rip_in_kernel_text
+            && rip < 0x0000_0000_0000_7000
+            && cur_idle;
+        if bad_kernel_stale_frame {
+            static IDLE_STALE_LEFT: AtomicI32 = AtomicI32::new(16);
+            if IDLE_STALE_LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
+                serial::write_nolock_cstr(b"[KLOG] isr: idle-stale frame, recuperando para idle tid=\0".as_ptr());
+                serial_hex64(unsafe { sched_current_id() } as u32 as u64);
+                serial::write_nolock_cstr(b" int=\0".as_ptr());
+                serial_hex64(int_no);
+                serial::write_nolock_cstr(b" rip=\0".as_ptr());
+                serial_hex64(rip);
+                serial::write_nolock_cstr(b" cs=\0".as_ptr());
+                serial_hex64(cs);
+                serial::write_nolock_cstr(b"\n\0".as_ptr());
+            }
+            let lock_held = unsafe { sched_lock_held_by_current_cpu() } != 0;
+            if !lock_held {
+                // Tenta obter lock e reconstruir idle de forma segura.
+                // Se não conseguir, usa caminho nolock de emergência (já estamos em exceção).
+            }
+            // Recuperação: reconstruir idle e retornar frame canônico.
+            // Usa caminho nolock se lock já detido; senão tenta adquirir.
+            unsafe { sched_set_current_to_idle_nolock() };
+            let mut idle_rsp: u64 = 0;
+            if lock_held {
+                idle_rsp = unsafe { sched_resume_idle_nolock() };
+                if idle_rsp != 0 {
+                    let idle_task = crate::sched::sched_idle_task_current_cpu();
+                    if !idle_task.is_null() {
+                        let cpu = smp::smp_cpu_index_rust();
+                        let _ = unsafe { crate::sched::switch_to(idle_task, cpu as usize) };
+                    }
+                }
+                unsafe { sched_force_release_sched_lock_nolock() };
+            } else {
+                idle_rsp = unsafe { sched_recover_idle_rsp_safe() };
+            }
+            if idle_rsp != 0 {
+                let idle_f = idle_rsp as *const InterruptFrame;
+                let ics = unsafe { (*idle_f).cs };
+                let iss = unsafe { (*idle_f).ss };
+                let irip = unsafe { (*idle_f).rip };
+                let irflags = unsafe { (*idle_f).rflags };
+                let ok = ics == 0x08 && iss == 0x10 && irip != 0 && (irip >= ktext_start && irip < ktext_end) && (irflags & 2) != 0;
+                if ok {
+                    return idle_rsp;
+                }
+            }
+            // Fallback: estaciona CPU (não despachar frame stale). Evita panic loop.
+            serial::write_nolock_cstr(b"[KLOG] isr: idle-stale sem frame seguro, cpu estacionada\n\0".as_ptr());
+            loop {
+                unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
+            }
         }
         // Falha de usuário (não-PF): encerra só a tarefa. Falha de kernel: panic.
         let user_ctx = from_user;

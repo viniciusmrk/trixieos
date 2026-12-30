@@ -77,13 +77,13 @@ syscall_entry:
 
 .kill_task:
     ; discard syscall frame, kill current sched task (GS already kernel)
+    mov edi, [rsp + 8]      ; exit code = original rdi (sys_exit arg0)
     add rsp, (16*8)
     mov ax, 0x10
     mov ds, ax
     mov es, ax
     mov ss, ax
     mov rsp, [gs:8]
-    xor edi, edi
     call sched_kill_current
 .hang: hlt
     jmp .hang
