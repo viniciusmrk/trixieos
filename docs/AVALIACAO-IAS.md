@@ -160,6 +160,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | DIAG-HEAP instrumentação heap/PMM/VMM/elfexec | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,7** | Classificador de bloco corrupto (zeros/slab/ascii/data) + rate-limit 1/100 em kmalloc/coalesce/kfree, log de double-free e alloc na faixa do heap no PMM, fallthrough COW no VMM e cópia identidade no elfexec; baseline de warnings conferida via stash. Sem erros. |
 
+| Requisitos reais google.com (força-tarefa JS) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Downloads reais dos dois UAs: legado TrixieOS = ES5 inline 67,5KiB + 2 bundles dinâmicos de 374KiB/273KiB raw (todos >64KiB, mesmo gzip) com form nativo funcional sem JS (probe /search 200); moderno = xjs 1,24MB com arrows/classes/?./async em massa. Bloqueios separados por tamanho vs sintaxe vs API (Promise/DOM/fetch/sendBeacon), armadilha de charset ISO-8859-1 do header. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -173,7 +175,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 10 | 9,4 | Média (amostra 10) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 9 | 10,0 | Média (amostra 9) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 10 | 10,0 | Média (amostra 10) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 14 | 9,7 | Média (amostra 14) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
