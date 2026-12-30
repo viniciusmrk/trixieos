@@ -1396,8 +1396,7 @@ struct Shortcut {
     special: i32,
 }
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+fn app_main(_args: &[&str]) -> ! {
     unsafe {
         let mut fxs = ZERO_SURFACE;
         let mut fb = FbInfo { w: 0, h: 0, pitch: 0, bpp: 0 };
@@ -2374,3 +2373,5 @@ fn push_hist(hist: &mut [[u8; 128]; 16], hcount: &mut i32, hpos: &mut i32, path:
         *hcount = 16;
     }
 }
+
+ironui::entry!(app_main);
