@@ -83,6 +83,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Onda2 rt0: calculadora+player+monitor | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 9 | 10 | **9,5** | Migração mínima nos 3 (entry! + app_main(_args)), builds com baseline de warnings idêntico por crate. Sem erros. |
 
+| Onda2 rt0: instalador (com dep ironui) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 10 | 10 | **9,7** | Dep ironui no padrão dos migrados + allocator SbrkAlloc justificado (extern crate alloc da lib), fluxo do instalador intocado; colisão de panic_handler investigada e descartada (feature não ativada). Build limpo. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -96,7 +98,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 5 | 9,4 | Média (amostra 5) |
+| general | OpenCode Go / deepseek-v4.1-flash | 6 | 9,4 | Média (amostra 6) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
