@@ -107,6 +107,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | PANIC-NT2c Dump no badframe + syscall corrente | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | `SYSCALL_IN_FLIGHT` atômico na entrada do handler (sem limpeza documentada), dump badframe reutilizando helper de bytes do NT2b + regs completos + flag `rip_in_bss` via símbolos `_sbss/_ebss` do linker (sem hardcode); `kstack=UNAVAILABLE` sem getter nolock, declarado. Sem erros. |
 
+| Causa-raiz: BSS do txserver sombreia módulos | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou a cadeia completa por aritmética: BSS do txserver cobre 0x2000000, `G_EXP.ready`=0x2005935 cai em zeros no CR3 dele, `add [rax],al` com RAX=0x120B01 (artefato setne do dispatch) escreve no .text — e os 101 incrementos explicam o byte 0xF0 do incidente anterior. GOT refutada com dump. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -123,7 +125,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 9 | 9,4 | Média (amostra 9) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 3 | 10,0 | Média (amostra 3) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 4 | 10,0 | Média (amostra 4) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 10 | 9,7 | Média (amostra 10) |
 | explore | OpenCode Go / kimi-k3.2-flash | 2 | 10,0 | Média (amostra 2) |
