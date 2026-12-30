@@ -897,13 +897,26 @@ pub extern "C" fn _start() -> ! {
         let mut win_hover_btn: i32 = -1;
         let mut menu_open = false;
         /* Topbar de volume: o shell decide (CMD_TOPBAR_HINT); o
-         * compositor executa e desenha. TODO audio: ligar em
-         * audio_set_volume/mute/set_device quando o audio core
-         * existir (drivers .drv: HDA/AC'97 podem ter duas saidas). */
+         * compositor executa, desenha e propaga ao audio core
+         * (syscalls 136/138/140 -> audio_set_volume/mute/device).
+         * vol/muted/vol_dev sao espelhos do core: semeados dele na
+         * subida (137/139/141) e atualizados a cada hint aceito. */
         let mut vol: i32 = 70;
         let mut muted = false;
         let mut vol_menu_open = false;
         let mut vol_dev: i32 = 0;
+        let cv = sc(137, 0, 0, 0, 0, 0, 0); /* audio_get_volume */
+        if (0..=100).contains(&cv) {
+            vol = cv as i32;
+        }
+        let cm = sc(139, 0, 0, 0, 0, 0, 0); /* audio_get_mute */
+        if cm == 0 || cm == 1 {
+            muted = cm != 0;
+        }
+        let cd = sc(141, 0, 0, 0, 0, 0, 0); /* audio_get_device */
+        if cd >= 0 {
+            vol_dev = cd as i32;
+        }
         let mut last_mx: i32 = -999;
         let mut last_my: i32 = -999;
         let mut last_mb: i32 = -999;
@@ -1195,15 +1208,21 @@ pub extern "C" fn _start() -> ! {
                             }
                         } else if a1 == 2 {
                             let v = if a2 < 0 { 0 } else if a2 > 100 { 100 } else { a2 };
+                            /* Sempre propaga (ressincroniza o core se o
+                             * espelho local ja' coincidia); redesenha so'
+                             * quando o espelho muda. */
+                            sc(136, v as i64, 0, 0, 0, 0, 0); /* audio core */
                             if v != vol {
                                 vol = v;
                                 last_mx = -999;
-                                sc(136, v as i64, 0, 0, 0, 0, 0); /* audio core */
                             }
                         } else if a1 == 3 {
-                            muted = !muted;
-                            last_mx = -999;
+                            /* Toggle a partir do estado do core (139),
+                             * nao so' do espelho local, e propaga (138). */
+                            let cm = sc(139, 0, 0, 0, 0, 0, 0);
+                            muted = if cm == 0 || cm == 1 { cm == 0 } else { !muted };
                             sc(138, muted as i64, 0, 0, 0, 0, 0); /* audio core */
+                            last_mx = -999;
                         } else if a1 == 4 {
                             /* Alterna as saidas RECONHECIDAS — lista
                              * dinamica do audio core (syscalls 140/142):
@@ -1211,9 +1230,16 @@ pub extern "C" fn _start() -> ! {
                              * drivers .drv reconhecem o hardware. */
                             let nd = sc(142, 0, 0, 0, 0, 0, 0);
                             if nd > 0 {
-                                vol_dev = (vol_dev + 1) % nd as i32;
-                                sc(140, vol_dev as i64, 0, 0, 0, 0, 0);
-                                last_mx = -999;
+                                /* Proxima a partir do device atual do
+                                 * core (141); so' atualiza o espelho se
+                                 * audio_set_device (140) aceitar (ret 0). */
+                                let cur = sc(141, 0, 0, 0, 0, 0, 0);
+                                let base = if (0..nd).contains(&cur) { cur as i32 } else { vol_dev };
+                                let next = (base + 1) % nd as i32;
+                                if sc(140, next as i64, 0, 0, 0, 0, 0) == 0 {
+                                    vol_dev = next;
+                                    last_mx = -999;
+                                }
                             }
                         }
                     }
