@@ -75,6 +75,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | P0-A2 Paths VFS restantes + syscall 133 | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Enumeração completa dos sites `*const u8` do syscall.rs: validação em 2/14/20/30/31/33-37/50/52/53/74/75/86/91/104 e — achado próprio além da lista — syscall 133 (escrita privilegiada de até 8192B em ptr cru), buffers de dados 52/53 via touch. Tetos derivados dos buffers de destino existentes, declarados. Sem erros. |
 
+| P1-C1 Kernel: 46 devolve tid, 47 aceita argv | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Braço 46 retorna tid via `proc_exec_tid` sem tocar o contrato interno `proc_exec()==0` dos launchers (zero chamadores userspace do retorno 0, grep conferido); braço 47 valida vetor/strings em rdx antes de trocar CR3/criar janela, rdx=0 idêntico ao antigo. sys.h sem descrição a atualizar (verificado). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -84,7 +86,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
 | general | OpenCode Go / muse-ember-1.1 | 3 | 9,9 | Média (3/3 sem erro) |
-| general | OpenCode Go / GLM-5.3-flash | 6 | 9,6 | Média (amostra 6) |
+| general | OpenCode Go / GLM-5.3-flash | 7 | 9,6 | Média (amostra 7) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
