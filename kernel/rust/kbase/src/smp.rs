@@ -104,6 +104,7 @@ unsafe fn cpu_local_init(idx: usize, apic_id: u8) {
 
 #[no_mangle]
 pub extern "C" fn ap_main() {
+    vmm::vmm_enable_wp();
     lapic::lapic_init(acpi::acpi_lapic_addr());
     let my_id = lapic::lapic_id() as u8;
     let ids = acpi::acpi_lapic_ids();

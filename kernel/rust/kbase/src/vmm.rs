@@ -24,6 +24,12 @@ static mut PAT_WC_ENABLED: bool = false;
 
 extern "C" {
     fn smp_tlb_shootdown();
+    static _stext: u8;
+    static _etext: u8;
+    static _srodata: u8;
+    static _erodata: u8;
+    static _sgot: u8;
+    static _egot: u8;
 }
 
 fn rdmsr64(msr: u32) -> u64 {
@@ -141,6 +147,70 @@ pub extern "C" fn vmm_init() {
         wrmsr64(0x277, pat);
         PAT_WC_ENABLED = true;
         serial::swrite(b"[KLOG] VMM inicializado (PAT WC)\n\0".as_ptr());
+    }
+}
+
+/// Liga CR0.WP (bit 16) para que escritas de ring0 respeitem PTE com W=0.
+/// BSP chama em vmm_protect_kernel_ro (antes do SMP); cada AP chama em
+/// ap_main (CR0 e por CPU).
+pub(crate) fn vmm_enable_wp() {
+    let mut cr0: u64;
+    unsafe {
+        asm!("mov {v}, cr0", v = out(reg) cr0, options(nostack));
+        if cr0 & (1 << 16) == 0 {
+            cr0 |= 1 << 16;
+            asm!("mov cr0, {v}", v = in(reg) cr0, options(nostack));
+        }
+    }
+}
+
+/// Percorre [start,end) paginado e reescreve cada folha 4K com PRESENT
+/// apenas (sem FLAG_WRITE), dividindo huge pages 2MiB via map_page_in_raw.
+unsafe fn protect_ro_range(pml4: *mut u64, start: u64, end: u64) -> bool {
+    if end <= start {
+        return true;
+    }
+    let mut va = start & !(PAGE_SIZE - 1);
+    let end_page = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    while va < end_page {
+        if unsafe { map_page_in_raw(pml4, va, va, FLAG_PRESENT) } != 0 {
+            return false;
+        }
+        va += PAGE_SIZE;
+    }
+    true
+}
+
+/// Torna .text/.rodata/.got do kernel somente-leitura por pagina 4K.
+/// Chamado em kmain logo apos vmm_init, antes de heap/SMP/PML4 de usuario.
+/// O identity de .data/.bss/pilha/page tables/0x7000 (trampolim AP) segue W.
+#[no_mangle]
+pub extern "C" fn vmm_protect_kernel_ro() {
+    unsafe {
+        let pml4 = KERNEL_PML4;
+        if pml4.is_null() {
+            serial::swrite(b"[KLOG] VMM: RO kernel falhou (PML4 nulo)\n\0".as_ptr());
+            return;
+        }
+        let st = core::ptr::addr_of!(_stext) as u64;
+        let et = core::ptr::addr_of!(_etext) as u64;
+        let sr = core::ptr::addr_of!(_srodata) as u64;
+        let er = core::ptr::addr_of!(_erodata) as u64;
+        let sg = core::ptr::addr_of!(_sgot) as u64;
+        let eg = core::ptr::addr_of!(_egot) as u64;
+        let ok_t = protect_ro_range(pml4, st, et);
+        let ok_r = protect_ro_range(pml4, sr, er);
+        let ok_g = protect_ro_range(pml4, sg, eg);
+        write_cr3(read_cr3());
+        vmm_enable_wp();
+        smp_tlb_shootdown();
+        if ok_t && ok_r && ok_g {
+            serial::swrite(
+                b"[KLOG] VMM: .text/.rodata/.got RO (4K, CR0.WP=1)\n\0".as_ptr(),
+            );
+        } else {
+            serial::swrite(b"[KLOG] VMM: RO kernel incompleto\n\0".as_ptr());
+        }
     }
 }
 

@@ -565,6 +565,7 @@ pub extern "C" fn kmain(magic: u32, info_addr: u32) {
         syscall::syscall_init();
         pmm::pmm_init(info_addr);
         vmm::vmm_init();
+        vmm::vmm_protect_kernel_ro();
         heap::heap_init();
         // Ramdisk kernel.bin (TRIXIEFS embutido)
         let initramfs_size = (core::ptr::addr_of!(_binary_build_kernel_bin_end) as usize)
