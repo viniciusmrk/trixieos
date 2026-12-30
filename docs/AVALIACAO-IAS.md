@@ -204,6 +204,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Sonda loader .txe truncado (catálogo) | explore (OpenCode Go / grok-4.7) | 9 | 10 | 9 | 10 | **9,5** | Tabela de vereditos por campo do header e por truncamento (arquivo<128B, corpo cortado, checksum, entry fora do RX, stack/heap abusivos): todos REJEITA LIMPO via gates antes do PML4 ou guarda RAII; dispatcher 0-3B e TXE-truncado sem spawn. Sem análogo do seg_fail do ELF. Sem erros. |
 
+| Multi-janela: cascata + damage sem full redraw | general (OpenCode Go / deepseek-v4.1-flash) | 8 | 10 | 8 | 10 | **8,9** | Janelas novas em cascata (+24px, clamp dock/tela, só 1ª aparição por tid), cliques/foco/menus/volume com damage dirigido em vez de last_mx=-999, janela suja totalmente coberta suprimida no snapshot (parcial continua suja). Validação visual pendente no QEMU do gerente. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -215,7 +217,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 15 | 9,4 | Média (amostra 15) |
+| general | OpenCode Go / deepseek-v4.1-flash | 16 | 9,4 | Média (amostra 16) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
