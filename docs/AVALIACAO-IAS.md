@@ -111,6 +111,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Fix CR3 callbacks de módulo (G_EXP) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | `module_call()` troca p/ CR3 do kernel ao redor de todo callback G_EXP (custo zero se já kernel), auditoria callback-por-callback (nenhum recebe VA de usuário; `model_name` copiado sob CR3 kernel), guarda `field!=0`; loader ganha KLOG de overlap com a região de módulos sem rejeitar. Sem erros. |
 
+| Diagnóstico PF syscall120 (net_shim) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Cadena completa provada: syscall 95 passou com o fix CR3, mas a 120 chama `net_drv_link` sem troca de CR3 e `e.link`=0x20AA0DF cai no BSS do txserver; decodificação dos zeros + RSP=0 explica o #PF secundário (cr2=-8); achou ainda NetInfo 48B kernel vs 44B userspace. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -127,7 +129,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 9 | 9,4 | Média (amostra 9) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 4 | 10,0 | Média (amostra 4) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 5 | 10,0 | Média (amostra 5) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 10 | 9,7 | Média (amostra 10) |
 | explore | OpenCode Go / kimi-k3.2-flash | 2 | 10,0 | Média (amostra 2) |
