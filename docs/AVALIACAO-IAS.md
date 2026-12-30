@@ -67,6 +67,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Logs wlog sem NUL (trixiesell) | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 10 | 10 | **9,7** | 19 literais com `\0` adicionado (só isso), verificação completa das 28 chamadas wlog incl. auxiliares DIGS/wnum; build limpo. Era a causa dos logs falsos em bloco no incidente #UD. Sem erros. |
 
+| PANIC-NT2 Dump+bugcheck de exceção kernel | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Dump serial validado (canônico+presente via walk sem lock) de bytes em RIP + cpu/tid/cr3/rax cru, `at_entry` renomeado, bugcheck 0x100/0x101 com p1=rip p2=cs p3=tid p4=cr3. Sem tabela de dispatch (match) — limitação declarada, sem inventar. Guard não relaxado. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -80,7 +82,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 4 | 9,3 | Média (amostra 4) |
+| general | OpenCode Go / deepseek-v4.1-flash | 5 | 9,4 | Média (amostra 5) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
