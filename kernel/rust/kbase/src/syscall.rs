@@ -555,6 +555,14 @@ fn win_current() -> *mut AppWin {
     if !w.is_null() {
         return w;
     }
+    // O compositor (GFX_SERVER_TID) nao tem janela propria: nunca adota o
+    // PENDING_WIN_SLOT de um app recem-spawnado (quem adota e' o filho em
+    // sys_fx_map). Sem esta guarda, o render do txserver adotava o slot
+    // pendente e desenhava no winbuf sob o CR3 antigo do compositor (sem o
+    // mapeamento do winbuf), causando #PF.
+    if tid == GFX_SERVER_TID.load(Ordering::Relaxed) {
+        return core::ptr::null_mut();
+    }
     unsafe {
         if PENDING_WIN_SLOT >= 0
             && APP_WINS[PENDING_WIN_SLOT as usize].used != 0
@@ -1339,9 +1347,16 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 irongfx_lock();
                 if !wn.is_null() && !(*wn).wb.is_null() {
+                    let saved_cr3 = sched::sched_current_cr3();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                    }
                     irongfx_winbuf_bind((*wn).wb);
                     irongfx_clear((*f).rdi as u32);
                     irongfx_winbuf_unbind();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                    }
                 } else if !wn.is_null() {
                     irongfx_set_clip((*wn).x as u32, (*wn).y as u32, (*wn).w as u32, (*wn).h as u32);
                     irongfx_fill_rect((*wn).x as u32, (*wn).y as u32, (*wn).w as u32, (*wn).h as u32, (*f).rdi as u32);
@@ -1375,9 +1390,16 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 irongfx_lock();
                 if !wn.is_null() && !(*wn).wb.is_null() {
+                    let saved_cr3 = sched::sched_current_cr3();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                    }
                     irongfx_winbuf_bind((*wn).wb);
                     irongfx_fill_rect(x0 as u32, y0 as u32, (*f).rdx as u32, (*f).r10 as u32, (*f).r8 as u32);
                     irongfx_winbuf_unbind();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                    }
                 } else {
                     let (mut x, mut y) = (x0, y0);
                     let (mut c_on, mut cx0, mut cy0, mut cx1, mut cy1) = (0i32, 0i32, 0i32, 0i32, 0i32);
@@ -1411,9 +1433,16 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 irongfx_lock();
                 if !wn.is_null() && !(*wn).wb.is_null() {
+                    let saved_cr3 = sched::sched_current_cr3();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                    }
                     irongfx_winbuf_bind((*wn).wb);
                     irongfx_draw_rect(x0 as u32, y0 as u32, (*f).rdx as u32, (*f).r10 as u32, (*f).r8 as u32);
                     irongfx_winbuf_unbind();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                    }
                 } else {
                     let (mut x, mut y) = (x0, y0);
                     let (mut c_on, mut cx0, mut cy0, mut cx1, mut cy1) = (0i32, 0i32, 0i32, 0i32, 0i32);
@@ -1458,11 +1487,26 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     {
                         return 0;
                     }
+                    // A string de user (rdx) precisa ser copiada para a kstack
+                    // ANTES da troca para o CR3 do kernel no ramo wb: o
+                    // KERNEL_PML4 nao tem o mapeamento USER do chamador. A
+                    // validacao/tamanho sao os mesmos de check_user_cstr(160).
+                    let mut sbuf = [0u8; 161];
+                    if copy_user_cstr(&mut sbuf, (*f).rdx as *const u8) < 0 {
+                        return u64::MAX;
+                    }
                     irongfx_lock();
                     if !wn.is_null() && !(*wn).wb.is_null() {
+                        let saved_cr3 = sched::sched_current_cr3();
+                        if saved_cr3 != 0 {
+                            vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                        }
                         irongfx_winbuf_bind((*wn).wb);
-                        irongfx_draw_string(x0 as u32, y0 as u32, (*f).rdx as *const u8, (*f).r10 as u32, (*f).r8 as u32);
+                        irongfx_draw_string(x0 as u32, y0 as u32, sbuf.as_ptr(), (*f).r10 as u32, (*f).r8 as u32);
                         irongfx_winbuf_unbind();
+                        if saved_cr3 != 0 {
+                            vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                        }
                     } else {
                         let (mut x, mut y) = (x0, y0);
                         let (mut c_on, mut cx0, mut cy0, mut cx1, mut cy1) = (0i32, 0i32, 0i32, 0i32, 0i32);
@@ -1477,7 +1521,7 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                                 irongfx_set_clip(cx0 as u32, cy0 as u32, (cx1 - cx0) as u32, (cy1 - cy0) as u32);
                             }
                         }
-                        irongfx_draw_string(x as u32, y as u32, (*f).rdx as *const u8, (*f).r10 as u32, (*f).r8 as u32);
+                        irongfx_draw_string(x as u32, y as u32, sbuf.as_ptr(), (*f).r10 as u32, (*f).r8 as u32);
                         if !wn.is_null() || c_on != 0 {
                             irongfx_reset_clip();
                         }
@@ -1689,9 +1733,16 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 irongfx_lock();
                 if !wn.is_null() && !(*wn).wb.is_null() {
+                    let saved_cr3 = sched::sched_current_cr3();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                    }
                     irongfx_winbuf_bind((*wn).wb);
                     irongfx_put_pixel(x0 as u32, y0 as u32, (*f).rdx as u32);
                     irongfx_winbuf_unbind();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                    }
                 } else {
                     let (mut x, mut y) = (x0, y0);
                     let (mut c_on, mut cx0, mut cy0, mut cx1, mut cy1) = (0i32, 0i32, 0i32, 0i32, 0i32);
@@ -1718,17 +1769,27 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     return u64::MAX;
                 }
                 // path de user (rdi): valida (USER + NUL <= 127; teto dos
-                // buffers de path do kernel) antes das leituras em basicgfx
-                if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                // buffers de path do kernel) e copia para a kstack ANTES da
+                // troca para o CR3 do kernel no ramo wb (o KERNEL_PML4 nao
+                // tem o mapeamento USER do chamador).
+                let mut pbuf = [0u8; 129];
+                if copy_user_cstr(&mut pbuf, (*f).rdi as *const u8) < 0 {
                     return u64::MAX;
                 }
                 let (mut x, mut y) = ((*f).rsi as i32, (*f).rdx as i32);
                 let wn = win_current();
                 irongfx_lock();
                 let r = if !wn.is_null() && !(*wn).wb.is_null() {
+                    let saved_cr3 = sched::sched_current_cr3();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                    }
                     irongfx_winbuf_bind((*wn).wb);
-                    let r = irongfx_draw_bmp_file((*f).rdi as *const u8, x, y);
+                    let r = irongfx_draw_bmp_file(pbuf.as_ptr(), x, y);
                     irongfx_winbuf_unbind();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                    }
                     r
                 } else {
                     if !wn.is_null() {
@@ -1736,7 +1797,7 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                         y += (*wn).y;
                         irongfx_set_clip((*wn).x as u32, (*wn).y as u32, (*wn).w as u32, (*wn).h as u32);
                     }
-                    let r = irongfx_draw_bmp_file((*f).rdi as *const u8, x, y);
+                    let r = irongfx_draw_bmp_file(pbuf.as_ptr(), x, y);
                     if !wn.is_null() {
                         irongfx_reset_clip();
                     }
