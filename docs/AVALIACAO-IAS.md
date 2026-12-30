@@ -210,6 +210,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Sonda observabilidade rejeições .txe (catálogo) | explore (OpenCode Go / mimo-v2.6-flash) | 4 | 2 | 4 | 7 | **4,3** | Entregou panorama genérico do repo em vez da tabela pedida (validação→log→observável/silencioso em txeexec.rs/syscall.rs); não respondeu à sonda e ainda trocou atribuições de syscalls de rede (103/120). Sem timeout, sem edição. Reteste P com formato estrito antes de qualquer ticket maior. |
 
+| Reteste Mimo: tabela de logs do loader .txe | explore (OpenCode Go / mimo-v2.6-flash) | 9 | 10 | 9 | 10 | **9,5** | Sob escopo estrito entregou a tabela exata: txeexec.rs não tem nenhum print (grep 0) e os 24 motivos de rejeição colapsam no `[KLOG] exec: load fail <path>` do dispatcher; só "formato desconhecido" tem motivo próprio. Recomendação de log mínimo por motivo no padrão existente. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -228,7 +230,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Nvidia / nemotron-3-ultra-550b | 1 | 9,5 | Baixa (amostra 1) |
 | explore | Nvidia / poolside-laguna-xs-2.1 | 1 | 7,1 | Baixa (amostra 1) |
 | explore | OpenCode Go / grok-4.7 | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / mimo-v2.6-flash | 1 | 4,3 | Baixa (amostra 1) — reteste P antes de ticket maior |
+| explore | OpenCode Go / mimo-v2.6-flash | 2 | 6,9 | Baixa (amostra 2) — sondas P com formato explícito; ticket de implementação pequeno em andamento |
 | explore | Nvidia / z-ai-glm-5.3-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
