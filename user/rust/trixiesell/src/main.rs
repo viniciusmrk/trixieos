@@ -439,9 +439,9 @@ unsafe fn publish_dock(n: usize) -> bool {
         if !DIAG_PUB_LOGGED {
             DIAG_PUB_LOGGED = true;
             DIAG_PUB_RC = rc1;
-            wlog(b"[trixiesell] ERRO set_blob rc=");
+            wlog(b"[trixiesell] ERRO set_blob rc=\0");
             wnum(rc1);
-            wlog(b"\n");
+            wlog(b"\n\0");
         }
         return false;
     }
@@ -449,9 +449,9 @@ unsafe fn publish_dock(n: usize) -> bool {
     if rc2 != 0 && !DIAG_PUB_LOGGED {
         DIAG_PUB_LOGGED = true;
         DIAG_PUB_RC = rc2;
-        wlog(b"[trixiesell] ERRO send dock rc=");
+        wlog(b"[trixiesell] ERRO send dock rc=\0");
         wnum(rc2);
-        wlog(b"\n");
+        wlog(b"\n\0");
         return false;
     }
     rc2 == 0
@@ -487,11 +487,11 @@ unsafe fn dock_scan_publish() {
         PREV_N = n;
         PREV_VALID = true;
         // log: "[trixiesell] dock publicado: N apps seq=K"
-        wlog(b"[trixiesell] dock publicado: ");
+        wlog(b"[trixiesell] dock publicado: \0");
         wnum(n as i64);
-        wlog(b" apps seq=");
+        wlog(b" apps seq=\0");
         wnum(DOCK_SEQ as i64);
-        wlog(b"\n");
+        wlog(b"\n\0");
     }
 }
 
@@ -812,7 +812,7 @@ unsafe fn autostart_handoff(idx: i32) {
     if !AUTOSTART_LOADED {
         autostart_load();
         AUTOSTART_LOADED = true;
-        wlog(b"[trixiesell] autostart: cfg carregado (");
+        wlog(b"[trixiesell] autostart: cfg carregado (\0");
         wnum(AUTOSTART_N as i64);
         wlog(b" entradas)\n\0");
     }
@@ -822,7 +822,7 @@ unsafe fn autostart_handoff(idx: i32) {
     }
     if AUTOSTART_IDX >= AUTOSTART_N as usize {
         AUTOSTART_DONE = true;
-        wlog(b"[trixiesell] autostart: fallback txserver ja' lancou ate' idx=");
+        wlog(b"[trixiesell] autostart: fallback txserver ja' lancou ate' idx=\0");
         wnum(tx as i64);
         wlog(b"\n\0");
         return;
@@ -830,7 +830,7 @@ unsafe fn autostart_handoff(idx: i32) {
     if !AUTOSTART_ARMED {
         AUTOSTART_ARMED = true;
         AUTOSTART_NEXT = sc(SC_TICKS, 0, 0, 0, 0, 0, 0) + 30;
-        wlog(b"[trixiesell] autostart: assumido a partir de idx=");
+        wlog(b"[trixiesell] autostart: assumido a partir de idx=\0");
         wnum(AUTOSTART_IDX as i64);
         wlog(b"\n\0");
     }
@@ -888,7 +888,7 @@ unsafe fn autostart_launch(idx: usize) {
         send_cmd(CMD_LAUNCHED, (idx + 1) as i32, 0);
         wlog(b"[trixiesell] autostart: app lancado\n\0");
     } else {
-        wlog(b"[trixiesell] autostart: launch_gui falhou rc=");
+        wlog(b"[trixiesell] autostart: launch_gui falhou rc=\0");
         wnum(rc);
         wlog(b"\n\0");
     }
@@ -934,21 +934,21 @@ pub extern "C" fn _start() -> ! {
             }
             reg_try += 1;
             if reg_try == 1 {
-                wlog(b"[trixiesell] registro falhou (tentativa ");
+                wlog(b"[trixiesell] registro falhou (tentativa \0");
                 wnum(reg_try as i64);
-                wlog(b") rc=");
+                wlog(b") rc=\0");
                 wnum(reg);
-                wlog(b"\n");
+                wlog(b"\n\0");
             }
             sc(SC_SLEEP_MS, reg_sleep, 0, 0, 0, 0, 0);
             reg_sleep = (reg_sleep * 2).min(2000); // backoff exponencial com teto
         }
         if reg_try > 0 {
-            wlog(b"[trixiesell] registro ok apos ");
+            wlog(b"[trixiesell] registro ok apos \0");
             wnum(reg_try as i64);
-            wlog(b" tentativas\n");
+            wlog(b" tentativas\n\0");
         }
-        wlog(b"[trixiesell] shell registrado; IPC com TXServer via syscalls 129-135\n");
+        wlog(b"[trixiesell] shell registrado; IPC com TXServer via syscalls 129-135\n\0");
         // RESTART SAFETY: os statics PERSISTEM quando o kernel ressuscita
         // a task do entry_rip (fix_frame) — sem reset, PREV_VALID=true
         // diria "sem mudancas" e o shell nunca republicaria apos um
@@ -973,7 +973,7 @@ pub extern "C" fn _start() -> ! {
         INPUT_READY = true;
         // Fase 3: o compositor delega os cliques (menu/dock/botoes de
         // janela) — o shell drena o EV_INPUT rapido e decide.
-        wlog(b"[trixiesell] fase 3: hit-tests do desktop ativos (menu/dock/janelas)\n");
+        wlog(b"[trixiesell] fase 3: hit-tests do desktop ativos (menu/dock/janelas)\n\0");
         let mut hello = false;
         let mut last_hb_tick: i64 = sc(SC_TICKS, 0, 0, 0, 0, 0, 0);
         loop {
@@ -996,7 +996,7 @@ pub extern "C" fn _start() -> ! {
                     if ev[0] == EV_HELLO {
                         if !hello {
                             hello = true;
-                            wlog(b"[trixiesell] handshake ok (EV_HELLO do TXServer)\n");
+                            wlog(b"[trixiesell] handshake ok (EV_HELLO do TXServer)\n\0");
                         }
                     } else if ev[0] == EV_INPUT {
                         handle_input(ev[1], ev[2], ev[3], ev[4], ev[5]);
