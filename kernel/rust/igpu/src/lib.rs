@@ -1819,16 +1819,23 @@ fn rcs_init() {
             return;
         }
         RCS_RING_UP = 1;
-        if rcs_self_test() == 0 {
+        let self_ok = rcs_self_test() == 0;
+        if self_ok {
             RCS_OK = 1;
             sl2(b"[KLOG] IGPU: RCS batch OK (secure GGTT + flush store)\n\0");
         } else {
             sl2(b"[KLOG] IGPU: RCS self-test FALHOU (BCS segue)\n\0");
         }
-        if rcs_quad_test() == 0 {
+        let quad_ok = rcs_quad_test() == 0;
+        if quad_ok {
             sl2(b"[KLOG] IGPU: RCS quad OK (textured 64x64)\n\0");
         } else {
             sl2(b"[KLOG] IGPU: RCS quad FALHOU\n\0");
+        }
+        if !self_ok || !quad_ok {
+            // Ring subiu mas nao passou nos testes: rebaixa a flag para
+            // que as caps (rs_igpu_drv_rcs_ready) nao anunciem RCS.
+            RCS_RING_UP = 0;
         }
     }
 }
