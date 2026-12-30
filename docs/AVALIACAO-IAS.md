@@ -202,6 +202,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Sonda help×comandos terminal (catálogo) | explore (Nvidia / z-ai-glm-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | Tabela completa dos 39 comandos: df/free despacham mas fora do help, shutdown/gputeste aliases não documentados, uptime imprime o mesmo de ticks, 17 comandos com guard de espaço caem em "comando nao encontrado" sem argumento. Sem erros. |
 
+| Sonda loader .txe truncado (catálogo) | explore (OpenCode Go / grok-4.7) | 9 | 10 | 9 | 10 | **9,5** | Tabela de vereditos por campo do header e por truncamento (arquivo<128B, corpo cortado, checksum, entry fora do RX, stack/heap abusivos): todos REJEITA LIMPO via gates antes do PML4 ou guarda RAII; dispatcher 0-3B e TXE-truncado sem spawn. Sem análogo do seg_fail do ELF. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -219,6 +221,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 1 | 9,5 | Baixa (amostra 1) |
 | explore | Nvidia / poolside-laguna-xs-2.1 | 1 | 7,1 | Baixa (amostra 1) |
+| explore | OpenCode Go / grok-4.7 | 1 | 9,5 | Baixa (amostra 1) |
 | explore | Nvidia / z-ai-glm-5.3-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
