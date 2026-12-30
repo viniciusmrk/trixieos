@@ -216,6 +216,9 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Conclusão do fix help/guards/uptime do terminal | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Retomou a edição parcial do agente anterior sem duplicar (help/df/free/aliases e 6 guards conferidos no diff); completou os 11 guards bare restantes e separou `uptime` (d/h/min, unidade de 10ms conferida) de `ticks` byte a byte. Entregue em ~1 min do ping, dentro da regra dos 5 min. Sem erros. |
 
+| Sonda mínima TOPBAR_H/DOCK_H (catálogo) | explore (Nvidia / nemotron-3.5-lightning-30b) | 10 | 10 | 10 | 10 | **10,0** | Respondeu sem erro de saldo/token (grátis na prática neste setup): TOPBAR_H=24 e DOCK_H=64 com as 4 citações exatas (serverlogic:21-22, txserver:31-32), conferidas pelo gerente. |
+| Sonda mínima BUILDNUM (catálogo) | explore (Google / gemini-flash-lite-latest) | 10 | 10 | 10 | 10 | **10,0** | Respondeu sem erro de saldo/token (grátis na prática): include de build/buildnum.rs em kmain.rs:30 e TRIXIE_BUILD_NUM em :643, conferidos. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -232,6 +235,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 1 | 9,5 | Baixa (amostra 1) |
+| explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
+| explore | Google / gemini-flash-lite-latest | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Nvidia / poolside-laguna-xs-2.1 | 1 | 7,1 | Baixa (amostra 1) |
 | explore | OpenCode Go / grok-4.7 | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / mimo-v2.6-flash | 2 | 6,9 | Baixa (amostra 2) — sondas P com formato explícito; ticket de implementação pequeno em andamento |
