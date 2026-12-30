@@ -30,7 +30,6 @@ use trixiesell as txsell;
 const SLOT_W: i32 = 60;
 const DOCK_H: i32 = 64;
 const TOPBAR_H: i32 = 24;
-const DOCK_N: usize = 4;
 const DRV_MAX: usize = 4;
 const CUR_W: i32 = 12;
 const CUR_H: i32 = 19;
@@ -95,22 +94,6 @@ unsafe fn sys_ticks() -> i64 { unsafe { sc(18, 0, 0, 0, 0, 0, 0) } }
 unsafe fn sys_wall_seconds() -> i64 { unsafe { sc(79, 0, 0, 0, 0, 0, 0) } }
 unsafe fn sys_vfs_read(path: *const u8, buf: *mut u8, max: usize) -> i64 {
     unsafe { sc(30, path as i64, buf as i64, max as i64, 0, 0, 0) }
-}
-unsafe fn sys_vfs_list(path: *const u8, buf: *mut VfsNode, max: i32) -> i64 {
-    unsafe { sc(32, path as i64, buf as i64, max as i64, 0, 0, 0) }
-}
-unsafe fn sys_vfs_stat(path: *const u8, st: *mut VfsStat) -> i64 {
-    unsafe {
-        let mut sz: u32 = 0;
-        let mut tp: u32 = 0;
-        let r = sc(33, path as i64, &mut sz as *mut u32 as i64, &mut tp as *mut u32 as i64, 0, 0, 0);
-        if r == 0 && !st.is_null() {
-            (*st).inode = 0;
-            (*st).ty = tp as u8;
-            (*st).size = sz;
-        }
-        r
-    }
 }
 unsafe fn sys_blk_list(o: *mut BlkInfo, max: i32) -> i64 {
     unsafe { sc(77, o as i64, max as i64, 0, 0, 0, 0) }
@@ -202,21 +185,6 @@ struct BlkInfo {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct VfsNode {
-    name: [u8; 64],
-    inode: u32,
-    ty: u8,
-    size: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VfsStat {
-    inode: u32,
-    ty: u8,
-    size: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct WinInfo {
     tid: i32,
     x: i32,
@@ -241,7 +209,6 @@ const ZERO_WIN: WinInfo = WinInfo {
     tid: 0, x: 0, y: 0, w: 0, h: 0, wx: 0, wy: 0, ww: 0, wh: 0,
     title: [0; 48], minimized: 0, dirty: 0, maximized: 0, fullscreen: 0, rx: 0, ry: 0, rw: 0, rh: 0,
 };
-const ZERO_NODE: VfsNode = VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 };
 const ZERO_BLK: BlkInfo = BlkInfo { name: [0; 16], sectors: 0, sector_size: 0, removable: 0, online: 0, pad: 0 };
 
 // ---------- estado global (como os static do C) ----------
@@ -263,28 +230,6 @@ struct DockApp {
     icon: [u8; 128],
 }
 const ZERO_DOCKAPP: DockApp = DockApp { path: [0; 128], title: [0; 48], icon: [0; 128] };
-const fn dockapp(path: &[u8], title: &[u8], icon: &[u8]) -> DockApp {
-    let mut d = ZERO_DOCKAPP;
-    let mut i = 0usize;
-    while i < path.len() && i < d.path.len() - 1 {
-        d.path[i] = path[i];
-        i += 1;
-    }
-    d.path[i] = 0;
-    let mut i = 0usize;
-    while i < title.len() && i < d.title.len() - 1 {
-        d.title[i] = title[i];
-        i += 1;
-    }
-    d.title[i] = 0;
-    let mut i = 0usize;
-    while i < icon.len() && i < d.icon.len() - 1 {
-        d.icon[i] = icon[i];
-        i += 1;
-    }
-    d.icon[i] = 0;
-    d
-}
 static mut DYN: [DockApp; 10] = [ZERO_DOCKAPP; 10];
 static mut DYN_N: i32 = 0;
 /* Fase 2 da migracao TrixieSell: dock publishado pelo shell via
@@ -581,14 +526,6 @@ fn query_net_status() -> (bool, bool) {
 
 fn fmt_clock_str(out: &mut [u8; 6], sec: u32) {
     srvlogic::rs_srv_fmt_clock(sec, out.as_mut_ptr());
-}
-
-// ---------- dock ----------
-
-fn manifest_get(buf: &[u8], key: &[u8], out: &mut [u8]) {
-    unsafe {
-        srvlogic::rs_srv_manifest_get(buf.as_ptr(), key.as_ptr(), out.as_mut_ptr(), out.len() as i32);
-    }
 }
 
 // ---------- autostart (apps que abrem sozinhos ao iniciar) ----------

@@ -208,16 +208,16 @@ ver "Lacunas conhecidas").
 ## Lacunas conhecidas (auditoria DWM, pré-cutover)
 
 Achados da auditoria doc×código ainda **abertos** (os fixes R1/D10 já
-entraram — ver Fase 4):
+entraram — ver Fase 4; R2/R4 resolvidos abaixo, com commits):
 
-- **Janela morta ~5s (grace × delegado)**: o compositor marca
-  `SHELL_DELEGATED = true` no primeiro `CMD_DOCK_SET` (precoque no
-  startup), mas o shell descarta EV_INPUT nos primeiros 5s após o
-  registro — nesse intervalo os cliques não são decididos por ninguém
-  (o ramo local está gated). Bug ALTO aberto; forma de fechar a decidir.
-- **Overflow de EV_INPUT sem log**: anel de eventos cheio → 134 retorna
-  -1 e o txserver descarta sem registrar (o anel de cmd tem o heartbeat
-  como rede de segurança; o de eventos, não).
+- **Janela morta ~5s (grace × delegado)** — RESOLVIDA (R2, commit
+  `9816d12`): o shell agora liga `INPUT_READY` imediatamente após o
+  `CMD_DOCK_SET` (fim do grace), então o intervalo de startup em que os
+  cliques não eram decididos por ninguém (ramo local gated + shell
+  descartando EV_INPUT) deixou de existir.
+- **Overflow de EV_INPUT sem log** — RESOLVIDA (R4, commit `39aedb2`):
+  `shell_push_ev` no txserver conta todas as falhas do anel (ret -1) e
+  loga com throttle (~1 linha a cada 500 ticks; a 1ª falha sai na hora).
 - **EV_WINS/EV_TICK sem consumo visual**: estado coletado no shell mas
   sem rendering próprio (etapa 4.2 "vazia funcionalmente" — topbar/
   dock/relogio seguem desenhados no compositor).
