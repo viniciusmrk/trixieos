@@ -1435,7 +1435,10 @@ pub extern "C" fn _start() -> ! {
                         handled = true;
                         last_mx = -999;
                     }
-                } else if menu_open {
+                } else if menu_open && !SHELL_DELEGATED {
+                    /* Fase 3: item do menu iniciar decidido pelo shell
+                     * (CMD_LAUNCH ou reboot/shutdown); fallback local
+                     * so' quando nao delegado. */
                     let mi = srvlogic::rs_srv_menu_item(mx, my, DYN_N);
                     if mi >= 0 {
                         if mi < DYN_N {
