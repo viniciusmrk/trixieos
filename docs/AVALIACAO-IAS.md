@@ -101,6 +101,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | RO-TEXT .text/.rodata/.got read-only | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Split de huge pages em 4K só nas faixas protegidas + `CR0.WP` por CPU (BSP antes do SMP, APs na entrada), `.got` isolada em página própria no linker, clones herdam RO; conflito de relocação `.drv` investigado (região separada 0x2000000). Runtime pendente do QEMU do gerente. Sem erros. |
 
+| Doc FORMATO-TXE.md (desenho v1) | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 10 | 10 | **9,7** | Transcrição fiel do desenho aceito em doc navegável (header, loader, pipeline, migração, aposentadoria, T1–T5); adaptações declaradas (teto VA unificado 240MiB, correções aritméticas de PD/stack, tratamento de falha em bloco no helper). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -118,7 +120,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 3 | 10,0 | Média (amostra 3) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 9 | 9,7 | Média (amostra 9) |
+| general | OpenCode Go / kimi-k3.2-flash | 10 | 9,7 | Média (amostra 10) |
 | explore | OpenCode Go / kimi-k3.2-flash | 2 | 10,0 | Média (amostra 2) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
