@@ -22,6 +22,7 @@ mod srvlogic {
 }
 mod cursor_bitmap;
 use cursor_bitmap::CURSOR_COV;
+mod bmpcache;
 
 use trixie_irongfx::{FxOp, FxQueue, FxRect, FxSurface};
 use trixiesell as txsell;
@@ -1710,10 +1711,16 @@ pub extern "C" fn _start() -> ! {
                 prewarmed = true;
                 if WALL_OK != 0 {
                     trixie_irongfx::fx_warm_bmp(THEME_WALLPAPER.as_ptr(), w_scr, h_scr);
+                    /* cache do txserver: decodifica 1x por asset (o
+                     * wallpaper e' o maior: 1366x768 — sem cache, cada
+                     * frame o releria/redecodificaria). */
+                    bmpcache::bmp_prewarm(THEME_WALLPAPER.as_ptr());
                 }
                 if THEME_BAR != 0 {
                     trixie_irongfx::fx_warm_bmp(THEME_TOPBAR.as_ptr(), w_scr, TOPBAR_H);
                     trixie_irongfx::fx_warm_bmp(THEME_DOCK.as_ptr(), dock_w + 2, DOCK_H + 2);
+                    bmpcache::bmp_prewarm(THEME_TOPBAR.as_ptr());
+                    bmpcache::bmp_prewarm(THEME_DOCK.as_ptr());
                 }
                 if THEME_OK != 0 {
                     trixie_irongfx::fx_warm_bmp(THEME_WINBG_A.as_ptr(), 902, 622);
@@ -1724,10 +1731,15 @@ pub extern "C" fn _start() -> ! {
                     trixie_irongfx::fx_warm_bmp(THEME_WINBG_I.as_ptr(), 342, 482);
                     trixie_irongfx::fx_warm_bmp(THEME_TITLE_A.as_ptr(), 340, 34);
                     trixie_irongfx::fx_warm_bmp(THEME_TITLE_I.as_ptr(), 340, 34);
+                    bmpcache::bmp_prewarm(THEME_WINBG_A.as_ptr());
+                    bmpcache::bmp_prewarm(THEME_WINBG_I.as_ptr());
+                    bmpcache::bmp_prewarm(THEME_TITLE_A.as_ptr());
+                    bmpcache::bmp_prewarm(THEME_TITLE_I.as_ptr());
                 }
                 for i in 0..DYN_N as usize {
                     if DYN[i].icon[0] != 0 {
                         trixie_irongfx::fx_warm_bmp(DYN[i].icon.as_ptr(), 44, 44);
+                        bmpcache::bmp_prewarm(DYN[i].icon.as_ptr());
                     }
                 }
             }
@@ -2233,7 +2245,13 @@ pub extern "C" fn _start() -> ! {
                         if DYN[i].icon[0] != 0 {
                             let path = DYN[i].icon.as_ptr();
                             unsafe {
-                                trixie_irongfx::fx_draw_bmp_scaled(&mut desk, path, ix, iy, new_w, new_h, 10);
+                                /* Cache por caminho (bmpcache): o icone e'
+                                 * decodificado 1x; os frames seguintes (com
+                                 * magnificacao mudando o tamanho) blitam os
+                                 * pixels do cache. Fallback interno para
+                                 * fx_draw_bmp_scaled quando o cache nao se
+                                 * aplica (superficie de kernel/GPU/erro). */
+                                bmpcache::bmp_draw(&mut desk, path, ix, iy, new_w, new_h, 10);
                             }
                         } else {
                             txsell::draw_app_icon(&mut desk, i as i32, ix, iy, hov, DYN[i].icon.as_ptr(), DYN[i].icon[0] != 0);

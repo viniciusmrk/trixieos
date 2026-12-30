@@ -207,7 +207,7 @@ const FX_ARENA_VA: u64 = 0x1000_0000;
 const FX_ARENA_PAGES: u64 = 16384;
 const FX_QUEUE_MAX: usize = 8;
 
-fn clflush_range(p: *const u8, len: usize) {
+fn clflush_range_nofence(p: *const u8, len: usize) {
     unsafe {
         let mut a = (p as u64) & !63u64;
         let e = (p as u64) + len as u64;
@@ -215,8 +215,15 @@ fn clflush_range(p: *const u8, len: usize) {
             core::arch::asm!("clflush [{a}]", a = in(reg) a, options(nostack));
             a += 64;
         }
-        core::arch::asm!("sfence", options(nostack));
     }
+}
+#[inline(always)]
+fn sfence_once() {
+    unsafe { core::arch::asm!("sfence", options(nostack)); }
+}
+fn clflush_range(p: *const u8, len: usize) {
+    clflush_range_nofence(p, len);
+    sfence_once();
 }
 
 // ---------- fachada de desenho/presente/fila ----------
@@ -618,12 +625,15 @@ pub extern "C" fn rs_irongfx_winbuf_flush_rect(wb: *mut Winbuf, x: i32, y: i32, 
                 // sem esta copia o fallback de present lia buffer zerado
                 // (conteudo dos apps sumia, HW #1063+).
                 core::ptr::copy_nonoverlapping(b.buf.add(off), b.display_buf.add(off), (w as usize) * 4);
-                clflush_range(b.display_buf.add(off), (w as usize) * 4);
+                // Flush adiado em lote: 1 sfence por retangulo (nao por linha).
+                clflush_range_nofence(b.display_buf.add(off), (w as usize) * 4);
             } else {
-                clflush_range(b.buf.add(off), (w as usize) * 4);
+                clflush_range_nofence(b.buf.add(off), (w as usize) * 4);
             }
             r += 1;
         }
+        // Ponto de flush explicito do retangulo (agrupa linhas).
+        sfence_once();
     }
 }
 
@@ -1858,13 +1868,15 @@ fn winbuf_blit_gpu(wb: *mut Winbuf, x: i32, y: i32) -> i32 {
         // Flush do retangulo ANTES do BCS: a GPU le o winbuf pela GGTT
         // e escritas WB da CPU podem nao ter descido (o #1031 era
         // estavel porque o blit era CPU, sempre coerente). Custo
-        // proporcional ao retangulo copiado.
+        // proporcional ao retangulo copiado. Um sfence por retangulo
+        // (nao por linha) reduz overhead síncrono em sequências.
         for row in 0..ih {
-            clflush_range(
+            clflush_range_nofence(
                 sbuf.add(((sy + row) as u64 * (*wb).pitch as u64) as usize + (sx as u64 * BPPB as u64) as usize),
                 (iw * BPPB as i32) as usize,
             );
         }
+        sfence_once();
         if irongfx_begin() != 0 {
             gpu_win_cpu_incr();
             return 0;
@@ -2194,8 +2206,10 @@ fn present_rect_copy(x0: u32, y0: u32, x1: u32, y1: u32) {
             // descer a DRAM antes do scanout ler (so' apareciam
             // boot text/botoes evacuados por eviction). Flush por
             // linha copia o damage exato p/ a memoria escaneada.
-            clflush_range(dst, bytes as usize);
+            // sfence agrupado por retangulo (menos overhead síncrono).
+            clflush_range_nofence(dst, bytes as usize);
         }
+        sfence_once();
     }
 }
 fn dmg_get(i: i32, out: *mut u32) {
@@ -2267,12 +2281,14 @@ fn present_locked() {
                 if x1 > basicgfx_width() { x1 = basicgfx_width(); }
                 if y1 > basicgfx_height() { y1 = basicgfx_height(); }
                 if x0 < x1 && y0 < y1 {
+                    // Um sfence por retangulo de damage (nao por linha).
                     for yy in y0..y1 {
-                        clflush_range(
+                        clflush_range_nofence(
                             back_ptr().add((yy as u64 * basicgfx_back_pitch() as u64) as usize + (x0 as u64 * 4) as usize),
                             ((x1 - x0) * 4) as usize,
                         );
                     }
+                    sfence_once();
                 }
             }
         }
