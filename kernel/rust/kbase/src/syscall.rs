@@ -2807,7 +2807,14 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     return 0;
                 }
                 irongfx_lock();
+                let saved_cr3 = sched::sched_current_cr3();
+                if saved_cr3 != 0 {
+                    vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                }
                 irongfx_winbuf_flush_rect(wb, x, y, w, h);
+                if saved_cr3 != 0 {
+                    vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                }
                 irongfx_winbuf_mark_dirty(wb);
                 irongfx_unlock();
                 gfx_damage_bump();
@@ -2894,7 +2901,14 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 irongfx_lock();
                 if !swb.is_null() {
+                    let saved_cr3 = sched::sched_current_cr3();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                    }
                     irongfx_winbuf_flush_rect(swb, d.sx, d.sy, w, h);
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                    }
                 }
                 let rc = irongfx_copy_rect(dgg, dp, d.dx, d.dy, sgg, sp, d.sx, d.sy, w, h);
                 if rc == 0 {
@@ -3673,7 +3687,17 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     let op = &*ops.add(i);
                     if (op.op == FX_OP_COPY || op.op == FX_OP_PRESENT || op.op == FX_OP_DRAW_QUAD) && skip.add(i).read() == 0 {
                         if !(*rs.add(i)).wb.is_null() {
+                            // Troca/restaura por item: o flush_rect toca os
+                            // buffers do wb (so' no KERNEL_PML4) e o ramo `va`
+                            // abaixo clflusha VA de user no CR3 do chamador.
+                            let saved_cr3 = sched::sched_current_cr3();
+                            if saved_cr3 != 0 {
+                                vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                            }
                             irongfx_winbuf_flush_rect((*rs.add(i)).wb, op.sx, op.sy, op.w, op.h);
+                            if saved_cr3 != 0 {
+                                vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                            }
                         } else if (*rs.add(i)).va != 0 {
                             let sbuf = (*rs.add(i)).va as *const u8;
                             for r in 0..op.h {
