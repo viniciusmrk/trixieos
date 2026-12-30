@@ -59,6 +59,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | PANIC-NT1 Bugcheck estruturado (fase 1) | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | `bugcheck(stop,p1-p4,msg)` único: stop codes nomeados, serial nolock + tela VGA texto, sem heap/locks/console; `panic_handler` usa PanicInfo (file/line/msg &str; formatados sem expansão — declarado). Resistência: nada de reboot automático (decisão registrada). Sem erros no build. |
 
+| Auditoria execução de aplicativos | explore (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 10 | 10 | **10,0** | Mapa clique→syscall47→elfexec→spawn completo com arquivo:linha; resolveu o cruzamento do #UD (`initial_rip=0` é booleano mal rotulado, entry=0x1003CD0 correto; rip 0x11F257 é meio de instrução em shell_ring_push/syscall130) e gerou fila P0/P1/P2 priorizada (ponteiros user sem touch, panic userspace em spin, zumbis sem reap). Transparente sobre prompt truncado. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -76,6 +78,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 3 | 9,8 | Média (amostra 3) |
+| explore | OpenCode Go / kimi-k3.2-flash | 1 | 10,0 | Baixa (amostra 1) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
 
