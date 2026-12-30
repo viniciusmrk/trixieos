@@ -137,6 +137,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Frente C heap kernel + loader Web | explore (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 10 | 10 | **10,0** | Mecanismo do flood provado (magic do 1º bloco em PA 0x4000000, re-deteccao por kmalloc sem rate-limit) + assinatura de flakiness (coalesce viu limpo entre corrupções = frame com dois donos ou shootdown assíncrono); colisão tripla de 0x4000000 quantificada; H1 alias identidade/H2 COW silencioso/H3 double-free no reap com escritores nomeados e instrumentacao decisiva em 1 boot. Sem erros. |
 
+| JS-T1 Scripts externos (&lt;script src&gt;) | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 9 | 10 | **9,5** | Parser de atributos próprio (não casa data-src), fetch com redirects 3 hops/2xx-only, tetos 8 scripts e 64KiB justificados pelo MAX_SRC do engine, mesma instância Js em ordem do documento, inline inalterado; quirks do parse_url herdados declarados. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
