@@ -63,6 +63,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | P0-B Panic userspace exit(101) | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 9 | 10 | **9,5** | Handlers de irongfx/trixiesell logam + syscall 0(101) com `pause` só como fallback; helpers locais por crate corretos, link do txserver conferido sem E0152. Efeito colateral declarado: panic Rust no txserver agora encerra o processo (vs spin eterno) — aceitável; respawn é P1-B. Sem erros. |
 
+| Diagnóstico panic #UD do shell | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Mapeou 0x11F257 byte a byte no ELF da imagem do incidente (meio de `and $0x3f` no braço 130; tabela de dispatch não tinha esse alvo), explicou campo a campo o guard, ordenou hipóteses (texto/tabela graváveis RWX vs frame) com o que as confirma/refutaria, e achou os literais wlog sem NUL que falsificavam o log. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -78,6 +80,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 4 | 9,3 | Média (amostra 4) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 4 | 9,7 | Média (amostra 4) |
 | explore | OpenCode Go / kimi-k3.2-flash | 1 | 10,0 | Baixa (amostra 1) |
