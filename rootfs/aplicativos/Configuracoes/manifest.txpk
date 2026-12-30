@@ -1,5 +1,5 @@
 name=Configuracoes
 version=1.0
-exec=bin/configuracoes
+exec=bin/configuracoes.txe
 icon=/system/icons/configuracoes.bmp
 author=TrixieOS

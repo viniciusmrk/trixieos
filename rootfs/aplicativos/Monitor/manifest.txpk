@@ -1,5 +1,5 @@
 name=Monitor
 version=1.0
-exec=bin/monitor
+exec=bin/monitor.txe
 icon=/system/icons/monitor.bmp
 author=TrixieOS

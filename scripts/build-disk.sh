@@ -70,12 +70,12 @@ build_app_rs arquivos arquivos "$STAGE/aplicativos/Arquivos/bin/arquivos.txe" GU
 build_app_rs calculadora calculadora "$STAGE/aplicativos/Calculadora/bin/calculadora.txe" GUI 338 445 Calculadora
 build_app_rs editor editor "$STAGE/aplicativos/Bloco de Notas/bin/editor.txe" GUI 0 0 "Bloco de Notas"
 build_app_rs terminal terminal "$STAGE/aplicativos/Terminal/bin/terminal"
-build_app_rs monitor monitor "$STAGE/aplicativos/Monitor/bin/monitor"
+build_app_rs monitor monitor "$STAGE/aplicativos/Monitor/bin/monitor.txe" GUI 0 0 Monitor
 build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador.txe" GUI 0 0 Instalador
 # Pacote de exemplo p/ testar o Instalador (TXPK da Calculadora)
 python3 scripts/mk-txpk.py "$STAGE/usuario/exemplo.txpk" "$STAGE/aplicativos/Calculadora/bin/calculadora.txe" calculadora.txe || echo "aviso: exemplo.txpk nao gerado"
-build_app_rs configuracoes configuracoes "$STAGE/aplicativos/Configuracoes/bin/configuracoes"
-build_app_rs player player "$STAGE/aplicativos/Player/bin/player"
+build_app_rs configuracoes configuracoes "$STAGE/aplicativos/Configuracoes/bin/configuracoes.txe" GUI 0 0 Configuracoes
+build_app_rs player player "$STAGE/aplicativos/Player/bin/player.txe" GUI 0 0 Player
 # TXServer (compositor): binario completo em Rust (user/rust/txserver).
 mkdir -p "$STAGE/system/txserver/bin"
 (cd user/rust/txserver && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \

@@ -1,5 +1,5 @@
 name=Player
 version=1.0
-exec=bin/player
+exec=bin/player.txe
 icon=/system/icons/player.bmp
 author=TrixieOS
