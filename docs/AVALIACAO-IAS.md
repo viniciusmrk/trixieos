@@ -151,8 +151,12 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Remoção JS falso (dom_stub etc.) | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | dom_stub extinto (grep zero): consultas devolvem Null/ausência honesta, elemento = objeto vazio real com alvo só na tabela lateral, navigator/screen/performance removidos, new Object real, alert/console.*→serial e localStorage remove/clear reais. Decisões declaradas (body não-null p/ registro de eventos; window.* via registro direto). Suites host H1-H12 + originais verdes. Sem erros. |
 
-Erros de processo (não são do agente): QEMU do gerente em paralelo com o
+| DIAG-HEAP instrumentação heap/PMM/VMM | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | Classificador de bloco corrupto (zeros/slab/ascii/data) + rate-limit 1/100 com contagem, log de double-free no PMM, alloc na faixa do heap, fallthrough COW no VMM e cópia identidade no elfexec; sem mudar política de alocação. Baseline de warnings conferida via stash. Sem erros. |
+
+Erros de produto (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
+
+| Desenho upgrade engine JS (T0–T12) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Fatos estruturais verificados (sem AST/escopo/this, ||/&amp;&amp; ansiosos, src sobrescrito entre scripts), tabela feature×impacto×risco, ordem em lanes (T3/T4 ∥ T1/T2 → T5 intern → T6 frames → T7–T11) e decisão MAX_SRC em estágios via ScriptStore (streaming incompatível com rewind). Não-fazer justificado (JIT/Proxy/BigInt/RegExp completa). Sem erros. |
 
 ## Por agente/servidor (agregado)
 
@@ -167,7 +171,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 10 | 9,4 | Média (amostra 10) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 8 | 10,0 | Média (amostra 8) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 9 | 10,0 | Média (amostra 9) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 14 | 9,7 | Média (amostra 14) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
