@@ -87,17 +87,17 @@ struct BmpEnt {
 
 const ZERO_ENT: BmpEnt = BmpEnt { path: [0; PATH_MAX], w: 0, h: 0, rgba: core::ptr::null_mut(), tier: 0 };
 
-static mut CACHE: [BmpEnt; SLOT_N[0] + SLOT_N[1] + SLOT_N[2] + SLOT_N[3]] = [ZERO_ENT; 18];
+static mut CACHE: [BmpEnt; CACHE_N] = [ZERO_ENT; CACHE_N];
 /// Proximo slot a usar em cada turma (round-robin = "cache cheio" e'
 /// eviction, nunca bloqueio).
 static mut TIER_NEXT: [usize; T_N] = [0; T_N];
 
-static mut POOL_A: [[u8; 32 * 1024]; 8] = [[0; 32 * 1024]; 8];
-static mut POOL_B: [[u8; 256 * 1024]; 6] = [[0; 256 * 1024]; 6];
-static mut POOL_C: [[u8; 1_310_720]; 3] = [[0; 1_310_720]; 3];
-static mut POOL_D: [[u8; 4_259_840]; 1] = [[0; 4_259_840]; 1];
+static mut POOL_A: [[u8; 32 * 1024]; SLOT_N[0]] = [[0; 32 * 1024]; SLOT_N[0]];
+static mut POOL_B: [[u8; 262_144]; SLOT_N[1]] = [[0; 262_144]; SLOT_N[1]];
+static mut POOL_C: [[u8; 1_310_720]; SLOT_N[2]] = [[0; 1_310_720]; SLOT_N[2]];
+static mut POOL_D: [[u8; LOAD_MAX]; SLOT_N[3]] = [[0; LOAD_MAX]; SLOT_N[3]];
 /// Buffer de leitura do arquivo (wallpaper.bmp ~4.2 MB).
-static mut LOADBUF: [u8; 4_259_840] = [0; 4_259_840];
+static mut LOADBUF: [u8; LOAD_MAX] = [0; LOAD_MAX];
 
 /// indice linear da entrada (turma, slot) no CACHE[]
 fn ent_idx(tier: usize, slot: usize) -> usize {
@@ -114,7 +114,8 @@ fn pool_ptr(tier: usize, slot: usize) -> *mut u8 {
             T_A => POOL_A[slot].as_mut_ptr(),
             T_B => POOL_B[slot].as_mut_ptr(),
             T_C => POOL_C[slot].as_mut_ptr(),
-            _ => POOL_D[slot].as_mut_ptr(),
+            T_D => POOL_D[slot].as_mut_ptr(),
+            _ => core::ptr::null_mut(),
         }
     }
 }
@@ -160,7 +161,7 @@ fn rd_i32le(p: *const u8, off: usize) -> i32 {
 /// bmp_cache_idx do irongfx).
 fn cache_find(path: *const u8, plen: usize) -> Option<usize> {
     unsafe {
-        for i in 0..CACHE.len() {
+        for i in 0..CACHE_N {
             let e = &CACHE[i];
             if e.rgba.is_null() {
                 continue;
@@ -203,7 +204,7 @@ fn tier_for(px4: usize) -> Option<usize> {
 unsafe fn bmp_load(path: *const u8, plen: usize) -> Option<usize> {
     unsafe {
         let buf = core::ptr::addr_of_mut!(LOADBUF) as *mut u8;
-        let rd = sys_vfs_read(path, buf, LOADBUF.len());
+        let rd = sys_vfs_read(path, buf, LOAD_MAX);
         if rd < 54 {
             return None;
         }
@@ -216,7 +217,7 @@ unsafe fn bmp_load(path: *const u8, plen: usize) -> Option<usize> {
         if dib < 40 || data_off >= rd {
             return None;
         }
-        let mut bw = rd_i32le(buf, 18);
+        let bw = rd_i32le(buf, 18);
         let mut bh = rd_i32le(buf, 22);
         let bpp = rd_u16le(buf, 28) as usize;
         let comp = rd_u32le(buf, 30);
@@ -325,9 +326,7 @@ fn bmp_get(path: *const u8) -> Option<(*mut u8, i32, i32)> {
 /// Preenche o cache com um asset (prewarm no boot). Falha e' silenciosa:
 /// o desenho cai no caminho direto.
 pub unsafe fn bmp_prewarm(path: *const u8) {
-    unsafe {
-        let _ = bmp_get(path);
-    }
+    let _ = bmp_get(path);
 }
 
 // ---------- blit (replica o caminho mapeado de fx_draw_bmp_scaled) ----------
