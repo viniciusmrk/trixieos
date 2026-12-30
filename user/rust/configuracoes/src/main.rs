@@ -501,6 +501,7 @@ fn fill_cpu_model(out: &mut [u8; 64]) {
 // ---------- bootlog ----------
 struct LogInfo {
     build: [u8; 24],
+    build_pos: u64,
     scr_w: i32,
     scr_h: i32,
     scr_pitch: i32,
@@ -550,19 +551,28 @@ fn parse_uint_at(buf: &[u8], n: i32, pos_in: i32) -> i32 {
         -1
     }
 }
-fn scan_log_chunk(info: &mut LogInfo, buf: &[u8], n: i32) {
-    if info.build[0] == 0 {
-        let bi = find_sub(buf, n, b"BUILD #\0");
-        if bi >= 0 {
-            let mut p = bi + 7;
-            let mut j = 0usize;
-            while p < n && buf[p as usize].is_ascii_digit() && j < 20 {
-                info.build[j] = buf[p as usize];
-                j += 1;
-                p += 1;
-            }
-            info.build[j] = 0;
+fn scan_log_chunk(info: &mut LogInfo, buf: &[u8], n: i32, base: u64) {
+    let mut i = 0i32;
+    while i < n {
+        let r = find_sub(&buf[i as usize..], n - i, b"BUILD #\0");
+        if r < 0 {
+            break;
         }
+        let bi = i + r;
+        let abs = base + bi as u64;
+        let mut p = bi + 7;
+        let mut tmp = [0u8; 24];
+        let mut j = 0usize;
+        while p < n && buf[p as usize].is_ascii_digit() && j < 20 {
+            tmp[j] = buf[p as usize];
+            j += 1;
+            p += 1;
+        }
+        if j > 0 && (info.build[0] == 0 || abs >= info.build_pos) {
+            info.build = tmp;
+            info.build_pos = abs;
+        }
+        i = bi + 1;
     }
     if info.scr_w <= 0 {
         let fi = find_sub(buf, n, b"FB masks\0");
@@ -601,15 +611,13 @@ fn parse_bootlog(info: &mut LogInfo) {
             }
             let n = (n as usize).min(8191) as i32;
             buf[n as usize] = 0;
-            scan_log_chunk(info, &buf, n);
-            if info.build[0] != 0 && info.scr_w > 0 && info.cpus > 0 {
-                return;
-            }
+            scan_log_chunk(info, &buf, n, off);
             if n < 8191 {
                 break;
             }
             off += 4096;
         }
+        info.build_pos = 0;
         let mut off = 0u64;
         while off < 128 * 1024 {
             let n = sys_bootlog_read(&mut buf[..8191], off);
@@ -618,10 +626,7 @@ fn parse_bootlog(info: &mut LogInfo) {
             }
             let n = (n as usize).min(8191) as i32;
             buf[n as usize] = 0;
-            scan_log_chunk(info, &buf, n);
-            if info.build[0] != 0 && info.scr_w > 0 && info.cpus > 0 {
-                return;
-            }
+            scan_log_chunk(info, &buf, n, off);
             if n < 8191 {
                 break;
             }
@@ -1050,7 +1055,7 @@ fn app_main(_args: &[&str]) -> ! {
         if sys_fx_caps_query(&mut caps) == 0 {
             gfx_engines = caps.engines;
         }
-        let mut info = LogInfo { build: [0; 24], scr_w: 0, scr_h: 0, scr_pitch: 0, cpus: 0 };
+        let mut info = LogInfo { build: [0; 24], build_pos: 0, scr_w: 0, scr_h: 0, scr_pitch: 0, cpus: 0 };
         parse_bootlog(&mut info);
         let mut dock_rows = [ZERO_ROW; 16];
         let mut dock_n = scan_dock_apps(&mut dock_rows);
