@@ -37,6 +37,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 | #5-R1 Gate !SHELL_DELEGATED no menu Iniciar | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | Gate de 1 linha espelhando os fallbacks vizinhos, fallback local byte-idêntico, build limpo; sincronia do fechamento de menu verificada nos dois lados. Assertividade −1: deixou 2 observações fora de escopo (fall-through D10, vizinho de topbar) — reportadas, virou ticket D10. Sem erros. |
 | #5-E0 Spec UHCI recuperada | general (Nvidia / qwen4-35b-a3b) | 9 | 10 | 10 | 10 | **9,7** | Provou que a rev. 1.2 pedida não existe publicamente (histórico da própria spec + LitCenter + patentes) e entregou a 1.1 íntegra (PDF 47p, sha256 conferido pelo gerente em 2 fontes byte-idênticas) + REF de 539 linhas citado por seção. Qualidade −1: o gerente conferiu sha/origem/trechos, não cada bit do REF vs PDF. Sem erros. |
 
+| #13 Terminal prompt/histórico/edição | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 9 | 9 | 10 | **9,2** | Auditoria completa provou que histórico ↑/↓, Home/End, prompt com cwd, scroll e comandos já existiam; implementou só o que faltava (Ctrl+U limpa linha, reposiciona histórico), com caminho de teclado conferido kernel→txserver→terminal. Sem QEMU por regra (validação runtime pendente do gerente). Sem erros. Substituiu o Kimi/Nvidia após timeout. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -50,7 +52,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 | 8,9 | Baixa (amostra 2) |
-| general | OpenCode Go / deepseek-v4.1-flash | 1 | 9,5 | Baixa (amostra 1) |
+| general | OpenCode Go / deepseek-v4.1-flash | 2 | 9,4 | Média (amostra 2) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 1 | 9,7 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 1 | 9,8 | Baixa (amostra 1) |
