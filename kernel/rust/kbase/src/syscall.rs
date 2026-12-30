@@ -1124,9 +1124,26 @@ struct NetDevInfo {
     pad: [u8; 2],
 }
 
+/// NT2c: nr da syscall em andamento, gravado na ENTRADA de
+/// syscall_handler_c (antes do match em (*f).rax). Sem locks/heap
+/// (AtomicI32, Relaxed): pode ser lido pelo handler de exceção no
+/// caminho badframe (idt.rs) com a CPU em estado quebrado.
+/// NÃO há ponto único de saída: o handler tem retornos espalhados
+/// (vários `return u64::MAX` nos braços do match), então o valor
+/// NÃO é limpo na saída — gravar em cada braço espalharia a
+/// instrumentação. Semântica para diagnóstico: numa exceção
+/// assíncrona (ex.: badframe kill no 1º quantum), o valor lido é o
+/// nr da syscall que estava em execução quando a exceção ocorreu —
+/// que é o que importa aqui. Fora de exceção, após completar uma
+/// syscall o valor permanece o da última syscall chamada (ou -1
+/// desde o boot se nenhuma rodou ainda). Negativo = nenhuma.
+pub static SYSCALL_IN_FLIGHT: AtomicI32 = AtomicI32::new(-1);
+
 #[no_mangle]
 pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
     unsafe {
+        // NT2c: registra o nr ANTES do dispatch (match em (*f).rax).
+        SYSCALL_IN_FLIGHT.store((*f).rax as i32, Ordering::Relaxed);
         match (*f).rax {
             0 => {
                 let code = (*f).rdi as i32;

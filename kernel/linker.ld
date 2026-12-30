@@ -45,8 +45,10 @@ SECTIONS
 
     .bss ALIGN(4K) :
     {
+        _sbss = .;   /* NT2c: inicio da .bss (flag rip_in_bss no diag de badframe) */
         *(COMMON)
         *(.bss .bss.*)
+        _ebss = .;
     }
 
     _kernel_end = .;

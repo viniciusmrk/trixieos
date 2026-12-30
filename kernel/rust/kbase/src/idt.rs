@@ -345,29 +345,7 @@ fn dump_kernel_exception_diag(f: *mut InterruptFrame, int_no: u64, rip: u64, cs:
     );
 
     serial::write_nolock_cstr(b"[KLOG] kexc: bytes[rip-8..rip+16]=\0".as_ptr());
-    if rip < 8 || rip > u64::MAX - 16 {
-        serial::write_nolock_cstr(b"UNAVAILABLE(addr_wrap)\0".as_ptr());
-    } else {
-        let start = rip - 8;
-        let end_excl = rip + 16;
-        if !kaddr_present(start, cr3) || !kaddr_present(end_excl - 1, cr3) {
-            serial::write_nolock_cstr(b"UNMAPPED start=\0".as_ptr());
-            serial_hex64(start);
-            serial::write_nolock_cstr(b" end=\0".as_ptr());
-            serial_hex64(end_excl);
-        } else {
-            let mut i = 0u64;
-            while i < 24 {
-                if i != 0 {
-                    serial::write_nolock_cstr(b" \0".as_ptr());
-                }
-                let b = unsafe { core::ptr::read_volatile((start + i) as *const u8) };
-                serial_hex_byte(b);
-                i += 1;
-            }
-        }
-    }
-    serial::write_nolock_cstr(b"\n\0".as_ptr());
+    dump_rip_bytes_diag(rip, cr3);
 
     // (b) Checagem H1: slots GOT das funcoes quentes (valores atuais vs esperado).
     dump_got_slot_diag(
@@ -394,6 +372,115 @@ fn dump_kernel_exception_diag(f: *mut InterruptFrame, int_no: u64, rip: u64, cs:
         sym_addr!("basicgfx_width"),
         cr3,
     );
+}
+
+/// Dump de bytes [rip-8..rip+16] pela serial nolock (helper compartilhado
+/// NT2b/NT2c): mesmo formato, mesma checagem canônica (wrap) e de folha
+/// presente (kaddr_present no CR3 dado) antes de ler. Fecha com "\n".
+/// NT2c: reuso em dump_badframe_diag (não duplicar lógica).
+fn dump_rip_bytes_diag(rip: u64, cr3: u64) {
+    if rip < 8 || rip > u64::MAX - 16 {
+        serial::write_nolock_cstr(b"UNAVAILABLE(addr_wrap)\0".as_ptr());
+    } else {
+        let start = rip - 8;
+        let end_excl = rip + 16;
+        if !kaddr_present(start, cr3) || !kaddr_present(end_excl - 1, cr3) {
+            serial::write_nolock_cstr(b"UNMAPPED start=\0".as_ptr());
+            serial_hex64(start);
+            serial::write_nolock_cstr(b" end=\0".as_ptr());
+            serial_hex64(end_excl);
+        } else {
+            let mut i = 0u64;
+            while i < 24 {
+                if i != 0 {
+                    serial::write_nolock_cstr(b" \0".as_ptr());
+                }
+                let b = unsafe { core::ptr::read_volatile((start + i) as *const u8) };
+                serial_hex_byte(b);
+                i += 1;
+            }
+        }
+    }
+    serial::write_nolock_cstr(b"\n\0".as_ptr());
+}
+
+/// NT2c: dump serial nolock completo para o kill silencioso do guard
+/// bad_user_frame (antes de matar a tarefa). Mesmo estilo de
+/// dump_kernel_exception_diag (NT2b), mas para o frame "corrompido":
+/// aqui cs=0x08 com frame de user, então rip/canonicalidade e rax são os
+/// dados-chave. Loga: int/cpu/tid/cr3/rip/cs/err/rflags/rax, nr da syscall
+/// em andamento (SYSCALL_IN_FLIGHT em syscall.rs, gravado na entrada do
+/// handler — negativo/0xFFFFFFFF... = nenhuma), rsp do frame vs faixa da
+/// kstack (UNAVAILABLE: não há getter nolock para stack_base; SCHED_LOCK
+/// não é tomado neste caminho), flag rip_in_bss via símbolos do linker
+/// (_sbss/_ebss) e bytes [rip-8..rip+16] (mesmo helper do NT2b).
+/// NÃO muda a política do guard: só instrumenta; o kill segue como antes.
+unsafe fn dump_badframe_diag(f: *mut InterruptFrame, int_no: u64, rip: u64, cs: u64) {
+    let tid = sched_current_id() as u32 as u64;
+    let cr3 = read_cr3();
+    let cpu = smp::smp_cpu_index_rust() as u64;
+    let err = (*f).err_code;
+    let rflags = (*f).rflags;
+    let rsp = (*f).rsp;
+    let rax = (*f).rax;
+    // NR da syscall em andamento: lê o registro do item 1 (Relaxed, sem lock).
+    let cur_sys = crate::syscall::SYSCALL_IN_FLIGHT.load(Ordering::Relaxed);
+
+    serial::write_nolock_cstr(b"[KLOG] badframe: int=\0".as_ptr());
+    serial_hex64(int_no);
+    serial::write_nolock_cstr(b" cpu=\0".as_ptr());
+    serial_hex64(cpu);
+    serial::write_nolock_cstr(b" tid=\0".as_ptr());
+    serial_hex64(tid);
+    serial::write_nolock_cstr(b" cr3=\0".as_ptr());
+    serial_hex64(cr3);
+    serial::write_nolock_cstr(b" rip=\0".as_ptr());
+    serial_hex64(rip);
+    serial::write_nolock_cstr(b" cs=\0".as_ptr());
+    serial_hex64(cs);
+    serial::write_nolock_cstr(b" err=\0".as_ptr());
+    serial_hex64(err);
+    serial::write_nolock_cstr(b" rflags=\0".as_ptr());
+    serial_hex64(rflags);
+    if int_no == 14 {
+        serial::write_nolock_cstr(b" cr2=\0".as_ptr());
+        serial_hex64(read_cr2());
+    }
+    serial::write_nolock_cstr(b"\n\0".as_ptr());
+
+    serial::write_nolock_cstr(b"[KLOG] badframe: rax=\0".as_ptr());
+    serial_hex64(rax);
+    serial::write_nolock_cstr(b" syscall=\0".as_ptr());
+    // nr em execução quando a exceção ocorreu (sign-extend de i32: -1 =>
+    // 0xFFFFFFFFFFFFFFFF = nenhuma/última syscall; ver SYSCALL_IN_FLIGHT).
+    serial_hex64((cur_sys as i64) as u64);
+    serial::write_nolock_cstr(b" rsp=\0".as_ptr());
+    serial_hex64(rsp);
+    serial::write_nolock_cstr(
+        b" kstack=UNAVAILABLE(no_nolock_getter; SCHED_LOCK nao tomado)\n\0".as_ptr(),
+    );
+
+    // Flag rip_in_bss derivado dos símbolos do linker (sem hardcode de
+    // endereço do ELF corrente). Ex.: rip selvagem no RQ do basicgfx.
+    extern "C" {
+        static _sbss: u8;
+        static _ebss: u8;
+    }
+    let (bss_start, bss_end) = (
+        core::ptr::addr_of!(_sbss) as u64,
+        core::ptr::addr_of!(_ebss) as u64,
+    );
+    let rip_in_bss = rip >= bss_start && rip < bss_end;
+    serial::write_nolock_cstr(b"[KLOG] badframe: rip_in_bss=\0".as_ptr());
+    serial_hex64(rip_in_bss as u64);
+    serial::write_nolock_cstr(b" (_sbss=\0".as_ptr());
+    serial_hex64(bss_start);
+    serial::write_nolock_cstr(b" _ebss=\0".as_ptr());
+    serial_hex64(bss_end);
+    serial::write_nolock_cstr(b")\n\0".as_ptr());
+
+    serial::write_nolock_cstr(b"[KLOG] badframe: bytes[rip-8..rip+16]=\0".as_ptr());
+    dump_rip_bytes_diag(rip, cr3);
 }
 
 fn console_hex64(v: u64) {
@@ -530,6 +617,9 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                 serial::write_nolock_cstr(b" at_entry=\0".as_ptr());
                 serial_hex64(initial_user_rip as u64);
                 serial::write_nolock_cstr(b"\n\0".as_ptr());
+                // NT2c: dump completo ANTES de matar a tarefa (o guard é
+                // silencioso: sem isto não há registradores/bytes/syscall).
+                unsafe { dump_badframe_diag(f, int_no, rip, cs) };
             }
             let lock_held = unsafe { sched_lock_held_by_current_cpu() } != 0;
             if !lock_held {
