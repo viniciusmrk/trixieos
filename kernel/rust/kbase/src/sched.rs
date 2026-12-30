@@ -165,11 +165,12 @@ static mut SIM_SAVE_DEPTH: [i32; 32] = [0; 32];
 static CPU_AVX2_STATE: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
 static CPU_SSE2_STATE: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
 
-const ZOMBIE_SLOTS: usize = 8;
+// Um slot de zumbi por slot de tarefa: o tick zera o slot em TASKS ao mover
+// os recursos para cá, então nunca há mais zumbis pendentes que MAX_TASKS.
+const ZOMBIE_SLOTS: usize = MAX_TASKS;
 static mut ZOMBIE_CR3: [u64; ZOMBIE_SLOTS] = [0; ZOMBIE_SLOTS];
 static mut ZOMBIE_STACK_BASE: [*mut u8; ZOMBIE_SLOTS] = [core::ptr::null_mut(); ZOMBIE_SLOTS];
 static mut ZOMBIE_STACK_PAGES: [u32; ZOMBIE_SLOTS] = [0; ZOMBIE_SLOTS];
-static mut ZOMBIE_IDX: [usize; ZOMBIE_SLOTS] = [0; ZOMBIE_SLOTS];
 static mut ZOMBIE_N: usize = 0;
 
 fn lock_owner_track() {
@@ -194,6 +195,10 @@ fn sched_lock_release(f: u64) {
 /// Reap diferido de zumbis: coleta sob lock, solta o lock, libera memória
 /// com IRQs habilitadas (fora do SCHED_LOCK) e re-adquire o lock.
 /// Evita deadlock do TLB shootdown dentro do tick.
+///
+/// Invariante: o slot de TASKS já foi zerado sob SCHED_LOCK quando o tick
+/// moveu cr3/kstack para cá; esta função é a única dona desses recursos e
+/// nunca toca em TASKS (logo não há índice antigo capaz de apagar task viva).
 unsafe fn sched_reap_zombies(fl: &mut u64) {
     if ZOMBIE_N == 0 {
         return;
@@ -202,16 +207,13 @@ unsafe fn sched_reap_zombies(fl: &mut u64) {
     let mut cr3s = [0u64; ZOMBIE_SLOTS];
     let mut bases = [core::ptr::null_mut::<u8>(); ZOMBIE_SLOTS];
     let mut pages = [0u32; ZOMBIE_SLOTS];
-    let mut idxs = [0usize; ZOMBIE_SLOTS];
     for i in 0..n {
         cr3s[i] = ZOMBIE_CR3[i];
         bases[i] = ZOMBIE_STACK_BASE[i];
         pages[i] = ZOMBIE_STACK_PAGES[i];
-        idxs[i] = ZOMBIE_IDX[i];
         ZOMBIE_CR3[i] = 0;
         ZOMBIE_STACK_BASE[i] = core::ptr::null_mut();
         ZOMBIE_STACK_PAGES[i] = 0;
-        ZOMBIE_IDX[i] = 0;
     }
     ZOMBIE_N = 0;
 
@@ -229,14 +231,8 @@ unsafe fn sched_reap_zombies(fl: &mut u64) {
         }
     }
 
-    // Re-adquire o lock e zera os slots de tarefa.
+    // Re-adquire o lock para o chamador prosseguir com SCHED_LOCK detido.
     *fl = sched_lock_acquire();
-    for i in 0..n {
-        let ti = idxs[i];
-        if ti < MAX_TASKS {
-            TASKS[ti] = Task::ZERO;
-        }
-    }
 }
 
 /* ---------- Lazy FPU/SIMD ---------- */
@@ -548,13 +544,8 @@ unsafe fn alloc_task() -> *mut Task {
                 return core::ptr::addr_of_mut!(TASKS[i]);
             }
         }
-        for i in 0..MAX_TASKS {
-            if TASKS[i].state == TASK_DEAD {
-                fpu_forget(core::ptr::addr_of_mut!(TASKS[i]));
-                TASKS[i] = Task::ZERO;
-                return core::ptr::addr_of_mut!(TASKS[i]);
-            }
-        }
+        // Não reutilizar TASK_DEAD aqui: seus recursos ainda podem não ter
+        // sido movidos pelo tick; zerar o slot aqui vazaria cr3/kstack.
         core::ptr::null_mut()
     }
 }
@@ -1431,14 +1422,21 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
         }
         // Reap diferido: NÃO liberar memória dentro do tick (pode chamar
         // vmm_destroy_user_space -> smp_tlb_shootdown e deadlockar com SCHED_LOCK).
-        // Apenas marca TASK_DEAD como TASK_ZOMBIE e coleta em slots globais.
+        // Move os recursos de TASK_DEAD para slots globais e zera o slot em
+        // TASKS já sob lock: waitpid só colhe TASK_ZOMBIE, então nunca vê um
+        // slot cujos recursos pertencem ao reap diferido, e o índice antigo
+        // não precisa ser guardado (não há zero posterior fora do lock).
         for i in 0..MAX_TASKS {
             if TASKS[i].state != TASK_DEAD || TASKS[i].id == 0 {
                 continue;
             }
+            let tp = core::ptr::addr_of_mut!(TASKS[i]);
+            if is_idle_task(tp) {
+                continue;
+            }
             let mut in_use = false;
             for c in 0..MAX_CPUS {
-                if CURRENT_CPU[c] == core::ptr::addr_of_mut!(TASKS[i]) {
+                if CURRENT_CPU[c] == tp {
                     in_use = true;
                     break;
                 }
@@ -1446,7 +1444,7 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
             if in_use {
                 continue;
             }
-            if rq_contains_any(core::ptr::addr_of_mut!(TASKS[i])) {
+            if rq_contains_any(tp) {
                 continue;
             }
             if ZOMBIE_N < ZOMBIE_SLOTS {
@@ -1454,15 +1452,15 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                 ZOMBIE_CR3[zn] = TASKS[i].cr3;
                 ZOMBIE_STACK_BASE[zn] = TASKS[i].stack_base;
                 ZOMBIE_STACK_PAGES[zn] = TASKS[i].stack_pages;
-                ZOMBIE_IDX[zn] = i;
                 ZOMBIE_N = zn + 1;
-                // Marca como ZOMBIE pendente de reap; recursos movidos para slots.
-                TASKS[i].state = TASK_ZOMBIE;
-                TASKS[i].cr3 = 0;
-                TASKS[i].stack_base = core::ptr::null_mut();
-                TASKS[i].stack_pages = 0;
+                // Único dono dos recursos passa a ser o slot global; o slot de
+                // TASKS fica livre imediatamente (id=0) e pode ser reutilizado.
+                rq_remove_all(tp);
+                fpu_forget(tp);
+                TASKS[i] = Task::ZERO;
             }
-            // Sem slot livre: tenta novamente no próximo tick.
+            // Sem slot livre (não ocorre com ZOMBIE_SLOTS == MAX_TASKS e
+            // spawn drenando antes de alocar): tenta novamente no próximo tick.
         }
         let cur = CURRENT_CPU[cu];
         if cur.is_null() {
@@ -1845,7 +1843,10 @@ pub extern "C" fn sched_spawn(entry: Option<extern "C" fn()>, name: *const u8) -
         Some(e) => e as usize as u64,
         None => 0,
     };
-    let fl = sched_lock_acquire();
+    let mut fl = sched_lock_acquire();
+    // Drena zumbis pendentes do tick antes de alocar um slot (mantém
+    // ZOMBIE_N <= MAX_TASKS e libera recursos de tasks já zeradas em TASKS).
+    unsafe { sched_reap_zombies(&mut fl); }
     let t = unsafe { alloc_task() };
     if t.is_null() {
         sched_lock_release(fl);
@@ -2129,7 +2130,9 @@ pub extern "C" fn sched_spawn_user(
 /// Transição terminal idempotente (SCHED_LOCK deve estar detido).
 /// Define exit_code uma vez, marca ZOMBIE uma vez, remove da runq,
 /// esquece FPU, decrementa TASK_COUNT uma vez e acorda o pai se bloqueado.
-/// Não libera recursos (reap separado em waitpid/reap_zombies).
+/// Não libera recursos: TASK_ZOMBIE é colhido em waitpid/sched_reap_task
+/// (dono dos recursos na TASKS); se virar TASK_DEAD, o tick move cr3/kstack
+/// para os slots globais e sched_reap_zombies passa a ser o único dono.
 unsafe fn terminate_task_locked(t: *mut Task, code: i32) {
     if t.is_null() || (*t).id == 0 {
         return;
