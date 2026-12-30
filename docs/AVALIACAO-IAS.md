@@ -119,6 +119,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Frente B init userspace do Web | explore (OpenCode Go / muse-ember-1.1) | 9 | 10 | 9 | 10 | **9,5** | Mapa _start→fx_init→self-respawn com objdump; janela do crash estreitada (antes de qualquer log; respawn tid17 prova sc47 executado). H1 BSS 115MiB (PAGE 100MiB, ~770× os demais) e H2 morte no retorno da 47 ordenadas com experimento marcador. Sem erros. |
 
+| T1 Packer mk_txe.py (.txe) | general (OpenCode Go / muse-ember-1.1) | 9 | 10 | 9 | 10 | **9,5** | Wrap estilo mk_drv (importa parse_elf), header 128B/CRC total, validações de pack-time completas, `--info`/`--verify-elf` round-trip byte a byte nos 15 ELFs (15/15 PASS) + teste negativo de corrupção rejeitado. Convenções de CLI declaradas (flags default 0, --abi-version extra). Verificação refeita pelo gerente (calc 45184B, verify OK, flip exit 1). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -127,7 +129,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
-| general | OpenCode Go / muse-ember-1.1 | 5 | 9,7 | Média (amostra 5) |
+| general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
 | general | OpenCode Go / GLM-5.3-flash | 8 | 9,7 | Média (amostra 8) |
 | explore | OpenCode Go / GLM-5.3-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
