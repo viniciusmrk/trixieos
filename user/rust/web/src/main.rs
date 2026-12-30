@@ -4201,6 +4201,94 @@ static mut JS_NAV: [u8;256] = [0;256];
 static mut JS_NAV_LEN: usize = 0;
 
 unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
+    // Limites prudentes (como CSS/imagens: contagem maxima e ate' 3 redirects por URL).
+    // SCRIPT_MAX_BYTES acompanha MAX_SRC (64 KiB) de js::Js: script maior seria truncado no meio.
+    const MAX_EXT_SCRIPTS: usize = 8;
+    const SCRIPT_MAX_BYTES: usize = 64 * 1024;
+    const SCRIPT_FETCH_CAP: usize = SCRIPT_MAX_BYTES + 64 * 1024; // folga p/ headers HTTP e framing chunked
+
+    fn trim_ws(s: &[u8]) -> &[u8] {
+        let mut a = 0usize;
+        let mut b = s.len();
+        while a < b && (s[a] == b' ' || s[a] == b'\t' || s[a] == b'\n' || s[a] == b'\r' || s[a] == 0x0c) { a += 1; }
+        while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t' || s[b - 1] == b'\n' || s[b - 1] == b'\r' || s[b - 1] == 0x0c) { b -= 1; }
+        &s[a..b]
+    }
+
+    // Atributo por tokens (evita casar "src" dentro de "data-src", o que attr_val faria).
+    fn script_attr<'a>(attrs: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+        let is_sp = |c: u8| c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0c;
+        let mut p = 0usize;
+        while p < attrs.len() {
+            while p < attrs.len() && (is_sp(attrs[p]) || attrs[p] == b'/') { p += 1; }
+            if p >= attrs.len() { break; }
+            let ns = p;
+            while p < attrs.len() && !is_sp(attrs[p]) && attrs[p] != b'=' && attrs[p] != b'/' && attrs[p] != b'>' { p += 1; }
+            if p == ns { p += 1; continue; }
+            let aname = &attrs[ns..p];
+            while p < attrs.len() && is_sp(attrs[p]) { p += 1; }
+            let val: &[u8] = if p < attrs.len() && attrs[p] == b'=' {
+                p += 1;
+                while p < attrs.len() && is_sp(attrs[p]) { p += 1; }
+                if p < attrs.len() && (attrs[p] == b'"' || attrs[p] == b'\'') {
+                    let q = attrs[p];
+                    p += 1;
+                    let vs = p;
+                    while p < attrs.len() && attrs[p] != q { p += 1; }
+                    let v = &attrs[vs..p];
+                    if p < attrs.len() { p += 1; }
+                    v
+                } else {
+                    let vs = p;
+                    while p < attrs.len() && !is_sp(attrs[p]) && attrs[p] != b'>' { p += 1; }
+                    &attrs[vs..p]
+                }
+            } else {
+                &[]
+            };
+            if eq_ci(aname, name) { return Some(val); }
+        }
+        None
+    }
+
+    // Baixa script externo (sem tocar PAGE_BUF, que contem `html`), seguindo ate' 3 redirects como CSS/imagens.
+    unsafe fn fetch_script_src(start: &Url, buf: &mut [u8]) -> Option<usize> {
+        unsafe {
+            let mut cur = [0u8; 256];
+            let mut cur_len = url_to_string(start, &mut cur);
+            for _hop in 0..3 {
+                let u = match parse_url(&cur[..cur_len], None) {
+                    Some(u) => u,
+                    None => return None,
+                };
+                let mut st = [0u8; 256];
+                let mut meta = FETCH_META_ZERO;
+                match http_fetch_into(&u, buf.as_mut_ptr(), buf.len(), &mut st, &mut meta, None) {
+                    Some(status) => {
+                        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                            let loc = &st[6..];
+                            let ll = loc.iter().position(|&c| c == 0).unwrap_or(loc.len());
+                            match parse_url(&loc[..ll], Some(&u)) {
+                                Some(nu) => {
+                                    cur_len = url_to_string(&nu, &mut cur);
+                                    continue;
+                                }
+                                None => return None,
+                            }
+                        }
+                        // So' executa 2xx (nao executa HTML de 404/500) com corpo <= SCRIPT_MAX_BYTES.
+                        if !(200..300).contains(&status) || meta.body_len == 0 || meta.body_len > SCRIPT_MAX_BYTES {
+                            return None;
+                        }
+                        return Some(meta.body_len);
+                    }
+                    None => return None,
+                }
+            }
+            None
+        }
+    }
+
     JS_NAV_LEN = 0;
     let mut i = 0usize;
     let mut js = js::Js::new();
@@ -4208,6 +4296,10 @@ unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
     js.page_url[..n].copy_from_slice(&page_url[..n]);
     js.page_url_len = n;
     js_storage_load(&mut js);
+    let base_parsed = parse_url(page_url, None);
+    let mut ext_count = 0usize;
+    // Buffer no heap alocado sob demanda e reutilizado entre scripts (liberado ao sair de run_scripts).
+    let mut sbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     while i + 7 < html.len() {
         if html[i] == b'<' && eq_ci(&html[i+1..(i+7).min(html.len())], b"script") {
             // find end of opening tag
@@ -4226,12 +4318,56 @@ unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
                 k += 1;
             }
             if let Some(end) = found {
-                let code = &html[open_end..end];
-                if !code.is_empty() {
-                    js.run(code);
-                    // flush console output to serial
-                    if js.out_len > 0 {
-                        sc(1, js.out.as_ptr() as i64, js.out_len as i64, 0, 0, 0, 0);
+                let attrs = &html[i + 7..j];
+                // So' executa JS: type ausente/vazio ou MIME JS / module simples; json/ld+json/template sao pulados.
+                let js_type = match script_attr(attrs, b"type") {
+                    None => true,
+                    Some(t) => {
+                        let t = match t.iter().position(|&c| c == b';') { Some(se) => &t[..se], None => t };
+                        let t = trim_ws(t);
+                        t.is_empty() || eq_ci(t, b"text/javascript") || eq_ci(t, b"application/javascript") || eq_ci(t, b"module")
+                    }
+                };
+                // v1: async/defer ignorados — scripts externos executam sincrono na ordem do documento.
+                if js_type {
+                    let src: &[u8] = match script_attr(attrs, b"src") { Some(s) => trim_ws(s), None => &[] };
+                    if !src.is_empty() {
+                        // src nao-vazio tem precedencia sobre corpo inline; falha/estouro pula e continua.
+                        if ext_count < MAX_EXT_SCRIPTS {
+                            if let Some(u) = parse_url(src, base_parsed.as_ref()) {
+                                ext_count += 1;
+                                if sbuf.len() < SCRIPT_FETCH_CAP { sbuf.resize(SCRIPT_FETCH_CAP, 0); }
+                                let got = fetch_script_src(&u, &mut sbuf[..SCRIPT_FETCH_CAP]);
+                                let mut ln = Line::new();
+                                ln.s(b"[KLOG] WEB script ");
+                                ln.s(&src[..src.len().min(80)]);
+                                match got {
+                                    Some(sl) if sl > 0 => {
+                                        ln.s(b" bytes=");
+                                        ln.dec(sl as u64);
+                                        ln.s(b" ok");
+                                        ln.emit();
+                                        js.run(&sbuf[..sl]);
+                                        if js.out_len > 0 {
+                                            sc(1, js.out.as_ptr() as i64, js.out_len as i64, 0, 0, 0, 0);
+                                        }
+                                    }
+                                    _ => {
+                                        ln.s(b" skip/fail");
+                                        ln.emit();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let code = &html[open_end..end];
+                        if !code.is_empty() {
+                            js.run(code);
+                            // flush console output to serial
+                            if js.out_len > 0 {
+                                sc(1, js.out.as_ptr() as i64, js.out_len as i64, 0, 0, 0, 0);
+                            }
+                        }
                     }
                 }
                 // skip to >
