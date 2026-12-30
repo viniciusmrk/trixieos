@@ -71,6 +71,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | P0-A Ponteiros user em syscalls+ELF (expandido) | general (OpenCode Go / GLM-5.3-flash) | 9 | 9 | 9 | 10 | **9,2** | `check/copy_user_cstr` página a página via touch; validação em 1/10/32/42/46/47/60/70/77 e bounds EI_CLASS/DATA/machine/phoff no loader. Limites declarados (string >4095 sem NUL na syscall 1 agora descartada; teto 128 hardcoded na 42). Pendência explícita virou P0-A2 (paths VFS + syscall 2). Sem erros. |
 
+| P1-C2 Runtime rt0 (ironui+editor) | general (OpenCode Go / kimi-k3.2-flash) | 10 | 9 | 9 | 10 | **9,5** | `rt0.rs` com macro `entry!` opt-in (sem `_start` na rlib → sem colisão sob LTO), naked entry salvando RSP original, parser defensivo de argc/argv no layout do kernel (`[rsp+8]`), API `args()/argv_raw()/argc()` sem alloc; editor adotado como prova (abre argv[1] via load_file). Não-migrados linkados sem regressão (calculadora/arquivos/config/monitor conferidos). Validação runtime pendente de QEMU (regra) e do C1 no kernel p/ passar argv[1] de verdade. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -88,7 +90,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 5 | 9,7 | Média (amostra 5) |
+| general | OpenCode Go / kimi-k3.2-flash | 6 | 9,7 | Média (amostra 6) |
 | explore | OpenCode Go / kimi-k3.2-flash | 1 | 10,0 | Baixa (amostra 1) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
