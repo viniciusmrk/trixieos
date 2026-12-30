@@ -206,6 +206,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Multi-janela: cascata + damage sem full redraw | general (OpenCode Go / deepseek-v4.1-flash) | 8 | 10 | 8 | 10 | **8,9** | Janelas novas em cascata (+24px, clamp dock/tela, só 1ª aparição por tid), cliques/foco/menus/volume com damage dirigido em vez de last_mx=-999, janela suja totalmente coberta suprimida no snapshot (parcial continua suja). Validação visual pendente no QEMU do gerente. Sem erros. |
 
+| Wave serviços .txe (logsvc/dhcp/nettest) | general (Nvidia / qwen4-35b-a3b) | 9 | 10 | 9 | 10 | **9,5** | Conversão mínima dos 3 serviços ao padrão opt-in (inline unificado no helper só nestas chamadas), paths do kmain atualizados, grep zerado, stage só com .txe e verify-elf 3/3; sinalizou edição paralela alheia no terminal sem tocá-la. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
