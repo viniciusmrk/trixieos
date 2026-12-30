@@ -145,6 +145,104 @@ fn read_cr3() -> u64 {
     v
 }
 
+fn serial_hex_byte(v: u8) {
+    let hx = b"0123456789ABCDEF";
+    let buf = [hx[((v >> 4) & 0xF) as usize], hx[(v & 0xF) as usize], 0u8];
+    serial::write_nolock_cstr(buf.as_ptr());
+}
+
+/// Endereco virtual canonico com folha presente no PML4 atual (cr3).
+/// Usado SO no diagnostico de excecao de kernel antes de ler bytes de RIP.
+/// vmm_virt_to_phys_in e um walk puro de tabelas (sem locks/heap).
+fn kaddr_present(va: u64, cr3: u64) -> bool {
+    if cr3 == 0 {
+        return false;
+    }
+    let upper = va >> 48;
+    let sign = (va >> 47) & 1;
+    if (sign == 0 && upper != 0) || (sign == 1 && upper != 0xFFFF) {
+        return false;
+    }
+    let pml4 = (cr3 & !0xFFFu64) as *mut u64;
+    crate::vmm::vmm_virt_to_phys_in(pml4, va) != 0
+}
+
+/// Dump serial nolock de diagnostico para excecao de kernel (int_no < 32):
+/// cpu/tid/cr3, registradores do frame, bytes [rip-8..rip+16] se a pagina
+/// estiver mapeada no CR3 corrente, e RAX (candidato a nr de syscall).
+/// Em excecao vinda de ring0 (cs=0x08), rip/cs/rflags/err sao confiaveis;
+/// rsp/ss sao lixo stale (a CPU nao empilha SS/RSP em CPL0->CPL0).
+/// Para o RAX nao ha tabela de dispatch em syscall.rs (dispatch e' match),
+/// entao o valor e' apenas logado cru.
+fn dump_kernel_exception_diag(f: *mut InterruptFrame, int_no: u64, rip: u64, cs: u64) {
+    let tid = unsafe { sched_current_id() } as u32 as u64;
+    let cr3 = read_cr3();
+    let cpu = smp::smp_cpu_index_rust() as u64;
+    let err = unsafe { (*f).err_code };
+    let rflags = unsafe { (*f).rflags };
+    let rsp = unsafe { (*f).rsp };
+    let ss = unsafe { (*f).ss };
+    let rax = unsafe { (*f).rax };
+
+    serial::write_nolock_cstr(b"[KLOG] kexc: int=\0".as_ptr());
+    serial_hex64(int_no);
+    serial::write_nolock_cstr(b" cpu=\0".as_ptr());
+    serial_hex64(cpu);
+    serial::write_nolock_cstr(b" tid=\0".as_ptr());
+    serial_hex64(tid);
+    serial::write_nolock_cstr(b" cr3=\0".as_ptr());
+    serial_hex64(cr3);
+    serial::write_nolock_cstr(b" rip=\0".as_ptr());
+    serial_hex64(rip);
+    serial::write_nolock_cstr(b" cs=\0".as_ptr());
+    serial_hex64(cs);
+    serial::write_nolock_cstr(b" err=\0".as_ptr());
+    serial_hex64(err);
+    serial::write_nolock_cstr(b" rflags=\0".as_ptr());
+    serial_hex64(rflags);
+    serial::write_nolock_cstr(b"\n\0".as_ptr());
+
+    serial::write_nolock_cstr(b"[KLOG] kexc: rax=\0".as_ptr());
+    serial_hex64(rax);
+    serial::write_nolock_cstr(
+        b" (rax cru/candidato a nr syscall; dispatch e match em syscall.rs, sem tabela para dumpar)\n\0"
+            .as_ptr(),
+    );
+
+    serial::write_nolock_cstr(b"[KLOG] kexc: rsp=\0".as_ptr());
+    serial_hex64(rsp);
+    serial::write_nolock_cstr(b" ss=\0".as_ptr());
+    serial_hex64(ss);
+    serial::write_nolock_cstr(
+        b" (em ring0 cs=0x08: rsp/ss sao stale; cs/rip/rflags/err confiaveis)\n\0".as_ptr(),
+    );
+
+    serial::write_nolock_cstr(b"[KLOG] kexc: bytes[rip-8..rip+16]=\0".as_ptr());
+    if rip < 8 || rip > u64::MAX - 16 {
+        serial::write_nolock_cstr(b"UNAVAILABLE(addr_wrap)\0".as_ptr());
+    } else {
+        let start = rip - 8;
+        let end_excl = rip + 16;
+        if !kaddr_present(start, cr3) || !kaddr_present(end_excl - 1, cr3) {
+            serial::write_nolock_cstr(b"UNMAPPED start=\0".as_ptr());
+            serial_hex64(start);
+            serial::write_nolock_cstr(b" end=\0".as_ptr());
+            serial_hex64(end_excl);
+        } else {
+            let mut i = 0u64;
+            while i < 24 {
+                if i != 0 {
+                    serial::write_nolock_cstr(b" \0".as_ptr());
+                }
+                let b = unsafe { core::ptr::read_volatile((start + i) as *const u8) };
+                serial_hex_byte(b);
+                i += 1;
+            }
+        }
+    }
+    serial::write_nolock_cstr(b"\n\0".as_ptr());
+}
+
 fn console_hex64(v: u64) {
     let hx = b"0123456789ABCDEF";
     let mut buf = [0u8; 19];
@@ -242,7 +340,7 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                 serial_hex64(c_nz as u64);
                 serial::write_nolock_cstr(b" cur_user=\0".as_ptr());
                 serial_hex64(cur_user as u64);
-                serial::write_nolock_cstr(b" initial_rip=\0".as_ptr());
+                serial::write_nolock_cstr(b" at_entry=\0".as_ptr());
                 serial_hex64(initial_user_rip as u64);
                 serial::write_nolock_cstr(b" rip_in_ktext=\0".as_ptr());
                 serial_hex64(rip_in_kernel_text as u64);
@@ -260,7 +358,7 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                 // nolock sempre: lock bloqueante da serial pode deadlockar se a
                 // exceção interrompeu esta CPU segurando SERIAL_LOCK.
                 serial::write_nolock_cstr(
-                    b"[KLOG] isr: frame corrompido (user cs=0x08 initial_rip/rip_fora_texto), matando tarefa tid=\0"
+                    b"[KLOG] isr: frame corrompido (user cs=0x08 at_entry/rip_fora_texto), matando tarefa tid=\0"
                         .as_ptr(),
                 );
                 serial_hex64(unsafe { sched_current_id() } as u32 as u64);
@@ -276,7 +374,7 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                 serial_hex64(unsafe { (*f).err_code });
                 serial::write_nolock_cstr(b" cr2=\0".as_ptr());
                 serial_hex64(read_cr2());
-                serial::write_nolock_cstr(b" initial_rip=\0".as_ptr());
+                serial::write_nolock_cstr(b" at_entry=\0".as_ptr());
                 serial_hex64(initial_user_rip as u64);
                 serial::write_nolock_cstr(b"\n\0".as_ptr());
             }
@@ -515,6 +613,9 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
             unsafe { sched_kill_current(128 + int_no as i32) };
             return frame_addr;
         }
+        let exc_rip = unsafe { (*f).rip };
+        let exc_cs = unsafe { (*f).cs };
+        dump_kernel_exception_diag(f, int_no, exc_rip, exc_cs);
         let name = EXCEPTION_NAMES[int_no as usize];
         // &str nao tem NUL: copia p/ um buffer terminado em NUL (antes o
         // write_cstr imprimia a tabela inteira de nomes concatenados).
@@ -565,7 +666,21 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
             console_hex64(read_cr2());
         }
         console::write_cstr(b"\n\0".as_ptr());
-        kpanic::panic(namep);
+        let stop = if int_no == 6 {
+            kpanic::BUGCHECK_UD_KERNEL
+        } else {
+            kpanic::BUGCHECK_KERNEL_EXC
+        };
+        let tid = unsafe { sched_current_id() } as u32 as u64;
+        let cr3 = read_cr3();
+        kpanic::bugcheck(
+            stop,
+            exc_rip as usize,
+            exc_cs as usize,
+            tid as usize,
+            cr3 as usize,
+            namep,
+        );
     }
     if (32..48).contains(&int_no) {
         if unsafe { lapic::g_lapic_tick_source } == 0 {

@@ -99,16 +99,23 @@ fn halt_forever() -> ! {
 //   0x00000001  BUGCHECK_PANIC       — panic() genérico do kernel (chamadores C/Rust)
 //   0x00000002  BUGCHECK_ASSERT      — panic_assert() / kassert()
 //   0x00000003  BUGCHECK_RUST_PANIC  — #[panic_handler] do core (lib.rs)
-// Reservados para a Fase 2 (bugchecks de exceção #UD/#PF): 0x00000100..=0x000001FF.
+// Fase 2 (bugchecks de exceção):
+//   0x00000100  BUGCHECK_UD_KERNEL   — #UD (int 6) em contexto de kernel (cs=0x08)
+//   0x00000101  BUGCHECK_KERNEL_EXC  — outras exceções de kernel no handler central
+// Reservados: 0x00000102..=0x000001FF.
 pub const BUGCHECK_PANIC: u32 = 0x0000_0001;
 pub const BUGCHECK_ASSERT: u32 = 0x0000_0002;
 pub const BUGCHECK_RUST_PANIC: u32 = 0x0000_0003;
+pub const BUGCHECK_UD_KERNEL: u32 = 0x0000_0100;
+pub const BUGCHECK_KERNEL_EXC: u32 = 0x0000_0101;
 
 fn stop_name(stop: u32) -> *const u8 {
     match stop {
         BUGCHECK_PANIC => b"BUGCHECK_PANIC\0".as_ptr(),
         BUGCHECK_ASSERT => b"BUGCHECK_ASSERT\0".as_ptr(),
         BUGCHECK_RUST_PANIC => b"BUGCHECK_RUST_PANIC\0".as_ptr(),
+        BUGCHECK_UD_KERNEL => b"BUGCHECK_UD_KERNEL\0".as_ptr(),
+        BUGCHECK_KERNEL_EXC => b"BUGCHECK_KERNEL_EXC\0".as_ptr(),
         _ => b"UNKNOWN\0".as_ptr(),
     }
 }
