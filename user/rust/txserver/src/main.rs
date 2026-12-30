@@ -141,7 +141,33 @@ unsafe fn shell_recv_cmd(out: *mut i32) -> i64 {
     unsafe { sc(131, out as i64, 0, 0, 0, 0, 0) }
 }
 unsafe fn shell_push_ev(ty: i32, a1: i32, a2: i32, a3: i32, a4: i32, a5: i32) -> i64 {
-    unsafe { sc(134, ty as i64, a1 as i64, a2 as i64, a3 as i64, a4 as i64, a5 as i64) }
+    let rc = sc(134, ty as i64, a1 as i64, a2 as i64, a3 as i64, a4 as i64, a5 as i64);
+    if rc < 0 {
+        /* R4: anel de 64 slots alimentado com todo EV_INPUT bruto (ate'
+         * movimento de mouse); overflow devolve -1 e antes era ignorado.
+         * Conta todas as falhas de push (dividem o mesmo anel) e loga sem
+         * spam: throttle por ticks, no maximo 1 linha a cada 500 ticks
+         * (~5s); a 1a falha sai na hora (LAST inicia em -1000). Caminho
+         * de sucesso nao faz syscall extra. */
+        static mut PUSH_FAILS: i32 = 0;
+        static mut LAST_FAIL_LOG_TICK: i64 = -1000;
+        PUSH_FAILS = PUSH_FAILS.wrapping_add(1);
+        let now = sys_ticks();
+        if now - LAST_FAIL_LOG_TICK >= 500 {
+            LAST_FAIL_LOG_TICK = now;
+            let fails = PUSH_FAILS;
+            let mut lb = [0u8; 128];
+            scat2(&mut lb, b"[fx] shell_push_ev falhou (anel cheio) total=");
+            scat_i2(&mut lb, 128, fails);
+            scat2(&mut lb, b" ty=");
+            scat_i2(&mut lb, 128, ty);
+            scat2(&mut lb, b" rc=");
+            scat_i2(&mut lb, 128, rc as i32);
+            scat2(&mut lb, b"\n");
+            sys_write(lb.as_ptr());
+        }
+    }
+    rc
 }
 unsafe fn shell_get_blob(dst: *mut u8, max: usize) -> i64 {
     unsafe { sc(133, dst as i64, max as i64, 0, 0, 0, 0) }

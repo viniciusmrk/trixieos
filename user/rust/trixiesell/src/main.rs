@@ -723,6 +723,14 @@ unsafe fn handle_input(ty: i32, key: i32, emx: i32, emy: i32, emb: i32) {
         IN_MX = emx;
         IN_MY = emy;
     }
+    /* R4 (resync de estado): qualquer EV_INPUT observado com mb==0 deixa
+     * IN_MB=0 — o botao sincroniza com o evento mais recente, nao so' com
+     * bordas. Se um release se perder no overflow do anel, o proximo
+     * EV_INPUT com botao ja' solto (ex.: movimento com mb=0) destrava
+     * IN_MB; a deteccao de click segue somente no rising edge 0->1. */
+    if emb == 0 {
+        IN_MB = 0;
+    }
     let click = (emb & 1) != 0 && (IN_MB & 1) == 0;
     IN_MB = emb;
     if click {
