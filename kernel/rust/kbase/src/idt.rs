@@ -286,39 +286,43 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                 unsafe { sched_kill_current(128 + int_no as i32) };
             }
             // SCHED_LOCK preso por esta CPU: não pode bloquear/yield.
-            // Recuperação controlada: marca morta, aponta CURRENT_CPU para idle,
-            // libera o lock à força, troca CR3/RSP0 para a idle (switch_to) e
-            // retoma a idle via sched_resume_idle_nolock (remove da runq + fix_frame).
-            // Ordem: mark -> set_current_to_idle -> force_release_lock -> switch_to
-            //        -> resume_idle_nolock -> validar par cs/ss -> return idle_rsp.
-            // switch_to NÃO adquire SCHED_LOCK (só CR3 + RSP0/TSS); por isso é seguro após force-release.
-            // resume_idle_nolock readquire SCHED_LOCK normalmente (já livre) para
-            // rq_remove_all/fix_frame; evita retornar rsp stale da idle BSP nunca-current.
+            // Recuperação controlada SOB O LOCK (sem janela de race):
+            //   mark_dead_nolock -> set_current_to_idle_nolock
+            //   -> sched_resume_idle_nolock (reconstrói frame idle do zero, remove de runq, seta RUNNING)
+            //   -> switch_to(idle) (CR3/RSP0) -> force_release_sched_lock_nolock
+            //   -> valida frame reconstruído -> iretq para idle_rsp.
+            // Nada reusa frame corrompido; o frame retornado é o recém-construído no topo da kstack da idle.
             unsafe { sched_mark_current_dead_nolock(128 + int_no as i32) };
             unsafe { sched_set_current_to_idle_nolock() };
-            unsafe { sched_force_release_sched_lock_nolock() };
             let idle_task = crate::sched::sched_idle_task_current_cpu();
             if !idle_task.is_null() {
                 let cpu = smp::smp_cpu_index_rust();
-                // switch_to não toma SCHED_LOCK; apenas valida/aplica CR3 e atualiza RSP0.
-                let switched = unsafe { crate::sched::switch_to(idle_task, cpu as usize) };
-                if !switched {
-                    serial::write_nolock_cstr(
-                        b"[KLOG] #UD badframe: switch_to(idle) falhou, cpu estacionada\n\0".as_ptr(),
-                    );
-                    loop {
-                        unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
-                    }
-                }
+                // Reconstrói frame da idle do zero enquanto ainda detemos SCHED_LOCK.
                 let idle_rsp = unsafe { sched_resume_idle_nolock() };
                 if idle_rsp != 0 {
+                    // switch_to não toma SCHED_LOCK; apenas valida/aplica CR3 e atualiza RSP0.
+                    let switched = unsafe { crate::sched::switch_to(idle_task, cpu as usize) };
+                    if !switched {
+                        unsafe { sched_force_release_sched_lock_nolock() };
+                        serial::write_nolock_cstr(
+                            b"[KLOG] #UD badframe: switch_to(idle) falhou, cpu estacionada\n\0".as_ptr(),
+                        );
+                        loop {
+                            unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
+                        }
+                    }
+                    unsafe { sched_force_release_sched_lock_nolock() };
                     let idle_f = idle_rsp as *const InterruptFrame;
                     let ics = unsafe { (*idle_f).cs };
                     let iss = unsafe { (*idle_f).ss };
-                    // Frame de idle de kernel: cs/ss coerentes (0x08/0x10) ou zero-inicial.
-                    let cs_ok = ics == 0x08 || ics == 0;
-                    let ss_ok = iss == 0x10 || iss == 0;
-                    if cs_ok && ss_ok {
+                    let irip = unsafe { (*idle_f).rip };
+                    let irflags = unsafe { (*idle_f).rflags };
+                    let cs_ok = ics == 0x08;
+                    let ss_ok = iss == 0x10;
+                    let rip_in_ktext_idle = irip >= ktext_start && irip < ktext_end;
+                    let rip_ok = irip != 0 && irip < 0x0000_8000_0000_0000 && rip_in_ktext_idle;
+                    let rflags_ok = (irflags & 2) != 0;
+                    if cs_ok && ss_ok && rip_ok && rflags_ok {
                         serial::write_nolock_cstr(
                             b"[KLOG] #UD badframe: lock-held, recuperado para idle\n\0".as_ptr(),
                         );
@@ -327,13 +331,24 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                     serial::write_nolock_cstr(
                         b"[KLOG] #UD badframe: idle frame invalido, cpu estacionada\n\0".as_ptr(),
                     );
+                    serial::write_nolock_cstr(b"[KLOG] #UD badframe: idle rip=\0".as_ptr());
+                    serial_hex64(irip);
+                    serial::write_nolock_cstr(b" cs=\0".as_ptr());
+                    serial_hex64(ics);
+                    serial::write_nolock_cstr(b" ss=\0".as_ptr());
+                    serial_hex64(iss);
+                    serial::write_nolock_cstr(b" rflags=\0".as_ptr());
+                    serial_hex64(irflags);
+                    serial::write_nolock_cstr(b"\n\0".as_ptr());
                 } else {
+                    unsafe { sched_force_release_sched_lock_nolock() };
                     serial::write_nolock_cstr(
                         b"[KLOG] #UD badframe: idle_rsp==0, cpu estacionada\n\0".as_ptr(),
                     );
                 }
             } else {
                 // idle handle null: mantém park atual.
+                unsafe { sched_force_release_sched_lock_nolock() };
                 serial::write_nolock_cstr(
                     b"[KLOG] #UD badframe: idle_task null, cpu estacionada\n\0".as_ptr(),
                 );

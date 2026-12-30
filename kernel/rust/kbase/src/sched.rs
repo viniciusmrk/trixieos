@@ -1966,14 +1966,13 @@ pub extern "C" fn sched_idle_rsp_current_cpu() -> u64 {
 }
 
 /// Recupera a idle da CPU atual para retomada segura no caminho de exceção
-/// lock-held (#UD badframe). Chamado APÓS mark_dead + set_current_to_idle +
-/// force_release já feitos pelo handler (SCHED_LOCK livre neste ponto).
-/// Adquire SCHED_LOCK normalmente (curta contenção possível de outra CPU) para
-/// manipular RUNQ/estado com segurança. Marca idle TASK_RUNNING e remove de
-/// todas as runqs. Em vez de depender de fix_frame aceitar/reconstruir frame
-/// stale, FORCE-RECONSTRÓI o frame da idle do zero a partir dos entry_*
-/// (como setup_idle), garantindo estado limpo mesmo se o frame salvo estiver
-/// corrompido/stale. Retorna RSP do frame da idle (0 se indisponível).
+/// lock-held (#UD badframe). Deve ser chamado com SCHED_LOCK JÁ DETIDO pela CPU
+/// atual (lock-held), após mark_dead + set_current_to_idle. NÃO adquire nem
+/// libera SCHED_LOCK, evitando janela de race em que outra CPU poderia escalonar
+/// a mesma idle entre release/reacquire.
+/// Reconstrói do zero o InterruptFrame no topo da kstack da idle (espelha
+/// setup_idle), força CURRENT_CPU/estado/runq consistentes e retorna o RSP do
+/// frame novo (0 se indisponível). O chamador faz switch_to + force_release.
 #[no_mangle]
 pub extern "C" fn sched_resume_idle_nolock() -> u64 {
     let cpu = smp::smp_cpu_index_rust();
@@ -1982,31 +1981,37 @@ pub extern "C" fn sched_resume_idle_nolock() -> u64 {
     }
     unsafe {
         let idle = IDLE_TASK[cpu as usize];
-        if idle.is_null() {
+        if idle.is_null() || (*idle).stack_base.is_null() || (*idle).stack_pages == 0 {
             return 0;
         }
-        // SCHED_LOCK foi liberado à força pelo handler antes desta chamada;
-        // aquisição normal é segura aqui (contenção curta se outra CPU entrar).
-        let fl = sched_lock_acquire();
-        if (*idle).entry_rip == 0 || (*idle).stack_base.is_null() || (*idle).stack_pages == 0 {
-            sched_lock_release(fl);
-            return 0;
+        // Fallback defensivo: entry_rip corrompido não pode contaminar a idle.
+        let idle_entry = idle_fn as usize as u64;
+        let mut entry = (*idle).entry_rip;
+        if entry == 0 || entry >= 0x0000_8000_0000_0000 || !rip_in_kernel_text(entry) {
+            entry = idle_entry;
+            (*idle).entry_rip = idle_entry;
         }
-        // Reconstrói frame do zero no topo da kstack da idle (espelha setup_idle).
-        let mut top = (*idle).stack_base as u64 + ((*idle).stack_pages as u64) * 4096;
-        top -= core::mem::size_of::<InterruptFrame>() as u64;
+        // Normaliza metadados mínimos da idle.
+        (*idle).entry_cs = 0x08;
+        (*idle).entry_ss = 0x10;
+        (*idle).state = TASK_RUNNING;
+        CURRENT_CPU[cpu as usize] = idle;
+        rq_remove_all(idle);
+
+        // Reconstrói frame do zero no topo da kstack da idle.
+        let ktop = (*idle).stack_base as u64 + ((*idle).stack_pages as u64) * 4096;
+        let mut top = ktop - core::mem::size_of::<InterruptFrame>() as u64;
+        // Alinha para 16 bytes (confortável para ABI; iretq não exige, mas é seguro).
+        top &= !0xFu64;
         let f = top as *mut InterruptFrame;
         kstring::memset(f as *mut u8, 0, core::mem::size_of::<InterruptFrame>());
-        (*f).rip = (*idle).entry_rip;
+        (*f).rip = entry;
         (*f).cs = 0x08;
         (*f).ss = 0x10;
         (*f).rflags = 0x202;
-        (*f).rsp = top + core::mem::size_of::<InterruptFrame>() as u64;
+        (*f).rsp = ktop;
         (*f).int_no = 48;
         (*idle).rsp = top;
-        (*idle).state = TASK_RUNNING;
-        rq_remove_all(idle);
-        sched_lock_release(fl);
         (*idle).rsp
     }
 }
