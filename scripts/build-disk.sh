@@ -51,6 +51,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 build_app_rs() { # crate binname dst (cargo obrigatorio; falha = erro duro)
   (cd "user/rust/$1" && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
     || { echo "ERRO: cargo build de user/rust/$1 falhou" >&2; exit 1; }
+  mkdir -p "$(dirname "$3")"
   cp "user/rust/$1/target/x86_64-unknown-none/release/$2" "$3"
 }
 build_app_rs arquivos arquivos "$STAGE/aplicativos/Arquivos/bin/arquivos"
@@ -101,8 +102,29 @@ cp build/kernel.stripped.elf "$STAGE/system/kernel/kernel.elf"
 rm -f build/newroot.img
 truncate -s $ROOT_SIZE build/newroot.img
 /sbin/mkfs.ext3 -q -U "$ROOT_UUID" -d "$STAGE" build/newroot.img
-[ -f full-now.img ] || { echo "full-now.img nao encontrado (crie com o layout GPT primeiro)" >&2; exit 1; }
+# Template GPT 1G (ESP 64MiB em 1MiB + root 8300 a partir do setor 133120)
+# criado uma vez; serial FAT 5658-9FA0 = o do grub.cfg (search --fs-uuid).
+if [ ! -f full-now.img ]; then
+  SGDISK=$(command -v sgdisk || echo /usr/sbin/sgdisk)
+  MKFSFAT=$(command -v mkfs.fat || echo /usr/sbin/mkfs.fat)
+  truncate -s 1G full-now.img
+  "$SGDISK" -o -n 1:2048:133119 -t 1:EF00 -c 1:ESP \
+    -n 2:$ROOT_SECTOR:0 -t 2:8300 -c 2:TrixieOS full-now.img >/dev/null
+  truncate -s 64M build/esp.img
+  "$MKFSFAT" -F 16 -i 56589FA0 -n ESP build/esp.img >/dev/null
+  dd if=build/esp.img of=full-now.img bs=1M seek=1 conv=notrunc status=none
+fi
+# GRUB standalone com grub.cfg EMBUTIDO (graft): sem isso o normal.mod cai
+# no prompt de resgate "grub>" (memdisk sem prefix/config para a ESP).
+grub-mkstandalone -O x86_64-efi -o build/BOOTX64.EFI \
+  --modules="part_gpt fat ext2 search search_fs_uuid normal configfile multiboot2 all_video video_fb gfxterm efi_gop" \
+  "/boot/grub/grub.cfg=./boot/grub/grub.cfg"
+export MTOOLS_SKIP_CHECK=1
+mmd -i full-now.img@@1048576 ::/EFI ::/EFI/BOOT ::/boot ::/boot/grub ::/boot/grub/x86_64-efi 2>/dev/null || true
+mcopy -o -i full-now.img@@1048576 build/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+mcopy -o -i full-now.img@@1048576 boot/grub/grub.cfg ::/boot/grub/grub.cfg
+mcopy -o -i full-now.img@@1048576 /usr/lib/grub/x86_64-efi/*.mod ::/boot/grub/x86_64-efi/
 dd if=build/newroot.img of=full-now.img bs=512 seek=$ROOT_SECTOR conv=notrunc status=none
-MTOOLS_SKIP_CHECK=1 mcopy -o -i full-now.img@@1048576 build/kernel.stripped.elf ::/boot/kernel.elf
-MTOOLS_SKIP_CHECK=1 mcopy -o -i full-now.img@@1048576 build/kernel.bin ::/boot/kernel.bin
+mcopy -o -i full-now.img@@1048576 build/kernel.stripped.elf ::/boot/kernel.elf
+mcopy -o -i full-now.img@@1048576 build/kernel.bin ::/boot/kernel.bin
 echo "OK: full-now.img atualizada ($(md5sum full-now.img | cut -d' ' -f1))"
