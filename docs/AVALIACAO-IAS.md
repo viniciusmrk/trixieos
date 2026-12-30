@@ -143,6 +143,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Gaps plataforma web moderna (roadmap) | explore (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 10 | 10 | **10,0** | Matriz requisito×estado com evidência por item (TLS sem autenticação real/RNG de ticks, cadeado falso, bugs P de URL/POST_MODE/show_err, sem DOM/layout/flex/grid/fontes/canvas/vídeo), roadmap Fases 1–4 ticketizado com tamanhos/dependências e gates de aceite honestos (busca nativa real antes de prometer “qualquer site”). Sem erros. |
 
+| Fase1 T1.1/T1.2 hotfixes web | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 9 | 10 | **9,5** | Busca sem NULs (len real do prefixo), // herda https/porta, fragmento fora do request, meta-refresh com delay agendado, show_err por flag explícita nav_error, cadeado só pós-handshake/some em downgrade, POST_MODE eliminado por construção (Option no fetch) e oferta TLS coerente com o SKE. Testes host das funções puras. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -161,7 +163,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 8 | 10,0 | Média (amostra 8) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 12 | 9,7 | Média (amostra 12) |
+| general | OpenCode Go / kimi-k3.2-flash | 13 | 9,7 | Média (amostra 13) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
