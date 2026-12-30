@@ -139,6 +139,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | JS-T1 Scripts externos (&lt;script src&gt;) | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 9 | 10 | **9,5** | Parser de atributos próprio (não casa data-src), fetch com redirects 3 hops/2xx-only, tetos 8 scripts e 64KiB justificados pelo MAX_SRC do engine, mesma instância Js em ordem do documento, inline inalterado; quirks do parse_url herdados declarados. Sem erros. |
 
+| Inventário JS falso (remoção planejada) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Itemizou cada stub/no-op de js.rs com comportamento atual e consequência da remoção (1a–5h): dom_stub consome a arena de objetos (4 consultas = metade), navigator.userAgent.indexOf()>-1 sempre true, writes descartados sem trace. Recomendações remover/tornar-real/manter por item, esforço S–M; provou que nada aborta (sem TypeError no subset). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
