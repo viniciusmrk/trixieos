@@ -77,6 +77,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | P1-C1 Kernel: 46 devolve tid, 47 aceita argv | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Braço 46 retorna tid via `proc_exec_tid` sem tocar o contrato interno `proc_exec()==0` dos launchers (zero chamadores userspace do retorno 0, grep conferido); braço 47 valida vetor/strings em rdx antes de trocar CR3/criar janela, rdx=0 idêntico ao antigo. sys.h sem descrição a atualizar (verificado). Sem erros. |
 
+| P1-C3 Arquivos passa argv ao app/editor | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | Helper `sys_launch_gui_argv` (47 com rdx) + argv `[app, arquivo, NULL]` nos ramos mime.cfg e texto→Editor; demais ramos (txpk handshake, sem-extensão, imagem, fallback-final) deliberadamente intocados e justificados. Build limpo. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -94,7 +96,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 6 | 9,7 | Média (amostra 6) |
+| general | OpenCode Go / kimi-k3.2-flash | 7 | 9,7 | Média (amostra 7) |
 | explore | OpenCode Go / kimi-k3.2-flash | 1 | 10,0 | Baixa (amostra 1) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
