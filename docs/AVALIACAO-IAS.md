@@ -85,6 +85,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Onda2 rt0: instalador (com dep ironui) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 10 | 10 | **9,7** | Dep ironui no padrão dos migrados + allocator SbrkAlloc justificado (extern crate alloc da lib), fluxo do instalador intocado; colisão de panic_handler investigada e descartada (feature não ativada). Build limpo. Sem erros. |
 
+| Onda3 rt0: web | general (OpenCode Go / muse-ember-1.1) | 9 | 10 | 9 | 10 | **9,5** | Dep de ironui e allocator já existiam (nada a adicionar); _start delegante removido, corpo em app_main(_args), entry! único; build limpo em crate grande (67 warnings pré-existentes). Runtime não testado por regra. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -93,7 +95,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
-| general | OpenCode Go / muse-ember-1.1 | 4 | 9,8 | Média (amostra 4) |
+| general | OpenCode Go / muse-ember-1.1 | 5 | 9,7 | Média (amostra 5) |
 | general | OpenCode Go / GLM-5.3-flash | 7 | 9,6 | Média (amostra 7) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
