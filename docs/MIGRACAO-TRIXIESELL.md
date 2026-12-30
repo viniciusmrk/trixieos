@@ -31,10 +31,12 @@ arquitetura, o protocolo de IPC e as fases da migração.
   vem da lib **trixiesell** (`user/rust/trixiesell` rlib) — funções puras
   de desenho parametrizadas (sem syscalls na lib).
 - **TrixieSell** (`user/rust/trixiesell`, binário `/system/trixiesell/bin/trixiesell`):
-  processo do shell. Nas fases finais toma as decisões: scan do dock,
-  hit-tests (hover/clique em dock, topbar, menu, botões de janela),
-  Alt-Tab, autostart, launch/kill/focus/move/resize (syscalls de gestão
-  de janela já são não-gateadas: 43/47/60/62–66).
+  processo do shell. Já decide (fases 2–4, ver "Fases"): scan do dock,
+  hit-tests de clique (menu Iniciar, dock, botões de janela, foco em
+  clique interior/título) e topbar de volume (`CMD_TOPBAR_HINT`).
+  Ainda no compositor (fases finais): Alt-Tab, autostart, hover e
+  rendering próprio. launch/kill/focus/move/resize usam as syscalls de
+  gestão de janela não-gateadas (43/47/60/62–66).
 
 ## Por que IPC e não dois processos desenhando
 
@@ -63,8 +65,10 @@ Mensagem = 6×i32: `[0]=tipo, [1..6]=argumentos`. Anéis SPSC sem lock
 | 134 | `shell_push_ev(ty, a1..a5)` | compositor | empilha ev no anel; acorda o shell |
 | 135 | `shell_poll_ev(out[6])` | shell | desempilha 1 ev; 1=pegou, 0=vazio |
 
-Gating: 129/130/132/135 exigem `current == SHELL_TID`; 131/133/134
-exigem `current == GFX_SERVER_TID`. Retorno `u64::MAX` (-1) viola gating.
+Gating: 130/132/135 exigem `current == SHELL_TID`; 131/133/134 exigem
+`current == GFX_SERVER_TID`; 129 só exige tid real (>0) e o chamador
+**vira** o shell (ver "Notas de segurança"). Retorno `u64::MAX` (-1)
+viola gating.
 
 ### Tipos de mensagem (fase 1)
 
@@ -73,25 +77,29 @@ exigem `current == GFX_SERVER_TID`. Retorno `u64::MAX` (-1) viola gating.
 | 1 | shell→comp | `CMD_HEARTBEAT` | a1=ticks |
 | 1 | comp→shell | `EV_HELLO` | — (handshake de vuelta) |
 
-### Tipos de mensagem — implementados (fases 2–3)
+### Tipos de mensagem — implementados (fases 2–4)
 
 | Valor | Direção | Tipo | Args |
 |-------|---------|------|------|
 | 2 | shell→comp | `CMD_DOCK_SET` | a1=seq, a2=n_apps; lista via blob (132) |
 | 3 | shell→comp | `CMD_MENU` | a1: 0=fechar, 1=abrir menu iniciar |
-| 5 | shell→comp | `CMD_WIN_HINT` | a1=tid, a2: 1=fechar 2=min 3=max 4=foco |
+| 4 | shell→comp | `CMD_TOPBAR_HINT` | a1: 0=fecha menu volume, 1=abre (e fecha o iniciar), 2=define volume (a2=0..100), 3=toggle mudo, 4=próxima saída de áudio. O compositor executa e propaga ao audio core (136 set vol / 138 set mute / 140 set device; lê 137/139/141/142). Relógio e ícone de rede da topbar **não** passam por aqui: o compositor os desenha do estado local |
+| 5 | shell→comp | `CMD_WIN_HINT` | a1=tid, a2: 1=fechar 2=min 3=max 4=foco (foco também p/ clique interior/título). act=5 (fullscreen toggle) existe no executor do compositor; o shell ainda não envia |
 | 6 | shell→comp | `CMD_LAUNCH` | a1=índice do app no dock (DYN) |
 | 9 | comp→shell | `EV_DOCK_CMD` | dock.cfg mudou (Configuracoes) → shell varre o dock sob demanda |
-| 11 | comp→shell | `EV_INPUT` | a1=ty, a2=key, a3=mx, a4=my, a5=mb (input espelhado) |
+| 11 | comp→shell | `EV_INPUT` | a1=ty, a2=key, a3=mx, a4=my, a5=mb (input espelhado; só com shell delegado) |
+| 12 | comp→shell | `EV_WINS` | a1=nwin, a2=focused_tid — só quando nwin ou foco mudam (gate: delegado) |
+| 13 | comp→shell | `EV_TICK` | a1=sys_ticks() (10ms) — ~1 Hz (gate: delegado) |
 
-### Tipos planejados (fases 4+)
+EV_WINS/EV_TICK: o shell coleta (`SHELL_NWINS`/`SHELL_FOCUSED_TID`/
+`SHELL_LAST_TICK`) mas ainda não renderiza nada com eles (etapa 4.2 —
+ver "Lacunas conhecidas").
+
+### Tipos planejados (fases futuras)
 
 | Valor | Direção | Tipo | Args (rascunho) |
 |-------|---------|------|-----------------|
-| 4 | shell→comp | `CMD_TOPBAR_HINT` | net_online, net_connecting, volume, mute |
 | 7 | shell→comp | `CMD_LOG` | texto packed (debug) |
-| 12 | comp→shell | `EV_WINS` | nwin, focused_tid, snapshot p/ dots |
-| 13 | comp→shell | `EV_TICK` | ticks (relógio do shell) |
 
 ## Fases
 
@@ -103,22 +111,40 @@ exigem `current == GFX_SERVER_TID`. Retorno `u64::MAX` (-1) viola gating.
 - [x] **Fase 2** — Shell assume o **scan do dock** (VFS + manifests):
   publica blob + `CMD_DOCK_SET`; servidor desenha do estado recebido.
   O fallback interno do servidor foi **removido** (decisão do usuário):
-  o desktop sobe **só com o TrixieSell**; watchdog de mudez (10s) é
-  log-only. Varredura do dock é **event-driven** (startup +
+  o desktop sobe **só com o TrixieSell**. O watchdog de mudez (10s sem
+  heartbeat) é **log-only** (não rescaneia) e limpa `SHELL_DELEGATED`:
+  o compositor retoma os cliques locais até o shell voltar. O
+  `scan_dock` do txserver ficou como **código morto** (remoção pendente
+  na fase 4). Varredura do dock é **event-driven** (startup +
   `EV_DOCK_CMD` do Configuracoes) — sem polling consumindo recursos.
 - [x] **Fase 3** — Input espelhado (`EV_INPUT`): o compositor repassa
   mouse/tecla; o shell faz **hit-tests** (funções puras copiadas para
   o bin do shell — ver "Lições") e decide: menu iniciar (`CMD_MENU`),
   dock (`CMD_LAUNCH`), botões de janela (`CMD_WIN_HINT`: 1=fechar,
-  2=min, 3=max, 4=foco) — o compositor **executa** (estado de janelas/
-  foco permanece nele, sem estado stale). Reboot/shutdown (40/41) o
-  shell chama direto (não-gateadas). Drag/resize/teclado/Alt-Tab
-  seguem no compositor (fora do escopo da fase). Válido: cursor
-  movendo, apps abrindo pelo dock, fechar por botão, menu abrir e
-  Desligar por item.
-- [ ] **Fase 4** — Shell assume **autostart** e decisões de menu;
-  cutover; remoção da lógica interna do servidor (mantido mínimo de
-  fallback p/ robustez no boot).
+  2=min, 3=max, 4=foco — foco também em clique interior/título) e,
+  Fase 3+, a topbar de volume (`CMD_TOPBAR_HINT`). O compositor
+  **executa** (estado de janelas/foco permanece nele, sem estado
+  stale). Com o shell delegado, os ramos locais do compositor (item do
+  menu Iniciar com launch/reboot, dock, fechar/min/max, foco
+  interior/título) ficam gated por `!SHELL_DELEGATED` — sem delegação
+  (shell mudo/morto) o compositor decide sozinho; duplo-clique
+  maximize/restore no título, drag/resize/teclado/Alt-Tab seguem
+  sempre locais. Reboot/shutdown (40/41) o shell chama direto
+  (não-gateadas). Válido: cursor movendo, apps abrindo pelo dock,
+  fechar por botão, menu abrir e Desligar por item.
+- [ ] **Fase 4** (parcial) — Shell assume **autostart** e decisões de
+  menu; cutover; remoção da lógica interna do servidor.
+  - [x] 4.1 — Compositor emite `EV_WINS`/`EV_TICK` ao shell (gated por
+    `SHELL_DELEGATED`; EV_WINS só em mudança de nwin/foco, EV_TICK ~1 Hz).
+  - [x] 4.2 — Shell consome `EV_WINS`/`EV_TICK` (estado coletado, sem
+    rendering próprio ainda).
+  - [x] R1 — item do menu Iniciar: clique local gated por
+    `!SHELL_DELEGATED` (antes podia duplicar launch/reboot do shell).
+  - [x] D10 — foco local de clique interior/título gated por
+    `!SHELL_DELEGATED` (antes duplicava o `CMD_WIN_HINT(act=4)` do
+    shell; duplo-clique maximize e `handled` preservados).
+  - [ ] Autostart continua no compositor; `scan_dock` morto a remover;
+    lacunas de cutover em "Lacunas conhecidas".
 
 ## Critério de cada fase
 
@@ -148,10 +174,36 @@ exigem `current == GFX_SERVER_TID`. Retorno `u64::MAX` (-1) viola gating.
   próprio (`hlt` — ilegal em ring 3) que conflita com o do shell
   (`duplicate lang item panic_impl`); as 4 funções puras foram copiadas
   para `trixiesell/src/main.rs` (`hit_title`, `hit_dock_slot`,
-  `hit_dock_geom`, `hit_menu_item`).
+  `hit_dock_geom`, `hit_menu_item`). A geometria do menu de volume
+  (`VOL_ICON_DX`/`VOL_MENU_DX`/`VOL_MENU_W`/`VOL_MENU_H`/
+  `VOL_SLIDER_W`) é também cópia local — espelha as constantes públicas
+  da lib (`draw_volume_icon`/`draw_volume_menu`); manter sincronizada.
 - **Grace period de input**: o shell descarta EV_INPUT nos primeiros 5s
   após o registro (`REG_TICK`/`INPUT_GRACE_TICKS`) — eventos espúrios de
-  boot não disparam hit-tests.
+  boot não disparam hit-tests. Interação conhecido-problemática com a
+  delegação (janela morta ~5s — ver "Lacunas conhecidas").
+
+## Lacunas conhecidas (auditoria DWM, pré-cutover)
+
+Achados da auditoria doc×código ainda **abertos** (os fixes R1/D10 já
+entraram — ver Fase 4):
+
+- **Janela morta ~5s (grace × delegado)**: o compositor marca
+  `SHELL_DELEGATED = true` no primeiro `CMD_DOCK_SET` (precoque no
+  startup), mas o shell descarta EV_INPUT nos primeiros 5s após o
+  registro — nesse intervalo os cliques não são decididos por ninguém
+  (o ramo local está gated). Bug ALTO aberto; forma de fechar a decidir.
+- **Overflow de EV_INPUT sem log**: anel de eventos cheio → 134 retorna
+  -1 e o txserver descarta sem registrar (o anel de cmd tem o heartbeat
+  como rede de segurança; o de eventos, não).
+- **`scan_dock` morto no txserver**: definido mas nunca chamado desde a
+  fase 2 (fallback removido); comentários antigos em `main.rs` ainda
+  descrevem o fallback.
+- **EV_WINS/EV_TICK sem consumo visual**: estado coletado no shell mas
+  sem rendering próprio (etapa 4.2 "vazia funcionalmente" — topbar/
+  dock/relogio seguem desenhados no compositor).
+- **`CMD_WIN_HINT` act=5** (fullscreen toggle): executor pronto no
+  compositor; o shell ainda não envia.
 
 ## Notas de segurança/confiança
 
@@ -160,5 +212,6 @@ exigem `current == GFX_SERVER_TID`. Retorno `u64::MAX` (-1) viola gating.
   além de "processo real" — qualquer app pode tentar virar shell e
   sobrescrever `SHELL_TID`; aceito nesta fase, anotar se endurecer.
 - Anéis: produtor/consumidor únicos, sem lock; overflow descarta com
-  -1 (shell pode reenviar heartbeat no ciclo seguinte).
+  -1 (no anel de cmd o shell reenvia heartbeat no ciclo seguinte; no
+  de eventos a perda é silenciosa — ver "Lacunas conhecidas").
 - Blob: último escritor vence; consumidor copia com `min(len, max)`.
