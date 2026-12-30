@@ -6,6 +6,7 @@ extern crate alloc;
 pub use trixie_irongfx as gfx;
 pub use ironc; // compressao (deflate/gzip/zlib) reexportada p/ os apps
 pub use gfx::{FxSurface, FxRect, FxCaps};
+pub use rt0::{argc, args, argv_raw};
 pub use theme::{
     COL_BG, COL_PANEL, COL_TEXT, COL_TEXT2, COL_DIM, COL_ACCENT, COL_ACCENT_D, COL_BORDER,
     COL_HOVER, COL_TRACK, COL_MUTED, COL_OK, COL_DANGER,
@@ -25,6 +26,7 @@ pub use win11::{
 };
 
 pub mod heap;
+pub mod rt0;
 pub mod widgets;
 pub mod theme;
 pub mod net;

@@ -670,8 +670,9 @@ fn ed_hash_str(h_in: u32, s: &[u8]) -> u32 {
     ed_hash_mix(h, 0xFF)
 }
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+// Entry adotado via rt0 da IronUI (`ironui::entry!(editor_main)` no fim do arquivo):
+// o `_start` naked compartilhado captura RSP/argc/argv antes de chamar `editor_main`.
+fn editor_main(args: &[&str]) -> ! {
     unsafe {
         let mut fxs = ZERO_SURFACE;
         let mut fb = FbInfo { w: 0, h: 0, pitch: 0, bpp: 0 };
@@ -680,6 +681,32 @@ pub extern "C" fn _start() -> ! {
         let mut ed = Editor::new();
         ed.clear_buf();
         ed.set_status(b"Novo arquivo - Ctrl+S salva, Ctrl+O abre\0");
+
+        // Prova do rt0 (P1-C2): loga argc/argv[1] no serial (syscall 1) e, se argv[1]
+        // for passado, abre direto pelo caminho ja existente (`load_file`).
+        let mut alog = [0u8; 192];
+        let mut anum = [0u8; 16];
+        scpy(&mut alog, b"[editor] argc=\0");
+        i2s(args.len() as i32, &mut anum);
+        scat(&mut alog, &anum);
+        scat(&mut alog, b"\n\0");
+        ironui::sys_write_str(alog.as_ptr());
+        if let Some(path) = args.get(1).filter(|s| !s.is_empty()) {
+            scpy(&mut alog, b"[editor] argv[1]=\0");
+            scat(&mut alog, path.as_bytes());
+            scat(&mut alog, b"\n\0");
+            ironui::sys_write_str(alog.as_ptr());
+            // `load_file` passa `path.as_ptr()` a syscall 30: exige NUL terminado.
+            let mut pbuf = [0u8; 160];
+            scpy(&mut pbuf, path.as_bytes());
+            if ed.load_file(&pbuf) != 0 {
+                let mut m = [0u8; 160];
+                scat(&mut m, b"Erro ao abrir: \0");
+                scat(&mut m, &pbuf);
+                ed.set_status(&m);
+            }
+        }
+
         let mut last_mb = 0i32;
         let (mut last_draw_hash, mut have_draw_hash) = (0u32, false);
         loop {
@@ -1221,3 +1248,6 @@ pub extern "C" fn _start() -> ! {
         }
     }
 }
+
+// Gera o `_start` naked (opt-in) ligado ao rt0 compartilhado da IronUI.
+ironui::entry!(editor_main);

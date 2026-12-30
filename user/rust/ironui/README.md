@@ -39,6 +39,20 @@ pub extern "C" fn _start() -> ! {
 }
 ```
 
+## Runtime de entrada compartilhado (rt0, opt-in — P1-C2)
+Apps que quiserem usar o parsing comum de `argc`/`argv` (stack do kernel em `[RSP]=0`, `[RSP+8]=argc`, `[RSP+16..]=argv`)
+podem remover seu `_start` próprio, definir `fn app_main(args: &[&str]) -> i32` (ou `-> !`) e declarar:
+```rust
+fn app_main(args: &[&str]) -> ! {
+    if let Some(arquivo) = args.get(1) { /* abrir arquivo */ }
+    loop { ironui::sys_sleep(1000); }
+}
+ironui::entry!(app_main);
+```
+A rlib `ironui` **não** exporta `_start`: a macro `ironui::entry!` gera o `_start` naked apenas no binário que adota,
+sem colidir com apps não migrados nem exigir features no `Cargo.toml`. O rt0 também expõe `ironui::args()`,
+`ironui::argc()` e `ironui::argv_raw()` (ponteiros C originais) sem alocação. Contrato completo em `src/rt0.rs`.
+
 ## Próximos módulos (evolução)
 - `window`: criação/mapa de janela + present
 - `widgets`: botão, input, lista, checkbox
