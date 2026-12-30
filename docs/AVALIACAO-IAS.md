@@ -212,6 +212,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Reteste Mimo: tabela de logs do loader .txe | explore (OpenCode Go / mimo-v2.6-flash) | 9 | 10 | 9 | 10 | **9,5** | Sob escopo estrito entregou a tabela exata: txeexec.rs não tem nenhum print (grep 0) e os 24 motivos de rejeição colapsam no `[KLOG] exec: load fail <path>` do dispatcher; só "formato desconhecido" tem motivo próprio. Recomendação de log mínimo por motivo no padrão existente. Sem erros. |
 
+| Log por motivo de rejeição no loader .txe | general (OpenCode Go / mimo-v2.6-flash) | 9 | 10 | 9 | 10 | **9,5** | 24 `swrite` `[KLOG] txe: <motivo>` aditivos em txeexec.rs (magic/version/header_size separados com curto-circuito idêntico), nenhum Err/Ok/guarda/checksum alterado e dispatcher intocado; strings `mem_size`/`va` colidem entre overflow e alinhamento/teto (declarado). Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -231,6 +233,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Nvidia / poolside-laguna-xs-2.1 | 1 | 7,1 | Baixa (amostra 1) |
 | explore | OpenCode Go / grok-4.7 | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / mimo-v2.6-flash | 2 | 6,9 | Baixa (amostra 2) — sondas P com formato explícito; ticket de implementação pequeno em andamento |
+| general | OpenCode Go / mimo-v2.6-flash | 1 | 9,5 | Baixa (amostra 1) — tickets pequenos e aditivos OK |
 | explore | Nvidia / z-ai-glm-5.3-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
