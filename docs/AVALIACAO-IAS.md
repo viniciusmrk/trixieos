@@ -178,6 +178,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fix CR3 syscall 15 prepare_present | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 9 | 9 | 10 | **9,2** | `prepare_present` sobre winbuf sob CR3 do kernel (buffers 0x180000000+), sem ponteiro de usuário no handler; auditoria achou a mesma classe aberta em 83/84/97 (`winbuf_flush_rect`) — follow-up delegado. Sem erros. |
 
+| Fix CR3 flushes 83/84/97 | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | `winbuf_flush_rect` sob CR3 do kernel nos 3 handlers restantes (83 escalar, 84 com struct já copiado, 97 por item preservando o ramo `va` sob CR3 do chamador); auditoria confirma nenhum ponteiro de usuário dentro dos segmentos trocados. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -189,7 +191,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 13 | 9,4 | Média (amostra 13) |
+| general | OpenCode Go / deepseek-v4.1-flash | 14 | 9,4 | Média (amostra 14) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 10 | 10,0 | Média (amostra 10) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
