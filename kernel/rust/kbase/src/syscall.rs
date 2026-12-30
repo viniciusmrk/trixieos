@@ -1534,7 +1534,14 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 let wn = win_current();
                 if !wn.is_null() && !(*wn).wb.is_null() {
                     irongfx_lock();
+                    let saved_cr3 = sched::sched_current_cr3();
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
+                    }
                     irongfx_winbuf_prepare_present((*wn).wb);
+                    if saved_cr3 != 0 {
+                        vmm::vmm_switch_pml4(saved_cr3 as *mut u64);
+                    }
                     irongfx_winbuf_mark_dirty((*wn).wb);
                     irongfx_unlock();
                     gfx_damage_bump();
