@@ -191,13 +191,18 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | Fix clip reset + ordem topbar (H1/H2) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Removidos set/reset de clip dentro do loop de janelas (pass clipa do início ao reset final) e wrappers mortos; topbar+volume redesenhados depois das janelas e antes da dock, sem dependência da ordem antiga. Geometria invadindo a dock segue no ticket H3 paralelo. Sem erros. |
 
 | Sonda BUILDNUM nas telas (catálogo) | explore (OpenCode Go / claude-haiku-5-5) | 9 | 10 | 9 | 10 | **9,5** | Fonte única no kernel confirmada (boot log/verbose/logsvc corretos); divergência real achada: Configurações›Sobre lê a PRIMEIRA ocorrência de BUILD # no boot.log persistente (mostra build antigo). Sem erros. |
+| H3 Clamp geometria .txe vs dock | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | `DOCK_RESERVE_PX=74` espelhando serverlogic (dock_y=H-74), clamp só no ramo header .txe (default intocado); Calculadora 480→474 de moldura, base exatamente em dock_y. Fallback mínimo 340 documentado. Sem erros. |
+
+| Fix Sobre: última ocorrência BUILD # | general (OpenCode Go / claude-haiku-5-5) | 9 | 9 | 9 | 10 | **9,2** | `build_pos` absoluto resolve a sobreposição de janelas (match remontado não regride); buffer vivo reseta posição e vence. Limite de leitura 128KB mantido e declarado (log maior que isso pode esconder o boot atual). Sem erros. |
+| Sonda parsers autostart txserver×shell | explore (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 9 | 10 | **9,5** | Clones exatos linha a linha (trim/comentário/limites/duplicatas), zero divergência hoje e dessincronia do EV_AUTOSTART só se manutenção futura editar um lado; custo de unificação estimado. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
-| general | OpenCode Go / GLM-5.3-flash | 13 | 9,7 | Média (amostra 13) |
+| general | OpenCode Go / GLM-5.3-flash | 14 | 9,7 | Média (amostra 14) |
 | explore | OpenCode Go / GLM-5.3-flash | 3 | 9,9 | Média (amostra 3) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
@@ -205,6 +210,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / deepseek-v4.1-flash | 15 | 9,4 | Média (amostra 15) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
+| general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
+| explore | Nvidia / nemotron-3-ultra-550b | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
