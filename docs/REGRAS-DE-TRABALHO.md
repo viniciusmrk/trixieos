@@ -51,13 +51,14 @@ este registro é a fonte dele daqui para frente.
   HW), commita pequeno/temático com diagnóstico no corpo e faz push.
 - **Permanente:** todo estado relevante (decisões, fluxo, layout de
   imagem) fica registrado neste repo — não só na conversa/sessão.
-- **Servidor preferido (decisão do usuário, 20:2x):** delegar primeiro
-  para modelos servidos pela **Nvidia** (não consomem o limite do
-  OpenCode Go do usuário). OpenCode Go só quando for muito necessário
-  (ex.: diagnóstico crítico de kernel sem equivalente disponível na
-  Nvidia, ou reteste de combo suspenso) — e o ticket registra o motivo.
-  Google segue fora do pool enquanto os combos estiverem
-  suspensos/desclassificados em `docs/AVALIACAO-IAS.md`.
+- **Servidor preferido (decisão do usuário):** delegar primeiro para
+  **Nvidia e Google** (não consomem o limite do OpenCode Go do
+  usuário). OpenCode Go só quando for muito necessário (ex.:
+  diagnóstico crítico de kernel sem equivalente disponível nesses
+  servidores) — e o ticket registra o motivo. Combos suspensos/
+  desclassificados (`docs/AVALIACAO-IAS.md`) continuam fora do pool,
+  tenham o servidor que for; modelo Google/Nvidia novo entra por
+  sonda P pequena com a regra dos 5 minutos.
 - **Regra dos 5 minutos:** ping do gerente exige resposta (entrega ou
   parcial honesta) em ≤5 min; silêncio além disso = timeout/strike
   imediato (detalhes e strikes em `docs/AVALIACAO-IAS.md`).

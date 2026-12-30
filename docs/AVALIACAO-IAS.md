@@ -281,9 +281,11 @@ Regras:
 
 ## Guia de delegação (derivado das notas)
 
-- **Preferência de servidor (decisão do usuário):** primeiro **Nvidia**
-  (não consome o limite OpenCode Go); OpenCode Go só quando muito
-  necessário, com o motivo registrado no ticket. Pool Nvidia limpo no
+- **Preferência de servidor (decisão do usuário):** primeiro **Nvidia
+  e Google** (não consomem o limite OpenCode Go); OpenCode Go só
+  quando muito necessário, com o motivo registrado no ticket.
+  Combos Google helium/3.8 desclassificados seguem fora; modelos
+  Google novos entram por sonda P (regra dos 5 min). Pool Nvidia limpo no
   momento: qwen4-35b-a3b (general 9,5), nemotron-3-ultra (explore 9,5);
   laguna-xs só tarefas pequenas conferíveis (7,1); kimi-k3.1-pro e
   minimax suspensos por timeout; z-ai-glm-5.3 desclassificado (2×).
