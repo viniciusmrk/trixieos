@@ -21,6 +21,8 @@
 use crate::driver::{DriverT, SUB_NET};
 use crate::module;
 use crate::pci::PciDevice;
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -70,6 +72,78 @@ static mut NET_BOUND: i32 = -1;
 /// usa p/ recarregar MAC e renegociar DHCP quando o probe tardio troca
 /// o ativo no meio do boot).
 static mut NET_GENERATION: u32 = 0;
+static NET_CR3_DIAG_DONE: AtomicBool = AtomicBool::new(false);
+
+fn read_cr3() -> u64 {
+    let v: u64;
+    unsafe { asm!("mov {v}, cr3", v = out(reg) v, options(nostack)) };
+    v
+}
+
+fn write_cr3(v: u64) {
+    unsafe { asm!("mov cr3, {v}", v = in(reg) v, options(nostack)) };
+}
+
+fn irq_save() -> u64 {
+    let f: u64;
+    unsafe {
+        asm!("pushfq; pop {f}", f = out(reg) f, options(nostack));
+        asm!("cli", options(nostack));
+    }
+    f
+}
+
+fn irq_restore(f: u64) {
+    unsafe { asm!("push {f}; popfq", f = in(reg) f, options(nostack)) };
+}
+
+/// Executa um callback do módulo com o CR3 do kernel (mesmo padrão de
+/// `igpu_shim::module_call`). O VA do módulo (região [0x0200_0000,
+/// 0x0400_0000)) é identity-mapped no CR3 do kernel, mas o BSS de um
+/// processo grande pode mapear páginas de usuário sobre esse range no CR3 do
+/// chamador; chamar o callback direto de contexto de syscall cairia em dados
+/// de usuário. Troca para o PML4 do kernel só quando o CR3 atual não já é o
+/// do kernel (custo zero no caso comum), com IRQs desligadas durante a troca
+/// e RFLAGS restaurado.
+///
+/// Seguro porque os callbacks de rede só recebem buffers estáticos do kernel
+/// (TX_FRAME/RX_FRAME em net.rs), out params na stack do kernel (net_drv_mac)
+/// ou escalares; nenhum recebe ponteiro de VA de usuário.
+#[inline]
+unsafe fn module_call<R>(target: usize, f: impl FnOnce() -> R) -> R {
+    let kp = crate::vmm::vmm_kernel_pml4() as u64;
+    if kp == 0 {
+        return f();
+    }
+    let kp_page = kp & !0xFFFu64;
+    let cur = read_cr3();
+    if (cur & !0xFFFu64) == kp_page {
+        return f();
+    }
+    let flags = irq_save();
+    let saved = read_cr3();
+    if (saved & !0xFFFu64) == kp_page {
+        irq_restore(flags);
+        return f();
+    }
+    if target != 0 && !NET_CR3_DIAG_DONE.swap(true, Ordering::Relaxed) {
+        let pa = crate::vmm::vmm_virt_to_phys_in(
+            (saved & !0xFFFu64) as *mut u64,
+            target as u64,
+        );
+        if pa != target as u64 {
+            crate::serial::swrite(
+                b"[KLOG] net_shim: modulo nao identity-mapped no CR3 do chamador; usando CR3 do kernel\n\0"
+                    .as_ptr(),
+            );
+        }
+    }
+    write_cr3(kp_page);
+    let r = f();
+    write_cr3(saved);
+    irq_restore(flags);
+    r
+}
 
 /// Re-elege o NIC ativo entre os slots ligados: Ethernet (PCI class
 /// 02, subclass 00) tem prioridade sobre qualquer outro (WiFi etc.);
@@ -191,13 +265,15 @@ extern "C" fn net_probe_slot(dev: *const PciDevice) -> i32 {
             if !(vmatch && dmatch) {
                 continue;
             }
-            let init: extern "C" fn(u8, u8, u8) -> i32 = core::mem::transmute(s.exp.init);
+            let target = s.exp.init;
+            let init: extern "C" fn(u8, u8, u8) -> i32 = core::mem::transmute(target);
             // registra a subclass ANTES do init: mesmo se este slot
             // nao virar o ativo, a eleicao (refresh_active) precisa
             // saber que tipo de dispositivo ele ligou.
             let s2 = &mut *(&raw mut NET_SLOTS[i]);
             s2.subclass = (*dev).subclass;
-            let rc = init((*dev).bus, (*dev).slot, (*dev).func);
+            let (bus, slot, func) = ((*dev).bus, (*dev).slot, (*dev).func);
+            let rc = module_call(target, || init(bus, slot, func));
             if rc == 0 {
                 s.bound = true;
                 refresh_active();
@@ -280,33 +356,35 @@ pub extern "C" fn net_drv_ready() -> i32 {
 #[no_mangle]
 pub extern "C" fn net_drv_send(buf: *const u8, len: u32) -> i32 {
     match active() {
-        Some(e) => {
-            let f: extern "C" fn(*const u8, u32) -> i32 = unsafe { core::mem::transmute(e.send) };
-            f(buf, len)
+        Some(e) if e.send != 0 => {
+            let f: extern "C" fn(*const u8, u32) -> i32 =
+                unsafe { core::mem::transmute(e.send) };
+            unsafe { module_call(e.send, || f(buf, len)) }
         }
-        None => -1,
+        _ => -1,
     }
 }
 
 #[no_mangle]
 pub extern "C" fn net_drv_recv_poll(dst: *mut u8, maxlen: u32) -> i32 {
     match active() {
-        Some(e) => {
-            let f: extern "C" fn(*mut u8, u32) -> i32 = unsafe { core::mem::transmute(e.recv_poll) };
-            f(dst, maxlen)
+        Some(e) if e.recv_poll != 0 => {
+            let f: extern "C" fn(*mut u8, u32) -> i32 =
+                unsafe { core::mem::transmute(e.recv_poll) };
+            unsafe { module_call(e.recv_poll, || f(dst, maxlen)) }
         }
-        None => -1,
+        _ => -1,
     }
 }
 
 #[no_mangle]
 pub extern "C" fn net_drv_link() -> i32 {
     match active() {
-        Some(e) => {
+        Some(e) if e.link != 0 => {
             let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(e.link) };
-            f()
+            unsafe { module_call(e.link, || f()) }
         }
-        None => 0,
+        _ => 0,
     }
 }
 
@@ -317,11 +395,11 @@ pub extern "C" fn net_drv_mac(out: *mut u8) {
             return;
         }
         match active() {
-            Some(e) => {
+            Some(e) if e.mac != 0 => {
                 let f: extern "C" fn(*mut u8) = core::mem::transmute(e.mac);
-                f(out);
+                module_call(e.mac, || f(out));
             }
-            None => {
+            _ => {
                 for i in 0..6 {
                     out.add(i).write(0);
                 }

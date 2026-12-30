@@ -516,6 +516,7 @@ fn query_net_status() -> (bool, bool) {
         tx_pkts: u32,
         rx_bytes: u32,
         tx_bytes: u32,
+        dns2: u32,
     }
     let mut ni = NetInfo::default();
     unsafe { sc(120, &mut ni as *mut NetInfo as i64, 0, 0, 0, 0, 0) };
