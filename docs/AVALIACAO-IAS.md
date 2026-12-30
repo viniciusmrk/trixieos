@@ -147,6 +147,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Engine JS timers/eventos/cookie/Date | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | Timers com fila/deadlines/args/clear, handlers addEventListener/onclick com dispatch, cookie jar no engine, Date via now_ms do host; snapshot de corpo de callback corrige o overwrite de src entre scripts; testes host em 14 grupos. API aditiva compatível. Sem erros. |
 
+| Integração timers/eventos no loop web | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 9 | 10 | **9,5** | Sessão Js em Box na Browser (vida = página), poll_timers+set_now_ms antes do draw com dirty pelo have_sig existente, dispatch pre-ação nativa nos pontos certos com captura de id do layout, seed/sync de cookies só com pares alterados (1 save/lote, sem vazar entre origens). Limitações declaradas (sem preventDefault, location de timer não consumido, localStorage de timer não persiste). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -165,7 +167,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 8 | 10,0 | Média (amostra 8) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 13 | 9,7 | Média (amostra 13) |
+| general | OpenCode Go / kimi-k3.2-flash | 14 | 9,7 | Média (amostra 14) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
