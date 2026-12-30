@@ -441,6 +441,46 @@ pub extern "C" fn vmm_virt_to_phys_in(pml4: *mut u64, virt: u64) -> u64 {
     }
 }
 
+/// Retorna true se a página virtual está mapeada e acessível em ring3
+/// (FLAG_USER em todos os níveis). Usado para validar ponteiros de syscalls
+/// vindos de userland e impedir que o kernel leia/escreva em memória de kernel
+/// (ex.: .text) por engano ou por ponteiro malicioso.
+#[no_mangle]
+pub extern "C" fn vmm_virt_is_user_in(pml4: *mut u64, virt: u64) -> bool {
+    if pml4.is_null() {
+        return false;
+    }
+    let pml4_i = ((virt >> 39) & 0x1FF) as usize;
+    let pdpt_i = ((virt >> 30) & 0x1FF) as usize;
+    let pd_i = ((virt >> 21) & 0x1FF) as usize;
+    let pt_i = ((virt >> 12) & 0x1FF) as usize;
+    unsafe {
+        let e = pml4.add(pml4_i).read();
+        if e & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER) {
+            return false;
+        }
+        let pdpt = (e & PTE_ADDR_MASK) as *mut u64;
+        let e = pdpt.add(pdpt_i).read();
+        if e & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER) {
+            return false;
+        }
+        if e & (1 << 7) != 0 {
+            return true; // 1GiB huge page
+        }
+        let pd = (e & PTE_ADDR_MASK) as *mut u64;
+        let e = pd.add(pd_i).read();
+        if e & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER) {
+            return false;
+        }
+        if e & (1 << 7) != 0 {
+            return true; // 2MiB huge page
+        }
+        let pt = (e & PTE_ADDR_MASK) as *mut u64;
+        let e = pt.add(pt_i).read();
+        e & (FLAG_PRESENT | FLAG_USER) == (FLAG_PRESENT | FLAG_USER)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vmm_virt_to_phys(virt: u64) -> u64 {
     vmm_virt_to_phys_in(unsafe { KERNEL_PML4 }, virt)

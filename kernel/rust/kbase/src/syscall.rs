@@ -333,24 +333,35 @@ fn touch_user_range(addr: u64, len: u64) -> bool {
     if addr == 0 {
         return false;
     }
+    // Limite canônico de user space: rejeita endereços de kernel/high-half.
+    // O kernel deste OS roda em faixa baixa identity-mapped, mas páginas de
+    // kernel NÃO têm FLAG_USER; a checagem por FLAG_USER abaixo é a barreira
+    // real. Este guarda-chuva pega ponteiros obviamente kernel/high.
+    let end = match addr.checked_add(len) {
+        Some(e) => e,
+        None => return false,
+    };
+    if end > 0x0000_8000_0000_0000 {
+        return false;
+    }
     let cr3 = sched::sched_current_cr3();
     if cr3 == 0 {
         return false;
     }
     let a0 = addr & !0xFFFu64;
-    let a1 = match addr.checked_add(len).and_then(|e| e.checked_add(0xFFF)) {
-        Some(e) => e & !0xFFFu64,
-        None => return false,
-    };
+    let a1 = (end + 0xFFF) & !0xFFFu64;
     if a1 <= a0 {
         return false;
     }
+    let pml4 = cr3 as *mut u64;
     let mut va = a0;
     while va < a1 {
-        if vmm::vmm_virt_to_phys_in(cr3 as *mut u64, va) == 0
-            && sched::sched_user_demand_grow(va) == 0
-        {
-            return false; // nao mapeou: chamador nao deve dereferenciar
+        if !vmm::vmm_virt_is_user_in(pml4, va) {
+            // tenta demand-grow (mapeia como USER); se falhar ou continuar
+            // sem FLAG_USER, rejeita para não ler/escrever memória do kernel.
+            if sched::sched_user_demand_grow(va) == 0 || !vmm::vmm_virt_is_user_in(pml4, va) {
+                return false;
+            }
         }
         va += 0x1000;
     }
@@ -3537,7 +3548,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if out.is_null() {
                     return u64::MAX;
                 }
-                touch_user_range(out as u64, 24);
+                if !touch_user_range(out as u64, 24) {
+                    return u64::MAX;
+                }
                 let mut msg = [0i32; 6];
                 if !unsafe {
                     shell_ring_pop(
@@ -3563,7 +3576,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if src.is_null() || len == 0 || len > SHELL_BLOB_MAX {
                     return u64::MAX;
                 }
-                touch_user_range(src as u64, len as u64);
+                if !touch_user_range(src as u64, len as u64) {
+                    return u64::MAX;
+                }
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         src,
@@ -3584,7 +3599,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if dst.is_null() || max == 0 {
                     return u64::MAX;
                 }
-                touch_user_range(dst as u64, max as u64);
+                if !touch_user_range(dst as u64, max as u64) {
+                    return u64::MAX;
+                }
                 let stored = SHELL_BLOB_LEN.load(Ordering::Acquire) as usize;
                 let len = if stored > max { max } else { stored };
                 unsafe {
@@ -3630,7 +3647,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if out.is_null() {
                     return u64::MAX;
                 }
-                touch_user_range(out as u64, 24);
+                if !touch_user_range(out as u64, 24) {
+                    return u64::MAX;
+                }
                 let mut msg = [0i32; 6];
                 if !unsafe {
                     shell_ring_pop(
