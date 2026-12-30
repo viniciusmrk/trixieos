@@ -180,6 +180,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fix CR3 flushes 83/84/97 | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | `winbuf_flush_rect` sob CR3 do kernel nos 3 handlers restantes (83 escalar, 84 com struct já copiado, 97 por item preservando o ramo `va` sob CR3 do chamador); auditoria confirma nenhum ponteiro de usuário dentro dos segmentos trocados. Sem erros. |
 
+| Bug multi-janela: ABI WinInfo 116≠112 | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou por contabilidade de offsets: campo `fullscreen` a mais no WinInfo do txserver desloca todas as entradas i≥1 (tid←x, wh←ASCII do título, dirty←maximized, título perde 4 chars) — explica posicionamento, preto (blit nunca roda) e "...itulo" do print. Matemática cliente→tela correta quando os campos vêm certos. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -193,7 +195,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 14 | 9,4 | Média (amostra 14) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 10 | 10,0 | Média (amostra 10) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 11 | 10,0 | Média (amostra 11) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
