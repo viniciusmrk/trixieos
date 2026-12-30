@@ -129,6 +129,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Frente D binários/entry do Web | explore (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou por disassembly nos 10 migrados: entry do Web é o stub rt0 correto (21B), GOT são (5/5 em .text), zero ponteiros baixos no ELF; pré-migração tinha desalinhamento SysV que o rt0 corrigiu; frame do kernel idêntico entre builds. Crash é ring0 pós-spawn, não entry. Sem erros. |
 
+| Correção de premissa + mecanismo switch_to (Web) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Corrigiu a premissa do gerente com artefatos (log BUILD1827/imagem antiga vs BUILD1828 webfix com WEB iniciado e navegação, zero #UD/HEAP CORRUPT) e provou o mecanismo antigo: pops do epílogo do switch_to na kstack da CURRENT sombreada pelo BSS do Web antigo. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -145,7 +147,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 10 | 9,4 | Média (amostra 10) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 6 | 10,0 | Média (amostra 6) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 7 | 10,0 | Média (amostra 7) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 12 | 9,7 | Média (amostra 12) |
 | explore | OpenCode Go / kimi-k3.2-flash | 3 | 10,0 | Média (amostra 3) |
