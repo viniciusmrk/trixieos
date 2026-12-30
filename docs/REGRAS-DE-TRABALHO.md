@@ -28,8 +28,10 @@ Exemplos recentes do valor da regra:
 
 - Imagens entregues ao HW: sempre limpas e **nunca bootadas** como
   `full-now.img` (validação em cópia). Informar o md5 antes do teste.
-- QEMU: matar só pelo pidfile `build/qemu/qemu.pid` + filho via
-  `pgrep -P`; nunca match amplo.
+- QEMU: **um QEMU por vez** (nunca o meu junto com o de um subagente) —
+  testes são sequenciais e coordenados pelo gerente; rodar em paralelo
+  trava a imagem (write lock) e invalida o log. Matar só pelo pidfile
+  `build/qemu/qemu.pid` + filho via `pgrep -P`; nunca match amplo.
 - Commits pequenos e temáticos, com o diagnóstico no corpo.
 
 ## Gerente de projeto + delegação (fluxo restabelecido em 30/dez/2026)
