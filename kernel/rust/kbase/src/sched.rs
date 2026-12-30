@@ -1114,7 +1114,7 @@ fn fix_frame(t: *mut Task) -> u64 {
                         b"[KLOG] fix_frame: metadado nulo, marcando tarefa como morta\n\0".as_ptr(),
                     );
                 }
-                (*t).state = TASK_DEAD;
+                terminate_task_locked(t, -1);
                 (*t).rsp = 0;
                 return 0;
             }
@@ -1176,8 +1176,8 @@ fn fix_frame(t: *mut Task) -> u64 {
                 (*t).entry_rip = 0;
                 (*t).entry_cs = 0;
                 (*t).entry_ss = 0;
-                (*t).state = TASK_DEAD;
-                fpu_forget(t);
+                terminate_task_locked(t, -1);
+                (*t).rsp = 0;
                 return 0;
             }
             (*nf).cs = 0x23;
@@ -1824,15 +1824,13 @@ extern "C" fn task_trampoline(entry: usize) {
     unsafe {
         if cpu >= 0 && (cpu as usize) < MAX_CPUS {
             let cur = CURRENT_CPU[cpu as usize];
-            if !cur.is_null() {
-                (*cur).state = TASK_DEAD;
-                TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
-            }
+            terminate_task_locked(cur, 0);
         }
     }
     sched_lock_release(f1);
+    sched_yield();
     loop {
-        unsafe { asm!("sti; hlt", options(nostack)) };
+        unsafe { asm!("hlt", options(nostack)) };
     }
 }
 
@@ -1950,7 +1948,10 @@ pub extern "C" fn sched_wake(id: i32) {
     let fl = sched_lock_acquire();
     unsafe {
         for i in 0..MAX_TASKS {
-            if TASKS[i].id == id && TASKS[i].state != TASK_DEAD {
+            if TASKS[i].id == id {
+                if TASKS[i].state == TASK_DEAD || TASKS[i].state == TASK_ZOMBIE {
+                    break;
+                }
                 TASKS[i].wake_pending = 1;
                 if TASKS[i].state == TASK_BLOCKED {
                     TASKS[i].state = TASK_READY;
@@ -2125,6 +2126,55 @@ pub extern "C" fn sched_spawn_user(
     }
 }
 
+/// Transição terminal idempotente (SCHED_LOCK deve estar detido).
+/// Define exit_code uma vez, marca ZOMBIE uma vez, remove da runq,
+/// esquece FPU, decrementa TASK_COUNT uma vez e acorda o pai se bloqueado.
+/// Não libera recursos (reap separado em waitpid/reap_zombies).
+unsafe fn terminate_task_locked(t: *mut Task, code: i32) {
+    if t.is_null() || (*t).id == 0 {
+        return;
+    }
+    // Nunca terminar idle.
+    let mut ncpu = acpi::acpi_cpu_count();
+    if ncpu <= 0 { ncpu = 1; }
+    for c in 0..ncpu as usize {
+        if c < MAX_CPUS && t == IDLE_TASK[c] {
+            return;
+        }
+    }
+    let st = (*t).state;
+    if st == TASK_ZOMBIE || st == TASK_DEAD {
+        return; // já terminal: não tocar exit_code/TASK_COUNT
+    }
+    (*t).exit_code = code;
+    (*t).state = TASK_ZOMBIE;
+    (*t).wake_tick = 0;
+    (*t).wake_pending = 0;
+    // Não zera rsp aqui: o frame salvo pode ser necessário para desfazer
+    // o dispatch em curso; a runq já foi limpa e o estado é terminal.
+    rq_remove_all(t);
+    fpu_forget(t);
+    TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
+    // Acorda pai bloqueado (waitpid/sleep). Sem IPI sob lock; tick/resched pega.
+    let parent = (*t).parent_id;
+    if parent > 0 {
+        for i in 0..MAX_TASKS {
+            if TASKS[i].id == parent {
+                if TASKS[i].state == TASK_BLOCKED {
+                    TASKS[i].state = TASK_READY;
+                    TASKS[i].wake_tick = 0;
+                    let mut wn = worker_cpu_count();
+                    if wn <= 0 { wn = 1; }
+                    let target = (SPAWN_RR.fetch_add(1, Ordering::Relaxed) % wn) as usize;
+                    rq_push(target, core::ptr::addr_of_mut!(TASKS[i]));
+                }
+                TASKS[i].wake_pending = 1;
+                break;
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sched_kill_current(code: i32) {
     let fl = sched_lock_acquire();
@@ -2132,18 +2182,9 @@ pub extern "C" fn sched_kill_current(code: i32) {
     unsafe {
         if cpu >= 0 && (cpu as usize) < MAX_CPUS {
             let cur = CURRENT_CPU[cpu as usize];
-            if !cur.is_null() && cur != IDLE_TASK[cpu as usize] {
-                (*cur).exit_code = code;
-                (*cur).state = TASK_ZOMBIE;
-                fpu_forget(cur);
-                TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
-            }
-            // Invalida rsp salvo da idle para forçar reconstrução canônica.
-            // Evita despachar frame stale (ex.: rip=0x1048) após matar task.
-            let idle = IDLE_TASK[cpu as usize];
-            if !idle.is_null() {
-                (*idle).rsp = 0;
-            }
+            terminate_task_locked(cur, code);
+            // NÃO zera rsp da idle: é perigoso e desnecessário; o yield/tick
+            // selecionará a idle e reconstruirá frame quando necessário.
         }
     }
     sched_lock_release(fl);
@@ -2162,20 +2203,12 @@ pub extern "C" fn sched_mark_current_dead_nolock(code: i32) {
     unsafe {
         if cpu >= 0 && (cpu as usize) < MAX_CPUS {
             let cur = CURRENT_CPU[cpu as usize];
-            if !cur.is_null() && cur != IDLE_TASK[cpu as usize] {
-                (*cur).exit_code = code;
-                (*cur).state = TASK_DEAD;
-                // Zera rsp para impedir qualquer despacho acidental do frame velho.
+            terminate_task_locked(cur, code);
+            // Impede despacho acidental do frame velho da task morta.
+            if !cur.is_null() {
                 (*cur).rsp = 0;
-                rq_remove_all(cur);
-                fpu_forget(cur);
-                TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
             }
-            // Invalida rsp da idle para forçar reconstrução canônica.
-            let idle = IDLE_TASK[cpu as usize];
-            if !idle.is_null() {
-                (*idle).rsp = 0;
-            }
+            // NÃO zera rsp da idle aqui (perigoso).
         }
     }
 }
@@ -2372,10 +2405,8 @@ pub extern "C" fn sched_kill(id: i32) {
     let fl = sched_lock_acquire();
     unsafe {
         for i in 0..MAX_TASKS {
-            if TASKS[i].id == id && TASKS[i].state != TASK_DEAD {
-                TASKS[i].state = TASK_DEAD;
-                fpu_forget(core::ptr::addr_of_mut!(TASKS[i]));
-                TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
+            if TASKS[i].id == id {
+                terminate_task_locked(core::ptr::addr_of_mut!(TASKS[i]), -1);
                 break;
             }
         }
@@ -2509,8 +2540,8 @@ pub extern "C" fn sched_task_alive(id: i32) -> i32 {
     let mut alive = 0;
     unsafe {
         for i in 0..MAX_TASKS {
-            if TASKS[i].id == id && TASKS[i].state != TASK_DEAD {
-                alive = 1;
+            if TASKS[i].id == id {
+                alive = if TASKS[i].state == TASK_ZOMBIE || TASKS[i].state == TASK_DEAD { 0 } else { 1 };
                 break;
             }
         }
@@ -2544,26 +2575,32 @@ pub extern "C" fn sched_reap_task(id: i32) {
         return;
     }
     let mut cr3 = 0u64;
+    let mut base: *mut u8 = core::ptr::null_mut();
+    let mut pages: u32 = 0;
     let fl = sched_lock_acquire();
     unsafe {
         for i in 0..MAX_TASKS {
             if TASKS[i].id == id && (TASKS[i].state == TASK_ZOMBIE || TASKS[i].state == TASK_DEAD) {
                 rq_remove_all(core::ptr::addr_of_mut!(TASKS[i]));
-                if !TASKS[i].stack_base.is_null() {
-                    for p in 0..TASKS[i].stack_pages {
-                        pmm::free_page_rust(TASKS[i].stack_base.add((p * 4096) as usize));
-                    }
-                }
-                cr3 = TASKS[i].cr3;
                 fpu_forget(core::ptr::addr_of_mut!(TASKS[i]));
-                TASKS[i] = Task::ZERO;
+                cr3 = TASKS[i].cr3;
+                base = TASKS[i].stack_base;
+                pages = TASKS[i].stack_pages;
+                TASKS[i] = Task::ZERO; // zera sob lock: evita double-reap
                 break;
             }
         }
     }
     sched_lock_release(fl);
-    if cr3 != 0 {
-        vmm::vmm_release_user_pml4(cr3 as *mut u64);
+    unsafe {
+        if !base.is_null() && pages > 0 {
+            for p in 0..pages {
+                pmm::free_page_rust(base.add((p * 4096) as usize));
+            }
+        }
+        if cr3 != 0 {
+            vmm::vmm_release_user_pml4(cr3 as *mut u64);
+        }
     }
 }
 
@@ -2706,60 +2743,69 @@ pub extern "C" fn sched_waitpid(pid: i32, status: *mut i32) -> i32 {
     loop {
         let fl = sched_lock_acquire();
         let mut found: i32 = -2;
+        let mut reap_id: i32 = 0;
+        let mut reap_code: i32 = 0;
+        let mut reap_cr3: u64 = 0;
+        let mut reap_base: *mut u8 = core::ptr::null_mut();
+        let mut reap_pages: u32 = 0;
         unsafe {
             for i in 0..MAX_TASKS {
                 if TASKS[i].id == 0 {
                     continue;
                 }
-                if pid > 0 && TASKS[i].id != pid {
-                    continue;
-                }
-                if pid == -1 && TASKS[i].parent_id != me {
+                let matches = if pid > 0 {
+                    TASKS[i].id == pid
+                } else {
+                    pid == -1 && TASKS[i].parent_id == me
+                };
+                if !matches {
                     continue;
                 }
                 if TASKS[i].state == TASK_ZOMBIE {
-                    let rid = TASKS[i].id;
-                    let code = TASKS[i].exit_code;
-                    if !TASKS[i].stack_base.is_null() {
-                        for p in 0..TASKS[i].stack_pages {
-                            pmm::free_page_rust(TASKS[i].stack_base.add((p * 4096) as usize));
-                        }
-                    }
-                    if TASKS[i].cr3 != 0 {
-                        vmm::vmm_release_user_pml4(TASKS[i].cr3 as *mut u64);
-                    }
+                    // Colhe zumbi: copia exit/recursos, zera slot sob lock (impede double-reap),
+                    // libera recursos fora do lock (reap separado, seguro p/ TLB shootdown).
+                    reap_id = TASKS[i].id;
+                    reap_code = TASKS[i].exit_code;
+                    reap_cr3 = TASKS[i].cr3;
+                    reap_base = TASKS[i].stack_base;
+                    reap_pages = TASKS[i].stack_pages;
+                    rq_remove_all(core::ptr::addr_of_mut!(TASKS[i]));
                     fpu_forget(core::ptr::addr_of_mut!(TASKS[i]));
                     TASKS[i] = Task::ZERO;
-                    found = rid;
-                    sched_lock_release(fl);
-                    if !status.is_null() {
-                        *status = code;
-                    }
-                    return rid;
-                }
-            }
-            let mut has = false;
-            for i in 0..MAX_TASKS {
-                if TASKS[i].id == 0 {
-                    continue;
-                }
-                if pid > 0 && TASKS[i].id == pid {
-                    has = true;
+                    found = reap_id;
                     break;
                 }
-                if pid == -1 && TASKS[i].parent_id == me && TASKS[i].state != TASK_DEAD {
-                    has = true;
-                    break;
-                }
+                // Filho existe mas não é zumbi: continua esperando.
+                found = -3;
             }
-            if !has {
+            if found == -2 {
+                // Nenhum filho correspondente encontrado.
                 found = -1;
             }
         }
         sched_lock_release(fl);
+        if found > 0 {
+            // Libera recursos fora do SCHED_LOCK.
+            unsafe {
+                if !reap_base.is_null() && reap_pages > 0 {
+                    for p in 0..reap_pages {
+                        pmm::free_page_rust(reap_base.add((p * 4096) as usize));
+                    }
+                }
+                if reap_cr3 != 0 {
+                    vmm::vmm_release_user_pml4(reap_cr3 as *mut u64);
+                }
+                if !status.is_null() {
+                    *status = reap_code;
+                }
+            }
+            return reap_id;
+        }
         if found == -1 {
             return -1;
         }
+        // Filho existe, ainda não zumbi: polling curto. O exit acorda o pai (wake_pending),
+        // mas mantemos sleep curto para não depender só do tick.
         sched_sleep_ms(10);
     }
 }

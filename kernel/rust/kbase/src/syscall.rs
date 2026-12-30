@@ -1569,6 +1569,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if (*f).rdi == 0 {
                     return u64::MAX;
                 }
+                if (*f).rsi != 0 && !touch_user_range((*f).rsi, 4) {
+                    return u64::MAX;
+                }
+                if (*f).rdx != 0 && !touch_user_range((*f).rdx, 4) {
+                    return u64::MAX;
+                }
                 if ext2::vfs_stat((*f).rdi as *const u8, &mut st) != 0 {
                     return u64::MAX;
                 }
@@ -2147,6 +2153,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             }
             54 => sched::sched_fd_lseek((*f).rdi as i32, (*f).rsi as i32, (*f).rdx as i32) as i64 as u64,
             55 => {
+                if (*f).rsi != 0 && !touch_user_range((*f).rsi, 4) {
+                    return u64::MAX;
+                }
+                if (*f).rdx != 0 && !touch_user_range((*f).rdx, 4) {
+                    return u64::MAX;
+                }
                 let (mut sz, mut tp) = (0u32, 0u32);
                 let r = sched::sched_fd_stat((*f).rdi as i32, &mut sz, &mut tp);
                 if r == 0 {
@@ -2603,7 +2615,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if out.is_null() || max <= 0 {
                     return (-1i64) as u64;
                 }
-                touch_user_range(out as u64, (max as u64) * core::mem::size_of::<NetDevInfo>() as u64);
+                if !touch_user_range(out as u64, (max as u64) * core::mem::size_of::<NetDevInfo>() as u64) {
+                    return (-1i64) as u64;
+                }
                 let mut n = 0usize;
                 let tot = crate::pci::pci_get_device_count();
                 for i in 0..tot {
@@ -2801,7 +2815,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     return u64::MAX;
                 }
                 if !tot.is_null() {
-                    touch_user_range(tot as u64, 4);
+                    if !touch_user_range(tot as u64, 4) {
+                        return u64::MAX;
+                    }
                 }
                 let mut total = 0u32;
                 let ucr3 = sched::sched_current_cr3();
@@ -2834,7 +2850,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if o.is_null() {
                     return (-1i64) as u64;
                 }
-                touch_user_range(o as u64, core::mem::size_of::<FxCaps2>() as u64);
+                if !touch_user_range(o as u64, core::mem::size_of::<FxCaps2>() as u64) {
+                    return (-1i64) as u64;
+                }
                 // 1.2: engines vira mascara (bit0 BCS, bit1 RCS quando o
                 // ring do miniport subiu); flags em reserved[0].
                 let mut engines = 0u32;
@@ -2874,7 +2892,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if irongfx_ready() == 0 {
                     return (-3i64) as u64;
                 }
-                touch_user_range(oh as u64, 4);
+                if !touch_user_range(oh as u64, 4) {
+                    return (-1i64) as u64;
+                }
                 let qh = irongfx_queue_create_handle(sched::sched_current_id(), engine);
                 if qh == 0 {
                     return (-2i64) as u64;
@@ -2895,7 +2915,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if us.is_null() {
                     return (-1i64) as u64;
                 }
-                touch_user_range(us as u64, core::mem::size_of::<FxSubmit>() as u64);
+                if !touch_user_range(us as u64, core::mem::size_of::<FxSubmit>() as u64) {
+                    return (-1i64) as u64;
+                }
                 let mut s = *us;
                 let qeng = irongfx_queue_check(qh, sched::sched_current_id());
                 if qeng < 0 {
@@ -2925,7 +2947,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if s.ops == 0 {
                     return (-1i64) as u64;
                 }
-                touch_user_range(s.ops, (s.nops as usize * core::mem::size_of::<FxOp>()) as u64);
+                if !touch_user_range(s.ops, (s.nops as usize * core::mem::size_of::<FxOp>()) as u64) {
+                    return (-1i64) as u64;
+                }
                 let ops = heap::kmalloc((s.nops * core::mem::size_of::<FxOp>() as u32) as usize) as *mut FxOp;
                 let rd = heap::kmalloc((s.nops * core::mem::size_of::<FxResolve>() as u32) as usize) as *mut FxResolve;
                 let rs = heap::kmalloc((s.nops * core::mem::size_of::<FxResolve>() as u32) as usize) as *mut FxResolve;
@@ -3427,7 +3451,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 let aout = (*f).rsi as *mut NetSockAddr;
                 let timeout_ms = (*f).rdx as u32;
                 if !aout.is_null() {
-                    touch_user_range(aout as u64, core::mem::size_of::<NetSockAddr>() as u64);
+                    if !touch_user_range(aout as u64, core::mem::size_of::<NetSockAddr>() as u64) {
+                        return (-1i64) as u64;
+                    }
                 }
                 let (mut fip, mut fport) = (0u32, 0u16);
                 let r = crate::net::net_accept(fd, &mut fip, &mut fport, timeout_ms);
@@ -3702,7 +3728,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if out.is_null() {
                     return u64::MAX;
                 }
-                touch_user_range(out as u64, max as u64);
+                if !touch_user_range(out as u64, max as u64) {
+                    return u64::MAX;
+                }
                 crate::audio::audio_get_devname(out, max) as u64
             }
             144 => {
