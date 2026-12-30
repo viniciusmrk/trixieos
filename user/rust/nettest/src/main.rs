@@ -120,6 +120,7 @@ struct NetInfo {
     tx_pkts: u32,
     rx_bytes: u32,
     tx_bytes: u32,
+    dns2: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
