@@ -117,6 +117,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | NetInfo dns2 (nettest+web) | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | `dns2: u32` final nos dois espelhos (48B = kernel), aritmética de layout conferida campo a campo, grep de consumidores sem outro assumindo 44B; builds limpos dos dois crates. Sem erros. |
 
+| Frente B init userspace do Web | explore (OpenCode Go / muse-ember-1.1) | 9 | 10 | 9 | 10 | **9,5** | Mapa _start→fx_init→self-respawn com objdump; janela do crash estreitada (antes de qualquer log; respawn tid17 prova sc47 executado). H1 BSS 115MiB (PAGE 100MiB, ~770× os demais) e H2 morte no retorno da 47 ordenadas com experimento marcador. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -124,7 +126,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
-| explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
+| explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 5 | 9,7 | Média (amostra 5) |
 | general | OpenCode Go / GLM-5.3-flash | 8 | 9,7 | Média (amostra 8) |
 | explore | OpenCode Go / GLM-5.3-flash | 1 | 10,0 | Baixa (amostra 1) |
