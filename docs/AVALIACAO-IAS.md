@@ -57,6 +57,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | #3/#4-4.4b Helpers órfãos + lacunas stale | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Grep word-boundary prova zero chamadores dos 8 símbolos (distinguindo `rs_srv_*` vivos do serverlogic); warnings 17→9 como previsto; doc marca R2/R4 RESOLVIDA com commits sem quebrar refs cruzadas. −1 assertividade: removeu também um cabeçalho de seção vazio fora do literal (declarado). Sem erros. |
 
+| PANIC-NT1 Bugcheck estruturado (fase 1) | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | `bugcheck(stop,p1-p4,msg)` único: stop codes nomeados, serial nolock + tela VGA texto, sem heap/locks/console; `panic_handler` usa PanicInfo (file/line/msg &str; formatados sem expansão — declarado). Resistência: nada de reboot automático (decisão registrada). Sem erros no build. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -66,7 +68,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
 | general | OpenCode Go / muse-ember-1.1 | 3 | 9,9 | Média (3/3 sem erro) |
-| general | OpenCode Go / GLM-5.3-flash | 3 | 9,8 | Média (amostra 3) |
+| general | OpenCode Go / GLM-5.3-flash | 4 | 9,7 | Média (amostra 4) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
