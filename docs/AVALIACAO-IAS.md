@@ -32,6 +32,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | #3/#4-4.2 Consumo EV_WINS/EV_TICK no shell | general (Google / gemini-3.5-flash-lite) | 8 | 9 | 8 | 10 | **8,7** | Diff mínimo, build limpo, IDs/formato conferidos com a emissão 4.1. Estado (nwin/foco/tick) coletado mas ainda sem rendering próprio no shell (topbar/dock hoje no compositor, segundo o agente — a confirmar na auditoria DWM); nenhum UI inventado, conforme instruído. Sem erros. |
 
+| Auditoria migração DWM/TrixieSell | explore (OpenCode Go / minimax-m3.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Mapa completo doc×código com arquivo:linha; achou 2 bugs ALTOs pré-cutover (duplo clique de menu sem gate; janela morta de ~5s grace×delegado), overflow de EV_INPUT sem log e código morto `scan_dock`. 4.2 confirmada vazia funcionalmente. Sem erros (somente leitura). |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -46,6 +48,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 | 8,9 | Baixa (amostra 2) |
 | general | OpenCode Go / deepseek-v4.1-flash | 1 | 9,5 | Baixa (amostra 1) |
+| explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 0 — spec UHCI (E0) em andamento | — | Sem nota até a 1ª entrega |
 
 ## Guia de delegação (derivado das notas)
