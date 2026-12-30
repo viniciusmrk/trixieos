@@ -149,6 +149,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Integração timers/eventos no loop web | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 9 | 10 | **9,5** | Sessão Js em Box na Browser (vida = página), poll_timers+set_now_ms antes do draw com dirty pelo have_sig existente, dispatch pre-ação nativa nos pontos certos com captura de id do layout, seed/sync de cookies só com pares alterados (1 save/lote, sem vazar entre origens). Limitações declaradas (sem preventDefault, location de timer não consumido, localStorage de timer não persiste). Sem erros. |
 
+| Remoção JS falso (dom_stub etc.) | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | dom_stub extinto (grep zero): consultas devolvem Null/ausência honesta, elemento = objeto vazio real com alvo só na tabela lateral, navigator/screen/performance removidos, new Object real, alert/console.*→serial e localStorage remove/clear reais. Decisões declaradas (body não-null p/ registro de eventos; window.* via registro direto). Suites host H1-H12 + originais verdes. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -158,7 +160,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
-| general | OpenCode Go / GLM-5.3-flash | 9 | 9,7 | Média (amostra 9) |
+| general | OpenCode Go / GLM-5.3-flash | 10 | 9,7 | Média (amostra 10) |
 | explore | OpenCode Go / GLM-5.3-flash | 3 | 9,9 | Média (amostra 3) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
