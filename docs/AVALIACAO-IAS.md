@@ -251,9 +251,17 @@ modelo+servidor, mesmo sem culpa do conteúdo.
 |---|---|---|---:|
 | kimi-k3.1-pro (Nvidia) | #13 terminal | Sem resposta/timeout de servidor; sessão interrompida pelo gerente; 0 edições entregues; ticket reatribuído ao DeepSeek | 1 — suspenso |
 | minimax-m3.1-flash (Nvidia) | Sonda loader .txe (catálogo) | Timeout esperando headers de resposta; 0 entrega; sonda reatribuída à Mimo/OpenCode Go | 1 — suspenso (reteste só com ticket P curto) |
+| gemini-helium (Google) | Sonda pacing txserver (catálogo) | Cobrada ~20:01; às 20:16, >5 min sem resposta (regra dos 5 min) | 1 — suspenso (reteste só com ticket P curto) |
+| gemini-3.8-flash (Google) | Sonda NetInfo syscall 120 (catálogo) | Cobrada ~20:01; às 20:16, >5 min sem resposta (regra dos 5 min) | 1 — suspenso (reteste só com ticket P curto) |
+| z-ai-glm-5.3-flash (Nvidia) | Fix help/guards/uptime terminal | Último sinal (edição) 20:04:50; às 20:16, >5 min sem resposta (regra dos 5 min); ticket segue como reteste monitorado | 1 — suspenso (reteste só com ticket P curto) |
 
 Regras:
 
+- **Regra dos 5 minutos (decisão do usuário, 20:16):** nenhum agente
+  passa de **5 min sem resposta** a um ping/cobrança do gerente. O
+  agente encerra a rodada com entrega (ou parcial honesta + bloqueio
+  concreto) dentro de 5 min do ping; silêncio além disso = timeout
+  imediato (strike), sem esperar a janela do porte.
 - **Janela esperada por porte:** P ≤ ~20 min, M ≤ ~45 min, G com
   relatório parcial no meio. Sem entrega nem relatório no prazo, o
   gerente cobra (ping com pedido de entrega parcial imediata).
