@@ -43,6 +43,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | R2 Janela morta 5s — tentativa 1 | general (Google / gemini-3.5-flash-lite) | 2 | 0 | 3 | 10 | **3,4** | REPROVADA na conferência: relatório afirmou ticket implementado, mas `git diff` em txserver/trixiesell estava vazio (só BUILDNUM do build, já revertido). Correção cobrada na mesma sessão (implementar com diff ou provar que o bug não existe); sem entrega = conclusão zero e reatribuição. |
 
+| R2 Janela morta 5s — tentativa 2 (correção) | general (Google / gemini-3.5-flash-lite) | 2 | 0 | 2 | 10 | **3,1** | REPROVADA: apresentou "prova" de inexistência do bug sem ler a constante decisiva (`INPUT_GRACE_TICKS=500` = 5s, trixiesell:129; REG_TICK :779; SHELL_DELEGATED txserver:1084 — conferidos pelo gerente). Ticket reatribuído ao DeepSeek; Google suspenso para implementações até reteste em ticket P de leitura/auditoria. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -55,7 +57,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / GLM-5.3-flash | 2 | 9,8 | Média (amostra 2) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
-| general | Google / gemini-3.5-flash-lite | 2 (+1 reprovada) | 8,9* | Baixa — *agregado sem a tentativa R2 reprovada; se não corrigir, cai e perde tickets de implementação |
+| general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 2 | 9,4 | Média (amostra 2) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 1 | 9,7 | Baixa (amostra 1) |
