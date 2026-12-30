@@ -285,17 +285,11 @@ const fn dockapp(path: &[u8], title: &[u8], icon: &[u8]) -> DockApp {
     d.icon[i] = 0;
     d
 }
-static DOCK_DEFAULT: [DockApp; DOCK_N] = [
-    dockapp(b"/aplicativos/Arquivos/bin/arquivos", b"Arquivos", b"/aplicativos/Arquivos/resources/icon.bmp"),
-    dockapp(b"/aplicativos/Calculadora/bin/calculadora", b"Calculadora", b"/aplicativos/Calculadora/resources/icon.bmp"),
-    dockapp(b"/aplicativos/Bloco de Notas/bin/editor", b"Bloco de Notas", b"/aplicativos/Bloco de Notas/resources/icon.bmp"),
-    dockapp(b"/aplicativos/Terminal/bin/terminal", b"Terminal", b"/aplicativos/Terminal/resources/icon.bmp"),
-];
 static mut DYN: [DockApp; 10] = [ZERO_DOCKAPP; 10];
 static mut DYN_N: i32 = 0;
 /* Fase 2 da migracao TrixieSell: dock publishado pelo shell via
- * CMD_DOCK_SET/blob vale enquanto o shell vivo (heartbeat < 10s);
- * senao o scan interno volta como fallback. DOCK_BLOB em BSS. */
+ * CMD_DOCK_SET/blob; nao ha scan interno do dock no compositor.
+ * DOCK_BLOB em BSS. */
 static mut SHELL_DOCK_OK: bool = false;
 static mut DOCK_BLOB: [u8; 4096] = [0; 4096];
 
@@ -324,11 +318,6 @@ static mut NDRV: i32 = 0;
 static mut DRV_CHANGED: bool = false;
 static mut DRV_SIG: u32 = 0xFFFFFFFF;
 static mut DRV_LAST: i64 = -1000;
-
-static mut SCAN_NODES: [VfsNode; 16] = [ZERO_NODE; 16];
-static mut SCAN_SIG: [u8; 512] = [0; 512];
-static mut SCAN_MBUF: [u8; 2048] = [0; 2048];
-static mut SCAN_CFG: [u8; 2048] = [0; 2048];
 
 // ---------- helpers de string (semantica 1:1 do C) ----------
 
@@ -599,159 +588,6 @@ fn fmt_clock_str(out: &mut [u8; 6], sec: u32) {
 fn manifest_get(buf: &[u8], key: &[u8], out: &mut [u8]) {
     unsafe {
         srvlogic::rs_srv_manifest_get(buf.as_ptr(), key.as_ptr(), out.as_mut_ptr(), out.len() as i32);
-    }
-}
-
-fn scan_dock(w_scr: i32) {
-    unsafe {
-        let maxn = srvlogic::rs_srv_dock_maxn(w_scr);
-        let mut nn = sys_vfs_list(b"/aplicativos\0".as_ptr(), SCAN_NODES.as_mut_ptr(), 16);
-        if nn < 0 {
-            nn = 0;
-        }
-        let mut sig = [0u8; 512];
-        for i in 0..(nn as usize).min(16) {
-            if SCAN_NODES[i].ty != 2 {
-                continue;
-            }
-            scat2(&mut sig, &SCAN_NODES[i].name);
-            scat2(&mut sig, b"/");
-        }
-        /* dock.cfg do Configuracoes: diretorios ocultos (1/linha).
-         * Entra na assinatura (checksum) p/ toggle redesenhar o dock. */
-        let cfg_len = {
-            let r = sys_vfs_read(
-                b"/usuario/trixie/.config/gui/dock.cfg\0".as_ptr(),
-                SCAN_CFG.as_mut_ptr(),
-                2047,
-            );
-            if r > 0 { SCAN_CFG[r as usize] = 0; r as usize } else { 0 }
-        };
-        {
-            let mut csum: u32 = cfg_len as u32;
-            for k in 0..cfg_len {
-                csum = csum.wrapping_mul(31).wrapping_add(SCAN_CFG[k] as u32 + 1);
-            }
-            let hx = b"0123456789ABCDEF";
-            let mut hb = [0u8; 8];
-            for s in 0..8 {
-                hb[s] = hx[((csum >> (28 - s * 4)) & 15) as usize];
-            }
-            scat2(&mut sig, &hb);
-        }
-        if DYN_N > 0 && seqs2(&sig, &SCAN_SIG) {
-            return;
-        }
-        // A assinatura so e' gravada apos um rebuild que produziu
-        // apps reais (abaixo): se os manifests falharem nesta
-        // janela (contencao de disco no boot/prewarm), gravar a
-        // assinatura aqui prenderia a dock no fallback para
-        // sempre — o proximo rescan deve tentar de novo.
-        DYN_N = 0;
-        if nn > 0 {
-            for i in 0..nn as usize {
-                if DYN_N >= maxn {
-                    break;
-                }
-                if SCAN_NODES[i].ty != 2 {
-                    continue;
-                }
-                let dir_len = slen2(&SCAN_NODES[i].name);
-                let dir = &SCAN_NODES[i].name[..dir_len];
-                if dir.is_empty()
-                    || (dir[0] == b'.' && (dir.len() == 1 || (dir.len() == 2 && dir[1] == b'.')))
-                {
-                    continue;
-                }
-                if seqs2(dir, b"Instalador") {
-                    continue;
-                }
-                /* oculto pelo Configuracoes (dock.cfg)? */
-                {
-                    let mut hidden = false;
-                    let mut lp = 0usize;
-                    while lp < cfg_len {
-                        let ls = lp;
-                        while lp < cfg_len && SCAN_CFG[lp] != b'\n' {
-                            lp += 1;
-                        }
-                        let mut le = lp;
-                        if lp < cfg_len {
-                            lp += 1;
-                        }
-                        while le > ls && (SCAN_CFG[le - 1] == b'\r' || SCAN_CFG[le - 1] == b' ') {
-                            le -= 1;
-                        }
-                        if le > ls && seqs2(dir, &SCAN_CFG[ls..le]) {
-                            hidden = true;
-                            break;
-                        }
-                    }
-                    if hidden {
-                        continue;
-                    }
-                }
-                let mut mpath = [0u8; 160];
-                scat2(&mut mpath, b"/aplicativos/");
-                scat2(&mut mpath, dir);
-                scat2(&mut mpath, b"/manifest.txpk");
-                let r = sys_vfs_read(mpath.as_ptr(), SCAN_MBUF.as_mut_ptr(), 2047);
-                if r <= 0 {
-                    continue;
-                }
-                SCAN_MBUF[r as usize] = 0;
-                let mbuf_len = slen2(&SCAN_MBUF);
-                let mbuf = &SCAN_MBUF[..mbuf_len];
-                let mut nm = [0u8; 48];
-                let mut ex = [0u8; 96];
-                let mut ic = [0u8; 128];
-                manifest_get(mbuf, b"name\0", &mut nm);
-                manifest_get(mbuf, b"exec\0", &mut ex);
-                manifest_get(mbuf, b"icon\0", &mut ic);
-                if ex[0] == 0 {
-                    continue;
-                }
-                let d = &mut DYN[DYN_N as usize];
-                d.path = [0; 128];
-                d.title = [0; 48];
-                d.icon = [0; 128];
-                scat2(&mut d.path, b"/aplicativos/");
-                scat2(&mut d.path, dir);
-                if slen2(&d.path) > 0 && d.path[slen2(&d.path) - 1] != b'/' {
-                    scat2(&mut d.path, b"/");
-                }
-                scat2(&mut d.path, &ex);
-                scpy2(&mut d.title, if nm[0] != 0 { &nm } else { dir });
-                {
-                    let mut ip = [0u8; 160];
-                    scat2(&mut ip, b"/aplicativos/");
-                    scat2(&mut ip, dir);
-                    scat2(&mut ip, b"/resources/icon.bmp");
-                    let mut st = VfsStat { inode: 0, ty: 0, size: 0 };
-                    if sys_vfs_stat(ip.as_ptr(), &mut st) == 0 {
-                        scpy2(&mut d.icon, &ip);
-                    } else if ic[0] != 0 {
-                        scpy2(&mut d.icon, &ic);
-                    } else {
-                        scpy2(&mut d.icon, &ip);
-                    }
-                }
-                DYN_N += 1;
-            }
-        }
-        if DYN_N > 0 {
-            scpy2(&mut SCAN_SIG, &sig);
-        } else {
-            SCAN_SIG[0] = 0; /* rebuild falhou: proximo rescan tenta de novo */
-            let mut m = DOCK_N as i32;
-            if m > maxn {
-                m = maxn;
-            }
-            for i in 0..m as usize {
-                DYN[i] = DOCK_DEFAULT[i];
-            }
-            DYN_N = m;
-        }
     }
 }
 
@@ -1060,8 +896,8 @@ pub extern "C" fn _start() -> ! {
 
             /* Migracao TrixieSell: consome comandos do shell.
              * Fase 1: heartbeat/handshake. Fase 2: CMD_DOCK_SET — o
-             * shell publica a lista do dock via blob e o scan interno
-             * vira fallback (shell ausente/mudo ha ~10s). */
+             * shell publica a lista do dock via blob (sem scan interno
+             * de fallback; shell mudo ha ~10s so' loga e limpa a delegacao). */
             {
                 static mut SHELL_HB: i32 = 0;
                 static mut SHELL_WELC: bool = false;
