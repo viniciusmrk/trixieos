@@ -127,6 +127,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | W2 Dieta BSS do Web (PAGE→heap) | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | PAGE 100MiB e buffers de 1MiB saíram de estáticos p/ heap sob demanda com semântica preservada (resize explícito nos pontos de capacidade); memsz 115,6→10,4MiB, seg_end 0x83d5719→0x1a93d79 (< 0x2000000, medido por readelf do gerente); warnings 67→49 sem novos. Pico de heap de 100MiB na 1ª navegação declarado. Sem erros. |
 
+| Frente D binários/entry do Web | explore (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou por disassembly nos 10 migrados: entry do Web é o stub rt0 correto (21B), GOT são (5/5 em .text), zero ponteiros baixos no ELF; pré-migração tinha desalinhamento SysV que o rt0 corrigiu; frame do kernel idêntico entre builds. Crash é ring0 pós-spawn, não entry. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -146,7 +148,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / deepseek-v4.1-flash | 6 | 10,0 | Média (amostra 6) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 12 | 9,7 | Média (amostra 12) |
-| explore | OpenCode Go / kimi-k3.2-flash | 2 | 10,0 | Média (amostra 2) |
+| explore | OpenCode Go / kimi-k3.2-flash | 3 | 10,0 | Média (amostra 3) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
 
