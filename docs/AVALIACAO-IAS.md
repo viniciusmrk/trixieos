@@ -162,6 +162,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Requisitos reais google.com (força-tarefa JS) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Downloads reais dos dois UAs: legado TrixieOS = ES5 inline 67,5KiB + 2 bundles dinâmicos de 374KiB/273KiB raw (todos >64KiB, mesmo gzip) com form nativo funcional sem JS (probe /search 200); moderno = xjs 1,24MB com arrows/classes/?./async em massa. Bloqueios separados por tamanho vs sintaxe vs API (Promise/DOM/fetch/sendBeacon), armadilha de charset ISO-8859-1 do header. Sem erros. |
 
+| T2 Loader kernel .txe (txeexec) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Loader conforme o desenho: validações puras de prólogo, CRC const streaming, Pml4Guard RAII com liberação total em erro, map_span em blocos, dispatcher por magic com log ELF-legado rate-limited, heap_initial no spawn e cleanup pós-load nos dois formatos. Desvio frio do map_span justificado. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -173,7 +175,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 10 | 9,4 | Média (amostra 10) |
+| general | OpenCode Go / deepseek-v4.1-flash | 11 | 9,4 | Média (amostra 11) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 10 | 10,0 | Média (amostra 10) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
