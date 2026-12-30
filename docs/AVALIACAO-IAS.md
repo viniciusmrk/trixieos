@@ -97,6 +97,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Caça ao escritor da corrupção de .text | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou que `F0 82 28 5F` não existe em nenhum byte de disco/binário/imagens (busca exaustiva) e eliminou por aritmética de destino todos os caminhos nominais das syscalls do shell; timing indeterminado por desenho (boot vs syscall) e experimento decisivo desenhado (.text RO → #PF com RIP do escritor). Sem erros. |
 
+| Fix reap de zumbis (stale-index) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Elimina estruturalmente o índice stale: tick move cr3/kstack e zera o slot na mesma seção crítica, `sched_reap_zombies` vira único dono e nunca toca em TASKS; `ZOMBIE_SLOTS=MAX_TASKS`, spawns drenam antes de alocar, `alloc_task` não reutiliza DEAD. Declarado: caminho DEAD hoje latente (ninguém atribui TASK_DEAD). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -110,7 +112,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 7 | 9,4 | Média (amostra 7) |
+| general | OpenCode Go / deepseek-v4.1-flash | 8 | 9,4 | Média (amostra 8) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 3 | 10,0 | Média (amostra 3) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
