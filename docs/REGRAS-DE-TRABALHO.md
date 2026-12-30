@@ -31,3 +31,21 @@ Exemplos recentes do valor da regra:
 - QEMU: matar só pelo pidfile `build/qemu/qemu.pid` + filho via
   `pgrep -P`; nunca match amplo.
 - Commits pequenos e temáticos, com o diagnóstico no corpo.
+
+## Gerente de projeto + delegação (fluxo restabelecido em 30/dez/2026)
+
+O fluxo anterior de orquestração se perdeu junto com a pasta local;
+este registro é a fonte dele daqui para frente.
+
+- **Gerente (sessão principal):** planeja, quebra o trabalho em
+  tickets com escopo fechado, delega a execução/pesquisa às IAs
+  disponíveis (subagentes `explore`/`general`) — em paralelo quando
+  as frentes não se sobrepõem — e **não** concentra tudo em si.
+- **Subagente:** recebe objetivo, arquivos que pode/não tocar e o
+  formato da entrega; devolve evidência (log, diff, teste executado),
+  nunca só opinião. Presunção de fonte (regra acima) vale para ele.
+- **Integração (só o gerente):** revisa o diff/log do subagente,
+  valida com build/QEMU (imagem sempre em cópia, nunca a original de
+  HW), commita pequeno/temático com diagnóstico no corpo e faz push.
+- **Permanente:** todo estado relevante (decisões, fluxo, layout de
+  imagem) fica registrado neste repo — não só na conversa/sessão.
