@@ -39,6 +39,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | #13 Terminal prompt/histórico/edição | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 9 | 9 | 10 | **9,2** | Auditoria completa provou que histórico ↑/↓, Home/End, prompt com cwd, scroll e comandos já existiam; implementou só o que faltava (Ctrl+U limpa linha, reposiciona histórico), com caminho de teclado conferido kernel→txserver→terminal. Sem QEMU por regra (validação runtime pendente do gerente). Sem erros. Substituiu o Kimi/Nvidia após timeout. |
 
+| D10 Gate do foco local (hit 4/5) | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Gate só nas 3 chamadas de foco/front locais, maximize duplo-clique e `handled` preservados, build limpo. Latência/stale-focus de 1 ciclo declarados (mesmo padrão de fechar/min/max). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -48,7 +50,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
 | general | OpenCode Go / muse-ember-1.1 | 3 | 9,9 | Média (3/3 sem erro) |
-| general | OpenCode Go / GLM-5.3-flash | 1 | 9,8 | Baixa (amostra 1) |
+| general | OpenCode Go / GLM-5.3-flash | 2 | 9,8 | Média (amostra 2) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 | 8,9 | Baixa (amostra 2) |
@@ -56,6 +58,30 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 1 | 9,7 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 1 | 9,8 | Baixa (amostra 1) |
+
+## Timeouts e desclassificação (monitoramento do gerente)
+
+O gerente monitora o tempo de resposta de cada agente (servidor/modelo) a
+cada interação e a cada entrega. Timeout de servidor conta para o combo
+modelo+servidor, mesmo sem culpa do conteúdo.
+
+| Agente (servidor/modelo) | Ticket | O que houve | Strikes |
+|---|---|---|---:|
+| kimi-k3.1-pro (Nvidia) | #13 terminal | Sem resposta/timeout de servidor; sessão interrompida pelo gerente; 0 edições entregues; ticket reatribuído ao DeepSeek | 1 — suspenso |
+
+Regras:
+
+- **Janela esperada por porte:** P ≤ ~20 min, M ≤ ~45 min, G com
+  relatório parcial no meio. Sem entrega nem relatório no prazo, o
+  gerente cobra (ping com pedido de entrega parcial imediata).
+- **1º timeout** (sem resposta após a cobrança ou erro de timeout do
+  servidor): strike registrado aqui; o agente fica **suspenso** — só
+  recebe tickets P (ou leitura), curtos e monitorados, como reteste.
+- **2º timeout:** **desclassificado do projeto** — sai do pool de
+  delegação; só volta com reteste explícito aprovado pelo gerente.
+- Ticket de agente suspenso/desclassificado é **reatribuído na hora**
+  a outro servidor, depois de o gerente conferir a árvore (integra ou
+  descarta edição parcial, nunca duplica trabalho às cegas).
 
 ## Guia de delegação (derivado das notas)
 
