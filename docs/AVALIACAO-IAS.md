@@ -47,6 +47,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Sync doc MIGRACAO-TRIXIESELL (D1–D10) | general (Nvidia / qwen4-35b-a3b) | 8 | 10 | 9 | 10 | **9,2** | Só o doc, sem código; reconstruiu a lista D1–D10 truncada na delegação a partir da auditoria + commits e reconfirmou cada item no código (transparência sobre a truncagem). Achados corretos incl. watchdog que limpa SHELL_DELEGATED e act=5 não enviado. Sem erros. |
 
+| R2 Janela morta 5s — correção | general (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 9 | 10 | **9,8** | Substituiu grace por tempo (500 ticks) por prontidão por handshake (`INPUT_READY` pós `CMD_DOCK_SET`) + dreno pré-handshake; provou que o txserver só empurra EV_INPUT após delegar e que o ring nasce zerado. Só trixiesell, builds limpos dos dois crates. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -60,7 +62,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 2 | 9,4 | Média (amostra 2) |
+| general | OpenCode Go / deepseek-v4.1-flash | 3 | 9,5 | Média (amostra 3) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 1 | 9,8 | Baixa (amostra 1) |
