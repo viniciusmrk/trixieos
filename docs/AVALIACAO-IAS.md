@@ -65,6 +65,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Diagnóstico panic #UD do shell | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Mapeou 0x11F257 byte a byte no ELF da imagem do incidente (meio de `and $0x3f` no braço 130; tabela de dispatch não tinha esse alvo), explicou campo a campo o guard, ordenou hipóteses (texto/tabela graváveis RWX vs frame) com o que as confirma/refutaria, e achou os literais wlog sem NUL que falsificavam o log. Sem erros. |
 
+| Logs wlog sem NUL (trixiesell) | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 10 | 10 | **9,7** | 19 literais com `\0` adicionado (só isso), verificação completa das 28 chamadas wlog incl. auxiliares DIGS/wnum; build limpo. Era a causa dos logs falsos em bloco no incidente #UD. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -82,7 +84,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 4 | 9,7 | Média (amostra 4) |
+| general | OpenCode Go / kimi-k3.2-flash | 5 | 9,7 | Média (amostra 5) |
 | explore | OpenCode Go / kimi-k3.2-flash | 1 | 10,0 | Baixa (amostra 1) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
