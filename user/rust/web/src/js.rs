@@ -11,10 +11,30 @@
 //! metodos de array: push/pop/join/indexOf/forEach/map/filter,
 //! metodos de string: charAt/indexOf/upper|LowerCase/substring/slice/
 //! trim/replace/split, .length, console.log, document.write,
-//! localStorage.getItem/setItem, location.href.
+//! localStorage.getItem/setItem, location.href,
+//! timers (setTimeout/setInterval/clearTimeout/clearInterval), eventos
+//! (addEventListener, onclick/onload/oninput), document.cookie, Date.now().
 //! Sem GC real (arenas fixas), sem objetos/arrays completos.
 //! Cadeias em membros desconhecidos (ex.: el.style.display='none')
 //! sao consumidas e ignoradas (evita desalinhar o parser).
+//!
+//! TIMERS/EVENTOS (lado engine): o tempo vem do HOST — o engine nunca le
+//! relogio sozinho. O host chama set_now_ms() e depois poll_timers(now_ms)
+//! para disparar vencidos, e dispatch_event(target, tipo) para eventos.
+//! Alvo do handler: id/seletor capturado na criacao do stub (getElementById,
+//! querySelector, createElement -> tag, body -> "body", window ->
+//! "window"); stubs anonimos (new Object(), navigator, ...) registram sob "".
+//! LIMITES DEFENSIVOS: fila de timers (64) e tabela de handlers (64) com
+//! teto fixo; estouro = no-op silencioso documentado (nunca panic, nunca
+//! crescimento ilimitado). Callback precisa ser function; string nao e'
+//! executada. O corpo/params do callback sao FOTOGRAFADOS no registro
+//! (snapshot <= 512 bytes): um run() posterior (novo script) nao corrompe
+//! timers/handlers pendentes; corpo maior que 512 bytes nao e' fotografado
+//! (fallback: valido so' enquanto src nao mudar). O objeto de evento e' um
+//! slot fixo reaproveitado entre dispatches (engine sem GC).
+//! COOKIES: jar fixo de 256 bytes no engine ("n=v" separados por "; ");
+//! document.cookie so' guarda o par n=v (atributos ignorados). Host semeia/
+//! le via set_cookie_jar()/cookie_jar_bytes().
 //! LIMITACOES CONHECIDAS (motor de inteiros):
 //!  - Val::Num e i32: literais decimais sao truncados no parser (ex.: 1.5 -> 1);
 //!    logo Math.floor/ceil/round sao identidade para os valores que o motor
@@ -22,6 +42,9 @@
 //!    (PRNG LCG, seed estatica) em vez de float em [0,1).
 //!  - JSON.parse trunca fracoes/exponentes por causa do Num i32; JSON
 //!    malformado devolve null em vez de lancar excecao.
+//!  - Date.now()/new Date().getTime() devolvem now_ms truncado para i32
+//!    (Num e i32): epoch em ms trunca; use now_ms pequeno (ex.: ms desde
+//!    boot) via set_now_ms se precisar de valor fiel.
 #![allow(dead_code)]
 
 const MAX_VARS: usize = 96;
@@ -33,8 +56,18 @@ const MAX_LOOP: u32 = 2000;
 const MAX_CALL_DEPTH: u32 = 16;
 const MAX_ARRS: usize = 8;
 const MAX_ARR_LEN: usize = 32;
-const MAX_OBJS: usize = 8;
+const MAX_OBJS: usize = 16;
 const MAX_KEYS: usize = 16;
+// timers/eventos/cookies (lado engine; tempo vem do host, ver header)
+const MAX_TIMERS: usize = 64;
+const MAX_TIMER_ARGS: usize = 4;
+const MAX_EVENTS: usize = 64;
+const MAX_COOKIE: usize = 256;
+// snapshot do corpo do callback registrado: run() posterior sobrescreve
+// src; sem foto, timers/handlers pendentes executariam lixo. Corpos maiores
+// que SNAP_MAX nao sao fotografados (fallback: valem so' enquanto src nao
+// mudar).
+const SNAP_MAX: usize = 512;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Val { Undef, Null, Num(i32), Bool(bool), Str([u8;MAX_STR], u16), Arr(u16), Obj(u16), Func(u16) }
@@ -102,6 +135,24 @@ const FN0: FuncDef = FuncDef{name:[0;32],name_len:0,body_start:0,body_end:0,para
 pub struct Kv { pub k:[u8;32], pub kl:u8, pub v:[u8;128], pub vl:u8, pub used:bool }
 const KV0: Kv = Kv{k:[0;32],kl:0,v:[0;128],vl:0,used:false};
 
+/// Timer registrado (setTimeout/setInterval). interval_ms==0 => unico
+/// (dispara uma vez e sai); >0 => intervalo em ms, reagendado pelo poll.
+/// O corpo/params do callback sao fotografados no registro (snap_*): um
+/// run() posterior nao corrompe o callback pendente.
+#[derive(Clone, Copy)]
+struct JsTimer { used: bool, id: i32, deadline_ms: u64, interval_ms: u64, cb: Val, args: [Val; MAX_TIMER_ARGS], arg_n: usize,
+    snap_ok: bool, snap_bs: usize, snap_be: usize, snap_params: [[u8;24];4], snap_pls: [u8;4], snap_pn: u8, snap_body: [u8;SNAP_MAX] }
+const TIMER0: JsTimer = JsTimer{ used:false, id:0, deadline_ms:0, interval_ms:0, cb:Val::Undef, args:[Val::Undef;MAX_TIMER_ARGS], arg_n:0,
+    snap_ok:false, snap_bs:0, snap_be:0, snap_params:[[0;24];4], snap_pls:[0;4], snap_pn:0, snap_body:[0;SNAP_MAX] };
+
+/// Handler de evento registrado: (alvo_str, tipo) -> callback.
+/// Corpo/params do callback fotografados no registro (snap_*).
+#[derive(Clone, Copy)]
+struct JsHandler { used: bool, target: [u8;32], target_len: u8, ty: [u8;16], ty_len: u8, cb: Val,
+    snap_ok: bool, snap_bs: usize, snap_be: usize, snap_params: [[u8;24];4], snap_pls: [u8;4], snap_pn: u8, snap_body: [u8;SNAP_MAX] }
+const HANDLER0: JsHandler = JsHandler{ used:false, target:[0;32], target_len:0, ty:[0;16], ty_len:0, cb:Val::Undef,
+    snap_ok:false, snap_bs:0, snap_be:0, snap_params:[[0;24];4], snap_pls:[0;4], snap_pn:0, snap_body:[0;SNAP_MAX] };
+
 pub struct Js {
     src: [u8; MAX_SRC], src_len: usize, pos: usize,
     vars: [Var; MAX_VARS],
@@ -122,6 +173,16 @@ pub struct Js {
     pub storage: [Kv; 32],
     pub nav: [u8; 256], pub nav_len: usize,
     pub page_url: [u8; 256], pub page_url_len: usize,
+    timers: [JsTimer; MAX_TIMERS], next_timer_id: i32,
+    handlers: [JsHandler; MAX_EVENTS],
+    cookie_jar: [u8; MAX_COOKIE], cookie_jar_len: usize,
+    now_ms: u64,
+    // alvo de evento capturado por slot de objeto (fora do JsObj: nao
+    // aparece em JSON.stringify nem gasta MAX_KEYS)
+    obj_targets: [[u8;32]; MAX_OBJS], obj_targets_len: [u8; MAX_OBJS],
+    // slot fixo do objeto de evento (reaproveitado entre dispatches; sem GC
+    // no engine, alocar um por dispatch esgotaria MAX_OBJS). u16::MAX = nulo.
+    event_obj: u16,
 }
 
 impl Js {
@@ -134,6 +195,12 @@ impl Js {
             out:[0;2048],out_len:0,
             doc_write:[0;8192],doc_write_len:0,
             storage:[KV0;32],nav:[0;256],nav_len:0,page_url:[0;256],page_url_len:0,
+            timers:[TIMER0;MAX_TIMERS],next_timer_id:1,
+            handlers:[HANDLER0;MAX_EVENTS],
+            cookie_jar:[0;MAX_COOKIE],cookie_jar_len:0,
+            now_ms:0,
+            obj_targets:[[0;32];MAX_OBJS],obj_targets_len:[0;MAX_OBJS],
+            event_obj:u16::MAX,
         }
     }
 
@@ -153,16 +220,21 @@ impl Js {
             if self.ret_set || self.brk || self.cont || self.exc { break; }
         }
         // excecao nao capturada: reporta e encerra o script
-        if self.exc {
-            self.exc=false;
-            let ev=self.exc_val; self.exc_val=Val::Undef;
-            for &c in b"[KLOG] JS: Uncaught: " { self.out_push(c); }
-            let mut msgb=[0u8;MAX_STR]; let mut mn=0usize;
-            if let Val::Obj(oi)=ev { let mv=self.obj_get(oi,b"message"); mn=mv.to_str(&mut msgb); }
-            else { mn=ev.to_str(&mut msgb); }
-            for &c in &msgb[..mn] { self.out_push(c); }
-            self.out_push(b'\n');
-        }
+        if self.exc { self.report_uncaught(); }
+    }
+
+    /// Reporta excecao nao capturada no out ([KLOG]) e limpa o estado de
+    /// excecao. Compartilhado por run(), poll_timers() e dispatch_event():
+    /// erro de callback nao derruba o engine.
+    fn report_uncaught(&mut self){
+        self.exc=false;
+        let ev=self.exc_val; self.exc_val=Val::Undef;
+        for &c in b"[KLOG] JS: Uncaught: " { self.out_push(c); }
+        let mut msgb=[0u8;MAX_STR]; let mn;
+        if let Val::Obj(oi)=ev { let mv=self.obj_get(oi,b"message"); mn=mv.to_str(&mut msgb); }
+        else { mn=ev.to_str(&mut msgb); }
+        for &c in &msgb[..mn] { self.out_push(c); }
+        self.out_push(b'\n');
     }
 
     // ---------- lexer/helpers ----------
@@ -809,6 +881,8 @@ impl Js {
                         self.pos+=1;
                         let nv=self.assign();
                         self.obj_set(oi, &m[..ml], nv);
+                        // el.onclick/onload/oninput = fn: registra handler
+                        self.maybe_register_on_handler(oi, &m[..ml], nv);
                         v=nv;
                     } else {
                         v=self.obj_get(oi, &m[..ml]);
@@ -893,7 +967,7 @@ impl Js {
         }
     }
     fn obj_new(&mut self)->Val {
-        for i in 0..MAX_OBJS { if !self.objs[i].used { self.objs[i]=OBJ0; self.objs[i].used=true; return Val::Obj(i as u16); } }
+        for i in 0..MAX_OBJS { if !self.objs[i].used { self.objs[i]=OBJ0; self.objs[i].used=true; self.obj_targets[i]=[0;32]; self.obj_targets_len[i]=0; return Val::Obj(i as u16); } }
         Val::Undef
     }
     fn obj_set(&mut self, oi:u16, key:&[u8], v:Val) {
@@ -930,6 +1004,45 @@ impl Js {
             self.obj_set(oi,b"style",st);
         }
         o
+    }
+    /// Stub de DOM com alvo de evento capturado (ex.: getElementById("btn")
+    /// -> "btn"). O alvo fica em obj_targets[slot], fora do objeto. Chamadas
+    /// repetidas com o mesmo alvo REUSAM o mesmo stub (getElementById
+    /// devolve o mesmo "elemento"; sem GC, stubs novos por chamada
+    /// esgotariam MAX_OBJS).
+    fn dom_stub_target(&mut self, t:&[u8])->Val {
+        let n=t.len().min(32);
+        if n>0 {
+            for i in 0..MAX_OBJS {
+                if self.objs[i].used && self.obj_targets_len[i] as usize==n && &self.obj_targets[i][..n]==t {
+                    return Val::Obj(i as u16);
+                }
+            }
+        }
+        let o=self.dom_stub();
+        if let Val::Obj(oi)=o {
+            if n>0 && (oi as usize)<MAX_OBJS {
+                self.obj_targets[oi as usize][..n].copy_from_slice(&t[..n]);
+                self.obj_targets_len[oi as usize]=n as u8;
+            }
+        }
+        o
+    }
+    /// Alvo de evento de um stub: alvo capturado na criacao; fallback para a
+    /// propriedade `id` (ex.: el.id="x" antes de el.onclick=f); "" se anonimo.
+    fn obj_event_target(&self, oi:u16)->([u8;32],usize){
+        let mut out=[0u8;32]; let mut n=0usize;
+        if (oi as usize)<MAX_OBJS {
+            let l=(self.obj_targets_len[oi as usize] as usize).min(32);
+            if l>0 { out[..l].copy_from_slice(&self.obj_targets[oi as usize][..l]); n=l; }
+        }
+        if n==0 {
+            let idv=self.obj_get(oi,b"id");
+            let mut tmp=[0u8;MAX_STR];
+            let l=idv.to_str(&mut tmp).min(32);
+            if l>0 { out[..l].copy_from_slice(&tmp[..l]); n=l; }
+        }
+        (out,n)
     }
     fn arr_index_of(&self, ai:u16, v:Val)->i32 {
         let a=&self.arrs[ai as usize];
@@ -1075,7 +1188,41 @@ impl Js {
                 return recv;
             }
         }
+        // metodos de objeto (stubs de DOM / Date / window.*)
+        if let Val::Obj(oi)=recv {
+            // el.addEventListener(type, fn): registra (alvo, tipo) -> fn
+            if m==b"addEventListener" {
+                let mut tb=[0u8;MAX_STR]; let tl= if !args.is_empty() { args[0].to_str(&mut tb) } else { 0 };
+                let cb= if args.len()>1 { args[1] } else { Val::Undef };
+                if tl>0 {
+                    let (t,tn)=self.obj_event_target(oi);
+                    self.handler_register(&t[..tn], &tb[..tl], cb);
+                }
+                return Val::Undef;
+            }
+            // new Date().getTime()
+            if m==b"getTime" { return self.obj_get(oi,b"time"); }
+            // window.setTimeout etc: mesmo comportamento do global
+            if m==b"setTimeout"||m==b"setInterval"||m==b"clearTimeout"||m==b"clearInterval" {
+                return self.timer_method(m, args);
+            }
+        }
         Val::Undef
+    }
+
+    /// setTimeout/setInterval/clearTimeout/clearInterval chamados como metodo
+    /// (ex.: window.setTimeout) — mesma semantica do global.
+    fn timer_method(&mut self, m:&[u8], args:&[Val])->Val {
+        if m==b"clearTimeout"||m==b"clearInterval" {
+            let id= if !args.is_empty() { args[0].num() } else { -1 };
+            self.timer_clear(id);
+            return Val::Undef;
+        }
+        let as_interval = m==b"setInterval";
+        let cb = if !args.is_empty() { args[0] } else { Val::Undef };
+        let ms = if args.len()>1 { args[1].num() } else { 0 };
+        let extra: &[Val] = if args.len()>2 { &args[2..args.len().min(2+MAX_TIMER_ARGS)] } else { &[] };
+        Val::Num(self.timer_register(as_interval, cb, ms, extra))
     }
 
     fn primary(&mut self)->Val {
@@ -1229,6 +1376,19 @@ impl Js {
                         }
                         return o;
                     }
+                    // new Date(): objeto com getTime() == now_ms (setado pelo
+                    // host; Num i32, epoch trunca). Args sao consumidos e
+                    // ignorados (sem relogio no engine).
+                    if cl==4 && &ctor[..4]==b"Date" {
+                        if self.peek()==b'(' {
+                            self.pos+=1; self.skip_ws();
+                            while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                            if self.peek()==b')' { self.pos+=1; }
+                        }
+                        let o=self.obj_new();
+                        if let Val::Obj(oi)=o { self.obj_set(oi,b"time",Val::Num(self.now_ms as i32)); }
+                        return o;
+                    }
                     if self.peek()==b'(' { self.skip_paren(); }
                     if cl==5 && &ctor[..5]==b"Array" { return self.arr_new(); }
                     if cl==6 && &ctor[..6]==b"Object" { return self.dom_stub(); }
@@ -1297,8 +1457,10 @@ impl Js {
                     }
                     if ml>=14 && &m[..14]==b"getElementById" {
                         self.skip_ws();
-                        if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
-                        return self.dom_stub();
+                        let mut sel=Val::Undef;
+                        if self.peek()==b'(' { self.pos+=1; sel=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        let mut tb=[0u8;32]; let tl=sel.to_str(&mut tb).min(32);
+                        return self.dom_stub_target(&tb[..tl]);
                     }
                     if ml>=16 && &m[..16]==b"querySelectorAll" {
                         self.skip_ws();
@@ -1307,19 +1469,55 @@ impl Js {
                     }
                     if ml==13 && &m[..13]==b"querySelector" {
                         self.skip_ws();
-                        if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
-                        return self.dom_stub();
+                        let mut sel=Val::Undef;
+                        if self.peek()==b'(' { self.pos+=1; sel=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        let mut tb=[0u8;32]; let tl=sel.to_str(&mut tb).min(32);
+                        return self.dom_stub_target(&tb[..tl]);
                     }
                     if ml==13 && &m[..13]==b"createElement" {
                         self.skip_ws();
-                        if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        if self.peek()==b'(' { self.pos+=1; let _tag=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        // sem alvo capturado: quem setar el.id depois define
+                        // o alvo do handler (fallback em obj_event_target)
                         return self.dom_stub();
                     }
                     if ml==4 && &m[..4]==b"body" {
-                        return self.dom_stub();
+                        return self.dom_stub_target(b"body");
                     }
                     if ml==8 && &m[..8]==b"documentElement" {
-                        return self.dom_stub();
+                        return self.dom_stub_target(b"document");
+                    }
+                    // document.addEventListener(type, fn): alvo fixo "document"
+                    if ml==16 && &m[..16]==b"addEventListener" {
+                        self.skip_ws();
+                        if self.peek()==b'(' {
+                            self.pos+=1;
+                            let tyv=self.assign();
+                            self.skip_ws();
+                            let mut cb=Val::Undef;
+                            if self.eat(b",") { cb=self.assign(); self.skip_ws(); }
+                            while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                            if self.peek()==b')' { self.pos+=1; }
+                            let mut tb=[0u8;24]; let tl=tyv.to_str(&mut tb);
+                            if tl>0 { self.handler_register(b"document", &tb[..tl], cb); }
+                        }
+                        return Val::Undef;
+                    }
+                    // document.cookie: getter devolve o jar; setter recebe
+                    // "n=v; attr=..." e guarda so' o par n=v (upsert por nome).
+                    if ml==6 && &m[..6]==b"cookie" {
+                        self.skip_ws();
+                        if self.peek()==b'=' && self.peek_at(1)!=b'=' {
+                            self.pos+=1;
+                            let v=self.assign();
+                            let mut sb=[0u8;MAX_STR]; let n=self.val_to_bytes(v,&mut sb);
+                            self.cookie_store_pair(&sb[..n]);
+                            return Val::Undef;
+                        }
+                        let n=self.cookie_jar_len.min(MAX_STR);
+                        let mut b=[0u8;MAX_STR];
+                        b[..n].copy_from_slice(&self.cookie_jar[..n]);
+                        return Val::Str(b,n as u16);
                     }
                 }
                 self.pos=save;
@@ -1412,17 +1610,71 @@ impl Js {
                             self.nav[..tn].copy_from_slice(&tmp[..tn]); self.nav_len=tn;
                             return Val::Undef;
                         }
-                        return self.dom_stub();
+                        return self.dom_stub_target(b"window");
                     }
                     self.pos=save;
-                    return self.dom_stub();
+                    return self.dom_stub_target(b"window");
                 }
             }
-            // setTimeout/setInterval: consome
+            // setTimeout/setInterval(fn, ms, ...args): registra timer e
+            // devolve id numerico. Fila cheia ou callback nao-funcao: no-op
+            // (id -1). Disparo so' acontece quando o host chama poll_timers().
             if kw==b"setTimeout" || kw==b"setInterval" {
+                let as_interval = kw==b"setInterval";
                 self.skip_ws();
-                if self.peek()==b'(' { self.skip_paren(); }
-                return Val::Num(0);
+                let mut id=-1i32;
+                if self.peek()==b'(' {
+                    self.pos+=1;
+                    let mut a=[Val::Undef;6]; let mut an=0usize; // cb, ms, ate' 4 extras
+                    loop {
+                        self.skip_ws();
+                        if self.peek()==b')' { self.pos+=1; break; }
+                        if self.pos>=self.src_len { break; }
+                        let v=self.assign();
+                        if an<6 { a[an]=v; an+=1; }
+                        self.skip_ws();
+                        if self.peek()==b',' { self.pos+=1; continue; }
+                        if self.peek()==b')' { self.pos+=1; break; }
+                        break;
+                    }
+                    if an>=1 {
+                        let ms = if an>=2 { a[1].num() } else { 0 };
+                        id=self.timer_register(as_interval, a[0], ms, &a[2..an]);
+                    }
+                }
+                return Val::Num(id);
+            }
+            // clearTimeout/clearInterval(id): remove timer por id
+            if kw==b"clearTimeout" || kw==b"clearInterval" {
+                self.skip_ws();
+                if self.peek()==b'(' {
+                    self.pos+=1;
+                    let mut idv=-1i32;
+                    self.skip_ws();
+                    if self.peek()!=b')' { idv=self.assign().num(); self.skip_ws(); }
+                    while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                    if self.peek()==b')' { self.pos+=1; }
+                    self.timer_clear(idv);
+                }
+                return Val::Undef;
+            }
+            // Date.now(): retorna now_ms (setado pelo host via set_now_ms).
+            // Num e i32: epoch em ms trunca (ver limitacoes no header).
+            if kw==b"Date" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    if ml==3 && &m[..3]==b"now" {
+                        self.skip_ws();
+                        if self.peek()==b'(' {
+                            self.pos+=1; self.skip_ws();
+                            while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                            if self.peek()==b')' { self.pos+=1; }
+                        }
+                        return Val::Num(self.now_ms as i32);
+                    }
+                    self.pos=save;
+                }
             }
             // JSON / Array stubs
             if kw==b"JSON" {
@@ -1864,9 +2116,309 @@ impl Js {
         }
         Val::Null
     }
+
+    // ---------- timers (tempo vem do host) ----------
+
+    /// Registra timer; devolve id numerico (ou -1 se no-op: fila cheia
+    /// [limite 64] ou callback nao-funcao). interval: setInterval.
+    /// `ms<0` vira 0. O prazo e' now_ms(engine) + ms; o host seta now_ms via
+    /// set_now_ms() e dispara com poll_timers().
+    fn timer_register(&mut self, interval:bool, cb:Val, ms:i32, extra:&[Val])->i32 {
+        if !matches!(cb, Val::Func(_)) { return -1; } // so' function (string nao executa)
+        let mut slot: Option<usize> = None;
+        for i in 0..MAX_TIMERS { if !self.timers[i].used { slot=Some(i); break; } }
+        let i = match slot { Some(i)=>i, None=>return -1 }; // fila cheia: no-op
+        let mut args=[Val::Undef;MAX_TIMER_ARGS]; let mut argn=0usize;
+        for &v in extra.iter() { if argn<MAX_TIMER_ARGS { args[argn]=v; argn+=1; } }
+        let msu = if ms<0 { 0u64 } else { ms as u64 };
+        let id=self.next_timer_id;
+        self.next_timer_id = self.next_timer_id.wrapping_add(1);
+        if self.next_timer_id<=0 { self.next_timer_id=1; }
+        self.timers[i]=TIMER0;
+        self.timers[i].used=true;
+        self.timers[i].id=id;
+        self.timers[i].interval_ms = if interval { msu } else { 0 }; // 0 = unico
+        self.timers[i].deadline_ms = self.now_ms.saturating_add(msu);
+        self.timers[i].cb=cb;
+        self.timers[i].args=args;
+        self.timers[i].arg_n=argn;
+        if let Val::Func(fi)=cb {
+            let mut sbs=0usize; let mut sbe=0usize;
+            let mut sparams=[[0u8;24];4]; let mut spls=[0u8;4]; let mut spn=0u8;
+            let mut sbody=[0u8;SNAP_MAX]; let mut sbl=0usize; let mut sok=false;
+            self.snap_capture(fi as usize, &mut sbs, &mut sbe, &mut sparams, &mut spls, &mut spn, &mut sbody, &mut sbl, &mut sok);
+            let t=&mut self.timers[i];
+            t.snap_ok=sok; t.snap_bs=sbs; t.snap_be=sbe; t.snap_params=sparams; t.snap_pls=spls; t.snap_pn=spn; t.snap_body=sbody;
+        }
+        id
+    }
+    /// Remove timer por id (clearTimeout/clearInterval). Id inexistente: no-op.
+    fn timer_clear(&mut self, id:i32){
+        for i in 0..MAX_TIMERS {
+            if self.timers[i].used && self.timers[i].id==id { self.timers[i]=TIMER0; return; }
+        }
+    }
+    /// Fotografa o corpo/params do callback (funcs[fi]) a partir de src.
+    fn snap_capture(&self, fi:usize, bs:&mut usize, be:&mut usize, params:&mut [[u8;24];4], pls:&mut [u8;4], pn:&mut u8, body:&mut [u8;SNAP_MAX], body_len:&mut usize, ok:&mut bool){
+        if fi>=MAX_FUNCS || !self.funcs[fi].used { return; }
+        *bs=self.funcs[fi].body_start; *be=self.funcs[fi].body_end;
+        *params=self.funcs[fi].params; *pls=self.funcs[fi].param_lens; *pn=self.funcs[fi].param_n;
+        if *be>*bs && *be<=self.src.len() && *be-*bs<=body.len() {
+            body[..*be-*bs].copy_from_slice(&self.src[*bs..*be]);
+            *body_len=*be-*bs; *ok=true;
+        } else if *be==*bs { *ok=true; } // corpo vazio
+    }
+    /// Executa o callback fotografado: troca temporariamente o corpo do slot
+    /// (e os bytes de src na faixa) pelo snapshot, chama call_func e restaura.
+    /// Se o slot foi reciclado por um run() posterior, o snapshot garante o
+    /// callback original. Sem snapshot (corpo > SNAP_MAX): executa o corpo
+    /// atual do slot (so' seguro enquanto src nao mudar).
+    fn call_func_snapshot(&mut self, fi:usize, args:&[Val], bs:usize, be:usize, params:&[[u8;24];4], pls:&[u8;4], pn:u8, body:&[u8;SNAP_MAX], body_len:usize, ok:bool){
+        if fi>=MAX_FUNCS || !self.funcs[fi].used { return; }
+        let (sbs,sbe)=(self.funcs[fi].body_start, self.funcs[fi].body_end);
+        let (sp,sl_,spn)=(self.funcs[fi].params, self.funcs[fi].param_lens, self.funcs[fi].param_n);
+        if ok {
+            self.funcs[fi].body_start=bs; self.funcs[fi].body_end=be;
+            self.funcs[fi].params=*params; self.funcs[fi].param_lens=*pls; self.funcs[fi].param_n=pn;
+            if body_len>0 {
+                let n=be-bs;
+                // salva/restaura a faixa no buffer src (buffer tem MAX_SRC fixo)
+                let mut save2=[0u8;SNAP_MAX];
+                save2[..n].copy_from_slice(&self.src[bs..be]);
+                self.src[bs..be].copy_from_slice(&body[..n]);
+                let slen=self.src_len;
+                if be>slen { self.src_len=be; }
+                self.call_func(fi, args);
+                if be>slen { self.src_len=slen; }
+                self.src[bs..be].copy_from_slice(&save2[..n]);
+            } else {
+                self.call_func(fi, args); // corpo vazio fotografado
+            }
+            self.funcs[fi].body_start=sbs; self.funcs[fi].body_end=sbe;
+            self.funcs[fi].params=sp; self.funcs[fi].param_lens=sl_; self.funcs[fi].param_n=spn;
+        } else {
+            self.call_func(fi, args); // fallback sem foto
+        }
+    }
+
+    /// Dispara timers vencidos (deadline <= now_ms) em ordem de deadline.
+    /// Intervalados reagendam (deadline += interval; atraso grande salta para
+    /// now_ms+interval, sem rajada). Erro de callback e' reportado no out
+    /// ([KLOG] Uncaught) e NAO derruba o engine. Retorna true se rodou >=1
+    /// callback. O engine nunca le relogio: o host passa now_ms e chama este
+    /// metodo periodicamente (ex.: no loop principal do web).
+    pub fn poll_timers(&mut self, now_ms: u64) -> bool {
+        self.steps = MAX_STEPS;
+        let mut ran=false;
+        loop {
+            // vencido com menor deadline
+            let mut best: Option<usize> = None;
+            for i in 0..MAX_TIMERS {
+                let t=&self.timers[i];
+                if t.used && t.deadline_ms<=now_ms {
+                    match best {
+                        None=>best=Some(i),
+                        Some(b)=> if t.deadline_ms<self.timers[b].deadline_ms { best=Some(i); },
+                    }
+                }
+            }
+            let i=match best { Some(i)=>i, None=>break };
+            let t=self.timers[i]; // copia: o callback pode mutar a fila
+            if t.interval_ms==0 { self.timers[i]=TIMER0; }
+            else {
+                let tt=&mut self.timers[i];
+                tt.deadline_ms += t.interval_ms;
+                if tt.deadline_ms<=now_ms { tt.deadline_ms = now_ms + t.interval_ms; }
+            }
+            if let Val::Func(fi)=t.cb {
+                let t2=t; // copia local (snapshot tambem)
+                self.call_func_snapshot(fi as usize, &t2.args[..t2.arg_n], t2.snap_bs, t2.snap_be, &t2.snap_params, &t2.snap_pls, t2.snap_pn, &t2.snap_body, if t2.snap_ok { t2.snap_be.saturating_sub(t2.snap_bs).min(SNAP_MAX) } else { 0 }, t2.snap_ok);
+                if self.exc { self.report_uncaught(); }
+                ran=true;
+            }
+            if self.steps==0 { break; } // rajada limitada pelo budget de steps
+        }
+        ran
+    }
+
+    // ---------- eventos (lado engine) ----------
+
+    /// Roda os handlers registrados para (target, ty), em ordem de registro,
+    /// com um evento minimo {type, target} como 1o argumento. Erro de handler
+    /// e' reportado ([KLOG] Uncaught) e nao derruba o engine. Retorna true se
+    /// rodou >=1 handler. Tabela com teto (64): estouro no registro = no-op.
+    pub fn dispatch_event(&mut self, target: &str, ty: &str) -> bool {
+        self.steps = MAX_STEPS;
+        let tb=target.as_bytes(); let tb=&tb[..tb.len().min(32)];
+        let tyb=ty.as_bytes(); let tyb=&tyb[..tyb.len().min(16)];
+        if tyb.is_empty() { return false; }
+        let ev=self.make_event_obj(tb, tyb);
+        let mut ran=false;
+        for i in 0..MAX_EVENTS {
+            let h=self.handlers[i]; // copia: o handler pode mutar a tabela
+            if !h.used { continue; }
+            if h.target_len as usize != tb.len() { continue; }
+            if tb.len()>0 && &h.target[..tb.len()]!=tb { continue; }
+            if h.ty_len as usize != tyb.len() { continue; }
+            if &h.ty[..tyb.len()]!=tyb { continue; }
+            if let Val::Func(fi)=h.cb {
+                self.call_func_snapshot(fi as usize, &[ev], h.snap_bs, h.snap_be, &h.snap_params, &h.snap_pls, h.snap_pn, &h.snap_body, if h.snap_ok { h.snap_be.saturating_sub(h.snap_bs).min(SNAP_MAX) } else { 0 }, h.snap_ok);
+                if self.exc { self.report_uncaught(); }
+                ran=true;
+            }
+        }
+        ran
+    }
+    /// Objeto de evento minimo {type, target}. Slot fixo reaproveitado entre
+    /// dispatches (engine sem GC): cada dispatch resetaria MAX_OBJS senao.
+    /// Script que guardar o evento em variavel vera' o objeto mudar no
+    /// proximo dispatch (limitacao documentada, mesma classe do reuso de
+    /// slots de funcoes anonimas).
+    fn make_event_obj(&mut self, target:&[u8], ty:&[u8])->Val {
+        if self.event_obj==u16::MAX {
+            if let Val::Obj(oi)=self.obj_new() { self.event_obj=oi; }
+        }
+        if self.event_obj!=u16::MAX {
+            let oi=self.event_obj;
+            self.objs[oi as usize]=OBJ0;
+            self.objs[oi as usize].used=true;
+            let mut sb=[0u8;MAX_STR];
+            let tl=ty.len().min(MAX_STR);
+            sb[..tl].copy_from_slice(&ty[..tl]);
+            self.obj_set(oi,b"type",Val::Str(sb,tl as u16));
+            let mut sb2=[0u8;MAX_STR];
+            let nl=target.len().min(MAX_STR);
+            sb2[..nl].copy_from_slice(&target[..nl]);
+            self.obj_set(oi,b"target",Val::Str(sb2,nl as u16));
+            return Val::Obj(oi);
+        }
+        Val::Undef
+    }
+    /// Registra handler (alvo, tipo) -> cb. cb precisa ser function;
+    /// tipo vazio invalido; tabela cheia = no-op (limite defensivo).
+    fn handler_register(&mut self, target:&[u8], ty:&[u8], cb:Val){
+        if !matches!(cb, Val::Func(_)) { return; }
+        if ty.is_empty() { return; }
+        let tl=target.len().min(32);
+        let yl=ty.len().min(16);
+        for i in 0..MAX_EVENTS {
+            if !self.handlers[i].used {
+                self.handlers[i]=HANDLER0;
+                self.handlers[i].used=true;
+                self.handlers[i].target[..tl].copy_from_slice(&target[..tl]);
+                self.handlers[i].target_len=tl as u8;
+                self.handlers[i].ty[..yl].copy_from_slice(&ty[..yl]);
+                self.handlers[i].ty_len=yl as u8;
+                self.handlers[i].cb=cb;
+                if let Val::Func(fi)=cb {
+                    let mut sbs=0usize; let mut sbe=0usize;
+                    let mut sparams=[[0u8;24];4]; let mut spls=[0u8;4]; let mut spn=0u8;
+                    let mut sbody=[0u8;SNAP_MAX]; let mut sbl=0usize; let mut sok=false;
+                    self.snap_capture(fi as usize, &mut sbs, &mut sbe, &mut sparams, &mut spls, &mut spn, &mut sbody, &mut sbl, &mut sok);
+                    let h=&mut self.handlers[i];
+                    h.snap_ok=sok; h.snap_bs=sbs; h.snap_be=sbe; h.snap_params=sparams; h.snap_pls=spls; h.snap_pn=spn; h.snap_body=sbody;
+                }
+                return;
+            }
+        }
+        // tabela cheia: no-op (documentado no header)
+    }
+    /// el.<on*> = fn: mapeia onclick/onload/oninput para click/load/input.
+    fn maybe_register_on_handler(&mut self, oi:u16, m:&[u8], cb:Val){
+        let ty: &[u8] = if m==b"onclick" { b"click" }
+            else if m==b"onload" { b"load" }
+            else if m==b"oninput" { b"input" }
+            else { return };
+        let (t,tl)=self.obj_event_target(oi);
+        self.handler_register(&t[..tl], ty, cb);
+    }
+
+    // ---------- cookies / relogio (host dirige) ----------
+
+    /// Semeia o jar com o conteudo do HOST (fonte da verdade): SUBSTITUI o
+    /// jar por cada par "n=v" valido de `s` (separados por ';'). Pares
+    /// invalidos (sem "n=v") sao ignorados; teto de 256 bytes.
+    pub fn set_cookie_jar(&mut self, s: &str) {
+        self.cookie_jar_len=0;
+        for part in s.split(';') {
+            let t=bytes_trim(part.as_bytes());
+            self.cookie_store_pair(t);
+        }
+    }
+    /// Le o jar do engine: "n=v" separados por "; " (bytes; sem alloc).
+    pub fn cookie_jar_bytes(&self) -> &[u8] { &self.cookie_jar[..self.cookie_jar_len] }
+
+    /// Setter do document.cookie: "n=v; attr=..." -> guarda so' o par n=v
+    /// (upsert por nome). Sem "n=v": ignora.
+    fn cookie_store_pair(&mut self, raw:&[u8]){
+        let mut end=raw.len();
+        for k in 0..raw.len() { if raw[k]==b';' { end=k; break; } }
+        let pair=bytes_trim(&raw[..end]);
+        let mut eq: Option<usize> = None;
+        for k in 0..pair.len() { if pair[k]==b'=' { eq=Some(k); break; } }
+        let eq=match eq { Some(e) if e>0 => e, _=>return }; // sem "n=v": ignora
+        self.cookie_upsert(&pair[..eq], &pair[eq+1..]);
+    }
+    /// Upsert "n=v" no jar (atualiza pelo nome ou anexa; teto 256 bytes).
+    fn cookie_upsert(&mut self, name:&[u8], val:&[u8]){
+        let mut entry=[0u8;MAX_COOKIE]; let mut en=0usize;
+        for &c in name { if en<entry.len(){entry[en]=c;en+=1;} }
+        if en<entry.len(){entry[en]=b'=';en+=1;}
+        for &c in val { if en<entry.len(){entry[en]=c;en+=1;} }
+        let entry=&entry[..en];
+        // reconstrui o jar substituindo a entrada com mesmo nome (se houver)
+        let mut out=[0u8;MAX_COOKIE]; let mut on=0usize;
+        let jar_len=self.cookie_jar_len;
+        let mut found=false;
+        let mut i=0usize;
+        while i<jar_len {
+            let mut j=i;
+            while j<jar_len && self.cookie_jar[j]!=b';' { j+=1; }
+            let ent=&self.cookie_jar[i..j];
+            let mut next=j+1;
+            if next<jar_len && self.cookie_jar[next]==b' ' { next+=1; }
+            if !found && cookie_entry_name(ent)==name {
+                found=true;
+                cookie_push(&mut out, &mut on, entry);
+            } else {
+                cookie_push(&mut out, &mut on, ent);
+            }
+            i=next;
+        }
+        if !found { cookie_push(&mut out, &mut on, entry); } // nao coube: no-op
+        self.cookie_jar[..on].copy_from_slice(&out[..on]);
+        self.cookie_jar_len=on;
+    }
+
+    /// O host seta o relogio do engine (ms). Usado por Date.now(),
+    /// new Date().getTime() e como base dos prazos de timers novos.
+    pub fn set_now_ms(&mut self, v: u64) { self.now_ms = v; }
 }
 
 fn unreachable_str() -> [u8;MAX_STR] { [0u8;MAX_STR] }
+
+/// Trim de ASCII whitespace em bytes (cookies/entradas do jar).
+fn bytes_trim(b:&[u8])->&[u8]{
+    let mut a=0usize; let mut e=b.len();
+    while a<e && (b[a]==b' '||b[a]==b'\t'||b[a]==b'\n'||b[a]==b'\r') { a+=1; }
+    while e>a && (b[e-1]==b' '||b[e-1]==b'\t'||b[e-1]==b'\n'||b[e-1]==b'\r') { e-=1; }
+    &b[a..e]
+}
+/// Nome de uma entrada "n=v" do jar (parte antes do '='; sem '=' -> vazio).
+fn cookie_entry_name(ent:&[u8])->&[u8]{
+    for k in 0..ent.len() { if ent[k]==b'=' { return &ent[..k]; } }
+    &[]
+}
+/// Anexa "ent" em out (com "; " antes se ja' ha' conteudo). Nao coube
+/// inteiro: nao escreve nada (overflow = no-op, jar nunca e' truncado ao meio).
+fn cookie_push(out:&mut [u8], on:&mut usize, ent:&[u8])->bool {
+    let sep = if *on>0 { 2usize } else { 0 };
+    if *on + sep + ent.len() > out.len() { return false; }
+    if sep>0 { out[*on]=b';'; out[*on+1]=b' '; *on+=2; }
+    out[*on..*on+ent.len()].copy_from_slice(ent);
+    *on+=ent.len();
+    true
+}
 
 fn json_skip_ws(src:&[u8], p:&mut usize){
     while *p<src.len() && (src[*p]==b' '||src[*p]==b'\t'||src[*p]==b'\n'||src[*p]==b'\r') { *p+=1; }
