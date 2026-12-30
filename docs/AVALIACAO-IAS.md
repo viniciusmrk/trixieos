@@ -109,6 +109,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Causa-raiz: BSS do txserver sombreia módulos | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou a cadeia completa por aritmética: BSS do txserver cobre 0x2000000, `G_EXP.ready`=0x2005935 cai em zeros no CR3 dele, `add [rax],al` com RAX=0x120B01 (artefato setne do dispatch) escreve no .text — e os 101 incrementos explicam o byte 0xF0 do incidente anterior. GOT refutada com dump. Sem erros. |
 
+| Fix CR3 callbacks de módulo (G_EXP) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | `module_call()` troca p/ CR3 do kernel ao redor de todo callback G_EXP (custo zero se já kernel), auditoria callback-por-callback (nenhum recebe VA de usuário; `model_name` copiado sob CR3 kernel), guarda `field!=0`; loader ganha KLOG de overlap com a região de módulos sem rejeitar. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
