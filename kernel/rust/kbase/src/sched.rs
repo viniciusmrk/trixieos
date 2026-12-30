@@ -1281,11 +1281,14 @@ unsafe fn frame_dispatch_ok(t: *mut Task) -> bool {
 /// Fallback seguro: retorna rsp de cur se válido; senão reconstrói idle.
 /// Nunca retorna frame_addr cru. Chamado com SCHED_LOCK detido.
 unsafe fn safe_cur_or_idle_rsp(cur: *mut Task, cpu: usize, frame_addr: u64) -> u64 {
-    if frame_dispatch_ok(cur) {
+    let cur_terminal = cur.is_null()
+        || (*cur).state == TASK_ZOMBIE
+        || (*cur).state == TASK_DEAD;
+    if !cur_terminal && frame_dispatch_ok(cur) {
         return (*cur).rsp;
     }
     // Tenta reconstruir cur uma vez.
-    if !cur.is_null() && (*cur).stack_base.is_null() == false && (*cur).entry_rip != 0 {
+    if !cur_terminal && (*cur).stack_base.is_null() == false && (*cur).entry_rip != 0 {
         fix_frame(cur);
         if frame_dispatch_ok(cur) {
             return (*cur).rsp;
@@ -1531,11 +1534,16 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                     }
                 }
                 if !switch_to(next, cu) {
-                    (*next).state = TASK_READY;
+                    // Se a guarda W1 matou next (ZOMBIE/DEAD), não revive como READY.
+                    if (*next).state != TASK_ZOMBIE && (*next).state != TASK_DEAD {
+                        (*next).state = TASK_READY;
+                    }
                     CURRENT_CPU[cu] = cur;
                     (*cur).state = TASK_RUNNING;
                     let _ = switch_to(cur, cu);
-                    fix_frame(cur);
+                    if (*cur).state != TASK_ZOMBIE && (*cur).state != TASK_DEAD {
+                        fix_frame(cur);
+                    }
                     let safe = safe_cur_or_idle_rsp(cur, cu, frame_addr);
                     sched_lock_release(slf0);
                     return safe;
@@ -1596,7 +1604,9 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
                 CURRENT_CPU[cu] = cur;
                 (*cur).state = TASK_RUNNING;
                 let _ = switch_to(cur, cu);
-                fix_frame(cur);
+                if (*cur).state != TASK_ZOMBIE && (*cur).state != TASK_DEAD {
+                    fix_frame(cur);
+                }
                 let safe = safe_cur_or_idle_rsp(cur, cu, frame_addr);
                 sched_lock_release(slf0);
                 return safe;
@@ -1631,12 +1641,16 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
             }
         }
         if !switch_to(next, cu) {
-            // CR3 inválido em next: não tocar frame de next; reverter para cur.
-            (*next).state = TASK_READY;
+            // CR3 inválido (ou kstack sombreada) em next: não tocar frame de next; reverter para cur.
+            if (*next).state != TASK_ZOMBIE && (*next).state != TASK_DEAD {
+                (*next).state = TASK_READY;
+            }
             CURRENT_CPU[cu] = cur;
             (*cur).state = TASK_RUNNING;
             let _ = switch_to(cur, cu);
-            fix_frame(cur);
+            if (*cur).state != TASK_ZOMBIE && (*cur).state != TASK_DEAD {
+                fix_frame(cur);
+            }
             let safe = safe_cur_or_idle_rsp(cur, cu, frame_addr);
             sched_lock_release(slf0);
             return safe;
@@ -1697,11 +1711,45 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
         CURRENT_CPU[cu] = cur;
         (*cur).state = TASK_RUNNING;
         let _ = switch_to(cur, cu);
-        fix_frame(cur);
+        if (*cur).state != TASK_ZOMBIE && (*cur).state != TASK_DEAD {
+            fix_frame(cur);
+        }
         let safe = safe_cur_or_idle_rsp(cur, cu, frame_addr);
         sched_lock_release(slf0);
         safe
     }
+}
+
+/// Retorna o VA de uma página da kstack corrente cuja tradução no CR3 alvo
+/// difere da do CR3 do kernel (ou 0 se todas idênticas).
+/// Custo: walks de 4 níveis puros (`vmm_virt_to_phys_in`), sem locks nem heap;
+/// no pior caso 2 walks por página da kstack corrente (até 16 páginas). Só é
+/// chamado quando o CR3 alvo é de usuário e difere do CR3 atual.
+unsafe fn kstack_shadowed_va(target_cr3: u64, kernel_cr3: u64, cur_rsp: u64) -> u64 {
+    let rsp_page = cur_rsp & !0xFFFu64;
+    let mut top = rsp_page + 4096;
+    for i in 0..MAX_TASKS {
+        let t = core::ptr::addr_of!(TASKS[i]);
+        if (*t).id == 0 || (*t).stack_base.is_null() || (*t).stack_pages == 0 {
+            continue;
+        }
+        let lo = (*t).stack_base as u64;
+        let hi = lo + (*t).stack_pages as u64 * 4096;
+        if cur_rsp >= lo && cur_rsp < hi {
+            top = hi;
+            break;
+        }
+    }
+    let mut va = rsp_page;
+    while va < top {
+        let pa_t = vmm::vmm_virt_to_phys_in(target_cr3 as *mut u64, va);
+        let pa_k = vmm::vmm_virt_to_phys_in(kernel_cr3 as *mut u64, va);
+        if pa_k == 0 || pa_t != pa_k {
+            return va;
+        }
+        va += 4096;
+    }
+    0
 }
 
 /// Troca contexto de endereço/stack de kernel para `next` (CR3 + RSP0/TSS).
@@ -1753,6 +1801,44 @@ pub(crate) unsafe fn switch_to(next: *mut Task, cpu: usize) -> bool {
                     serial::write_nolock_cstr(
                         b"[KLOG] switch_to: CR3 invalido, abortando\n\0".as_ptr(),
                     );
+                    return false;
+                }
+            }
+            // Guarda W1: antes de `mov cr3` para um CR3 de usuário, verifica se
+            // a kstack corrente (página de rsp e restante da stack da task dona)
+            // traduz para o mesmo físico no CR3 alvo e no CR3 do kernel. Se
+            // sombreada, NÃO troca CR3: mata o alvo (TASK_ZOMBIE, fora da runq)
+            // e retorna false para o chamador reverter com segurança.
+            // Alvo idle/kernel (CR3 0/KERNEL_CR3) é isento. Custo extra: apenas
+            // os walks de 4 níveis de kstack_shadowed_va, e só quando o alvo é
+            // user CR3 diferente do atual (já estamos dentro desse caso).
+            if KERNEL_CR3 != 0 && target_cr3 != KERNEL_CR3 && !is_idle_task(next) {
+                let cur_rsp: u64;
+                asm!("mov {r}, rsp", r = out(reg) cur_rsp, options(nostack, nomem));
+                let bad_va = kstack_shadowed_va(target_cr3, KERNEL_CR3, cur_rsp);
+                if bad_va != 0 {
+                    let mut sfl: u64 = 0;
+                    serial::serial_lock_begin(&mut sfl);
+                    serial::write_raw_cstr(
+                        b"[KLOG] switch_to: kstack sombreada, abortando tid=\0".as_ptr(),
+                    );
+                    log_dec(b"\0".as_ptr(), (*next).id);
+                    serial::write_raw_cstr(b" rsp=\0".as_ptr());
+                    log_hex(b"\0".as_ptr(), cur_rsp);
+                    serial::write_raw_cstr(b" va=\0".as_ptr());
+                    log_hex(b"\0".as_ptr(), bad_va);
+                    serial::write_raw_cstr(b" cr3_alvo=\0".as_ptr());
+                    log_hex(b"\0".as_ptr(), target_cr3);
+                    serial::write_raw_cstr(b" cr3_kernel=\0".as_ptr());
+                    log_hex(b"\0".as_ptr(), KERNEL_CR3);
+                    serial::write_raw_cstr(b" cr3_atual=\0".as_ptr());
+                    log_hex(b"\0".as_ptr(), cur_cr3v);
+                    serial::write_raw_cstr(b"\n\0".as_ptr());
+                    serial::serial_lock_end(sfl);
+                    // Caminho terminal do scheduler (equivale a sched_kill
+                    // para o alvo): SCHED_LOCK está detido nos chamadores de
+                    // tick; remove da runq, marca ZOMBIE, acorda pai.
+                    terminate_task_locked(next, -1);
                     return false;
                 }
             }
