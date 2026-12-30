@@ -287,6 +287,8 @@ const CMD_WIN_HINT: i32 = 5; /* a1=tid, a2: 1=fechar 2=min 3=max 4=foco */
 const CMD_LAUNCH: i32 = 6;  /* a1=indice do app no dock (DYN) */
 const EV_INPUT: i32 = 11;   /* compositor -> shell: a1=ty a2=key a3=mx a4=my a5=mb */
 const EV_DOCK_CMD: i32 = 9; /* comp -> shell: dock.cfg mudou (varredura sob demanda) */
+const EV_WINS: i32 = 12;    /* comp -> shell: a1=nwin a2=focused_tid */
+const EV_TICK: i32 = 13;    /* comp -> shell: a1=sys_ticks() (10ms) */
 static mut FOCUS_NEWEST: bool = false;
 
 static mut DRV: [BlkInfo; DRV_MAX] = [ZERO_BLK; DRV_MAX];
@@ -940,6 +942,9 @@ pub extern "C" fn _start() -> ! {
         let mut drawn_nwin: i32 = -1;
         let mut last_drag_tick: i64 = -1000;
         let mut last_frame_tick: i64 = -1000;
+        let mut last_ev_nwin: i32 = -1;
+        let mut last_ev_focus: i32 = -1;
+        let mut last_ev_tick: i64 = -1000;
 
 
         loop {
@@ -1330,6 +1335,22 @@ pub extern "C" fn _start() -> ! {
                 }
             }
             prev_nwin_auto = nwin;
+            /* Fase 4: estado de janelas/foco e relogio para o shell.
+             * EV_WINS so' quando nwin ou foco mudam (snapshot local);
+             * EV_TICK a ~1 Hz (100 ticks de 10ms, mesmo periodo do
+             * relogio e da releitura de sombras — nao inunda o anel). */
+            if SHELL_DELEGATED {
+                if nwin != last_ev_nwin || focused_tid != last_ev_focus {
+                    last_ev_nwin = nwin;
+                    last_ev_focus = focused_tid;
+                    shell_push_ev(EV_WINS, nwin, focused_tid, 0, 0, 0);
+                }
+                let now_ev = sys_ticks();
+                if now_ev - last_ev_tick > 100 {
+                    last_ev_tick = now_ev;
+                    shell_push_ev(EV_TICK, now_ev as i32, 0, 0, 0, 0);
+                }
+            }
             // autostart: abre os apps do autostart.cfg, um a cada ~0,5s
             if !AUTOSTART_LOADED {
                 autostart_load();
