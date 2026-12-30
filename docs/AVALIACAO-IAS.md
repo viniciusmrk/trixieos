@@ -284,9 +284,11 @@ Regras:
 - **Preferência de servidor (decisão do usuário):** primeiro **Nvidia
   e Google** (não consomem o limite OpenCode Go); Z.AI entrou, mas os
   3 modelos testados (zai/glm-5.4, zai/glm-5.3-flash, zai/glm-5.3)
-  falharam de imediato com `token expired or incorrect` — servidor
-  indisponível até corrigir a autenticação; sem nota aos modelos
-  (erro de credencial, não de conteúdo/prazo). OpenCode Go só
+  falharam de imediato 2×: `token expired or incorrect` e, após o
+  token atualizado pelo usuário, `Insufficient balance or no
+  resource package` — servidor indisponível até ter saldo/pacote;
+  sem nota aos modelos (erro de credencial/saldo, não de
+  conteúdo/prazo). OpenCode Go só
   quando muito necessário, com o motivo registrado no ticket.
   Combos Google helium/3.8 desclassificados seguem fora; modelos
   Google novos entram por sonda P (regra dos 5 min). Pool Nvidia limpo no
