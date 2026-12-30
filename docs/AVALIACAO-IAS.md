@@ -1,0 +1,58 @@
+# Avaliação de desempenho das IAs (agentes) — TrixieOS
+
+Registro do gerente (sessão principal) para decidir **a quem delegar o quê**.
+Atualizado a cada entrega revisada. Nota por entrega, critérios 0–10:
+
+| Critério | Peso | O que mede |
+|---|---|---|
+| Qualidade | 30% | Evidência (log/diff/build), mudança mínima, aderência ao escopo |
+| Conclusão | 25% | Entregou o escopo inteiro do ticket (bloqueio justificado conta como conclusão da auditoria, mas é registrado) |
+| Assertividade | 25% | Premissa verificada no código/spec antes de agir; incerteza declarada em vez de chutada |
+| Ausência de erros | 20% | 10 = nenhum erro/bug novo na revisão do gerente; desconta por severidade |
+
+Nota final da entrega = média ponderada. Amostra pequena: nenhuma nota
+vale como certeza até ≥3 entregas do mesmo agente/modelo.
+
+## Por entrega (revisadas pelo gerente)
+
+| Ticket | Agente (servidor/modelo) | Q | C | A | E | Nota | Evidência / erro |
+|---|---|---|---|---|---|---:|---|
+| Diagnóstico GRUB ESP (`grub>`) | explore (OpenCode Go / muse-ember-1.1) | 10 | 10 | 10 | 10 | **10,0** | Causa provada por inspeção do tar/strings do EFI; fix validado com boot até o desktop. Sem erros. |
+| Teste standalone GRUB em scratch | general (OpenCode Go / muse-ember-1.1) | 10 | 10 | 10 | 10 | **10,0** | Dois candidatos bootados até `kmain` em QEMU isolado, artefatos em scratch. Sem erros. |
+| #2 Áudio topbar → core | general (OpenCode Go / muse-ember-1.1) | 10 | 10 | 10 | 10 | **10,0** | Detectou premissa errada do ticket (TODO obsoleto), ABI 136–142 conferida, build limpo; diff conferido linha a linha. Sem erros. |
+| #14 Auditoria fonte PSF2 | general (OpenCode Go / muse-ember-1.1) | 10 | 9 | 10 | 10 | **9,8** | Provou por hexdump que `font.psf` é placeholder zerado e **não** forçou o carregamento; achou bug extra no parser do kernel. Implementação bloqueada por falta de asset (justificado). Sem erros. |
+| #1 Checklist HW F1/EHCI | explore (OpenCode Go / muse-ember-1.1) | 10 | 10 | 10 | 10 | **10,0** | Strings exatas PASS/diagnóstico com arquivo:linha, caveats (caps desonestas, roteamento xHCI). Sem erros. |
+| #5 Levantamento UHCI MSC | explore (OpenCode Go / muse-ember-1.1) | 10 | 10 | 10 | 10 | **10,0** | Mapa EHCI→UHCI completo e plano E0–E6; bloqueou implementação sem spec (regra do projeto) em vez de chutar bits. Sem erros. |
+| #1b Caps RCS honestas (`igpu`) | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Diff mínimo, desacoplamento do BCS provado, build limpo. Assertividade −1: não verificou leitores externos de `rs_igpu_drv_rcs_ready` fora do crate (declarado). Sem erros no diff. |
+| #14b Correção parser PSF2 kernel | general (Google / gemini-3.5-flash-lite) | 9 | 10 | 8 | 10 | **9,2** | Offsets 12/16/20/24/28 + guarda `charsize>32`, build limpo, diff mínimo. Assertividade −2: asset Terminus sugerido no sistema (22×11) é incompatível com o loader (largura ≤8) — o gerente confirmou por varredura que nenhum PSF2 8×16 está instalado. Sem erros no código entregue. |
+
+Erros de processo (não são do agente): QEMU do gerente em paralelo com o
+de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
+
+## Por agente/servidor (agregado)
+
+| Agente | Servidor / modelo | Entregas | Nota média | Confiança |
+|---|---|---:|---:|---|
+| explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
+| general | OpenCode Go / muse-ember-1.1 | 3 | 9,9 | Média (3/3 sem erro) |
+| general | OpenCode Go / GLM-5.3-flash | 1 | 9,8 | Baixa (amostra 1) |
+| general | Nvidia / kimi-k3.1-pro | 0 — terminal (#13) em andamento | — | Sem nota até a 1ª entrega |
+| explore | Google / gemini-3.5-flash-lite | 0 — plano TrixieSell (#3/#4) em andamento | — | Sem nota até a 1ª entrega |
+| general | Google / gemini-3.5-flash-lite | 1 | 9,2 | Baixa (amostra 1) |
+| general | Nvidia / qwen4-35b-a3b | 0 — spec UHCI (E0) em andamento | — | Sem nota até a 1ª entrega |
+
+## Guia de delegação (derivado das notas)
+
+- **Diagnóstico, plano, checklist, levantamento de spec** → `explore`
+  (OpenCode Go): 3/3 com evidência forte e bloqueios corretos.
+- **Implementação escopada (P/M) com build + auditoria honesta de premissas**
+  → `general` (OpenCode Go): inclui recusar premissa errada e não forçar
+  asset inválido.
+- **Fix pontual e bem delimitado no kernel** → `general` GLM: aprovado na
+  1ª entrega; reavaliar após 3.
+- **Terminal (#13), parser PSF2 (#14b), spec UHCI (E0), plano TrixieSell**:
+  agentes de outros servidores em primeira entrega — delegar com escopo
+  fechado, conferir diff/build linha a linha e só promover a "aprovado
+  para tickets maiores" após a nota sair.
+
+Última atualização: 30/dez/2026 (sessão de recuperação do projeto).
