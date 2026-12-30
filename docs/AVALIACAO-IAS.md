@@ -115,6 +115,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Fix CR3 callbacks net_shim + NetInfo txserver | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 10 | 10 | **9,7** | `module_call` espelhado do igpu_shim p/ init/send/recv_poll/link/mac (bufferes kernel conferidos, nenhum VA de usuário), guardas field!=0; NetInfo do txserver espelhado 48B. Achado-resíduo declarado: nettest/web com espelho 44B vulnerável (follow-up delegado). Sem erros. |
 
+| NetInfo dns2 (nettest+web) | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | `dns2: u32` final nos dois espelhos (48B = kernel), aritmética de layout conferida campo a campo, grep de consumidores sem outro assumindo 44B; builds limpos dos dois crates. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -133,7 +135,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 5 | 10,0 | Média (amostra 5) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 10 | 9,7 | Média (amostra 10) |
+| general | OpenCode Go / kimi-k3.2-flash | 11 | 9,7 | Média (amostra 11) |
 | explore | OpenCode Go / kimi-k3.2-flash | 2 | 10,0 | Média (amostra 2) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
