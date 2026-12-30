@@ -87,6 +87,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Onda3 rt0: web | general (OpenCode Go / muse-ember-1.1) | 9 | 10 | 9 | 10 | **9,5** | Dep de ironui e allocator já existiam (nada a adicionar); _start delegante removido, corpo em app_main(_args), entry! único; build limpo em crate grande (67 warnings pré-existentes). Runtime não testado por regra. Sem erros. |
 
+| Onda3 rt0: terminal+gputest | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | Dep ironui + allocator só após provar a falha de build sem ele; entry naked conferido por objdump no ELF; baselines de warnings comparados em HEAD isolado (terminal 1, gputest 10 — zero novos). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -104,7 +106,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 8 | 9,6 | Média (amostra 8) |
+| general | OpenCode Go / kimi-k3.2-flash | 9 | 9,7 | Média (amostra 9) |
 | explore | OpenCode Go / kimi-k3.2-flash | 1 | 10,0 | Baixa (amostra 1) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
