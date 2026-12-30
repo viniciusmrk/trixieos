@@ -1467,9 +1467,9 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
             term.pushc(b"Comandos:\0", 0x7DCFFF);
             term.push(b"  help clear exit pwd cd ls cat echo mkdir touch stat rm cp mv install\0");
             term.push(b"  rmdir head tail wc grep env export unset history\0");
-            term.push(b"  uname whoami uptime ticks ps kill reboot poweroff brilho\0");
+            term.push(b"  uname whoami uptime ticks ps kill reboot poweroff/shutdown brilho df free\0");
             term.push(b"  ping [-c N] [-W s] [-i s] [-w s] [-v] <host/IP> (Ctrl-C para)\0");
-            term.push(b"  gputest (abre a suite IronGFX em janela)\0");
+            term.push(b"  gputest/gputeste (abre a suite IronGFX em janela)\0");
         } else if seqs(cmd, b"clear\0") {
             term.count = 0;
             term.view = 0;
@@ -1562,9 +1562,13 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                     term.pushc(&line, if nodes[i].ty == 2 { 0x7AA2F7 } else { 0xC0CAF5 });
                 }
             }
-        } else if sstarts(cmd, b"install \0") {
+        } else if seqs(cmd, b"install\0") || sstarts(cmd, b"install \0") {
             let ai = 8 + trim_spaces(&expanded[cmd_s + 8..]);
             let arg = &expanded[cmd_s + ai..];
+            if arg[0] == 0 {
+                term.pusherr(b"uso: install <pacote>\0");
+                return;
+            }
             let mut path = [0u8; 160];
             resolve_path(&mut path, cwd, arg);
             let r = sys_app_install(&path);
@@ -1577,9 +1581,13 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
             } else {
                 term.pusherr(b"install: falha ao instalar pacote\0");
             }
-        } else if sstarts(cmd, b"cat \0") {
+        } else if seqs(cmd, b"cat\0") || sstarts(cmd, b"cat \0") {
             let ai = 4 + trim_spaces(&expanded[cmd_s + 4..]);
             let arg = &expanded[cmd_s + ai..];
+            if arg[0] == 0 {
+                term.pusherr(b"uso: cat <arquivo>\0");
+                return;
+            }
             let mut p = [0u8; 128];
             resolve_path(&mut p, cwd, arg);
             let mut buf = [0u8; 1024];
@@ -1610,8 +1618,12 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                     i += 1;
                 }
             }
-        } else if sstarts(cmd, b"echo \0") {
+        } else if seqs(cmd, b"echo\0") || sstarts(cmd, b"echo \0") {
             let mut arg_off = cmd_s + 5;
+            if expanded[arg_off] == 0 {
+                term.pusherr(b"uso: echo <texto> [> arquivo]\0");
+                return;
+            }
             let mut redir: Option<usize> = None;
             let mut i = arg_off;
             while expanded[i] != 0 {
@@ -1664,9 +1676,13 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                 term.push(&tmp);
             }
             let _ = &mut arg_off;
-        } else if sstarts(cmd, b"mkdir \0") {
+        } else if seqs(cmd, b"mkdir\0") || sstarts(cmd, b"mkdir \0") {
             let ai = 6 + trim_spaces(&expanded[cmd_s + 6..]);
             let arg = &expanded[cmd_s + ai..];
+            if arg[0] == 0 {
+                term.pusherr(b"uso: mkdir <diretorio>\0");
+                return;
+            }
             let mut p = [0u8; 128];
             resolve_path(&mut p, cwd, arg);
             if sys_vfs_mkdir(&p) == 0 {
@@ -1677,9 +1693,13 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                 scat(&mut m, &p);
                 term.pusherr(&m);
             }
-        } else if sstarts(cmd, b"touch \0") {
+        } else if seqs(cmd, b"touch\0") || sstarts(cmd, b"touch \0") {
             let ai = 6 + trim_spaces(&expanded[cmd_s + 6..]);
             let arg = &expanded[cmd_s + ai..];
+            if arg[0] == 0 {
+                term.pusherr(b"uso: touch <arquivo>\0");
+                return;
+            }
             let mut p = [0u8; 128];
             resolve_path(&mut p, cwd, arg);
             if sys_vfs_create(&p) == 0 {
@@ -1690,9 +1710,13 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                 scat(&mut m, &p);
                 term.pusherr(&m);
             }
-        } else if sstarts(cmd, b"rm \0") {
+        } else if seqs(cmd, b"rm\0") || sstarts(cmd, b"rm \0") {
             let ai = 3 + trim_spaces(&expanded[cmd_s + 3..]);
             let arg = &expanded[cmd_s + ai..];
+            if arg[0] == 0 {
+                term.pusherr(b"uso: rm <arquivo>\0");
+                return;
+            }
             let mut p = [0u8; 128];
             resolve_path(&mut p, cwd, arg);
             if sys_vfs_unlink(&p) == 0 {
@@ -1703,8 +1727,12 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                 scat(&mut m, &p);
                 term.pusherr(&m);
             }
-        } else if sstarts(cmd, b"cp \0") || sstarts(cmd, b"mv \0") {
-            let is_mv = sstarts(cmd, b"mv \0");
+        } else if seqs(cmd, b"cp\0") || seqs(cmd, b"mv\0") || sstarts(cmd, b"cp \0") || sstarts(cmd, b"mv \0") {
+            let is_mv = seqs(cmd, b"mv\0") || sstarts(cmd, b"mv \0");
+            if seqs(cmd, b"cp\0") || seqs(cmd, b"mv\0") {
+                term.pusherr(if is_mv { b"uso: mv <src> <dst>\0" } else { b"uso: cp <src> <dst>\0" });
+                return;
+            }
             let mut ai = cmd_s + 3 + trim_spaces(&expanded[cmd_s + 3..]);
             let mut src = [0u8; 128];
             let mut dst = [0u8; 128];
@@ -1765,15 +1793,31 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                     }
                 }
             }
-        } else if sstarts(cmd, b"stat \0") {
+        } else if seqs(cmd, b"stat\0") || sstarts(cmd, b"stat \0") {
+            if seqs(cmd, b"stat\0") {
+                term.pusherr(b"uso: stat <arquivo>\0");
+                return;
+            }
             let ai = 5 + trim_spaces(&expanded[cmd_s + 5..]);
             let arg = &expanded[cmd_s + ai..];
+            if arg[0] == 0 {
+                term.pusherr(b"uso: stat <arquivo>\0");
+                return;
+            }
             let mut p = [0u8; 128];
             resolve_path(&mut p, cwd, arg);
             tech_stat(term, &p);
-        } else if sstarts(cmd, b"rmdir \0") {
+        } else if seqs(cmd, b"rmdir\0") || sstarts(cmd, b"rmdir \0") {
+            if seqs(cmd, b"rmdir\0") {
+                term.pusherr(b"uso: rmdir <diretorio>\0");
+                return;
+            }
             let ai = 6 + trim_spaces(&expanded[cmd_s + 6..]);
             let arg = &expanded[cmd_s + ai..];
+            if arg[0] == 0 {
+                term.pusherr(b"uso: rmdir <diretorio>\0");
+                return;
+            }
             let mut p = [0u8; 128];
             resolve_path(&mut p, cwd, arg);
             if sys_vfs_unlink(&p) == 0 {
@@ -1781,8 +1825,12 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
             } else {
                 term.pusherr(b"rmdir: falha (vazio/existe?)\0");
             }
-        } else if sstarts(cmd, b"head \0") || sstarts(cmd, b"tail \0") {
-            let is_tail = sstarts(cmd, b"tail \0");
+        } else if seqs(cmd, b"head\0") || seqs(cmd, b"tail\0") || sstarts(cmd, b"head \0") || sstarts(cmd, b"tail \0") {
+            let is_tail = seqs(cmd, b"tail\0") || sstarts(cmd, b"tail \0");
+            if seqs(cmd, b"head\0") || seqs(cmd, b"tail\0") {
+                term.pusherr(if is_tail { b"uso: tail [-n N] <arquivo>\0" } else { b"uso: head [-n N] <arquivo>\0" });
+                return;
+            }
             let mut ai = cmd_s + 5;
             while expanded[ai] == b' ' {
                 ai += 1;
@@ -1869,9 +1917,17 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                     }
                 }
             }
-        } else if sstarts(cmd, b"wc \0") {
+        } else if seqs(cmd, b"wc\0") || sstarts(cmd, b"wc \0") {
+            if seqs(cmd, b"wc\0") {
+                term.pusherr(b"uso: wc <arquivo>\0");
+                return;
+            }
             let ai = 3 + trim_spaces(&expanded[cmd_s + 3..]);
             let arg = &expanded[cmd_s + ai..];
+            if arg[0] == 0 {
+                term.pusherr(b"uso: wc <arquivo>\0");
+                return;
+            }
             let mut p = [0u8; 128];
             resolve_path(&mut p, cwd, arg);
             let mut buf = [0u8; 4096];
@@ -1907,7 +1963,11 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                 scat(&mut m, arg);
                 term.push(&m);
             }
-        } else if sstarts(cmd, b"grep \0") {
+        } else if seqs(cmd, b"grep\0") || sstarts(cmd, b"grep \0") {
+            if seqs(cmd, b"grep\0") {
+                term.pusherr(b"uso: grep <padrao> <arquivo>\0");
+                return;
+            }
             let mut ai = cmd_s + 5;
             while expanded[ai] == b' ' {
                 ai += 1;
@@ -1980,7 +2040,11 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
             if term.envc == 0 {
                 term.push(b"(vazio)\0");
             }
-        } else if sstarts(cmd, b"export \0") {
+        } else if seqs(cmd, b"export\0") || sstarts(cmd, b"export \0") {
+            if seqs(cmd, b"export\0") {
+                term.pusherr(b"uso: export <VAR=valor>\0");
+                return;
+            }
             let mut ai = cmd_s + 7;
             while expanded[ai] == b' ' {
                 ai += 1;
@@ -2015,9 +2079,17 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                 term.env_set(&kb, v.as_ref().unwrap_or(&[0u8; 96]));
             }
             term.pushok(b"ok\0");
-        } else if sstarts(cmd, b"unset \0") {
+        } else if seqs(cmd, b"unset\0") || sstarts(cmd, b"unset \0") {
+            if seqs(cmd, b"unset\0") {
+                term.pusherr(b"uso: unset <VAR>\0");
+                return;
+            }
             let ai = 6 + trim_spaces(&expanded[cmd_s + 6..]);
             let arg = &expanded[cmd_s + ai..];
+            if arg[0] == 0 {
+                term.pusherr(b"uso: unset <VAR>\0");
+                return;
+            }
             let mut kb = [0u8; 32];
             scpy(&mut kb, arg);
             term.env_unset(&kb);
@@ -2026,12 +2098,31 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
             term.push(b"TrixieOS x86_64\0");
         } else if seqs(cmd, b"whoami\0") {
             term.push(b"root\0");
-        } else if seqs(cmd, b"uptime\0") || seqs(cmd, b"ticks\0") {
+        } else if seqs(cmd, b"ticks\0") {
             let mut m = [0u8; 64];
             let mut n = [0u8; 24];
             scat(&mut m, b"ticks: \0");
             u2s(sys_ticks() as u32, &mut n);
             scat(&mut m, &n);
+            term.push(&m);
+        } else if seqs(cmd, b"uptime\0") {
+            // sys_ticks(): 1 tick = 10 ms (100 ticks/s; ver /100 em segundos).
+            let secs = (sys_ticks().max(0) / 100) as u32;
+            let days = secs / 86400;
+            let hours = (secs % 86400) / 3600;
+            let mins = (secs % 3600) / 60;
+            let mut m = [0u8; 80];
+            let mut n = [0u8; 24];
+            scat(&mut m, b"uptime: \0");
+            u2s(days, &mut n);
+            scat(&mut m, &n);
+            scat(&mut m, b"d \0");
+            u2s(hours, &mut n);
+            scat(&mut m, &n);
+            scat(&mut m, b"h \0");
+            u2s(mins, &mut n);
+            scat(&mut m, &n);
+            scat(&mut m, b"m\0");
             term.push(&m);
         } else if seqs(cmd, b"ps\0") {
             let mut ti = [ZERO_TASK; 32];
@@ -2069,7 +2160,11 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
                 }
                 term.push(&ln);
             }
-        } else if sstarts(cmd, b"kill \0") {
+        } else if seqs(cmd, b"kill\0") || sstarts(cmd, b"kill \0") {
+            if seqs(cmd, b"kill\0") {
+                term.pusherr(b"uso: kill <id>\0");
+                return;
+            }
             let mut ai = cmd_s + 5;
             while expanded[ai] == b' ' {
                 ai += 1;
