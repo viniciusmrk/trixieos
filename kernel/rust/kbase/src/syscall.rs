@@ -1806,6 +1806,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 sched::sched_waitpid(pid, st) as i64 as u64
             }
             46 => {
+                // SYSCALL 46 = spawn de processo (NÃO execve in-place: o pai
+                // continua executando após o retorno). rdi = path, rsi = vetor
+                // argv (NUL-terminado, <= 16 strings de 127 bytes) ou 0.
+                // RETORNO: tid do filho (>0) no sucesso; u64::MAX (= -1) nos
+                // erros de validação/exec. O caminho interno proc_exec() é
+                // preservado para os launchers do kernel (checam == 0).
                 let p = (*f).rdi as *const u8;
                 let av = (*f).rsi as *const *const u8;
                 if p.is_null() {
@@ -1844,9 +1850,23 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     }
                 }
                 kav[ac] = core::ptr::null();
-                proc_exec(pbuf.as_ptr(), if ac != 0 { kav.as_ptr() } else { core::ptr::null() }) as i64 as u64
+                let mut child_tid = -1i32;
+                if proc_exec_tid(
+                    pbuf.as_ptr(),
+                    if ac != 0 { kav.as_ptr() } else { core::ptr::null() },
+                    &mut child_tid,
+                ) != 0
+                {
+                    return u64::MAX;
+                }
+                child_tid as i64 as u64
             }
             47 => {
+                // SYSCALL 47 (launch_gui): cria janela e faz spawn do app.
+                // rdi = path, rsi = título (ou 0 = basename do path), rdx =
+                // vetor argv opcional NUL-terminado (mesmos tetos da 46: <=
+                // 16 strings de 127 bytes) ou 0 = sem argv (comportamento
+                // original). Retorno: 0 no sucesso, u64::MAX nos erros.
                 let p = (*f).rdi as *const u8;
                 let title = (*f).rsi as *const u8;
                 if p.is_null() {
@@ -1895,6 +1915,33 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     kstring::strncpy(tbuf.as_mut_ptr(), bn, 47);
                     tbuf[47] = 0;
                 }
+                // argv opcional em rdx (0 = sem argv): valida vetor + strings
+                // ANTES da troca de CR3 (touch_user_range caminha no CR3 do
+                // chamador) e antes de criar qualquer janela — falha = erro
+                // limpo, sem efeito colateral.
+                let av = (*f).rdx as *const *const u8;
+                let mut abuf = [[0u8; 128]; 16];
+                let mut kav = [core::ptr::null::<u8>(); 17];
+                let mut ac = 0usize;
+                if !av.is_null() {
+                    while ac < 16 {
+                        // valida o slot de 8 bytes do vetor argv antes de ler
+                        if !touch_user_range(av.add(ac) as u64, 8) {
+                            return u64::MAX;
+                        }
+                        let a = av.add(ac).read();
+                        if a.is_null() {
+                            break;
+                        }
+                        // valida e copia argv[i] (USER + NUL <= 127)
+                        if copy_user_cstr(&mut abuf[ac], a) < 0 {
+                            return u64::MAX;
+                        }
+                        kav[ac] = abuf[ac].as_ptr();
+                        ac += 1;
+                    }
+                }
+                kav[ac] = core::ptr::null();
                 let saved_cr3 = sched::sched_current_cr3();
                 if saved_cr3 != 0 {
                     vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
@@ -1956,7 +2003,11 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 sti();
                 let mut spawned_tid = -1i32;
-                if proc_exec_tid(pbuf.as_ptr(), core::ptr::null(), &mut spawned_tid) != 0 {
+                if proc_exec_tid(
+                    pbuf.as_ptr(),
+                    if ac != 0 { kav.as_ptr() } else { core::ptr::null() },
+                    &mut spawned_tid,
+                ) != 0 {
                     cli();
                     if saved_cr3 != 0 {
                         vmm::vmm_switch_pml4(vmm::vmm_kernel_pml4());
