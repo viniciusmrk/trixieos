@@ -93,6 +93,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | PANIC-NT2b Dump no #PF + regs/GOT | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | #PF de kernel agora dumpeia (regs completos, task entry/is_user, bytes em RIP, 4 slots GOT via relocação sem hardcode) e termina em bugcheck 0x101. Limitação declarada: sem getter nolock de `t->rsp`/frame salvo (`UNAVAILABLE`). Sem erros. |
 
+| Desenho do formato .txe v1 | explore (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 10 | 10 | **10,0** | Header 128B campo a campo justificado por dor atual com arquivo:linha, loader com guarda RAII/CRC const/blocos de 64 págs, pipeline mk_txe.py estilo mk_drv com --verify-elf host-side, migração por magic em waves com lista exata de 20 refs de path; pegadinhas reais capturadas (web 132MiB > janela 64MiB originalmente proposta → 240MiB; stage sujo mascarando ELF; flag GFX_SERVER anti-escalonamento) e achado-bônus grave no reap de zumbis do sched.rs. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -111,7 +113,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / deepseek-v4.1-flash | 2 | 10,0 | Média (amostra 2) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 9 | 9,7 | Média (amostra 9) |
-| explore | OpenCode Go / kimi-k3.2-flash | 1 | 10,0 | Baixa (amostra 1) |
+| explore | OpenCode Go / kimi-k3.2-flash | 2 | 10,0 | Média (amostra 2) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
 
