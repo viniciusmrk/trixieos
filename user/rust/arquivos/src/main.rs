@@ -367,7 +367,7 @@ fn open_file(fullpath: &[u8], name: &[u8], status: &mut [u8]) {
             bi += 1;
             sys_vfs_write(hint, &buf[..bi]);
             if sys_launch_gui(
-                b"/aplicativos/Instalador/bin/instalador\0",
+                b"/aplicativos/Instalador/bin/instalador.txe\0",
                 b"Instalador\0",
             ) == 0
             {
@@ -397,7 +397,7 @@ fn open_file(fullpath: &[u8], name: &[u8], status: &mut [u8]) {
             || ext_eq(ext, b".md\0")
             || ext_eq(ext, b".conf\0")
         {
-            let ed = b"/aplicativos/editor/editor\0";
+            let ed = b"/aplicativos/Bloco de Notas/bin/editor.txe\0";
             let argv = [ed.as_ptr(), fullpath.as_ptr(), core::ptr::null()];
             sys_launch_gui_argv(ed, b"Editor\0", &argv);
             set_status(status, b"Abrindo texto no editor\0");

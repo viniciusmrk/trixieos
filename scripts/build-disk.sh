@@ -66,12 +66,12 @@ build_app_rs() { # crate binname dst [flags win_w win_h txe_name] (cargo obrigat
     cp "$elf" "$3"
   fi
 }
-build_app_rs arquivos arquivos "$STAGE/aplicativos/Arquivos/bin/arquivos"
+build_app_rs arquivos arquivos "$STAGE/aplicativos/Arquivos/bin/arquivos.txe" GUI 0 0 Arquivos
 build_app_rs calculadora calculadora "$STAGE/aplicativos/Calculadora/bin/calculadora.txe" GUI 338 445 Calculadora
-build_app_rs editor editor "$STAGE/aplicativos/Bloco de Notas/bin/editor"
+build_app_rs editor editor "$STAGE/aplicativos/Bloco de Notas/bin/editor.txe" GUI 0 0 "Bloco de Notas"
 build_app_rs terminal terminal "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app_rs monitor monitor "$STAGE/aplicativos/Monitor/bin/monitor"
-build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador"
+build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador.txe" GUI 0 0 Instalador
 # Pacote de exemplo p/ testar o Instalador (TXPK da Calculadora)
 python3 scripts/mk-txpk.py "$STAGE/usuario/exemplo.txpk" "$STAGE/aplicativos/Calculadora/bin/calculadora.txe" calculadora.txe || echo "aviso: exemplo.txpk nao gerado"
 build_app_rs configuracoes configuracoes "$STAGE/aplicativos/Configuracoes/bin/configuracoes"

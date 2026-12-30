@@ -1,5 +1,5 @@
 name=Arquivos
 version=1.0
-exec=bin/arquivos
+exec=bin/arquivos.txe
 icon=/system/icons/files.bmp
 author=TrixieOS
