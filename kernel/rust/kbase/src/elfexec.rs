@@ -157,6 +157,9 @@ pub extern "C" fn elf_load_user(
         }
         let mut entry_ok = false;
         let mut overlap_warned = false;
+        // DIAG-HEAP: loga (1x por load) cópia pa==va (folha de identidade
+        // no lugar da página de usuário recém-mapeada; H1/H2).
+        let mut ident_warned = false;
         for i in 0..(*eh).e_phnum {
             let ph = (buf.add((*eh).e_phoff as usize + i as usize * (*eh).e_phentsize as usize))
                 as *const Elf64Phdr;
@@ -282,6 +285,20 @@ pub extern "C" fn elf_load_user(
                 if pa == 0 {
                     off += 0x1000;
                     continue;
+                }
+                // DIAG-HEAP: pa==va = folha de identidade do kernel no lugar
+                // da página de usuário recém-mapeada (a cópia via pa==VA
+                // identity pode ser o escritor que corrompe o heap em
+                // 0x4000000). Uma linha por load, com va/path.
+                if !ident_warned && pa == va {
+                    ident_warned = true;
+                    serial::swrite(b"[KLOG] elf: copia identidade pa==va path=\0".as_ptr());
+                    if !path.is_null() {
+                        serial::swrite(path);
+                    }
+                    serial::swrite(b" va=\0".as_ptr());
+                    serial_hex64_u(va);
+                    serial::swrite(b"\n\0".as_ptr());
                 }
                 let mut chunk = 0x1000u64 - (va & 0xFFF);
                 if chunk > (*ph).p_filesz - off {

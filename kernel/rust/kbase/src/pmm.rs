@@ -7,6 +7,7 @@
 use crate::kstring;
 use crate::serial;
 use crate::spinlock;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 const PAGE_SIZE: u64 = 4096;
 // Espelho de MODULE_LOAD_ADDR/MODULE_REGION_SIZE (module.h).
@@ -28,6 +29,33 @@ static mut TOTAL_MEM: u64 = 0;
 static mut HINT: u64 = 0;
 static mut PMM_LOCK: u32 = 0;
 
+// ---- DIAG-HEAP: throttle de logs de diagnóstico (padrão do crate:
+// 1ª ocorrência sempre, depois 1 a cada DIAG_LOG_EVERY; `n` = total) ----
+const DIAG_LOG_EVERY: u32 = 100;
+static PMM_DFREE_SEEN: AtomicU32 = AtomicU32::new(0);       // double-free no free
+static PMM_HEAPRANGE_SEEN: AtomicU32 = AtomicU32::new(0);   // alloc na faixa do heap
+
+fn pmm_diag_gate(counter: &AtomicU32, every: u32) -> u32 {
+    let n = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if n == 1 || n % every == 0 { n } else { 0 }
+}
+
+fn pmm_hex(v: u64) {
+    let mut digs = [0u8; 19];
+    digs[0] = b'0';
+    digs[1] = b'x';
+    let mut n = v;
+    let mut i = 0usize;
+    while i < 16 {
+        let d = (n & 0xF) as u8;
+        digs[2 + 15 - i] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
+        n >>= 4;
+        i += 1;
+    }
+    digs[18] = 0;
+    serial::swrite(digs.as_ptr());
+}
+
 // ---- Buddy coalescing (bitmap-backed, seguro com API atual) ----
 const MAX_ORDER: usize = 11; // ate 1024 paginas (4MB)
 static mut BUDDY_READY: bool = false;
@@ -46,6 +74,20 @@ unsafe fn run_is_free(start: u64, count: u64) -> bool {
     let mut j = 0u64;
     while j < count { if bit_test(start + j) { return false; } j += 1; }
     true
+}
+
+/// DIAG-HEAP: nº de bits USADOS no run (bit setado = frame em uso).
+/// Usado para detectar double-free (run com bits já livres).
+unsafe fn used_bits_in_run(start: u64, count: u64) -> u64 {
+    let mut j = 0u64;
+    let mut used: u64 = 0;
+    while j < count {
+        let idx = start + j;
+        if idx >= TOTAL_PAGES { break; }
+        if bit_test(idx) { used += 1; }
+        j += 1;
+    }
+    used
 }
 unsafe fn mark_run_free(start: u64, count: u64) {
     let mut j = 0u64;
@@ -373,6 +415,24 @@ pub(crate) fn alloc_pages_rust(count: u32) -> *mut u8 {
     spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(PMM_LOCK), f);
     if idx < 0 { return core::ptr::null_mut(); }
     let addr = (idx as u64 * PAGE_SIZE) as *mut u8;
+    // DIAG-HEAP: alocação caiu na faixa do header do heap [0x4000000,
+    // 0x4040000). Barato: 2 comparações no caminho quente; o gate atômico
+    // só roda quando a faixa casa.
+    const HEAP_HDR_LO: u64 = 0x0400_0000;
+    const HEAP_HDR_HI: u64 = 0x0404_0000;
+    let a = addr as u64;
+    if a >= HEAP_HDR_LO && a < HEAP_HDR_HI {
+        let n = pmm_diag_gate(&PMM_HEAPRANGE_SEEN, DIAG_LOG_EVERY);
+        if n != 0 {
+            serial::swrite(b"[KLOG] PMM: alloc na faixa do heap pa=\0".as_ptr());
+            pmm_hex(a);
+            serial::swrite(b" count=\0".as_ptr());
+            serial_dec(count as u64);
+            serial::swrite(b" n=\0".as_ptr());
+            serial_dec(n as u64);
+            serial::swrite(b"\n\0".as_ptr());
+        }
+    }
     kstring::memset(addr, 0, (count as usize) * PAGE_SIZE as usize);
     addr
 }
@@ -386,7 +446,35 @@ pub(crate) fn free_pages_rust(page: *mut u8, count: u32) {
     let idx = page as u64 / PAGE_SIZE;
     if idx >= unsafe { TOTAL_PAGES } { return; }
     let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(PMM_LOCK));
-    unsafe { buddy_free_coalesce(idx, count as u64); }
+    unsafe {
+        // DIAG-HEAP: double-free = algum bit do run já está livre.
+        // Barato: run de 1 página = 1 bit_test; runs maiores pagam o mesmo
+        // loop que o free em si. Loga UMA linha por evento (não por página).
+        let cnt = count as u64;
+        let already_free: u64 = if cnt == 1 {
+            if bit_test(idx) { 0 } else { 1 }
+        } else {
+            let used = used_bits_in_run(idx, cnt);
+            cnt.saturating_sub(used)
+        };
+        if already_free > 0 {
+            let n = pmm_diag_gate(&PMM_DFREE_SEEN, DIAG_LOG_EVERY);
+            if n != 0 {
+                serial::swrite(b"[KLOG] PMM: DOUBLE FREE idx=\0".as_ptr());
+                serial_dec(idx);
+                serial::swrite(b" pa=\0".as_ptr());
+                pmm_hex(page as u64);
+                serial::swrite(b" count=\0".as_ptr());
+                serial_dec(cnt);
+                serial::swrite(b" ja_livres=\0".as_ptr());
+                serial_dec(already_free);
+                serial::swrite(b" n=\0".as_ptr());
+                serial_dec(n as u64);
+                serial::swrite(b"\n\0".as_ptr());
+            }
+        }
+        buddy_free_coalesce(idx, count as u64);
+    }
     spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(PMM_LOCK), f);
 }
 

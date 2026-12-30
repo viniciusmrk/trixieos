@@ -4,6 +4,7 @@
 
 use crate::serial;
 use crate::spinlock;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 const HEAP_MAGIC: u32 = 0xC0FF_EE01;
 const PAGE_SIZE: usize = 4096;
@@ -20,6 +21,105 @@ const BLOCK_SZ: usize = core::mem::size_of::<HeapBlock>();
 
 static mut HEAP_HEAD: *mut HeapBlock = core::ptr::null_mut();
 static mut HEAP_LOCK: u32 = 0;
+
+// ---- DIAG-HEAP: throttle de logs de corrupção ----
+// Padrão do crate (budget counter atômico, cf. idt.rs/sched.rs): a 1ª
+// ocorrência loga sempre; depois 1 a cada CORRUPT_LOG_EVERY detecções.
+// `n` impresso na linha é a contagem cumulativa do site (wrapping).
+const CORRUPT_LOG_EVERY: u32 = 100;
+static HEAP_CORRUPT_SEEN: AtomicU32 = AtomicU32::new(0); // magic ruim (kmalloc/coalesce/kfree)
+static HEAP_DFREE_SEEN: AtomicU32 = AtomicU32::new(0);   // double-free no kfree
+
+/// Portão de throttle: incrementa o contador e retorna a contagem
+/// cumulativa se esta ocorrência deve logar (1ª sempre, depois 1 a
+/// cada `every`); 0 = silencioso.
+fn diag_log_gate(counter: &AtomicU32, every: u32) -> u32 {
+    let n = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if n == 1 || n % every == 0 { n } else { 0 }
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10 { b'0' + v } else { b'A' + (v - 10) }
+}
+
+/// Escreve v como "0x" + 16 dígitos hex (largura fixa, NUL-terminado).
+fn write_hex64(v: u64) {
+    let mut buf = [0u8; 19];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut n = v;
+    let mut i = 0usize;
+    while i < 16 {
+        buf[2 + 15 - i] = hex_digit((n & 0xF) as u8);
+        n >>= 4;
+        i += 1;
+    }
+    buf[18] = 0;
+    serial::swrite(buf.as_ptr());
+}
+
+static DIAG_ZEROS: &[u8] = b"zeros\0"; // bloco todo zerado (página fresca/zeroed)
+static DIAG_ASCII: &[u8] = b"ascii\0"; // texto de arquivo (cópia ELF)
+static DIAG_SLAB: &[u8] = b"slab\0";   // SLAB_MAGIC no dump (slab escreveu aqui)
+static DIAG_DATA: &[u8] = b"data\0";   // binário
+
+/// DIAG-HEAP: dump dos primeiros 16 bytes do bloco (hex em `out`,
+/// 32 chars + NUL) e classificação do conteúdo:
+///   zeros  -> página zerada sobre o header (writer zerou o frame)
+///   slab   -> SLAB_MAGIC dentro do dump (alocação de slab pisou aqui)
+///   ascii  -> bytes imprimíveis (dados de arquivo: cópia ELF/identity)
+///   data   -> binário qualquer
+unsafe fn heap_diag_dump(p: *const u8, out: &mut [u8; 33]) -> &'static [u8] {
+    let mut raw = [0u8; 16];
+    let mut printable = 0usize;
+    let mut nonzero = false;
+    let mut i = 0usize;
+    while i < 16 {
+        let c = unsafe { p.add(i).read_volatile() };
+        raw[i] = c;
+        if c != 0 { nonzero = true; }
+        if c >= 0x20 && c <= 0x7E { printable += 1; }
+        out[i * 2] = hex_digit(c >> 4);
+        out[i * 2 + 1] = hex_digit(c & 0xF);
+        i += 1;
+    }
+    out[32] = 0;
+    let mut off = 0usize;
+    while off + 4 <= 16 {
+        let w = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        if w == SLAB_MAGIC { return DIAG_SLAB; }
+        off += 1;
+    }
+    if !nonzero {
+        DIAG_ZEROS
+    } else if printable >= 12 {
+        DIAG_ASCII
+    } else {
+        DIAG_DATA
+    }
+}
+
+/// Linha única de diagnóstico de bloco corrupto: pa, magic lido,
+/// dump de 16 bytes e classe. Chamada sob throttle (diag_log_gate).
+unsafe fn heap_corrupt_log(site: &[u8], blk: *mut HeapBlock, n: u32) {
+    unsafe {
+        serial::swrite(b"[KLOG] HEAP CORRUPT \0".as_ptr());
+        serial::swrite(site.as_ptr());
+        serial::swrite(b" pa=\0".as_ptr());
+        write_hex64(blk as u64);
+        serial::swrite(b" magic=\0".as_ptr());
+        write_hex64((*blk).magic as u64);
+        serial::swrite(b" data=\0".as_ptr());
+        let mut dump = [0u8; 33];
+        let cls = heap_diag_dump(blk as *const u8, &mut dump);
+        serial::swrite(dump.as_ptr());
+        serial::swrite(b" cls=\0".as_ptr());
+        serial::swrite(cls.as_ptr());
+        serial::swrite(b" n=\0".as_ptr());
+        write_num(n as u64);
+        serial::swrite(b"\n\0".as_ptr());
+    }
+}
 
 // ---- slab simples (size classes) ----
 const SLAB_MAGIC: u32 = 0x51AB_C0DE;
@@ -119,7 +219,13 @@ unsafe fn heap_coalesce_all() {
         while !cur.is_null() && !(*cur).next.is_null() {
             let next = (*cur).next;
             if (*cur).magic != HEAP_MAGIC || (*next).magic != HEAP_MAGIC {
-                serial::swrite(b"[KLOG] HEAP CORRUPT coalesce\n\0".as_ptr());
+                // DIAG-HEAP: nomeia o bloco ruim (cur ou next) e classifica
+                // o conteúdo na mesma linha; throttle igual ao do kmalloc.
+                let bad = if (*cur).magic != HEAP_MAGIC { cur } else { next };
+                let n = diag_log_gate(&HEAP_CORRUPT_SEEN, CORRUPT_LOG_EVERY);
+                if n != 0 {
+                    heap_corrupt_log(b"coalesce\0", bad, n);
+                }
                 return;
             }
             if (*cur).free != 0
@@ -238,7 +344,12 @@ pub extern "C" fn kmalloc(size_in: usize) -> *mut u8 {
         while !cur.is_null() {
             if (*cur).magic != HEAP_MAGIC {
                 spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(HEAP_LOCK), f);
-                serial::swrite(b"[KLOG] HEAP CORRUPT kmalloc\n\0".as_ptr());
+                // DIAG-HEAP: pa/magic/dump+classe do bloco na própria linha,
+                // com throttle (1ª sempre, depois 1 a cada 100; `n` = total).
+                let n = diag_log_gate(&HEAP_CORRUPT_SEEN, CORRUPT_LOG_EVERY);
+                if n != 0 {
+                    heap_corrupt_log(b"kmalloc\0", cur, n);
+                }
                 return core::ptr::null_mut();
             }
             if (*cur).free != 0 && (*cur).size >= size {
@@ -291,14 +402,30 @@ pub extern "C" fn kfree(ptr: *mut u8) {
     }
     let blk = unsafe { (ptr.sub(BLOCK_SZ)) as *mut HeapBlock };
     if unsafe { (*blk).magic } != HEAP_MAGIC {
-        serial::swrite(b"[KLOG] HEAP BAD MAGIC kfree\n\0".as_ptr());
+        // DIAG-HEAP: mesmo gate de corrupção do kmalloc/coalesce.
+        let n = diag_log_gate(&HEAP_CORRUPT_SEEN, CORRUPT_LOG_EVERY);
+        if n != 0 {
+            serial::swrite(b"[KLOG] HEAP BAD MAGIC kfree pa=\0".as_ptr());
+            write_hex64(blk as u64);
+            serial::swrite(b" n=\0".as_ptr());
+            write_num(n as u64);
+            serial::swrite(b"\n\0".as_ptr());
+        }
         return;
     }
     let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(HEAP_LOCK));
     unsafe {
         if (*blk).free != 0 {
             spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(HEAP_LOCK), f);
-            serial::swrite(b"[KLOG] HEAP DOUBLE FREE\n\0".as_ptr());
+            // DIAG-HEAP: double-free no heap; PA do bloco na linha.
+            let n = diag_log_gate(&HEAP_DFREE_SEEN, CORRUPT_LOG_EVERY);
+            if n != 0 {
+                serial::swrite(b"[KLOG] HEAP DOUBLE FREE pa=\0".as_ptr());
+                write_hex64(blk as u64);
+                serial::swrite(b" n=\0".as_ptr());
+                write_num(n as u64);
+                serial::swrite(b"\n\0".as_ptr());
+            }
             return;
         }
         (*blk).free = 1;

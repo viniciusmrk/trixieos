@@ -6,6 +6,7 @@ use crate::kstring;
 use crate::pmm;
 use crate::serial;
 use core::arch::asm;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const FLAG_PRESENT: u64 = 1 << 0;
 pub const FLAG_WRITE: u64 = 1 << 1;
@@ -21,6 +22,53 @@ const PRIV_BIT: u64 = 1 << 52;
 
 static mut KERNEL_PML4: *mut u64 = core::ptr::null_mut();
 static mut PAT_WC_ENABLED: bool = false;
+
+// ---- DIAG-HEAP: throttle de log do fallthrough do COW (H2) ----
+// Padrão do crate (cf. heap.rs/pmm.rs): 1ª ocorrência sempre, depois
+// 1 a cada DIAG_LOG_EVERY; `n` = contagem cumulativa.
+const DIAG_LOG_EVERY: u32 = 100;
+static VMM_COW_FAIL_SEEN: AtomicU32 = AtomicU32::new(0);
+
+fn vmm_diag_gate(counter: &AtomicU32, every: u32) -> u32 {
+    let n = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if n == 1 || n % every == 0 { n } else { 0 }
+}
+
+fn vmm_write_hex(v: u64) {
+    let mut digs = [0u8; 19];
+    digs[0] = b'0';
+    digs[1] = b'x';
+    let mut n = v;
+    let mut i = 0usize;
+    while i < 16 {
+        let d = (n & 0xF) as u8;
+        digs[2 + 15 - i] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
+        n >>= 4;
+        i += 1;
+    }
+    digs[18] = 0;
+    serial::swrite(digs.as_ptr());
+}
+
+fn vmm_write_dec(mut v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    }
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+    }
+    let mut out = [0u8; 21];
+    for i in 0..n {
+        out[i] = tmp[n - 1 - i];
+    }
+    out[n] = 0;
+    serial::swrite(out.as_ptr());
+}
 
 extern "C" {
     fn smp_tlb_shootdown();
@@ -66,7 +114,16 @@ fn invlpg(addr: u64) {
     unsafe { asm!("invlpg [{a}]", a = in(reg) addr, options(nostack)) };
 }
 
-unsafe fn ensure_table(table: *mut u64, idx: u16, flags: u64, cow: bool) -> *mut u64 {
+/// `pml4`/`va`/`nivel` só servem ao log de diagnóstico do COW (H2).
+unsafe fn ensure_table(
+    table: *mut u64,
+    idx: u16,
+    flags: u64,
+    cow: bool,
+    pml4: *mut u64,
+    va: u64,
+    nivel: u32,
+) -> *mut u64 {
     unsafe {
         let entry = table.add(idx as usize).read();
         if entry & FLAG_PRESENT != 0 {
@@ -82,6 +139,22 @@ unsafe fn ensure_table(table: *mut u64, idx: u16, flags: u64, cow: bool) -> *mut
                     ne |= FLAG_WRITE;
                     table.add(idx as usize).write(ne);
                     return dst;
+                }
+                // DIAG-HEAP (H2): alloc da cópia COW falhou; o fallthrough
+                // abaixo devolve a tabela do KERNEL como se fosse privada —
+                // escritas seguintes do kernel vão parar na tabela do
+                // kernel (candidato a escritor que corrompe o heap).
+                let n = vmm_diag_gate(&VMM_COW_FAIL_SEEN, DIAG_LOG_EVERY);
+                if n != 0 {
+                    serial::swrite(b"[KLOG] VMM: COW sem tabela (alloc falhou) pml4=\0".as_ptr());
+                    vmm_write_hex(pml4 as u64);
+                    serial::swrite(b" va=\0".as_ptr());
+                    vmm_write_hex(va);
+                    serial::swrite(b" nivel=\0".as_ptr());
+                    vmm_write_dec(nivel as u64);
+                    serial::swrite(b" n=\0".as_ptr());
+                    vmm_write_dec(n as u64);
+                    serial::swrite(b"\n\0".as_ptr());
                 }
             }
             if flags & FLAG_USER != 0 && entry & FLAG_USER == 0 {
@@ -224,11 +297,11 @@ unsafe fn map_page_in_raw(pml4: *mut u64, virt: u64, phys: u64, flags: u64) -> i
     let pt_i = ((virt >> 12) & 0x1FF) as u16;
     let cow = pml4 != KERNEL_PML4 && pml4_i < 256;
     unsafe {
-        let pdpt = ensure_table(pml4, pml4_i, flags, cow);
+        let pdpt = ensure_table(pml4, pml4_i, flags, cow, pml4, virt, 3);
         if pdpt.is_null() {
             return -1;
         }
-        let pd = ensure_table(pdpt, pdpt_i, flags, cow);
+        let pd = ensure_table(pdpt, pdpt_i, flags, cow, pml4, virt, 2);
         if pd.is_null() {
             return -1;
         }
@@ -251,7 +324,7 @@ unsafe fn map_page_in_raw(pml4: *mut u64, virt: u64, phys: u64, flags: u64) -> i
             pd.add(pd_i as usize).write(ne);
             write_cr3(read_cr3());
         }
-        let pt = ensure_table(pd, pd_i, flags, cow);
+        let pt = ensure_table(pd, pd_i, flags, cow, pml4, virt, 1);
         if pt.is_null() {
             return -1;
         }
