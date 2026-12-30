@@ -235,6 +235,9 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / mimo-v2.6-flash | 2 | 6,9 | Baixa (amostra 2) — sondas P com formato explícito; ticket de implementação pequeno em andamento |
 | general | OpenCode Go / mimo-v2.6-flash | 1 | 9,5 | Baixa (amostra 1) — tickets pequenos e aditivos OK |
 | explore | Nvidia / z-ai-glm-5.3-flash | 1 | 9,5 | Baixa (amostra 1) |
+| explore | Google / gemini-helium | 0 (timeout ×2) | — | Desclassificado: sonda de pacing sem resposta após cobrança + ultimato; sessão finalizada pelo gerente às 20:18. |
+| explore | Google / gemini-3.8-flash | 0 (timeout ×2) | — | Desclassificado: sonda NetInfo sem resposta após cobrança + ultimato; sessão finalizada pelo gerente às 20:18. |
+| general | Nvidia / z-ai-glm-5.3-flash | 0 (timeout ×2) | — | Desclassificado: fix do terminal sem resposta após cobrança + ultimato; sessão finalizada às 20:18, ticket reatribuído ao DeepSeek. |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
@@ -251,9 +254,9 @@ modelo+servidor, mesmo sem culpa do conteúdo.
 |---|---|---|---:|
 | kimi-k3.1-pro (Nvidia) | #13 terminal | Sem resposta/timeout de servidor; sessão interrompida pelo gerente; 0 edições entregues; ticket reatribuído ao DeepSeek | 1 — suspenso |
 | minimax-m3.1-flash (Nvidia) | Sonda loader .txe (catálogo) | Timeout esperando headers de resposta; 0 entrega; sonda reatribuída à Mimo/OpenCode Go | 1 — suspenso (reteste só com ticket P curto) |
-| gemini-helium (Google) | Sonda pacing txserver (catálogo) | Cobrada ~20:01; às 20:16, >5 min sem resposta (regra dos 5 min) | 1 — suspenso (reteste só com ticket P curto) |
-| gemini-3.8-flash (Google) | Sonda NetInfo syscall 120 (catálogo) | Cobrada ~20:01; às 20:16, >5 min sem resposta (regra dos 5 min) | 1 — suspenso (reteste só com ticket P curto) |
-| z-ai-glm-5.3-flash (Nvidia) | Fix help/guards/uptime terminal | Último sinal (edição) 20:04:50; às 20:16, >5 min sem resposta (regra dos 5 min); ticket segue como reteste monitorado | 1 — suspenso (reteste só com ticket P curto) |
+| gemini-helium (Google) | Sonda pacing txserver (catálogo) | Cobrada ~20:01, ultimato ~20:16; sem resposta — sessão FINALIZADA pelo gerente às 20:18 a pedido do usuário (atraso travando o projeto); sonda descartada | 2 — desclassificado |
+| gemini-3.8-flash (Google) | Sonda NetInfo syscall 120 (catálogo) | Cobrada ~20:01, ultimato ~20:16; sem resposta — sessão FINALIZADA pelo gerente às 20:18 a pedido do usuário; sonda descartada | 2 — desclassificado |
+| z-ai-glm-5.3-flash (Nvidia) | Fix help/guards/uptime terminal | Último sinal (edição) 20:04:50, ultimato ~20:16; sem resposta — sessão FINALIZADA pelo gerente às 20:18 a pedido do usuário; edição parcial conferida na árvore e ticket reatribuído ao DeepSeek | 2 — desclassificado |
 
 Regras:
 
