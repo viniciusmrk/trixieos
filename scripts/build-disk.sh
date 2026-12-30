@@ -48,20 +48,32 @@ objcopy --strip-all build/kernel.elf build/kernel.stripped.elf
 objcopy -O binary build/kernel.stripped.elf build/kernel.bin
 
 export PATH="$HOME/.cargo/bin:$PATH"
-build_app_rs() { # crate binname dst (cargo obrigatorio; falha = erro duro)
+build_app_rs() { # crate binname dst [flags win_w win_h txe_name] (cargo obrigatorio; falha = erro duro)
+  # Sem extras: instala ELF em dst como antes. Com flags (opt-in .txe): dst termina em
+  # .txe, guarda sidecar em build/debug/<binname>.elf e remove o ELF homonimo do stage.
   (cd "user/rust/$1" && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
     || { echo "ERRO: cargo build de user/rust/$1 falhou" >&2; exit 1; }
-  mkdir -p "$(dirname "$3")"
-  cp "user/rust/$1/target/x86_64-unknown-none/release/$2" "$3"
+  local elf="user/rust/$1/target/x86_64-unknown-none/release/$2"
+  if [ $# -ge 4 ] && [ -n "${4:-}" ]; then
+    mkdir -p build/debug "$(dirname "$3")"
+    cp "$elf" "build/debug/$2.elf"
+    rm -f "${3%.txe}"
+    python3 scripts/mk_txe.py "$elf" "$3" \
+      --flags "$4" --win-w "${5:-0}" --win-h "${6:-0}" --name "${7:-$2}" \
+      || { echo "ERRO: mk_txe.py de $2 falhou" >&2; exit 1; }
+  else
+    mkdir -p "$(dirname "$3")"
+    cp "$elf" "$3"
+  fi
 }
 build_app_rs arquivos arquivos "$STAGE/aplicativos/Arquivos/bin/arquivos"
-build_app_rs calculadora calculadora "$STAGE/aplicativos/Calculadora/bin/calculadora"
+build_app_rs calculadora calculadora "$STAGE/aplicativos/Calculadora/bin/calculadora.txe" GUI 338 445 Calculadora
 build_app_rs editor editor "$STAGE/aplicativos/Bloco de Notas/bin/editor"
 build_app_rs terminal terminal "$STAGE/aplicativos/Terminal/bin/terminal"
 build_app_rs monitor monitor "$STAGE/aplicativos/Monitor/bin/monitor"
 build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador"
 # Pacote de exemplo p/ testar o Instalador (TXPK da Calculadora)
-python3 scripts/mk-txpk.py "$STAGE/usuario/exemplo.txpk" "$STAGE/aplicativos/Calculadora/bin/calculadora" calculadora || echo "aviso: exemplo.txpk nao gerado"
+python3 scripts/mk-txpk.py "$STAGE/usuario/exemplo.txpk" "$STAGE/aplicativos/Calculadora/bin/calculadora.txe" calculadora.txe || echo "aviso: exemplo.txpk nao gerado"
 build_app_rs configuracoes configuracoes "$STAGE/aplicativos/Configuracoes/bin/configuracoes"
 build_app_rs player player "$STAGE/aplicativos/Player/bin/player"
 # TXServer (compositor): binario completo em Rust (user/rust/txserver).

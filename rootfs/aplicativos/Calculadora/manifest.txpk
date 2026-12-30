@@ -1,5 +1,5 @@
 name=Calculadora
 version=1.0
-exec=bin/calculadora
+exec=bin/calculadora.txe
 icon=/system/icons/calculator.bmp
 author=TrixieOS
