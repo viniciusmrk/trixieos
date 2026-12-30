@@ -44,7 +44,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
 | general | OpenCode Go / muse-ember-1.1 | 3 | 9,9 | Média (3/3 sem erro) |
 | general | OpenCode Go / GLM-5.3-flash | 1 | 9,8 | Baixa (amostra 1) |
-| general | Nvidia / kimi-k3.1-pro | 0 — terminal (#13) em andamento | — | Sem nota até a 1ª entrega |
+| general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 | 8,9 | Baixa (amostra 2) |
 | general | OpenCode Go / deepseek-v4.1-flash | 1 | 9,5 | Baixa (amostra 1) |
