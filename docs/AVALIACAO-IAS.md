@@ -270,6 +270,7 @@ modelo+servidor, mesmo sem culpa do conteúdo.
 | gemini-helium (Google) | Sonda pacing txserver (catálogo) | Cobrada ~20:01, ultimato ~20:16; sem resposta — sessão FINALIZADA pelo gerente às 20:18 a pedido do usuário (atraso travando o projeto); sonda descartada | 2 — desclassificado |
 | gemini-3.8-flash (Google) | Sonda NetInfo syscall 120 (catálogo) | Cobrada ~20:01, ultimato ~20:16; sem resposta — sessão FINALIZADA pelo gerente às 20:18 a pedido do usuário; sonda descartada | 2 — desclassificado |
 | z-ai-glm-5.3-flash (Nvidia) | Fix help/guards/uptime terminal | Último sinal (edição) 20:04:50, ultimato ~20:16; sem resposta — sessão FINALIZADA pelo gerente às 20:18 a pedido do usuário; edição parcial conferida na árvore e ticket reatribuído ao DeepSeek | 2 — desclassificado |
+| gemini-3.8-flash (Google, general) | Wave .txe Terminal+GPUTest | Sessão `ses_d36e776faffe…` criada 19:35:58, busy sem idle/entrega; localizada no DB do OpenCode e FINALIZADA às 20:31 a pedido do usuário (~55 min sem resposta); nenhuma edição parcial na árvore (git limpo); ticket já estava reatribuído à Qwen4/Nvidia | 1 — suspenso (2º timeout desclassifica; combo explore do mesmo modelo já desclassificado) |
 
 Regras:
 
