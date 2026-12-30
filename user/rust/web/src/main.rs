@@ -5235,16 +5235,9 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
     }
 }
 
-/// Ponto de entrada (contrato de runtime comum do ironui): nunca
-/// retorna; toda saida passa por `ironui::sys_exit` (sem `hlt`).
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
-    web_main()
-}
-
 /// Corpo do app: janela IronGFX + loop de eventos/desenho.
 /// Nunca retorna (sai via `ironui::sys_exit`).
-fn web_main() -> ! {
+fn app_main(_args: &[&str]) -> ! {
     unsafe {
         // janela propria (padrao gputest): sem janela, respawna via launch_gui
         let mut ws: FxSurface = core::mem::zeroed();
@@ -5703,3 +5696,5 @@ fn web_main() -> ! {
         }
     }
 }
+
+ironui::entry!(app_main);
