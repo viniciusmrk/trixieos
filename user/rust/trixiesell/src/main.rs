@@ -56,8 +56,10 @@ const CMD_TOPBAR_HINT: i32 = 4; // shell -> comp (volume): a1=0 fecha 1 abre men
 const CMD_WIN_HINT: i32 = 5;  // shell -> comp: a1=tid, a2=1 fecha 2 min 3 max 4 foco
 const CMD_LAUNCH: i32 = 6;    // shell -> comp: a1=indice do app no dock
 const EV_HELLO: i32 = 1;      // compositor -> shell
-const EV_INPUT: i32 = 11;     // comp -> shell: a1=ty a2=key a3=mx a4=my a5=mb
 const EV_DOCK_CMD: i32 = 9;   // comp -> shell: dock.cfg mudou (varre sob demanda)
+const EV_INPUT: i32 = 11;     // comp -> shell: a1=ty a2=key a3=mx a4=my a5=mb
+const EV_WINS: i32 = 12;      // comp -> shell: a1=nwin, a2=focused_tid
+const EV_TICK: i32 = 13;      // comp -> shell: a1=sys_ticks() (10ms)
 
 const TOPBAR_H: i32 = 24;
 
@@ -738,6 +740,10 @@ static mut IN_MB: i32 = 0;
 static mut GRACE_DONE: bool = false;
 static mut MENU_OPEN: bool = false;
 static mut VOL_MENU_OPEN: bool = false;
+// Estado de janelas e tick recebido do compositor (Etapa 4.2)
+static mut SHELL_NWINS: i32 = 0;
+static mut SHELL_FOCUSED_TID: i32 = 0;
+static mut SHELL_LAST_TICK: i32 = 0;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
@@ -814,6 +820,15 @@ pub extern "C" fn _start() -> ! {
                     } else if ev[0] == EV_DOCK_CMD {
                         // dock.cfg mudou (Configuracoes): varre sob demanda.
                         dock_scan_publish();
+                    } else if ev[0] == EV_WINS {
+                        SHELL_NWINS = ev[1];
+                        SHELL_FOCUSED_TID = ev[2];
+                    } else if ev[0] == EV_TICK {
+                        SHELL_LAST_TICK = ev[1];
+                        // Nota: O shell atual nao possui rendering dependente de nwin/foco ou relogio
+                        // proprio (o relogio/topbar e o desenho da dock sao geridos pelo compositor).
+                        // O EV_TICK e EV_WINS sao coletados aqui como estado complementar/fallback
+                        // conforme a especificação da Etapa 4.2.
                     }
                 } else {
                     break;
