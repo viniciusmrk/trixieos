@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 trixie-irongfx = { path = "../irongfx" }
+ironui = { path = "../ironui" }
 
 [profile.release]
 panic = "abort"

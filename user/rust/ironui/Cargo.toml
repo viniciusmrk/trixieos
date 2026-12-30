@@ -3,6 +3,10 @@ name = "ironui"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Panic handler centralizado (opt-in) para apps que não definem o próprio.
+panic_handler = []
+
 [dependencies]
 trixie-irongfx = { path = "../irongfx" }
 ironc = { path = "../ironc" }

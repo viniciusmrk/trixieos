@@ -4,17 +4,15 @@
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
 use trixie_irongfx::{FxRect, FxSurface};
 extern crate alloc;
 
 // ---------- syscalls (IronUI) ----------
-pub use ironui::sc;
+pub use ironui::{sc, sys_exit};
 
 // ---------- allocator (sbrk simples) ----------
 #[global_allocator]
 static GLOBAL_ALLOC: ironui::heap::SbrkAlloc = ironui::heap::SbrkAlloc;
-unsafe fn sys_exit() -> ! { ironui::sys_exit() }
 #[repr(C)]
 struct FbInfo {
     w: u32,

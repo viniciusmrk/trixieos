@@ -55,9 +55,36 @@ pub unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -
     ret
 }
 
+/// Sai do processo. `code` é propagado no a1 (kernel pode ignorar hoje; forward-compat).
+/// Nunca usa `hlt` (privilegiado em ring3): spin com `pause` (yield seguro) se o kernel
+/// não terminar a tarefa imediatamente.
+pub unsafe fn sys_exit_code(code: i64) -> ! {
+    unsafe { sc(0, code, 0, 0, 0, 0, 0) };
+    loop {
+        unsafe { asm!("pause", options(nomem, nostack)) };
+    }
+}
+
+/// Sai do processo com código 0. Mantém API existente.
 pub unsafe fn sys_exit() -> ! {
-    unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
-    loop { unsafe { asm!("hlt") } }
+    unsafe { sys_exit_code(0) }
+}
+
+/// Handler de panic comum (runtime mínimo): loga mensagem fixa no canal de console/serial
+/// (se disponível) e encerra com código 1. Seguro em ring3 (sem `hlt`).
+pub unsafe fn handle_panic(_info: &core::panic::PanicInfo) -> ! {
+    // Melhor esforço: syscall de escrita de string (a1 = ptr C-string).
+    let msg = b"[PANIC] user app abort\0";
+    unsafe { sys_write_str(msg.as_ptr()) };
+    unsafe { sys_exit_code(1) }
+}
+
+/// Panic handler opcional centralizado. Ative com `feature = "panic_handler"` no app
+/// que quiser usar o runtime comum do ironui (evita duplicar handler por app).
+#[cfg(feature = "panic_handler")]
+#[panic_handler]
+fn _ironui_panic(info: &core::panic::PanicInfo) -> ! {
+    unsafe { handle_panic(info) }
 }
 pub unsafe fn sys_sleep(ms: i64) { unsafe { sc(17, ms, 0, 0, 0, 0, 0) }; }
 

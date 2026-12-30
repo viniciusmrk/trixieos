@@ -14,11 +14,13 @@
 #![no_main]
 
 extern crate alloc;
-use core::arch::asm;
-use core::panic::PanicInfo;
 use trixie_irongfx::FxSurface;
 
-// panic_handler vem da libirongfx (mesmo padrao do gputest)
+// Panic handler: o da trixie-irongfx (spin `pause`, ring3-safe, sem
+// `hlt`) — mesmo padrao do gputest. A feature "panic_handler" do
+// ironui NAO e' ativada neste app: como a irongfx e' dependencia
+// direta, dois #[panic_handler] no mesmo binario-confiriam (lang
+// item duplicado). Menor risco: manter o existente.
 
 pub use ironui::sc;
 use ironui::tls;
@@ -44,12 +46,6 @@ unsafe fn vfs_write(path: &[u8], buf: &[u8]) -> i64 {
     unsafe { sc(31, path.as_ptr() as i64, buf.as_ptr() as i64, buf.len() as i64, 0, 0, 0) }
 }
 
-unsafe fn sys_exit() -> ! {
-    unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
-    loop {
-        unsafe { asm!("hlt") }
-    }
-}
 unsafe fn slp(ms: i64) { ironui::sys_sleep(ms); }
 unsafe fn sys_ticks() -> i64 {
     unsafe { sc(18, 0, 0, 0, 0, 0, 0) }
@@ -5239,8 +5235,16 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
     }
 }
 
+/// Ponto de entrada (contrato de runtime comum do ironui): nunca
+/// retorna; toda saida passa por `ironui::sys_exit` (sem `hlt`).
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    web_main()
+}
+
+/// Corpo do app: janela IronGFX + loop de eventos/desenho.
+/// Nunca retorna (sai via `ironui::sys_exit`).
+fn web_main() -> ! {
     unsafe {
         // janela propria (padrao gputest): sem janela, respawna via launch_gui
         let mut ws: FxSurface = core::mem::zeroed();
@@ -5256,7 +5260,7 @@ pub extern "C" fn _start() -> ! {
                 d.s(b" saindo");
                 d.emit();
             }
-            sys_exit();
+            unsafe { ironui::sys_exit() };
         }
         let mut desk = ws;
         let mut b = Browser::new();
@@ -5432,7 +5436,7 @@ pub extern "C" fn _start() -> ! {
                         0x84 => b.scroll = 0,          // Home
                         0x85 => b.scroll = 0x7FFF_FFF, // End (clampa abaixo)
                         32 => b.scroll += 24,         // Espaco = pagina
-                        27 => sys_exit(),
+                        27 => { unsafe { ironui::sys_exit() } },
                         _ => {}
                     }
                     // clampa ao maximo visivel (antes, rolar alem do fim

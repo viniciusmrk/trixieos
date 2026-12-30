@@ -4,36 +4,15 @@
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
 use trixie_irongfx::{FxRect, FxSurface};
 
-// ---------- syscalls ----------
-#[inline(always)]
-unsafe fn sc(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
-    let ret: i64;
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") n => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            in("r10") a4,
-            in("r8") a5,
-            in("r9") a6,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-unsafe fn sys_exit() -> ! {
-    unsafe { sc(0, 0, 0, 0, 0, 0, 0) };
-    loop {
-        unsafe { asm!("hlt") }
-    }
-}
+// ---------- syscalls (runtime comum do ironui) ----------
+use ironui::{sc, sys_exit};
+
+// ---------- allocator (sbrk simples, mesmo padrao de configuracoes/web) ----------
+#[global_allocator]
+static GLOBAL_ALLOC: ironui::heap::SbrkAlloc = ironui::heap::SbrkAlloc;
+
 #[repr(C)]
 struct FbInfo {
     w: u32,
