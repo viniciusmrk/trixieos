@@ -2068,6 +2068,7 @@ pub extern "C" fn sched_spawn_user(
     name: *const u8,
     bss_flat: *const u64,
     bss_n_in: i32,
+    heap_initial: u64,
 ) -> i32 {
     let mut ksp = 0u32;
     let stack = alloc_kstack(&mut ksp);
@@ -2149,7 +2150,7 @@ pub extern "C" fn sched_spawn_user(
         (*t).id = NEXT_ID;
         NEXT_ID += 1;
         (*t).parent_id = sched_current_id();
-        (*t).heap_brk = 0x4000_0000;
+        (*t).heap_brk = 0x4000_0000u64 + heap_initial;
         (*t).stack_top_dyn = (user_rsp + 0xFFF) & !0xFFFu64;
         (*t).stack_dyn_bottom = (*t).stack_top_dyn - 16 * 4096;
         (*t).demand_bss_n = 0;

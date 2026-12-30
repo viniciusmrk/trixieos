@@ -13,6 +13,7 @@ use crate::pmm;
 use crate::sched;
 use crate::serial;
 use crate::timer;
+use crate::txeexec;
 use crate::vmm;
 use core::arch::asm;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -934,6 +935,18 @@ fn push_user_str(rsp: &mut u64, pml4: u64, s: *const u8) -> u64 {
     *rsp
 }
 
+const EXEC_ELF_LOG_EVERY: u32 = 100;
+static EXEC_ELF_SEEN: AtomicU32 = AtomicU32::new(0);
+
+fn exec_elf_log_gate() -> u32 {
+    let n = EXEC_ELF_SEEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if n == 1 || n % EXEC_ELF_LOG_EVERY == 0 {
+        n
+    } else {
+        0
+    }
+}
+
 fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> i32 {
     unsafe {
         let mut entry = 0u64;
@@ -941,21 +954,59 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
         let mut stack_top = 0u64;
         let mut bss_ranges = [[0u64; 2]; 16];
         let mut bss_n = 0i32;
+        let mut bss_flat: *const u64 = core::ptr::null();
+        let mut heap_initial = 0u64;
+        let mut txe: Option<txeexec::TxeLoaded> = None;
         serial::swrite(b"[KLOG] exec: load begin \0".as_ptr());
         serial::swrite(path);
         serial::swrite(b"\n\0".as_ptr());
-        if elfexec::elf_load_user(
-            path,
-            &mut entry,
-            &mut pml4,
-            &mut stack_top,
-            bss_ranges.as_mut_ptr(),
-            &mut bss_n,
-        ) != 0
-        {
-            serial::swrite(b"[KLOG] exec: load fail \0".as_ptr());
-            serial::swrite(path);
-            serial::swrite(b"\n\0".as_ptr());
+        let mut magic = [0u8; 4];
+        if ext2::vfs_read_at(path, magic.as_mut_ptr(), 4, 0) != 4 {
+            serial::swrite(b"[KLOG] exec: formato desconhecido\n\0".as_ptr());
+            return -1;
+        }
+        if magic == txeexec::TXE_MAGIC {
+            match txeexec::txe_load_user(path) {
+                Ok(l) => {
+                    entry = l.entry;
+                    pml4 = l.pml4;
+                    stack_top = l.stack_top;
+                    heap_initial = l.heap_initial as u64;
+                    txe = Some(l);
+                }
+                Err(_) => {
+                    serial::swrite(b"[KLOG] exec: load fail \0".as_ptr());
+                    serial::swrite(path);
+                    serial::swrite(b"\n\0".as_ptr());
+                    return -1;
+                }
+            }
+        } else if magic == [0x7F, b'E', b'L', b'F'] {
+            if exec_elf_log_gate() != 0 {
+                serial::swrite(b"[KLOG] exec ELF legado: \0".as_ptr());
+                serial::swrite(path);
+                serial::swrite(b"\n\0".as_ptr());
+            }
+            if elfexec::elf_load_user(
+                path,
+                &mut entry,
+                &mut pml4,
+                &mut stack_top,
+                bss_ranges.as_mut_ptr(),
+                &mut bss_n,
+            ) != 0
+            {
+                if pml4 != 0 {
+                    vmm::vmm_release_user_pml4(pml4 as *mut u64);
+                }
+                serial::swrite(b"[KLOG] exec: load fail \0".as_ptr());
+                serial::swrite(path);
+                serial::swrite(b"\n\0".as_ptr());
+                return -1;
+            }
+            bss_flat = bss_ranges.as_ptr() as *const u64;
+        } else {
+            serial::swrite(b"[KLOG] exec: formato desconhecido\n\0".as_ptr());
             return -1;
         }
         serial::swrite(b"[KLOG] exec: loaded \0".as_ptr());
@@ -1009,10 +1060,26 @@ fn proc_exec_tid(path: *const u8, argv: *const *const u8, tid_out: *mut i32) -> 
             }
         }
         serial::swrite(b"[KLOG] exec: spawning\n\0".as_ptr());
-        let tid = sched::sched_spawn_user(entry, rsp, pml4, path, bss_ranges.as_ptr() as *const u64, bss_n);
+        let tid = sched::sched_spawn_user(entry, rsp, pml4, path, bss_flat, bss_n, heap_initial);
         if tid < 0 {
+            if pml4 != 0 {
+                vmm::vmm_release_user_pml4(pml4 as *mut u64);
+            }
             serial::swrite(b"[KLOG] exec: spawn fail\n\0".as_ptr());
             return -1;
+        }
+        if let Some(m) = txe {
+            // Metadados .txe normalizados; consumo em política de janela/GFX
+            // fica para T3 (syscall 47 e TXE_FLAG_GFX_SERVER).
+            let _ = (
+                m.stack_size,
+                m.flags,
+                m.win_w,
+                m.win_h,
+                m.win_min_w,
+                m.win_min_h,
+                m.name,
+            );
         }
         if !tid_out.is_null() {
             *tid_out = tid;

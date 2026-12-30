@@ -54,6 +54,7 @@ mod blk;
 mod console;
 mod driver;
 mod elfexec;
+mod txeexec;
 mod ext2;
 mod font8x16;
 mod gdt;
