@@ -1163,11 +1163,18 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             2 => {
                 if (*f).rdi != 0 {
                     let s = (*f).rdi as *const u8;
-                    let mut n = kstring::strlen(s);
+                    // string de user: valida (USER + NUL <= 31) e copia p/
+                    // buffer de kernel antes do memcpy p/ PENDING_APP — o
+                    // strlen não pode mais correr sobre ponteiro hostil.
+                    let mut sbuf = [0u8; 32];
+                    if copy_user_cstr(&mut sbuf, s) < 0 {
+                        return u64::MAX;
+                    }
+                    let mut n = kstring::strlen(sbuf.as_ptr());
                     if n > 31 {
                         n = 31;
                     }
-                    kstring::memcpy(PENDING_APP.as_mut_ptr(), s, n);
+                    kstring::memcpy(PENDING_APP.as_mut_ptr(), sbuf.as_ptr(), n);
                     PENDING_APP[n] = 0;
                 }
                 0
@@ -1301,6 +1308,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             }
             14 => {
                 if (*f).rdx != 0 {
+                    // string de user (rdx): valida página a página (USER + NUL
+                    // dentro de 160 bytes = teto RQ_TEXT do caminho offload;
+                    // o draw direto para no NUL, dentro da faixa validada)
+                    if check_user_cstr((*f).rdx as *const u8, 160) < 0 {
+                        return u64::MAX;
+                    }
                     let (x0, y0) = ((*f).rdi as i32, (*f).rsi as i32);
                     let wn = win_current();
                     if wn.is_null()
@@ -1574,6 +1587,11 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if (*f).rdi == 0 {
                     return u64::MAX;
                 }
+                // path de user (rdi): valida (USER + NUL <= 127; teto dos
+                // buffers de path do kernel) antes das leituras em basicgfx
+                if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                    return u64::MAX;
+                }
                 let (mut x, mut y) = ((*f).rsi as i32, (*f).rdx as i32);
                 let wn = win_current();
                 irongfx_lock();
@@ -1604,6 +1622,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if !touch_user_range((*f).rsi, (*f).rdx) {
                     return u64::MAX;
                 }
+                // path de user (rdi): valida (USER + NUL <= 127) antes do vfs
+                if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                    return u64::MAX;
+                }
                 ext2::vfs_read((*f).rdi as *const u8, (*f).rsi as *mut u8, (*f).rdx as usize) as i64 as u64
             }
             75 => {
@@ -1611,6 +1633,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     return u64::MAX;
                 }
                 if !touch_user_range((*f).rsi, (*f).rdx) {
+                    return u64::MAX;
+                }
+                // path de user (rdi): valida (USER + NUL <= 127) antes do vfs
+                if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
                     return u64::MAX;
                 }
                 ext2::vfs_read_at(
@@ -1625,6 +1651,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                     return u64::MAX;
                 }
                 if !touch_user_range((*f).rsi, (*f).rdx) { return u64::MAX; }
+                // path de user (rdi): valida (USER + NUL <= 127) antes do vfs
+                if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                    return u64::MAX;
+                }
                 ext2::vfs_write((*f).rdi as *const u8, (*f).rsi as *const u8, (*f).rdx as usize) as i64 as u64
             }
             32 => {
@@ -1668,6 +1698,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if (*f).rdx != 0 && !touch_user_range((*f).rdx, 4) {
                     return u64::MAX;
                 }
+                // path de user (rdi): valida (USER + NUL <= 127) antes do vfs
+                if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                    return u64::MAX;
+                }
                 if ext2::vfs_stat((*f).rdi as *const u8, &mut st) != 0 {
                     return u64::MAX;
                 }
@@ -1681,6 +1715,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             }
             34 => {
                 if (*f).rdi != 0 {
+                    // path de user: valida (USER + NUL <= 127) antes do vfs
+                    if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                        return u64::MAX;
+                    }
                     ext2::vfs_mkdir((*f).rdi as *const u8) as i64 as u64
                 } else {
                     u64::MAX
@@ -1688,6 +1726,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             }
             35 => {
                 if (*f).rdi != 0 {
+                    // path de user: valida (USER + NUL <= 127) antes do vfs
+                    if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                        return u64::MAX;
+                    }
                     ext2::vfs_create((*f).rdi as *const u8) as i64 as u64
                 } else {
                     u64::MAX
@@ -1695,6 +1737,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             }
             36 => {
                 if (*f).rdi != 0 {
+                    // path de user: valida (USER + NUL <= 127) antes do vfs
+                    if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                        return u64::MAX;
+                    }
                     ext2::vfs_unlink((*f).rdi as *const u8) as i64 as u64
                 } else {
                     u64::MAX
@@ -1702,6 +1748,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             }
             37 => {
                 if (*f).rdi != 0 && (*f).rsi != 0 {
+                    // paths de user (rdi+rsi): valida (USER + NUL <= 127) antes
+                    if check_user_cstr((*f).rdi as *const u8, 128) < 0
+                        || check_user_cstr((*f).rsi as *const u8, 128) < 0
+                    {
+                        return u64::MAX;
+                    }
                     ext2::vfs_rename((*f).rdi as *const u8, (*f).rsi as *const u8) as i64 as u64
                 } else {
                     u64::MAX
@@ -2237,13 +2289,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if p.is_null() {
                     return u64::MAX;
                 }
+                // string de user: valida (USER + NUL <= 159, teto já imposto
+                // pela cópia original) e copia p/ buffer de kernel
                 let mut pbuf = [0u8; 160];
-                let mut pi = 0usize;
-                while pi < 159 && p.add(pi).read() != 0 {
-                    pbuf[pi] = p.add(pi).read();
-                    pi += 1;
+                if copy_user_cstr(&mut pbuf, p) < 0 {
+                    return u64::MAX;
                 }
-                pbuf[pi] = 0;
                 app::app_install_pkg(pbuf.as_ptr()) as i64 as u64
             }
             73 => {
@@ -2256,6 +2307,11 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             }
             67 => {
                 if (*f).rdi == 0 {
+                    return u64::MAX;
+                }
+                // path de user (rdi): valida (USER + NUL <= 127; teto dos
+                // buffers de path do kernel) antes das leituras em basicgfx
+                if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
                     return u64::MAX;
                 }
                 if win_current().is_null()
@@ -2298,6 +2354,11 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if (*f).rdi == 0 {
                     u64::MAX
                 } else {
+                    // path de user: valida (USER + NUL <= 127 = limite do
+                    // e.path[128] de sched_fd_open) antes da leitura
+                    if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                        return u64::MAX;
+                    }
                     sched::sched_fd_open((*f).rdi as *const u8, (*f).rsi as u32) as i64 as u64
                 }
             }
@@ -2306,6 +2367,11 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if (*f).rsi == 0 {
                     u64::MAX
                 } else {
+                    // buffer de dados de user (rsi, len = rdx; não é C-string):
+                    // valida a faixa que vfs_read_at vai escrever
+                    if (*f).rdx > 0 && !touch_user_range((*f).rsi, (*f).rdx as u64) {
+                        return u64::MAX;
+                    }
                     sched::sched_fd_read((*f).rdi as i32, (*f).rsi as *mut u8, (*f).rdx as i32) as i64 as u64
                 }
             }
@@ -2313,6 +2379,11 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if (*f).rsi == 0 {
                     u64::MAX
                 } else {
+                    // buffer de dados de user (rsi, len = rdx; não é C-string):
+                    // valida a faixa que vfs_write_at vai ler (rdx <= 0 não lê)
+                    if (*f).rdx > 0 && !touch_user_range((*f).rsi, (*f).rdx as u64) {
+                        return u64::MAX;
+                    }
                     sched::sched_fd_write((*f).rdi as i32, (*f).rsi as *const u8, (*f).rdx as i32) as i64 as u64
                 }
             }
@@ -2813,13 +2884,17 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if dir.is_null() {
                     return (-1i64) as u64;
                 }
+                // string de user: valida (USER + NUL <= 63, teto do dbuf[64]
+                // original) e copia p/ buffer de kernel
                 let mut dbuf = [0u8; 64];
+                if copy_user_cstr(&mut dbuf, dir) < 0 {
+                    return (-1i64) as u64;
+                }
                 let mut di = 0usize;
-                while di < 63 && dir.add(di).read() != 0 {
-                    if dir.add(di).read() == b'/' {
+                while dbuf[di] != 0 {
+                    if dbuf[di] == b'/' {
                         return (-1i64) as u64;
                     }
-                    dbuf[di] = dir.add(di).read();
                     di += 1;
                 }
                 dbuf[di] = 0;
@@ -2961,6 +3036,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if !touch_user_range((*f).rsi, (*f).rdx) {
                     return u64::MAX;
                 }
+                // path de user (rdi): valida (USER + NUL <= 127) antes do vfs
+                if check_user_cstr((*f).rdi as *const u8, 128) < 0 {
+                    return u64::MAX;
+                }
                 ext2::vfs_write_at(
                     (*f).rdi as *const u8,
                     (*f).rsi as *const u8,
@@ -3000,13 +3079,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if p.is_null() {
                     return u64::MAX;
                 }
+                // string de user: valida (USER + NUL <= 159, teto já imposto
+                // pela cópia original) e copia p/ buffer de kernel
                 let mut pbuf = [0u8; 160];
-                let mut pi = 0usize;
-                while pi < 159 && p.add(pi).read() != 0 {
-                    pbuf[pi] = p.add(pi).read();
-                    pi += 1;
+                if copy_user_cstr(&mut pbuf, p) < 0 {
+                    return u64::MAX;
                 }
-                pbuf[pi] = 0;
                 irongfx_warm_bmp(pbuf.as_ptr(), (*f).rsi as i32, (*f).rdx as i32);
                 0
             }
@@ -3795,6 +3873,12 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 }
                 let stored = SHELL_BLOB_LEN.load(Ordering::Acquire) as usize;
                 let len = if stored > max { max } else { stored };
+                // escreve até SHELL_BLOB_MAX bytes em dst (ponteiro de user):
+                // valida a faixa antes do copy — sem isso ring3 escreve em
+                // memória do kernel via ponteiro cru
+                if len > 0 && !touch_user_range(dst as u64, len as u64) {
+                    return u64::MAX;
+                }
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         core::ptr::addr_of!(SHELL_BLOB) as *const u8,
