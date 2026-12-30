@@ -385,6 +385,20 @@ impl Url {
 }
 fn parse_url(input: &[u8], base: Option<&Url>) -> Option<Url> {
     let mut u = Url::new();
+    // fragmento (#...) e' local: nunca entra em u.path nem vai no request.
+    // Path nao vazio sempre comeca com '/' (ex.: "?q=1" vira "/?q=1").
+    let set_path = |u: &mut Url, p: &[u8]| {
+        let pend = p.iter().position(|&c| c == b'#').unwrap_or(p.len());
+        let p = &p[..pend];
+        let mut n = 0usize;
+        if !p.is_empty() && p[0] != b'/' {
+            u.path[0] = b'/';
+            n = 1;
+        }
+        let cn = p.len().min(u.path.len() - n);
+        u.path[n..n + cn].copy_from_slice(&p[..cn]);
+        u.path_len = n + cn;
+    };
     let mut rest = input;
     if rest.starts_with(b"https://") {
         u.https = true;
@@ -393,6 +407,14 @@ fn parse_url(input: &[u8], base: Option<&Url>) -> Option<Url> {
     } else if rest.starts_with(b"http://") {
         rest = &rest[7..];
     } else if rest.starts_with(b"//") {
+        // scheme-relative: herda https/porta do base (porta explicita sobrescreve abaixo)
+        if let Some(b) = base {
+            u.https = b.https;
+            u.port = b.port;
+        } else {
+            u.https = true;
+            u.port = 443;
+        }
         rest = &rest[2..];
     } else if rest.starts_with(b"/") {
         // relativo a origem do base
@@ -401,9 +423,7 @@ fn parse_url(input: &[u8], base: Option<&Url>) -> Option<Url> {
         u.host_len = b.host_len;
         u.port = b.port;
         u.https = b.https;
-        let n = rest.len().min(u.path.len());
-        u.path[..n].copy_from_slice(&rest[..n]);
-        u.path_len = n;
+        set_path(&mut u, rest);
         return Some(u);
     } else if base.is_some() {
         // relativo ao diretorio do base
@@ -412,8 +432,10 @@ fn parse_url(input: &[u8], base: Option<&Url>) -> Option<Url> {
         u.host_len = b.host_len;
         u.port = b.port;
         u.https = b.https;
-        // diretorio = path ate' o ultimo '/'
-        let bpath = b.path_str();
+        // diretorio = path (sem query) ate' o ultimo '/'
+        let bpath_full = b.path_str();
+        let bpend = bpath_full.iter().position(|&c| c == b'?' || c == b'#').unwrap_or(bpath_full.len());
+        let bpath = &bpath_full[..bpend];
         let mut dir_end = 1usize;
         for i in 0..bpath.len() {
             if bpath[i] == b'/' {
@@ -427,7 +449,8 @@ fn parse_url(input: &[u8], base: Option<&Url>) -> Option<Url> {
                 n += 1;
             }
         }
-        for &c in rest {
+        let rend = rest.iter().position(|&c| c == b'#').unwrap_or(rest.len());
+        for &c in &rest[..rend] {
             if n < u.path.len() {
                 u.path[n] = c;
                 n += 1;
@@ -436,9 +459,9 @@ fn parse_url(input: &[u8], base: Option<&Url>) -> Option<Url> {
         u.path_len = n;
         return Some(u);
     }
-    // autoridade ate' '/' ou fim
+    // autoridade ate' '/', '?', '#' ou fim
     let mut i = 0usize;
-    while i < rest.len() && rest[i] != b'/' {
+    while i < rest.len() && rest[i] != b'/' && rest[i] != b'?' && rest[i] != b'#' {
         i += 1;
     }
     let auth = &rest[..i];
@@ -472,10 +495,7 @@ fn parse_url(input: &[u8], base: Option<&Url>) -> Option<Url> {
         }
         u.port = p as u16;
     }
-    let path = if i < rest.len() { &rest[i..] } else { b"/" };
-    let n = path.len().min(u.path.len());
-    u.path[..n].copy_from_slice(&path[..n]);
-    u.path_len = n;
+    set_path(&mut u, &rest[i..]);
     Some(u)
 }
 fn url_to_string(u: &Url, out: &mut [u8]) -> usize {
@@ -687,7 +707,7 @@ unsafe fn load_pending_images(avail_w: u32) -> bool {
             let u = match parse_url(&cur[..cur_len], None) { Some(u)=>u, None=>break };
             let mut st = [0u8; 256];
             let mut meta = FETCH_META_ZERO;
-            match http_fetch_into(&u, img_raw.as_mut_ptr(), img_raw.len(), &mut st, &mut meta, None) {
+            match http_fetch_into(&u, img_raw.as_mut_ptr(), img_raw.len(), &mut st, &mut meta, None, None) {
                 Some(status) => {
                     dbg_status = status as i64;
                     dbg_len = meta.body_len;
@@ -2655,9 +2675,6 @@ struct Cookie {
 }
 const COOKIE_ZERO: Cookie = Cookie { host:[0;64], host_len:0, name:[0;32], name_len:0, value:[0;96], value_len:0, used:false };
 static mut COOKIES: [Cookie; 48] = [COOKIE_ZERO; 48];
-static mut POST_MODE: bool = false;
-static mut POST_BODY: [u8; 1024] = [0; 1024];
-static mut POST_BODY_LEN: usize = 0;
 
 fn trim_b(b: &[u8]) -> &[u8] {
     let mut s=0; let mut e=b.len();
@@ -2773,7 +2790,7 @@ const FETCH_META_ZERO: FetchMeta = FetchMeta {
 /// headers, dechunkado se preciso). Retorna Some(status) ou None
 /// (erro de rede). Redirects voltam com status 3xx e "REDIR:" em
 /// out_status, como antes.
-unsafe fn http_fetch_into(url: &Url, buf: *mut u8, cap: usize, out_status: &mut [u8; 256], meta: &mut FetchMeta, prog: Option<(*mut Browser, *mut FxSurface)>) -> Option<u16> {
+unsafe fn http_fetch_into(url: &Url, buf: *mut u8, cap: usize, out_status: &mut [u8; 256], meta: &mut FetchMeta, prog: Option<(*mut Browser, *mut FxSurface)>, post_body: Option<&[u8]>) -> Option<u16> {
     unsafe {
         *meta = FETCH_META_ZERO;
         // progresso visual: atualiza status + redesenha (janela nao congela)
@@ -2853,7 +2870,8 @@ unsafe fn http_fetch_into(url: &Url, buf: *mut u8, cap: usize, out_status: &mut 
                 }
             }
         };
-        let is_post = POST_MODE;
+        let is_post = post_body.is_some();
+        let post_data: &[u8] = post_body.unwrap_or(&[]);
         put(&mut req, &mut rn, if is_post { b"POST " } else { b"GET " });
         put(&mut req, &mut rn, url.path_str());
         put(&mut req, &mut rn, b" HTTP/1.1\r\nHost: ");
@@ -2898,16 +2916,13 @@ unsafe fn http_fetch_into(url: &Url, buf: *mut u8, cap: usize, out_status: &mut 
         }
         if is_post {
             put(&mut req, &mut rn, b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ");
-            let mut nbuf=[0u8;16]; let mut n=POST_BODY_LEN; let mut ni=16usize; if n==0{ni-=1;nbuf[ni]=b'0';} while n>0 { ni-=1; nbuf[ni]=b'0'+(n%10) as u8; n/=10; }
+            let mut nbuf=[0u8;16]; let mut n=post_data.len(); let mut ni=16usize; if n==0{ni-=1;nbuf[ni]=b'0';} while n>0 { ni-=1; nbuf[ni]=b'0'+(n%10) as u8; n/=10; }
             put(&mut req, &mut rn, &nbuf[ni..16]);
             put(&mut req, &mut rn, b"\r\n");
         }
         put(&mut req, &mut rn, b"\r\n");
         if is_post {
-            let bl = POST_BODY_LEN.min(1024);
-            for i in 0..bl { if rn < req.len() { req[rn]=POST_BODY[i]; rn+=1; } }
-            POST_MODE = false;
-            POST_BODY_LEN = 0;
+            for &byte in post_data { if rn < req.len() { req[rn]=byte; rn+=1; } }
         }
         let send_ok = match tls_conn.as_mut() {
             Some(t) => t.send_app(&req[..rn]),
@@ -3238,7 +3253,7 @@ unsafe fn fetch_append_css(cssbuf: &mut [u8], start: &Url) -> bool {
             let mut st = [0u8; 256];
             let mut meta = FETCH_META_ZERO;
             let bufp = cssbuf.as_mut_ptr().add(CSS_LEN);
-            match http_fetch_into(&u, bufp, cap - CSS_LEN, &mut st, &mut meta, None) {
+            match http_fetch_into(&u, bufp, cap - CSS_LEN, &mut st, &mut meta, None, None) {
                 Some(status) => {
                     if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
                         let loc = &st[6..];
@@ -3532,6 +3547,7 @@ struct Browser {
     cur_url: [u8; 256],
     cur_len: usize,
     secure: bool,
+    nav_error: bool,
     title: [u8; 64],
     title_len: usize,
     loading: bool,
@@ -3559,6 +3575,7 @@ impl Browser {
             cur_url: [0; 256],
             cur_len: 0,
             secure: false,
+            nav_error: false,
             title: [0; 64],
             title_len: 0,
             loading: false,
@@ -3700,27 +3717,28 @@ fn complete_addr(b: &mut Browser) {
         // busca (sem esquema e sem '.'): vira busca no portal padrao
         // (Google). Espacos viram '+' na query.
         if !has_dot {
-            if n + 34 + 1 > 255 {
+            let prefix: &[u8] = b"https://www.google.com/search?q=";
+            let plen = prefix.len();
+            if n + plen + 1 > 255 {
                 return;
             }
-            let prefix: &[u8] = b"https://www.google.com/search?q=";
             let mut t = [0u8; 256];
-            for k in 0..prefix.len() {
+            for k in 0..plen {
                 t[k] = prefix[k];
             }
             for k in 0..n {
-                t[34 + k] = s[k];
+                t[plen + k] = s[k];
             }
-            for k in 34..34 + n {
+            for k in plen..plen + n {
                 if t[k] == b' ' {
                     t[k] = b'+';
                 }
             }
-            t[34 + n] = 0;
-            for k in 0..(n + 34) {
+            t[plen + n] = 0;
+            for k in 0..(n + plen) {
                 b.addr[k] = t[k];
             }
-            b.addr_len = n + 34;
+            b.addr_len = n + plen;
             return;
         }
         if has_space {
@@ -3870,7 +3888,8 @@ unsafe fn cache_load(slot: i32) -> bool {
 }
 
 /// Extrai o <title> do HTML para a aba.
-fn extract_meta_refresh(html: &[u8], out: &mut [u8;256]) -> usize {
+fn extract_meta_refresh(html: &[u8], out: &mut [u8;256], delay_secs: &mut u32) -> usize {
+    *delay_secs = 0;
     let mut i = 0usize;
     while i + 5 < html.len() {
         if html[i] == b'<' {
@@ -3896,6 +3915,24 @@ fn extract_meta_refresh(html: &[u8], out: &mut [u8;256]) -> usize {
                     k+=1;
                 }
                 if is_refresh {
+                    // delay em segundos: content="N;url=..." (parte inteira de N)
+                    let mut cq = 0usize;
+                    while cq + 8 <= tl {
+                        if eq_ci(&tag[cq..cq + 7], b"content") && tag[cq + 7] == b'=' {
+                            let mut r = cq + 8;
+                            while r < tl && (tag[r] == b' ' || tag[r] == b'\t') { r += 1; }
+                            if r < tl && (tag[r] == b'"' || tag[r] == b'\'') { r += 1; }
+                            while r < tl && (tag[r] == b' ' || tag[r] == b'\t') { r += 1; }
+                            let mut v: u32 = 0;
+                            while r < tl && tag[r].is_ascii_digit() {
+                                v = v.saturating_mul(10).saturating_add((tag[r] - b'0') as u32);
+                                r += 1;
+                            }
+                            *delay_secs = v.min(3600);
+                            break;
+                        }
+                        cq += 1;
+                    }
                     // find url= in content
                     let mut p = 0usize;
                     while p + 4 < tl {
@@ -4148,14 +4185,10 @@ unsafe fn submit_input(b: &mut Browser, desk: &mut FxSurface, fid: usize) {
                 urlenc_push(&mut urlb, &mut un, &fld.val[..fld.val_len as usize]);
             }
         }
-        if f.method_post {
-            POST_MODE = true;
-            POST_BODY[..bn].copy_from_slice(&body[..bn]);
-            POST_BODY_LEN = bn;
-        }
+        let post_ref: Option<&[u8]> = if f.method_post { Some(&body[..bn]) } else { None };
         FOCUSED_INPUT = -1;
         b.addr_focus = false;
-        navigate_follow(b, desk, &urlb[..un], false);
+        navigate_follow(b, desk, &urlb[..un], false, post_ref);
     }
 }
 
@@ -4199,6 +4232,12 @@ unsafe fn js_storage_save(js: &js::Js) {
 
 static mut JS_NAV: [u8;256] = [0;256];
 static mut JS_NAV_LEN: usize = 0;
+// Meta refresh com delay > 0: disparado no loop de eventos quando MR_DUE_TICK chega
+// (sys_ticks = 100 Hz). Cancelado ao iniciar qualquer navegacao ou ir p/ Inicio.
+static mut MR_PENDING: bool = false;
+static mut MR_DUE_TICK: i64 = 0;
+static mut MR_URL: [u8; 256] = [0; 256];
+static mut MR_URL_LEN: usize = 0;
 
 unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
     // Limites prudentes (como CSS/imagens: contagem maxima e ate' 3 redirects por URL).
@@ -4263,7 +4302,7 @@ unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
                 };
                 let mut st = [0u8; 256];
                 let mut meta = FETCH_META_ZERO;
-                match http_fetch_into(&u, buf.as_mut_ptr(), buf.len(), &mut st, &mut meta, None) {
+                match http_fetch_into(&u, buf.as_mut_ptr(), buf.len(), &mut st, &mut meta, None, None) {
                     Some(status) => {
                         if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
                             let loc = &st[6..];
@@ -4392,14 +4431,16 @@ unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
         JS_NAV_LEN = js.nav_len;
     }
 }
-unsafe fn navigate_follow(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_hist: bool) {
+unsafe fn navigate_follow(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_hist: bool, post_body: Option<&[u8]>) {
     let mut inp_buf = [0u8; 256];
     let mut inp_len = input.len().min(256);
     inp_buf[..inp_len].copy_from_slice(&input[..inp_len]);
     let mut fh = from_hist;
+    let mut pb = post_body;
     for _ in 0..4 {
         JS_NAV_LEN = 0;
-        navigate(b, desk, &inp_buf[..inp_len], fh);
+        navigate(b, desk, &inp_buf[..inp_len], fh, pb);
+        pb = None;
         if JS_NAV_LEN == 0 { break; }
         inp_len = JS_NAV_LEN.min(256);
         inp_buf[..inp_len].copy_from_slice(&JS_NAV[..inp_len]);
@@ -4408,17 +4449,21 @@ unsafe fn navigate_follow(b: &mut Browser, desk: &mut FxSurface, input: &[u8], f
     }
 }
 
-unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_hist: bool) {
+unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_hist: bool, post_body: Option<&[u8]>) {
     unsafe {
+        MR_PENDING = false;
+        b.nav_error = false;
+        // cadeado so' apos fetch bem-sucedido no esquema final (handshake concluido)
+        b.secure = false;
         let base_url = parse_url(&b.cur_url[..b.cur_len], None);
         let mut url = match parse_url(input, base_url.as_ref()) {
             Some(u) => u,
             None => {
                 b.set_status(b"URL invalida");
+                b.nav_error = true;
                 return;
             }
         };
-        b.secure = url.https;
         b.page_is_download = false;
         let mut full = [0u8; 256];
         let fl = url_to_string(&url, &mut full);
@@ -4468,7 +4513,7 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
             for _hop in 0..5 {
                 status_buf = [0; 256];
                 let pbuf = page_ensure(PAGE_CAP);
-                match http_fetch_into(&url, pbuf, PAGE_CAP, &mut status_buf, &mut meta, Some((b as *mut Browser, desk as *mut FxSurface))) {
+                match http_fetch_into(&url, pbuf, PAGE_CAP, &mut status_buf, &mut meta, Some((b as *mut Browser, desk as *mut FxSurface)), if _hop == 0 { post_body } else { None }) {
                     Some(st) => {
                         final_status = Some(st);
                         if st == 301 || st == 302 || st == 303 || st == 307 || st == 308 {
@@ -4478,7 +4523,7 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                             let _ = Url::new();
                             match parse_url(loc, Some(&url)) {
                                 Some(nu) => { url = nu; continue; }
-                                None => { b.set_status(b"redirect invalido"); b.loading = false; return; }
+                                None => { b.set_status(b"redirect invalido"); b.nav_error = true; b.loading = false; return; }
                             }
                         }
                         break;
@@ -4501,6 +4546,7 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
         } // !from_cache
         match final_status {
             Some(st) => {
+                b.secure = url.https && !from_cache;
                 PAGE_LEN = meta.body_len;
                 let is_dl = is_download(&url, &meta);
                 if !from_cache && !is_dl && PAGE_LEN > 0 {
@@ -4573,16 +4619,32 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                                 return;
                             }
                         }
-                        // meta refresh (so se JS nao navegou)
+                        // meta refresh (so se JS nao navegou); honra delay em segundos
                         let mut mr = [0u8;256];
-                        let mrl = extract_meta_refresh(page_slice(), &mut mr);
+                        let mut mr_delay = 0u32;
+                        let mrl = extract_meta_refresh(page_slice(), &mut mr, &mut mr_delay);
                         if mrl > 0 {
                             let same = mrl == fl2 && mr[..mrl] == full[..fl2];
                             if !same {
-                                JS_NAV[..mrl].copy_from_slice(&mr[..mrl]);
-                                JS_NAV_LEN = mrl;
-                                b.set_status(b"Redirecionando (meta refresh)...");
-                                return;
+                                if mr_delay == 0 {
+                                    JS_NAV[..mrl].copy_from_slice(&mr[..mrl]);
+                                    JS_NAV_LEN = mrl;
+                                    b.set_status(b"Redirecionando (meta refresh)...");
+                                    return;
+                                } else {
+                                    // agenda sem bloquear: a pagina atual renderiza durante o delay
+                                    MR_URL[..mrl].copy_from_slice(&mr[..mrl]);
+                                    MR_URL_LEN = mrl;
+                                    MR_DUE_TICK = sys_ticks() + (mr_delay as i64) * 100; // 100 Hz
+                                    MR_PENDING = true;
+                                    let pre = b"Meta refresh em ";
+                                    let mut msg = [0u8; 64];
+                                    msg[..pre.len()].copy_from_slice(pre);
+                                    let mut mn = pre.len();
+                                    mn += dec_to_buf(mr_delay as u64, &mut msg[mn..]);
+                                    for &c in b"s..." { msg[mn] = c; mn += 1; }
+                                    b.set_status(&msg[..mn]);
+                                }
                             }
                         }
                     }
@@ -4636,6 +4698,8 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                 let slot = cache_lookup(&u[..ul]);
                 if slot >= 0 && cache_load(slot) {
                     b.page_is_download = false;
+                    b.nav_error = false;
+                    b.secure = false;
                     if PAGE_LEN > 0 {
                         let mut u=[0u8;256]; let ul=url_to_string(&url,&mut u);
                         CSS_BASE[..ul].copy_from_slice(&u[..ul]); CSS_BASE_LEN=ul; CSS_PENDING=true;
@@ -4655,9 +4719,11 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                     let sl = status_buf.iter().position(|&c| c == 0).unwrap_or(0);
                     if sl > 0 { b.set_status(&status_buf[..sl]); }
                     else { b.set_status(b"Erro: DNS/conexao falhou (host fora do ar?)"); }
+                    b.nav_error = true;
+                    b.secure = false;
                     // Nao renderiza pagina vazia: zera PAGE_LEN e sai do
                     // navigate para evitar acesso fora dos limites no layout.
-                    unsafe { PAGE_LEN = 0; }
+                    unsafe { PAGE_LEN = 0; N_LINES = 0; }
                 }
                 b.loading = false;
                 return;
@@ -4688,7 +4754,7 @@ unsafe fn collect_images(b: &Browser, w: i32) {
                 };
                 let mut st = [0u8; 256];
                 let mut meta = FETCH_META_ZERO;
-                match http_fetch_into(&u, img_raw.as_mut_ptr(), img_raw.len(), &mut st, &mut meta, None) {
+                match http_fetch_into(&u, img_raw.as_mut_ptr(), img_raw.len(), &mut st, &mut meta, None, None) {
                     Some(status) => {
                         if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
                             let loc = &st[6..];
@@ -4825,6 +4891,7 @@ fn draw_sig(b: &Browser, w: i32, h: i32, mx: i32, my: i32) -> u64 {
     mix(if b.addr_sel { 1 } else { 0 });
     mix(b.addr_cursor as u64);
     mix(if b.secure { 1 } else { 0 });
+    mix(if b.nav_error { 1 } else { 0 });
     mix(b.hist_pos as u32 as u64);
     mix(if b.loading { 1 } else { 0 });
     mix(b.loading_phase);
@@ -5079,7 +5146,7 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
         let text_y0 = card_y + 14;
         let view_lines = (((card_h - 16) / 16).max(0)) as usize;
         let scroll = (b.scroll.max(0) as usize).min(N_LINES);
-        let show_err = b.status_len >= 5 && &b.status[..4] == b"Erro";
+        let show_err = b.nav_error;
         if N_LINES == 0 {
             if b.page_is_download {
                 trixie_irongfx::fx_disc(desk, text_x + 18, text_y0 + 18, 17, 0x1F9D66);
@@ -5477,7 +5544,7 @@ fn app_main(_args: &[&str]) -> ! {
                                     if un + 3 < 500 { url[un]=b'%'; url[un+1]=hex[((c>>4)&0xF) as usize]; url[un+2]=hex[(c&0xF) as usize]; un+=3; }
                                 }
                             }
-                            navigate_follow(&mut b, &mut desk, &url[..un], false);
+                            navigate_follow(&mut b, &mut desk, &url[..un], false, None);
                             need_layout = true;
                         }
                     } else if key == 27 {
@@ -5560,7 +5627,7 @@ fn app_main(_args: &[&str]) -> ! {
                         complete_addr(&mut b);
                         let inp: [u8; 256] = b.addr;
                         let il = b.addr_len;
-                        navigate_follow(&mut b, &mut desk, &inp[..il], false);
+                        navigate_follow(&mut b, &mut desk, &inp[..il], false, None);
                         need_layout = true;
                     } else if key == K_LEFT {
                         if b.addr_cursor > 0 {
@@ -5603,7 +5670,7 @@ fn app_main(_args: &[&str]) -> ! {
                             if b.cur_len > 0 {
                                 let u: [u8; 256] = b.cur_url;
                                 let ul = b.cur_len;
-                                navigate_follow(&mut b, &mut desk, &u[..ul], true);
+                                navigate_follow(&mut b, &mut desk, &u[..ul], true, None);
                                 need_layout = true;
                             }
                         }
@@ -5628,7 +5695,7 @@ fn app_main(_args: &[&str]) -> ! {
             if click {
                 let ax = 206;
                 // caixa de pesquisa da Nova aba
-                let on_home = N_LINES == 0 && !b.page_is_download && !(b.status_len >= 5 && &b.status[..4] == b"Erro");
+                let on_home = N_LINES == 0 && !b.page_is_download && !b.nav_error;
                 let clicked_home_q = on_home && mx >= HOME_Q_BX && mx < HOME_Q_BX + HOME_Q_BW && my >= HOME_Q_BY && my < HOME_Q_BY + HOME_Q_BH;
                 let home_center_x = HOME_Q_BX + HOME_Q_BW / 2;
                 let home_by = HOME_Q_BY + HOME_Q_BH + 22;
@@ -5650,10 +5717,10 @@ fn app_main(_args: &[&str]) -> ! {
                             else if c == b' ' { if un < 500 { url[un]=b'+'; un+=1; } }
                             else { let hex=b"0123456789ABCDEF"; if un+3 < 500 { url[un]=b'%'; url[un+1]=hex[((c>>4)&0xF) as usize]; url[un+2]=hex[(c&0xF) as usize]; un+=3; } }
                         }
-                        navigate_follow(&mut b, &mut desk, &url[..un], false);
+                        navigate_follow(&mut b, &mut desk, &url[..un], false, None);
                         need_layout = true;
                     } else {
-                        navigate_follow(&mut b, &mut desk, HOME_URL, false);
+                        navigate_follow(&mut b, &mut desk, HOME_URL, false, None);
                         need_layout = true;
                     }
                 } else if clicked_home_q {
@@ -5712,7 +5779,7 @@ fn app_main(_args: &[&str]) -> ! {
                             let hp = b.hist_pos as usize;
                             let u: [u8; 256] = b.hist[hp];
                             let ul = b.hist_len[hp];
-                            navigate_follow(&mut b, &mut desk, &u[..ul], true);
+                            navigate_follow(&mut b, &mut desk, &u[..ul], true, None);
                             need_layout = true;
                         }
                     } else if fwd_r.contains(mx,my) {
@@ -5721,18 +5788,21 @@ fn app_main(_args: &[&str]) -> ! {
                             let hp = b.hist_pos as usize;
                             let u: [u8; 256] = b.hist[hp];
                             let ul = b.hist_len[hp];
-                            navigate_follow(&mut b, &mut desk, &u[..ul], true);
+                            navigate_follow(&mut b, &mut desk, &u[..ul], true, None);
                             need_layout = true;
                         }
                     } else if rel_r.contains(mx,my) {
                         if b.cur_len > 0 {
                             let u: [u8; 256] = b.cur_url;
                             let ul = b.cur_len;
-                            navigate_follow(&mut b, &mut desk, &u[..ul], true);
+                            navigate_follow(&mut b, &mut desk, &u[..ul], true, None);
                             need_layout = true;
                         }
                     } else if home_r.contains(mx,my) || bm_home.contains(mx,my) || plus_r.contains(mx,my) {
                         // Inicio / Nova aba
+                        MR_PENDING = false;
+                        b.secure = false;
+                        b.nav_error = false;
                         b.set_addr(b"");
                         b.cur_url = [0;256]; b.cur_len = 0;
                         N_LINES = 0; N_SEGS = 0; N_INPUTS = 0;
@@ -5741,13 +5811,13 @@ fn app_main(_args: &[&str]) -> ! {
                         b.set_status(b"Nova aba: digite um endereco ou pesquise abaixo");
                         need_layout = true;
                     } else if bm_google.contains(mx,my) {
-                        navigate_follow(&mut b, &mut desk, b"https://www.google.com/", false);
+                        navigate_follow(&mut b, &mut desk, b"https://www.google.com/", false, None);
                         need_layout = true;
                     } else if bm_ddg.contains(mx,my) {
-                        navigate_follow(&mut b, &mut desk, b"https://html.duckduckgo.com/html/", false);
+                        navigate_follow(&mut b, &mut desk, b"https://html.duckduckgo.com/html/", false, None);
                         need_layout = true;
                     } else if bm_ex.contains(mx,my) {
-                        navigate_follow(&mut b, &mut desk, b"https://example.com/", false);
+                        navigate_follow(&mut b, &mut desk, b"https://example.com/", false, None);
                         need_layout = true;
                     } else if theme_r.contains(mx,my) {
                         THEME_DARK = !THEME_DARK;
@@ -5820,7 +5890,7 @@ fn app_main(_args: &[&str]) -> ! {
                                     let lu: [u8; 256] = LINK_URLS[id];
                                     let ll = LINK_LENS[id];
                                     b.addr_focus = false;
-                                    navigate_follow(&mut b, &mut desk, &lu[..ll], false);
+                                    navigate_follow(&mut b, &mut desk, &lu[..ll], false, None);
                                     need_layout = true;
                                 }
                                 break;
@@ -5862,6 +5932,16 @@ fn app_main(_args: &[&str]) -> ! {
                 if unsafe { load_pending_images(avail_w) } {
                     have_sig = false; // forca redraw
                 }
+            }
+            // meta refresh com delay: dispara ao vencer (cancelado por nova navegacao)
+            if MR_PENDING && sys_ticks() >= MR_DUE_TICK {
+                MR_PENDING = false;
+                let mrl = MR_URL_LEN.min(256);
+                let mut mru = [0u8; 256];
+                mru[..mrl].copy_from_slice(&MR_URL[..mrl]);
+                MR_URL_LEN = 0;
+                navigate_follow(&mut b, &mut desk, &mru[..mrl], false, None);
+                need_layout = true;
             }
             if w > 0 && h > 0 {
                 let sig = draw_sig(&b, w, h, mx, my);

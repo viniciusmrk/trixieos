@@ -2253,19 +2253,17 @@ fn tls_connect_impl(fd: i64, host: &[u8], host_ip: Option<u32>, allow_tls13: boo
         ext[eo..eo + sname_len].copy_from_slice(host);
         eo += sname_len;
     }
-    // supported_groups: x25519 (29) p/ o ECDHE + secp256r1 (23) p/
-    // compatibilidade com certificados EC P-256 (a selecao de cert do
-    // servidor exige a curva do cert na lista; o ECDHE usa a 1a).
+    // supported_groups: SOMENTE x25519 (29) — unico grupo aceito no SKE
+    // (curve == 29) e no key_share TLS 1.3 (0x001d). Nao anunciar secp256r1
+    // (23), que o SKE rejeita em "grupo nao x25519".
     {
         put16b(&mut ext, eo, 10);
         eo += 2;
-        put16b(&mut ext, eo, 6);
-        eo += 2;
         put16b(&mut ext, eo, 4);
         eo += 2;
-        put16b(&mut ext, eo, 29);
+        put16b(&mut ext, eo, 2);
         eo += 2;
-        put16b(&mut ext, eo, 23);
+        put16b(&mut ext, eo, 29);
         eo += 2;
     }
     // ec_point_formats: uncompressed
@@ -2311,15 +2309,18 @@ fn tls_connect_impl(fd: i64, host: &[u8], host_ip: Option<u32>, allow_tls13: boo
             ext[eo..eo+32].copy_from_slice(&x25519_pub); eo += 32;
         }
     }
-    // signature_algorithms: ecdsa/rsa x sha256/384
+    // signature_algorithms: SOMENTE rsa_pkcs1_sha256 (0x0401) e
+    // ecdsa_secp256r1_sha256 (0x0403) — unicos aceitos na verificacao do
+    // SKE (sig_alg 0x0401/0x0403 com digest SHA-256). Nao anunciar SHA-384
+    // (0x0501/0x0503), rejeitado em "sig alg SKE nao suportado".
     {
         put16b(&mut ext, eo, 13);
         eo += 2;
-        put16b(&mut ext, eo, 10);
+        put16b(&mut ext, eo, 6);
         eo += 2;
-        put16b(&mut ext, eo, 8);
+        put16b(&mut ext, eo, 4);
         eo += 2;
-        for alg in [0x0401u16, 0x0403, 0x0501, 0x0503] {
+        for alg in [0x0401u16, 0x0403] {
             put16b(&mut ext, eo, alg);
             eo += 2;
         }
