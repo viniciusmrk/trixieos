@@ -63,6 +63,10 @@ unsafe fn sys_vfs_rename(oldp: &[u8], newp: &[u8]) -> i64 {
 unsafe fn sys_launch_gui(path: &[u8], title: &[u8]) -> i64 {
     unsafe { sc(47, path.as_ptr() as i64, title.as_ptr() as i64, 0, 0, 0, 0) }
 }
+// argv: vetor de ponteiros NUL-terminado (ultimo elemento NULL); cada string <= 127B.
+unsafe fn sys_launch_gui_argv(path: &[u8], title: &[u8], argv: &[*const u8]) -> i64 {
+    unsafe { sc(47, path.as_ptr() as i64, title.as_ptr() as i64, argv.as_ptr() as i64, 0, 0, 0) }
+}
 const O_RDONLY: i32 = 0;
 const O_WRONLY: i32 = 1;
 const O_CREAT: i32 = 0x40;
@@ -382,7 +386,8 @@ fn open_file(fullpath: &[u8], name: &[u8], status: &mut [u8]) {
             let bn = base_name(&app);
             let mut t = [0u8; 48];
             scpy(&mut t, &app[bn..]);
-            sys_launch_gui(&app, &t);
+            let argv = [app.as_ptr(), fullpath.as_ptr(), core::ptr::null()];
+            sys_launch_gui_argv(&app, &t, &argv);
             set_status(status, b"Aberto com app padrao (mime.cfg)\0");
             return;
         }
@@ -392,7 +397,9 @@ fn open_file(fullpath: &[u8], name: &[u8], status: &mut [u8]) {
             || ext_eq(ext, b".md\0")
             || ext_eq(ext, b".conf\0")
         {
-            sys_launch_gui(b"/aplicativos/editor/editor\0", b"Editor\0");
+            let ed = b"/aplicativos/editor/editor\0";
+            let argv = [ed.as_ptr(), fullpath.as_ptr(), core::ptr::null()];
+            sys_launch_gui_argv(ed, b"Editor\0", &argv);
             set_status(status, b"Abrindo texto no editor\0");
             return;
         }
