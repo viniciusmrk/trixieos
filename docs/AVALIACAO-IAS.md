@@ -190,6 +190,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fix clip reset + ordem topbar (H1/H2) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Removidos set/reset de clip dentro do loop de janelas (pass clipa do início ao reset final) e wrappers mortos; topbar+volume redesenhados depois das janelas e antes da dock, sem dependência da ordem antiga. Geometria invadindo a dock segue no ticket H3 paralelo. Sem erros. |
 
+| Sonda BUILDNUM nas telas (catálogo) | explore (OpenCode Go / claude-haiku-5-5) | 9 | 10 | 9 | 10 | **9,5** | Fonte única no kernel confirmada (boot log/verbose/logsvc corretos); divergência real achada: Configurações›Sobre lê a PRIMEIRA ocorrência de BUILD # no boot.log persistente (mostra build antigo). Sem erros. |
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -203,6 +204,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 15 | 9,4 | Média (amostra 15) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
+| explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
