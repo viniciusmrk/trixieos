@@ -520,8 +520,31 @@ fn url_to_string(u: &Url, out: &mut [u8]) -> usize {
 
 // ---------- paginas / layout ----------
 const PAGE_CAP: usize = 100 * 1024 * 1024;
-static mut PAGE: [u8; PAGE_CAP] = [0; PAGE_CAP];
+// Buffer da pagina no heap do processo (sbrk via GLOBAL_ALLOC), alocado sob
+// demanda para nao inflar o PT_LOAD RW (BSS) e sombrear a regiao de modulos.
+static mut PAGE_BUF: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
 static mut PAGE_LEN: usize = 0;
+
+/// Garante que PAGE_BUF tem pelo menos `need` bytes alocados e devolve o ponteiro base.
+unsafe fn page_ensure(need: usize) -> *mut u8 {
+    unsafe {
+        let v = &mut *core::ptr::addr_of_mut!(PAGE_BUF);
+        if v.len() < need {
+            v.resize(need, 0);
+        }
+        v.as_mut_ptr()
+    }
+}
+
+unsafe fn page_slice() -> &'static [u8] {
+    unsafe {
+        let n = PAGE_LEN;
+        if n == 0 {
+            return &[];
+        }
+        core::slice::from_raw_parts(page_ensure(n), n)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PageLine {
@@ -634,15 +657,26 @@ const IMG_CAP_H: u32 = 220;
 const IMG_SLOT_BYTES: usize = (IMG_CAP_W * IMG_CAP_H * 4) as usize;
 static mut IMGS: [ImgRef; MAX_IMGS] = [IMGREF_ZERO; MAX_IMGS];
 static mut N_IMGS: usize = 0;
-static mut IMG_RAW: [u8; 1 << 20] = [0; 1 << 20];
-static mut IMG_SCRATCH: [u8; 1 << 20] = [0; 1 << 20];
-static mut DECOMP_TMP: [u8; 1 << 20] = [0; 1 << 20];
-static mut IMG_PIXELS: [[u8; IMG_SLOT_BYTES]; MAX_IMGS] = [[0; IMG_SLOT_BYTES]; MAX_IMGS];
+const IMG_BUF_CAP: usize = 1 << 20;
+// Slots RGBA das imagens no heap (persistem para o draw); alocados no 1o uso.
+static mut IMG_PIXELS_BUF: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+
+unsafe fn img_pixels_ptr() -> *mut u8 {
+    unsafe {
+        let v = &mut *core::ptr::addr_of_mut!(IMG_PIXELS_BUF);
+        if v.len() < MAX_IMGS * IMG_SLOT_BYTES {
+            v.resize(MAX_IMGS * IMG_SLOT_BYTES, 0);
+        }
+        v.as_mut_ptr()
+    }
+}
 
 unsafe fn load_pending_images(avail_w: u32) -> bool {
     for i in 0..N_IMGS {
         let r = &mut IMGS[i];
         if r.decoded || r.url_len == 0 { continue; }
+        let mut img_raw = alloc::vec![0u8; IMG_BUF_CAP];
+        let mut img_scratch = alloc::vec![0u8; IMG_BUF_CAP];
         let mut cur = [0u8; 256];
         let mut cur_len = r.url_len as usize;
         cur[..cur_len].copy_from_slice(&r.url[..cur_len]);
@@ -653,7 +687,7 @@ unsafe fn load_pending_images(avail_w: u32) -> bool {
             let u = match parse_url(&cur[..cur_len], None) { Some(u)=>u, None=>break };
             let mut st = [0u8; 256];
             let mut meta = FETCH_META_ZERO;
-            match http_fetch_into(&u, IMG_RAW.as_mut_ptr(), IMG_RAW.len(), &mut st, &mut meta, None) {
+            match http_fetch_into(&u, img_raw.as_mut_ptr(), img_raw.len(), &mut st, &mut meta, None) {
                 Some(status) => {
                     dbg_status = status as i64;
                     dbg_len = meta.body_len;
@@ -662,13 +696,14 @@ unsafe fn load_pending_images(avail_w: u32) -> bool {
                         match parse_url(&loc[..ll], Some(&u)) { Some(nu)=>{ cur_len=url_to_string(&nu,&mut cur); continue; }, None=>break }
                     }
                     if meta.body_len==0 { break; }
-                    let raw=&IMG_RAW[..meta.body_len];
+                    let raw=&img_raw[..meta.body_len];
+                    let slot_p = img_pixels_ptr().add(i * IMG_SLOT_BYTES);
                     let info = if raw.len()>=8 && &raw[0..8]==b"\x89PNG\r\n\x1a\n" {
-                        image::decode_png(raw, &mut IMG_PIXELS[i], &mut IMG_SCRATCH, IMG_CAP_W, IMG_CAP_H)
+                        image::decode_png(raw, core::slice::from_raw_parts_mut(slot_p, IMG_SLOT_BYTES), &mut img_scratch[..], IMG_CAP_W, IMG_CAP_H)
                     } else if raw.len()>=6 && (&raw[0..6]==b"GIF87a" || &raw[0..6]==b"GIF89a") {
-                        image::decode_gif(raw, &mut IMG_PIXELS[i], &mut IMG_SCRATCH, IMG_CAP_W, IMG_CAP_H)
+                        image::decode_gif(raw, core::slice::from_raw_parts_mut(slot_p, IMG_SLOT_BYTES), &mut img_scratch[..], IMG_CAP_W, IMG_CAP_H)
                     } else if raw.len()>=2 && &raw[0..2]==b"BM" {
-                        image::decode_bmp(raw, &mut IMG_PIXELS[i], IMG_CAP_W, IMG_CAP_H)
+                        image::decode_bmp(raw, core::slice::from_raw_parts_mut(slot_p, IMG_SLOT_BYTES), IMG_CAP_W, IMG_CAP_H)
                     } else { None };
                     if let Some(inf)=info {
                         let r=&mut IMGS[i];
@@ -3119,22 +3154,25 @@ unsafe fn http_fetch_into(url: &Url, buf: *mut u8, cap: usize, out_status: &mut 
         let enc_gzip = is_gzip || contains_ci(&raw[..hend], b"content-encoding: gzip");
         if enc_gzip || is_deflate {
             let clen = body_len;
-            if clen > DECOMP_TMP.len() {
+            if clen > (1 << 20) {
                 let m = b"erro: compressao grande";
                 out_status[..m.len()].copy_from_slice(m);
                 meta.body_len = 0;
                 return None;
             }
-            core::ptr::copy_nonoverlapping(page, DECOMP_TMP.as_mut_ptr(), clen);
+            // Copia temporaria no heap do corpo comprimido (inflate sobrescreve `page`).
+            // Liberada ao sair do bloco; guarda de 1 MiB preservada para o retry identity.
+            let mut dtmp = alloc::vec![0u8; clen];
+            core::ptr::copy_nonoverlapping(page, dtmp.as_mut_ptr(), clen);
             let mut out = if enc_gzip {
-                inflate::inflate_gzip(&DECOMP_TMP[..clen], core::slice::from_raw_parts_mut(page, cap))
+                inflate::inflate_gzip(&dtmp[..clen], core::slice::from_raw_parts_mut(page, cap))
             } else {
-                inflate::inflate_deflate(&DECOMP_TMP[..clen], core::slice::from_raw_parts_mut(page, cap))
-                    .or_else(|| inflate::inflate_zlib(&DECOMP_TMP[..clen], core::slice::from_raw_parts_mut(page, cap)))
+                inflate::inflate_deflate(&dtmp[..clen], core::slice::from_raw_parts_mut(page, cap))
+                    .or_else(|| inflate::inflate_zlib(&dtmp[..clen], core::slice::from_raw_parts_mut(page, cap)))
             };
             if out.is_none() && enc_gzip {
-                out = inflate::inflate_zlib(&DECOMP_TMP[..clen], core::slice::from_raw_parts_mut(page, cap))
-                    .or_else(|| inflate::inflate_deflate(&DECOMP_TMP[..clen], core::slice::from_raw_parts_mut(page, cap)));
+                out = inflate::inflate_zlib(&dtmp[..clen], core::slice::from_raw_parts_mut(page, cap))
+                    .or_else(|| inflate::inflate_deflate(&dtmp[..clen], core::slice::from_raw_parts_mut(page, cap)));
             }
             if let Some(n) = out {
                 body_len = n;
@@ -3163,29 +3201,32 @@ unsafe fn http_fetch_into(url: &Url, buf: *mut u8, cap: usize, out_status: &mut 
 
 // ---------- CSS externo/embarcado: coleta + fetch ----------
 const CSSBUF_CAP: usize = 256 * 1024;
-static mut CSSBUF: [u8; CSSBUF_CAP] = [0; CSSBUF_CAP];
+// CSSBUF saiu do BSS: e alocado no heap so durante collect_css e liberado ao fim
+// (parse_css copia os seletores para CSS_RULES, nao retem fatias do buffer).
 static mut CSS_LEN: usize = 0;
 static mut CSS_PENDING: bool = false;
 static mut CSS_BASE: [u8; 256] = [0; 256];
 static mut CSS_BASE_LEN: usize = 0;
 
 
-unsafe fn css_append_bytes(data: &[u8]) {
+unsafe fn css_append_bytes(cssbuf: &mut [u8], data: &[u8]) {
     unsafe {
-        if CSS_LEN >= CSSBUF_CAP { return; }
-        let n = data.len().min(CSSBUF_CAP - CSS_LEN);
-        CSSBUF[CSS_LEN..CSS_LEN + n].copy_from_slice(&data[..n]);
+        let cap = cssbuf.len();
+        if CSS_LEN >= cap { return; }
+        let n = data.len().min(cap - CSS_LEN);
+        cssbuf[CSS_LEN..CSS_LEN + n].copy_from_slice(&data[..n]);
         CSS_LEN += n;
-        if CSS_LEN < CSSBUF_CAP {
-            CSSBUF[CSS_LEN] = b'\n';
+        if CSS_LEN < cap {
+            cssbuf[CSS_LEN] = b'\n';
             CSS_LEN += 1;
         }
     }
 }
 
-/// Busca uma folha CSS (segue ate 3 redirects) e anexa ao CSSBUF.
-unsafe fn fetch_append_css(start: &Url) -> bool {
+/// Busca uma folha CSS (segue ate 3 redirects) e anexa ao cssbuf.
+unsafe fn fetch_append_css(cssbuf: &mut [u8], start: &Url) -> bool {
     unsafe {
+        let cap = cssbuf.len();
         let mut cur = [0u8; 256];
         let mut cur_len = url_to_string(start, &mut cur);
         for _hop in 0..3 {
@@ -3193,11 +3234,11 @@ unsafe fn fetch_append_css(start: &Url) -> bool {
                 Some(u) => u,
                 None => return false,
             };
-            if CSS_LEN >= CSSBUF_CAP { return false; }
+            if CSS_LEN >= cap { return false; }
             let mut st = [0u8; 256];
             let mut meta = FETCH_META_ZERO;
-            let bufp = CSSBUF.as_mut_ptr().add(CSS_LEN);
-            match http_fetch_into(&u, bufp, CSSBUF_CAP - CSS_LEN, &mut st, &mut meta, None) {
+            let bufp = cssbuf.as_mut_ptr().add(CSS_LEN);
+            match http_fetch_into(&u, bufp, cap - CSS_LEN, &mut st, &mut meta, None) {
                 Some(status) => {
                     if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
                         let loc = &st[6..];
@@ -3211,8 +3252,8 @@ unsafe fn fetch_append_css(start: &Url) -> bool {
                         }
                     }
                     CSS_LEN += meta.body_len;
-                    if CSS_LEN < CSSBUF_CAP {
-                        CSSBUF[CSS_LEN] = b'\n';
+                    if CSS_LEN < cap {
+                        cssbuf[CSS_LEN] = b'\n';
                         CSS_LEN += 1;
                     }
                     return true;
@@ -3230,6 +3271,7 @@ unsafe fn collect_css(page: &[u8], base: &Url) {
     unsafe {
         CSS_N = 0;
         CSS_LEN = 0;
+        let mut cssbuf = alloc::vec![0u8; CSSBUF_CAP];
         let mut sheets = 0usize;
         let mut i = 0usize;
         while i < page.len() {
@@ -3247,7 +3289,7 @@ unsafe fn collect_css(page: &[u8], base: &Url) {
                 if j >= page.len() { break; }
                 j += 1;
                 let end = find_ci_at(page, b"</style", j).unwrap_or(page.len());
-                css_append_bytes(&page[j..end]);
+                css_append_bytes(&mut cssbuf, &page[j..end]);
                 i = if end > j { end } else { j };
             } else {
                 let mut j = at + 5;
@@ -3274,13 +3316,13 @@ unsafe fn collect_css(page: &[u8], base: &Url) {
                     if let Some(h) = href {
                         if let Some(u) = parse_url(h, Some(base)) {
                             sheets += 1;
-                            fetch_append_css(&u);
+                            fetch_append_css(&mut cssbuf, &u);
                         }
                     }
                 }
             }
         }
-        parse_css(&CSSBUF[..CSS_LEN]);
+        parse_css(&cssbuf[..CSS_LEN]);
     }
 }
 
@@ -3816,7 +3858,9 @@ unsafe fn cache_load(slot: i32) -> bool {
         path[pre.len()+3] = b't';
         path[pre.len()+4] = b'm';
         path[pre.len()+5] = 0;
-        let n = vfs_read(&path[..pre.len()+5], &mut PAGE);
+        let pbuf = page_ensure(PAGE_CAP);
+        let pslice = core::slice::from_raw_parts_mut(pbuf, PAGE_CAP);
+        let n = vfs_read(&path[..pre.len()+5], pslice);
         if n > 0 {
             PAGE_LEN = n as usize;
             return true;
@@ -3984,19 +4028,14 @@ unsafe fn save_download(data: &[u8], url: &Url, meta: &FetchMeta, out: &mut [u8;
         // se for .gz, descompacta ao salvar
         let mut save_ptr = data.as_ptr();
         let mut save_len = data.len();
-        let mut decomp: *mut u8 = core::ptr::null_mut();
+        // No heap e vivo ate o sc(31) abaixo (substitui GZTMP e o outbuf na stack).
+        let mut outbuf = alloc::vec![0u8; 1024*1024];
         if nn > 3 && name[nn-3]==b'.' && (name[nn-2]==b'g'||name[nn-2]==b'G') && (name[nn-1]==b'z'||name[nn-1]==b'Z') {
-            let mut outbuf = [0u8; 1024*1024];
             if let Some(n2) = inflate::inflate_gzip(data, &mut outbuf) {
                 // save decompressed without .gz
                 nn = nn-3;
-                decomp = outbuf.as_mut_ptr();
-                save_ptr = decomp;
+                save_ptr = outbuf.as_ptr();
                 save_len = n2;
-                // need to persist buffer; use static
-                static mut GZTMP: [u8; 1024*1024] = [0; 1024*1024];
-                GZTMP[..n2].copy_from_slice(&outbuf[..n2]);
-                save_ptr = GZTMP.as_ptr();
             }
         }
         let pre = b"/usuario/trixie/downloads/";
@@ -4207,7 +4246,8 @@ unsafe fn run_scripts(html: &[u8], page_url: &[u8]) {
     js_storage_save(&js);
     // document.write: anexa ao PAGE (simples)
     if js.doc_write_len > 0 && PAGE_LEN + js.doc_write_len < PAGE_CAP {
-        let dst = PAGE.as_mut_ptr().add(PAGE_LEN);
+        let need = PAGE_LEN + js.doc_write_len;
+        let dst = page_ensure(need).add(PAGE_LEN);
         core::ptr::copy_nonoverlapping(js.doc_write.as_ptr(), dst, js.doc_write_len);
         PAGE_LEN += js.doc_write_len;
     }
@@ -4291,7 +4331,8 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
             let mut redir_ok = true;
             for _hop in 0..5 {
                 status_buf = [0; 256];
-                match http_fetch_into(&url, PAGE.as_mut_ptr(), PAGE_CAP, &mut status_buf, &mut meta, Some((b as *mut Browser, desk as *mut FxSurface))) {
+                let pbuf = page_ensure(PAGE_CAP);
+                match http_fetch_into(&url, pbuf, PAGE_CAP, &mut status_buf, &mut meta, Some((b as *mut Browser, desk as *mut FxSurface))) {
                     Some(st) => {
                         final_status = Some(st);
                         if st == 301 || st == 302 || st == 303 || st == 307 || st == 308 {
@@ -4328,7 +4369,7 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                 let is_dl = is_download(&url, &meta);
                 if !from_cache && !is_dl && PAGE_LEN > 0 {
                     let mut k=[0u8;256]; let kl=url_to_string(&url,&mut k);
-                    cache_save(&k[..kl], &PAGE[..PAGE_LEN]);
+                    cache_save(&k[..kl], page_slice());
                 }
                 let fl2 = url_to_string(&url, &mut full);
                 b.cur_url[..fl2].copy_from_slice(&full[..fl2]);
@@ -4377,14 +4418,14 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                 // cache ja salvo apos fetch (quando !from_cache)
                 // titulo da aba a partir do <title> da pagina
                 if PAGE_LEN > 0 && !is_dl {
-                    let t = extract_title(&PAGE[..PAGE_LEN]);
+                    let t = extract_title(page_slice());
                     if !t.is_empty() {
                         b.set_title(t);
                     }
                 }
                 // JS basico: executa <script>...</script> (subset)
                 if PAGE_LEN > 0 && !is_dl {
-                    unsafe { run_scripts(&PAGE[..PAGE_LEN], &full[..fl2]); }
+                    run_scripts(page_slice(), &full[..fl2]);
                     unsafe {
                         if JS_NAV_LEN > 0 {
                             let nn = JS_NAV_LEN;
@@ -4398,7 +4439,7 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                         }
                         // meta refresh (so se JS nao navegou)
                         let mut mr = [0u8;256];
-                        let mrl = extract_meta_refresh(&PAGE[..PAGE_LEN], &mut mr);
+                        let mrl = extract_meta_refresh(page_slice(), &mut mr);
                         if mrl > 0 {
                             let same = mrl == fl2 && mr[..mrl] == full[..fl2];
                             if !same {
@@ -4412,7 +4453,7 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                 }
                 if is_dl {
                     let mut dpath = [0u8; 192];
-                    let dn = save_download(&PAGE[..PAGE_LEN], &url, &meta, &mut dpath);
+                    let dn = save_download(page_slice(), &url, &meta, &mut dpath);
                     if dn > 0 {
                         b.page_is_download = true;
                         b.download_len = PAGE_LEN;
@@ -4470,7 +4511,7 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                         d.dec(slot as u64);
                         d.emit();
                     }
-                    let t = extract_title(&PAGE[..PAGE_LEN]);
+                    let t = extract_title(page_slice());
                     if !t.is_empty() {
                         b.set_title(t);
                     }
@@ -4498,6 +4539,8 @@ unsafe fn collect_images(b: &Browser, w: i32) {
         let _ = b;
         let avail_w = ((w - 56).max(40)) as u32;
         for i in 0..N_IMGS {
+            let mut img_raw = alloc::vec![0u8; IMG_BUF_CAP];
+            let mut img_scratch = alloc::vec![0u8; IMG_BUF_CAP];
             let mut cur = [0u8; 256];
             let mut cur_len = IMGS[i].url_len as usize;
             cur[..cur_len].copy_from_slice(&IMGS[i].url[..cur_len]);
@@ -4509,7 +4552,7 @@ unsafe fn collect_images(b: &Browser, w: i32) {
                 };
                 let mut st = [0u8; 256];
                 let mut meta = FETCH_META_ZERO;
-                match http_fetch_into(&u, IMG_RAW.as_mut_ptr(), IMG_RAW.len(), &mut st, &mut meta, None) {
+                match http_fetch_into(&u, img_raw.as_mut_ptr(), img_raw.len(), &mut st, &mut meta, None) {
                     Some(status) => {
                         if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
                             let loc = &st[6..];
@@ -4525,13 +4568,14 @@ unsafe fn collect_images(b: &Browser, w: i32) {
                         if meta.body_len == 0 {
                             break;
                         }
-                        let raw = &IMG_RAW[..meta.body_len];
+                        let raw = &img_raw[..meta.body_len];
+                        let slot_p = img_pixels_ptr().add(i * IMG_SLOT_BYTES);
                         let info = if raw.len() >= 8 && &raw[0..8] == b"\x89PNG\r\n\x1a\n" {
-                            image::decode_png(raw, &mut IMG_PIXELS[i], &mut IMG_SCRATCH, IMG_CAP_W, IMG_CAP_H)
+                            image::decode_png(raw, core::slice::from_raw_parts_mut(slot_p, IMG_SLOT_BYTES), &mut img_scratch[..], IMG_CAP_W, IMG_CAP_H)
                         } else if raw.len() >= 6 && (&raw[0..6] == b"GIF87a" || &raw[0..6] == b"GIF89a") {
-                            image::decode_gif(raw, &mut IMG_PIXELS[i], &mut IMG_SCRATCH, IMG_CAP_W, IMG_CAP_H)
+                            image::decode_gif(raw, core::slice::from_raw_parts_mut(slot_p, IMG_SLOT_BYTES), &mut img_scratch[..], IMG_CAP_W, IMG_CAP_H)
                         } else if raw.len() >= 2 && &raw[0..2] == b"BM" {
-                            image::decode_bmp(raw, &mut IMG_PIXELS[i], IMG_CAP_W, IMG_CAP_H)
+                            image::decode_bmp(raw, core::slice::from_raw_parts_mut(slot_p, IMG_SLOT_BYTES), IMG_CAP_W, IMG_CAP_H)
                         } else {
                             None
                         };
@@ -4586,7 +4630,7 @@ unsafe fn relayout(b: &Browser, w: i32) {
             return;
         }
         let content_w = (w - 56).max(64);
-        let html = &PAGE[..PAGE_LEN];
+        let html = page_slice();
         layout_html(html, (content_w / 8) as usize, &b.cur_url[..b.cur_len]);
         // collect_images(b, w); // desativado: baixar imagens bloqueia a abertura da pagina
     }
@@ -5177,7 +5221,7 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
                 y,
                 dw,
                 dh,
-                IMG_PIXELS[ii].as_ptr(),
+                img_pixels_ptr().add(ii * IMG_SLOT_BYTES),
                 r.sw as i32,
                 r.sh as i32,
                 (r.sw as i32) * 4,
@@ -5586,7 +5630,7 @@ fn app_main(_args: &[&str]) -> ! {
                                 Some(u) => {
                                     let meta0 = FETCH_META_ZERO;
                                     let mut dpath = [0u8; 192];
-                                    let dn = save_download(&PAGE[..PAGE_LEN], &u, &meta0, &mut dpath);
+                                    let dn = save_download(page_slice(), &u, &meta0, &mut dpath);
                                     if dn > 0 {
                                         let mut msg3 = [0u8; 160];
                                         let mut mn3 = 0usize;
@@ -5672,7 +5716,7 @@ fn app_main(_args: &[&str]) -> ! {
             if w > 0 && !b.loading && !b.page_is_download && CSS_PENDING && PAGE_LEN > 0 {
                 CSS_PENDING = false;
                 if let Some(base) = parse_url(&CSS_BASE[..CSS_BASE_LEN], None) {
-                    collect_css(&PAGE[..PAGE_LEN], &base);
+                    collect_css(page_slice(), &base);
                     need_layout = true;
                 }
             }
