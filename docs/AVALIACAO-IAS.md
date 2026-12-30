@@ -26,6 +26,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 | #1b Caps RCS honestas (`igpu`) | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 9 | 10 | **9,8** | Diff mínimo, desacoplamento do BCS provado, build limpo. Assertividade −1: não verificou leitores externos de `rs_igpu_drv_rcs_ready` fora do crate (declarado). Sem erros no diff. |
 | #14b Correção parser PSF2 kernel | general (Google / gemini-3.5-flash-lite) | 9 | 10 | 8 | 10 | **9,2** | Offsets 12/16/20/24/28 + guarda `charsize>32`, build limpo, diff mínimo. Assertividade −2: asset Terminus sugerido no sistema (22×11) é incompatível com o loader (largura ≤8) — o gerente confirmou por varredura que nenhum PSF2 8×16 está instalado. Sem erros no código entregue. |
 
+| Plano fase 4 TrixieSell (#3/#4-prep) | explore (Google / gemini-3.5-flash-lite) | 7 | 9 | 7 | 10 | **8,1** | Etapas 4.1–4.4 ordenadas com riscos e divergências doc×código corretas, mas plano genérico: payload/throttle de EV_WINS/EV_TICK e fonte de ticks não fechados no código (a implementação terá de especificá-los). Sem erros (somente leitura). |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -37,7 +39,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / muse-ember-1.1 | 3 | 9,9 | Média (3/3 sem erro) |
 | general | OpenCode Go / GLM-5.3-flash | 1 | 9,8 | Baixa (amostra 1) |
 | general | Nvidia / kimi-k3.1-pro | 0 — terminal (#13) em andamento | — | Sem nota até a 1ª entrega |
-| explore | Google / gemini-3.5-flash-lite | 0 — plano TrixieSell (#3/#4) em andamento | — | Sem nota até a 1ª entrega |
+| explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 1 | 9,2 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 0 — spec UHCI (E0) em andamento | — | Sem nota até a 1ª entrega |
 
