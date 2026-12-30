@@ -38,6 +38,21 @@
 //! serve de fallback; body -> "body"); window/document registram direto
 //! (sem objeto) sob "window"/"document"; objetos sem alvo capturado/id
 //! registram sob "".
+//!
+//! DOM MINIMO REAL (T2): o HOST (main.rs) registra, durante o layout,
+//! snapshot minimo por elemento (id/tag/1a classe/texto/valor/link do
+//! InputField) e o empurra no engine via dom_begin/dom_push; o engine
+//! responde consultas (getElementById/querySelector #id/.classe/tag) com
+//! elementos REAIS amarrados ao slot do registro, e escritas do script
+//! (value/textContent/innerText/style.display) ficam marcadas como dirty
+//! para o host aplicar nos buffers reais (InputField/registro/ocultos) nos
+//! pontos de sincronizacao ja existentes. Interface (todos aditivos):
+//!   dom_begin / dom_push(...) / dom_len / dom_set_value_by_input
+//!   dom_dirty_kind / dom_input_idx / dom_value / dom_text / dom_hidden
+//!   dom_clear_dirty
+//! Consulta sem match no registro -> null (ausencia honesta); seletor
+//! complexo (com espaco/>/[]) -> null. create*/appendChild/classList/
+//! getElementsBy*/bubbling: fora de escopo (ausencia honesta).
 //! LIMITES DEFENSIVOS: fila de timers (64) e tabela de handlers (64) com
 //! teto fixo; estouro = no-op silencioso documentado (nunca panic, nunca
 //! crescimento ilimitado). Callback precisa ser function; string nao e'
@@ -70,13 +85,18 @@ const MAX_LOOP: u32 = 2000;
 const MAX_CALL_DEPTH: u32 = 16;
 const MAX_ARRS: usize = 8;
 const MAX_ARR_LEN: usize = 32;
-const MAX_OBJS: usize = 16;
+const MAX_OBJS: usize = 32;
 const MAX_KEYS: usize = 16;
 // timers/eventos/cookies (lado engine; tempo vem do host, ver header)
 const MAX_TIMERS: usize = 64;
 const MAX_TIMER_ARGS: usize = 4;
 const MAX_EVENTS: usize = 64;
 const MAX_COOKIE: usize = 256;
+// DOM minimo real (T2): snapshot do registro do host
+const MAX_DOM: usize = 64;
+pub const DIRTY_VALUE: u8 = 1;   // script escreveu el.value
+pub const DIRTY_TEXT: u8 = 2;    // script escreveu textContent/innerText
+pub const DIRTY_DISPLAY: u8 = 4; // script escreveu style.display
 // snapshot do corpo do callback registrado: run() posterior sobrescreve
 // src; sem foto, timers/handlers pendentes executariam lixo. Corpos maiores
 // que SNAP_MAX nao sao fotografados (fallback: valem so' enquanto src nao
@@ -167,6 +187,14 @@ struct JsHandler { used: bool, target: [u8;32], target_len: u8, ty: [u8;16], ty_
 const HANDLER0: JsHandler = JsHandler{ used:false, target:[0;32], target_len:0, ty:[0;16], ty_len:0, cb:Val::Undef,
     snap_ok:false, snap_bs:0, snap_be:0, snap_params:[[0;24];4], snap_pls:[0;4], snap_pn:0, snap_body:[0;SNAP_MAX] };
 
+/// Entrada do registro DOM (snapshot do host). value/texto vem do layout;
+/// escritas do script marcam dirty para o host aplicar nos buffers reais.
+#[derive(Clone, Copy)]
+struct DomEnt { used: bool, id: [u8;32], il: u8, tag: [u8;12], tl: u8, cls: [u8;48], cl: u8,
+    text: [u8;128], xl: u16, value: [u8;128], vl: u16, input_idx: i32, hidden: bool, dirty: u8 }
+const DOMENT0: DomEnt = DomEnt{ used:false, id:[0;32], il:0, tag:[0;12], tl:0, cls:[0;48], cl:0,
+    text:[0;128], xl:0, value:[0;128], vl:0, input_idx:-1, hidden:false, dirty:0 };
+
 pub struct Js {
     src: [u8; MAX_SRC], src_len: usize, pos: usize,
     vars: [Var; MAX_VARS],
@@ -194,6 +222,11 @@ pub struct Js {
     // alvo de evento capturado por slot de objeto (fora do JsObj: nao
     // aparece em JSON.stringify nem gasta MAX_KEYS)
     obj_targets: [[u8;32]; MAX_OBJS], obj_targets_len: [u8; MAX_OBJS],
+    // DOM minimo real (T2): amarra objeto <-> slot do registro. obj_dom_elem
+    // = elemento consultado (value/text/id reais); obj_dom_style = sub-objeto
+    // style vinculado (display set/get real).
+    obj_dom_elem: [i32; MAX_OBJS], obj_dom_style: [i32; MAX_OBJS],
+    dom: [DomEnt; MAX_DOM], dom_n: usize,
     // slot fixo do objeto de evento (reaproveitado entre dispatches; sem GC
     // no engine, alocar um por dispatch esgotaria MAX_OBJS). u16::MAX = nulo.
     event_obj: u16,
@@ -214,6 +247,8 @@ impl Js {
             cookie_jar:[0;MAX_COOKIE],cookie_jar_len:0,
             now_ms:0,
             obj_targets:[[0;32];MAX_OBJS],obj_targets_len:[0;MAX_OBJS],
+            obj_dom_elem:[-1;MAX_OBJS],obj_dom_style:[-1;MAX_OBJS],
+            dom:[DOMENT0;MAX_DOM],dom_n:0,
             event_obj:u16::MAX,
         }
     }
@@ -894,12 +929,23 @@ impl Js {
                     if self.peek()==b'=' && self.peek_at(1)!=b'=' {
                         self.pos+=1;
                         let nv=self.assign();
-                        self.obj_set(oi, &m[..ml], nv);
-                        // el.onclick/onload/oninput = fn: registra handler
-                        self.maybe_register_on_handler(oi, &m[..ml], nv);
+                        // DOM real (T2): value/textContent/innerText/display
+                        // vao para o registro (host aplica); handler on* idem;
+                        // demais: propriedade comum do objeto.
+                        if !self.dom_prop_set(oi, &m[..ml], nv) && !self.dom_style_set(oi, &m[..ml], nv) {
+                            self.obj_set(oi, &m[..ml], nv);
+                            // el.onclick/onload/oninput = fn: registra handler
+                            self.maybe_register_on_handler(oi, &m[..ml], nv);
+                        }
                         v=nv;
                     } else {
-                        v=self.obj_get(oi, &m[..ml]);
+                        // leitura: registro DOM tem prioridade (value/text/id/
+                        // style.display reais); sem match, propriedade comum
+                        let d=self.dom_prop_get(oi,&m[..ml]);
+                        let ds=self.dom_style_get(oi,&m[..ml]);
+                        v = if !matches!(d, Val::Undef) { d }
+                            else if !matches!(ds, Val::Undef) { ds }
+                            else { self.obj_get(oi, &m[..ml]) };
                     }
                     continue;
                 }
@@ -981,7 +1027,7 @@ impl Js {
         }
     }
     fn obj_new(&mut self)->Val {
-        for i in 0..MAX_OBJS { if !self.objs[i].used { self.objs[i]=OBJ0; self.objs[i].used=true; self.obj_targets[i]=[0;32]; self.obj_targets_len[i]=0; return Val::Obj(i as u16); } }
+        for i in 0..MAX_OBJS { if !self.objs[i].used { self.objs[i]=OBJ0; self.objs[i].used=true; self.obj_targets[i]=[0;32]; self.obj_targets_len[i]=0; self.obj_dom_elem[i]=-1; self.obj_dom_style[i]=-1; return Val::Obj(i as u16); } }
         Val::Undef
     }
     fn obj_set(&mut self, oi:u16, key:&[u8], v:Val) {
@@ -1547,20 +1593,41 @@ impl Js {
                         if self.peek()==b'(' { self.pos+=1; sel=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
                         let mut tb=[0u8;32]; let tl=sel.to_str(&mut tb).min(32);
                         if tl==0 { return Val::Null; } // seletor vazio: ausencia honesta
-                        return self.element_of_target(&tb[..tl]);
+                        // T2: elemento REAL se o id existe no registro do host
+                        match self.dom_find_id(&tb[..tl]) {
+                            Some(s)=>return self.dom_element(s),
+                            None=>return Val::Null,
+                        }
                     }
                     if ml>=16 && &m[..16]==b"querySelectorAll" {
                         self.skip_ws();
                         if self.peek()==b'(' { self.pos+=1; let _v=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
-                        return self.arr_new(); // lista vazia real (engine nao tem DOM)
+                        return self.arr_new(); // lista vazia real (v1: sem lista de matches)
                     }
                     if ml==13 && &m[..13]==b"querySelector" {
                         self.skip_ws();
                         let mut sel=Val::Undef;
                         if self.peek()==b'(' { self.pos+=1; sel=self.assign(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
                         let mut tb=[0u8;32]; let tl=sel.to_str(&mut tb).min(32);
-                        if tl==0 { return Val::Null; } // seletor vazio: ausencia honesta
-                        return self.element_of_target(&tb[..tl]);
+                        if tl==0 { return Val::Null; }
+                        // So' seletores simples: #id, .classe, tag. Seletor
+                        // complexo (espaco, >, [, etc.) -> null honesto.
+                        if tb[..tl].iter().any(|&c| c==b' '||c==b'>'||c==b'['||c==b'*'||c==b','||c==b':') { return Val::Null; }
+                        let r = if tb[0]==b'#' {
+                            let idl=(tl-1).min(32);
+                            let id=&tb[1..1+idl];
+                            if idl>0 { self.dom_find_id(id) } else { None }
+                        } else if tb[0]==b'.' {
+                            let cl=(tl-1).min(48);
+                            let cc=&tb[1..1+cl];
+                            if cl>0 { self.dom_find_class(cc) } else { None }
+                        } else {
+                            self.dom_find_tag(&tb[..tl])
+                        };
+                        match r {
+                            Some(s)=>return self.dom_element(s),
+                            None=>return Val::Null,
+                        }
                     }
                     if ml==13 && &m[..13]==b"createElement" {
                         self.skip_ws();
@@ -2241,6 +2308,196 @@ impl Js {
     /// localStorage.clear: esvazia o store do engine.
     fn storage_clear(&mut self){
         for i in 0..32 { self.storage[i]=KV0; }
+    }
+
+    // ---------- DOM minimo real (T2): registro sincronizado com o host ----------
+
+    /// Zera o registro (host chama antes de empurrar a pagina nova).
+    pub fn dom_begin(&mut self){
+        self.dom_n=0;
+        for i in 0..MAX_DOM { self.dom[i]=DOMENT0; }
+    }
+    /// Host empurra 1 elemento do registro (ordem de registro = slot).
+    /// Devolve o slot (ou usize::MAX se estouro — limite defensivo, no-op).
+    pub fn dom_push(&mut self, id:&[u8], tag:&[u8], cls:&[u8], text:&[u8], value:&[u8], input_idx:i32, hidden:bool)->usize {
+        if self.dom_n>=MAX_DOM { return usize::MAX; }
+        let s=self.dom_n; self.dom_n+=1;
+        let e=&mut self.dom[s];
+        *e=DOMENT0; e.used=true;
+        let il=id.len().min(32); e.id[..il].copy_from_slice(&id[..il]); e.il=il as u8;
+        let tl2=tag.len().min(12); e.tag[..tl2].copy_from_slice(&tag[..tl2]); e.tl=tl2 as u8;
+        let cl=cls.len().min(48); e.cls[..cl].copy_from_slice(&cls[..cl]); e.cl=cl as u8;
+        let xl=text.len().min(128); e.text[..xl].copy_from_slice(&text[..xl]); e.xl=xl as u16;
+        let vl=value.len().min(128); e.value[..vl].copy_from_slice(&value[..vl]); e.vl=vl as u16;
+        e.input_idx=input_idx;
+        e.hidden=hidden;
+        s
+    }
+    pub fn dom_len(&self)->usize { self.dom_n }
+    /// Host atualiza o valor REAL do InputField no snapshot (antes de rodar
+    /// script/timer/evento). Nao marca dirty: e' push do host, nao escrita.
+    pub fn dom_set_value_by_input(&mut self, input_idx:i32, v:&[u8]){
+        for i in 0..self.dom_n {
+            if self.dom[i].used && self.dom[i].input_idx==input_idx {
+                let n=v.len().min(128);
+                self.dom[i].value[..n].copy_from_slice(&v[..n]);
+                self.dom[i].vl=n as u16;
+                return;
+            }
+        }
+        // input sem registro: no-op
+    }
+    /// Bits de escrita pendente do script (DIRTY_VALUE/TEXT/DISPLAY).
+    pub fn dom_dirty_kind(&self, idx:usize)->u8 {
+        if idx<self.dom_n && self.dom[idx].used { self.dom[idx].dirty } else { 0 }
+    }
+    /// InputField real dono do valor (-1 se nao-input).
+    pub fn dom_input_idx(&self, idx:usize)->i32 {
+        if idx<self.dom_n && self.dom[idx].used { self.dom[idx].input_idx } else { -1 }
+    }
+    pub fn dom_value(&self, idx:usize)->&[u8] {
+        if idx<self.dom_n && self.dom[idx].used { &self.dom[idx].value[..self.dom[idx].vl as usize] } else { &[] }
+    }
+    pub fn dom_text(&self, idx:usize)->&[u8] {
+        if idx<self.dom_n && self.dom[idx].used { &self.dom[idx].text[..self.dom[idx].xl as usize] } else { &[] }
+    }
+    pub fn dom_hidden(&self, idx:usize)->bool {
+        if idx<self.dom_n && self.dom[idx].used { self.dom[idx].hidden } else { false }
+    }
+    pub fn dom_clear_dirty(&mut self, idx:usize){
+        if idx<self.dom_n { self.dom[idx].dirty=0; }
+    }
+    fn dom_find_id(&self, id:&[u8])->Option<usize> {
+        if id.is_empty() { return None; }
+        for i in 0..self.dom_n {
+            let e=&self.dom[i];
+            if e.used && e.il>0 && e.il as usize==id.len() && &e.id[..id.len()]==id { return Some(i); }
+        }
+        None
+    }
+    fn dom_find_class(&self, cls:&[u8])->Option<usize> {
+        if cls.is_empty() { return None; }
+        for i in 0..self.dom_n {
+            let e=&self.dom[i];
+            if e.used && e.cl>0 && e.cl as usize==cls.len() && &e.cls[..cls.len()]==cls { return Some(i); }
+        }
+        None
+    }
+    fn dom_find_tag(&self, tag:&[u8])->Option<usize> {
+        if tag.is_empty() { return None; }
+        for i in 0..self.dom_n {
+            let e=&self.dom[i];
+            if e.used && e.tl as usize==tag.len()
+                && e.tag[..tag.len()].iter().zip(tag.iter()).all(|(a,b)| a.to_ascii_lowercase()==b.to_ascii_lowercase()) {
+                return Some(i);
+            }
+        }
+        None
+    }
+    /// Elemento DOM real vinculado ao slot `s`: objeto vazio com alvo de
+    /// evento = id do registro (dispatch existente continua casando) e
+    /// sub-objeto style real (display set/get). Handle reusado em consultas
+    /// repetidas (dedupe por slot; sem GC, objetos novos esgotariam MAX_OBJS).
+    fn dom_element(&mut self, s:usize)->Val {
+        for i in 0..MAX_OBJS {
+            if self.objs[i].used && self.obj_dom_elem[i]==s as i32 { return Val::Obj(i as u16); }
+        }
+        let o=self.obj_new();
+        let oi=match o { Val::Obj(oi)=>oi, _=>return Val::Undef };
+        let st=self.obj_new();
+        if let Val::Obj(sti)=st {
+            self.obj_dom_style[sti as usize]=s as i32;
+            self.obj_set(oi,b"style",Val::Obj(sti));
+        }
+        if (oi as usize)<MAX_OBJS {
+            self.obj_dom_elem[oi as usize]=s as i32;
+            // alvo de evento = id do registro (vazio -> "" como antes)
+            let idl=self.dom[s].il as usize;
+            if idl>0 {
+                self.obj_targets[oi as usize][..idl].copy_from_slice(&self.dom[s].id[..idl]);
+                self.obj_targets_len[oi as usize]=idl as u8;
+            }
+        }
+        Val::Obj(oi)
+    }
+    /// Leitura de propriedade real do registro (value/textContent/innerText/
+    /// id). Undef quando o registro nao tem a propriedade (cai no obj_get).
+    fn dom_prop_get(&self, oi:u16, m:&[u8])->Val {
+        let slot=self.obj_dom_elem[oi as usize];
+        if slot<0 { return Val::Undef; }
+        let s=slot as usize;
+        if s>=self.dom_n { return Val::Undef; }
+        let e=&self.dom[s];
+        if m==b"value" {
+            if e.input_idx<0 { return Val::Undef; } // nao-input: sem value
+            let mut b=[0u8;MAX_STR]; let n=e.vl as usize; b[..n].copy_from_slice(&e.value[..n]);
+            return Val::Str(b,n as u16);
+        }
+        if m==b"textContent"||m==b"innerText" {
+            let mut b=[0u8;MAX_STR]; let n=e.xl as usize; b[..n].copy_from_slice(&e.text[..n]);
+            return Val::Str(b,n as u16);
+        }
+        if m==b"id" {
+            let mut b=[0u8;MAX_STR]; let n=e.il as usize; b[..n].copy_from_slice(&e.id[..n]);
+            return Val::Str(b,n as u16);
+        }
+        Val::Undef
+    }
+    /// Escrita do script em propriedade real; true = consumida pelo registro
+    /// (host aplica depois nos buffers reais). false: propriedade comum.
+    fn dom_prop_set(&mut self, oi:u16, m:&[u8], v:Val)->bool {
+        let slot=self.obj_dom_elem[oi as usize];
+        if slot<0 { return false; }
+        let s=slot as usize;
+        if s>=self.dom_n { return false; }
+        if m==b"value" {
+            if self.dom[s].input_idx<0 { return true; } // nao-input: descarta (honesto)
+            let mut b=[0u8;128]; let n=self.val_to_bytes(v,&mut b).min(128);
+            self.dom[s].value[..n].copy_from_slice(&b[..n]); self.dom[s].vl=n as u16;
+            self.dom[s].dirty|=DIRTY_VALUE;
+            return true;
+        }
+        if m==b"textContent"||m==b"innerText" {
+            // v1: escrita atualiza o registro e marca redraw. Limitacao
+            // documentada: texto visivel de <a> esta' cozido em LINES pelo
+            // layout; so' reaparece no proximo re-layout. Value de input e'
+            // visual imediato (draw le o buffer real).
+            let mut b=[0u8;128]; let n=self.val_to_bytes(v,&mut b).min(128);
+            self.dom[s].text[..n].copy_from_slice(&b[..n]); self.dom[s].xl=n as u16;
+            self.dom[s].dirty|=DIRTY_TEXT;
+            return true;
+        }
+        false
+    }
+    /// Leitura de style.display real ("none" oculto, "" visivel).
+    fn dom_style_get(&self, oi:u16, m:&[u8])->Val {
+        if m!=b"display" { return Val::Undef; }
+        let slot=self.obj_dom_style[oi as usize];
+        if slot<0 { return Val::Undef; }
+        let s=slot as usize;
+        if s>=self.dom_n { return Val::Undef; }
+        if self.dom[s].hidden {
+            let mut b=[0u8;MAX_STR]; b[..4].copy_from_slice(b"none");
+            return Val::Str(b,4);
+        }
+        Val::Str([0;MAX_STR],0)
+    }
+    /// Escrita de style.display real: "none" esconde (dirty p/ host aplicar
+    /// no draw/next click), outro valor volta a mostrar. Outros estilos:
+    /// descarte silencioso (politica do subset).
+    fn dom_style_set(&mut self, oi:u16, m:&[u8], v:Val)->bool {
+        if m!=b"display" { return false; }
+        let slot=self.obj_dom_style[oi as usize];
+        if slot<0 { return false; }
+        let s=slot as usize;
+        if s>=self.dom_n { return false; }
+        let mut b=[0u8;MAX_STR]; let n=self.val_to_bytes(v,&mut b);
+        let nh = n==4 && &b[..4]==b"none";
+        if self.dom[s].hidden!=nh {
+            self.dom[s].hidden=nh;
+            self.dom[s].dirty|=DIRTY_DISPLAY;
+        }
+        true
     }
 
     // ---------- timers (tempo vem do host) ----------

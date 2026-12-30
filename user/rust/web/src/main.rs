@@ -654,6 +654,40 @@ static mut INPUTS: [InputField; MAX_INPUTS] = [INPUT_ZERO; MAX_INPUTS];
 static mut N_INPUTS: usize = 0;
 static mut FOCUSED_INPUT: i32 = -1;
 
+// DOM minimo real (T2): registro construido durante o layout (mesma passada
+// que preenche LINKS/INPUTS), com snapshot minimo por elemento: tag, 1a
+// classe, texto visivel (label/valor/link) e referencia ao InputField quando
+// aplicavel. Sem arvore DOM nova — reutiliza os vetores existentes; este
+// registro e' a fonte da verdade que o engine consulta via snapshot
+// (js.dom_begin/dom_push) e onde aplica escritas do script (dirty).
+#[derive(Clone, Copy)]
+struct DomEl {
+    used: bool,
+    id: [u8; 32],
+    id_len: u8,
+    tag: [u8; 12],
+    tag_len: u8,
+    cls: [u8; 48],
+    cls_len: u8, // primeira classe, se houver
+    text: [u8; 128],
+    text_len: u16, // texto visivel (label/valor inicial/texto do link)
+    input_idx: i32, // >=0: campo real (INPUTS) dono do value
+    link_idx: i32,  // >=0: link (LINKS) dono do texto
+    hidden: bool,   // style.display=none aplicado por script
+}
+const DOMEL_ZERO: DomEl = DomEl {
+    used: false, id: [0;32], id_len: 0, tag: [0;12], tag_len: 0,
+    cls: [0;48], cls_len: 0, text: [0;128], text_len: 0,
+    input_idx: -1, link_idx: -1, hidden: false,
+};
+const MAX_DOM_EL: usize = 64;
+static mut DOM_EL: [DomEl; MAX_DOM_EL] = [DOMEL_ZERO; MAX_DOM_EL];
+static mut N_DOM_EL: usize = 0;
+// Por-seg: elemento oculto (nao desenha, sem hover, sem clique novo).
+static mut SEG_HIDDEN: [bool; MAX_SEGS] = [false; MAX_SEGS];
+// Escritas do script aplicadas pelo host pedem redraw (have_sig=false).
+static mut DOM_TOUCHED: bool = false;
+
 static mut HOME_Q: [u8; 256] = [0; 256];
 static mut HOME_Q_LEN: usize = 0;
 static mut HOME_Q_CURSOR: usize = 0;
@@ -889,6 +923,16 @@ impl Layout {
                         input_id: self.input_active,
                     };
                     N_SEGS += 1;
+                }
+                // T2: texto visivel do <a> para o registro DOM (1o segmento
+                // vence em links que quebram linha)
+                if self.link_active >= 0 && self.seg_line == self.cur_line {
+                    let li = self.seg_line.min(MAX_LINES - 1);
+                    let s0 = self.seg_start.min(LINES[li].text.len());
+                    let e0 = self.cur_len.min(LINES[li].text.len());
+                    if e0 > s0 {
+                        dom_link_text(self.link_active, &LINES[li].text[s0..e0]);
+                    }
                 }
             }
         }
@@ -2054,11 +2098,34 @@ fn attr_int(attrs: &[u8], name: &[u8]) -> u16 {
 }
 fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
     unsafe {
+        // T2: valores reais e ocultos definidos por script/usuario precisam
+        // sobreviver ao re-parse (relayout da mesma pagina)
+        DOM_PREV_N = N_INPUTS.min(MAX_INPUTS);
+        for i in 0..DOM_PREV_N {
+            let f = INPUTS[i];
+            let dl = (f.dom_id_len as usize).min(32);
+            let mut idb = [0u8; 32];
+            idb[..dl].copy_from_slice(&f.dom_id[..dl]);
+            let vl = f.val_len.min(255) as usize;
+            let mut vb = [0u8; 256];
+            vb[..vl].copy_from_slice(&f.val[..vl]);
+            DOM_PREV_VALS[i] = (idb, dl as u8, vb, f.val_len.min(255), f.cursor);
+        }
+        let mut hid_ids: [[u8; 32]; MAX_DOM_EL] = [[0; 32]; MAX_DOM_EL];
+        let mut hid_lens: [u8; MAX_DOM_EL] = [0; MAX_DOM_EL];
+        let mut hid_flags: [bool; MAX_DOM_EL] = [false; MAX_DOM_EL];
+        let hid_n = N_DOM_EL.min(MAX_DOM_EL);
+        for i in 0..hid_n {
+            hid_ids[i] = DOM_EL[i].id;
+            hid_lens[i] = DOM_EL[i].id_len;
+            hid_flags[i] = DOM_EL[i].hidden;
+        }
         N_LINES = 0;
         N_SEGS = 0;
         N_LINKS = 0;
         N_INPUTS = 0;
         N_IMGS = 0;
+        N_DOM_EL = 0;
         FOCUSED_INPUT = -1;
         PAGE_BG = -1;
         let base_parsed = parse_url(base_url, None);
@@ -2363,6 +2430,9 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                             if id >= 0 {
                                 let dn = copy_dom_id(attrs, &mut LINK_DOM_IDS[id as usize]);
                                 LINK_DOM_ID_LENS[id as usize] = dn;
+                                // T2: elemento real no registro (texto chega
+                                // no seg_end, 1o segmento do link)
+                                dom_reg(&LINK_DOM_IDS[id as usize][..dn as usize], b"a", attrs, &[], -1, id);
                                 lay.link_active = id;
                                 lay.seg_start = lay.cur_len;
                                 lay.seg_line = lay.cur_line;
@@ -2422,6 +2492,8 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                                 f.is_submit = is_submit_btn;
                             }
                             N_INPUTS += 1;
+                            dom_restore_input_val(fid);
+                            dom_reg(&INPUTS[fid].dom_id[..INPUTS[fid].dom_id_len as usize], b"button", attrs, &INPUTS[fid].val[..INPUTS[fid].val_len as usize], fid as i32, -1);
                             lay.input_active = fid as i32;
                             lay.seg_fg = -1;
                             lay.seg_start = lay.cur_len;
@@ -2475,6 +2547,9 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                             }
                         }
                         N_INPUTS += 1;
+                        dom_restore_input_val(fid);
+                        let reg_text: &[u8] = if disp_len > 0 { &disp[..disp_len] } else { &[] };
+                        dom_reg(&INPUTS[fid].dom_id[..INPUTS[fid].dom_id_len as usize], b"input", attrs, reg_text, fid as i32, -1);
                         if !is_hidden_inp {
                             // largura da caixa: atributo size= (como no
                             // navegador real) ou 18 colunas
@@ -2538,6 +2613,8 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                             f.form_idx = lay.form_idx;
                         }
                         N_INPUTS += 1;
+                        dom_restore_input_val(fid);
+                        dom_reg(&INPUTS[fid].dom_id[..INPUTS[fid].dom_id_len as usize], b"textarea", attrs, &disp[..disp_len], fid as i32, -1);
                         lay.input_active = fid as i32;
                         lay.seg_fg = -1;
                         lay.seg_start = lay.cur_len;
@@ -2703,6 +2780,19 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
         lay.seg_end();
         lay.flush_line();
         N_LINES = lay.cur_line.min(MAX_LINES);
+        // T2: ocultos por id sobrevivem ao re-parse; segs recalculados
+        for i in 0..N_DOM_EL.min(MAX_DOM_EL) {
+            let dl = DOM_EL[i].id_len as usize;
+            if dl > 0 {
+                for k in 0..hid_n {
+                    if hid_lens[k] as usize == dl && DOM_EL[i].id[..dl] == hid_ids[k][..dl] {
+                        DOM_EL[i].hidden = hid_flags[k];
+                        break;
+                    }
+                }
+            }
+        }
+        dom_recompute_seg_hidden();
     }
 }
 
@@ -4388,6 +4478,191 @@ unsafe fn input_dom_id(fid: usize) -> ([u8; 32], usize) {
     (out, n)
 }
 
+// ---------- registro DOM (T2) ----------
+
+/// Primeira classe do atributo class (por tokens; sem classe -> 0).
+fn dom_first_class(attrs: &[u8], out: &mut [u8; 48]) -> u8 {
+    let c = match attr_val(attrs, b"class") { Some(c) => c, None => return 0 };
+    let mut n = 0usize;
+    for &ch in c {
+        if ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r' { break; }
+        if n < out.len() { out[n] = ch; n += 1; }
+    }
+    n as u8
+}
+
+/// Registra 1 elemento no registro DOM (teto 64: estouro = no-op defensivo).
+unsafe fn dom_reg(id: &[u8], tag: &[u8], attrs: &[u8], text: &[u8], input_idx: i32, link_idx: i32) {
+    if N_DOM_EL >= MAX_DOM_EL { return; }
+    let s = N_DOM_EL;
+    N_DOM_EL += 1;
+    let e = &mut DOM_EL[s];
+    *e = DOMEL_ZERO;
+    e.used = true;
+    let il = id.len().min(32);
+    e.id[..il].copy_from_slice(&id[..il]);
+    e.id_len = il as u8;
+    let tl = tag.len().min(12);
+    e.tag[..tl].copy_from_slice(&tag[..tl]);
+    e.tag_len = tl as u8;
+    let mut cb = [0u8; 48];
+    let cl = dom_first_class(attrs, &mut cb) as usize;
+    e.cls[..cl].copy_from_slice(&cb[..cl]);
+    e.cls_len = cl as u8;
+    let xl = text.len().min(128);
+    e.text[..xl].copy_from_slice(&text[..xl]);
+    e.text_len = xl as u16;
+    e.input_idx = input_idx;
+    e.link_idx = link_idx;
+}
+
+/// Texto visivel de <a>: capturado no 1o segmento do link (seg_end).
+unsafe fn dom_link_text(link_idx: i32, text: &[u8]) {
+    if link_idx < 0 { return; }
+    for i in 0..N_DOM_EL {
+        if DOM_EL[i].used && DOM_EL[i].link_idx == link_idx {
+            if DOM_EL[i].text_len == 0 {
+                let n = text.len().min(128);
+                DOM_EL[i].text[..n].copy_from_slice(&text[..n]);
+                DOM_EL[i].text_len = n as u16;
+            }
+            return;
+        }
+    }
+}
+
+/// Oculto por referencia de seg (input real ou link). Sem registro: visivel.
+unsafe fn dom_hidden_by_ref(seg_link: i32, seg_input: i32) -> bool {
+    if seg_input >= 0 {
+        for i in 0..N_DOM_EL {
+            if DOM_EL[i].used && DOM_EL[i].input_idx == seg_input { return DOM_EL[i].hidden; }
+        }
+    }
+    if seg_link >= 0 {
+        for i in 0..N_DOM_EL {
+            if DOM_EL[i].used && DOM_EL[i].link_idx == seg_link { return DOM_EL[i].hidden; }
+        }
+    }
+    false
+}
+
+unsafe fn dom_recompute_seg_hidden() {
+    for si in 0..MAX_SEGS {
+        SEG_HIDDEN[si] = if si < N_SEGS {
+            dom_hidden_by_ref(SEGS[si].link, SEGS[si].input_id)
+        } else { false };
+    }
+}
+
+/// Preserva o valor real (val/cursor) entre re-layouts: casa pelo id do
+/// input (ou pela ordem, quando o input nao tem id). Sem isso, edicao do
+/// usuario e el.value escrito por script seriam perdidos a cada relayout
+/// (resize/carregamento de CSS), porque o layout recria INPUTS do HTML.
+unsafe fn dom_restore_input_val(fid: usize) {
+    if fid >= MAX_INPUTS { return; }
+    let did = (INPUTS[fid].dom_id_len as usize).min(32);
+    let f = &INPUTS[fid];
+    let mut found: Option<usize> = None;
+    if did > 0 {
+        for k in 0..DOM_PREV_N {
+            let (pid, plen, _, _, _) = DOM_PREV_VALS[k];
+            if plen as usize == did && f.dom_id[..did] == pid[..did] {
+                found = Some(k);
+                break;
+            }
+        }
+    } else {
+        // fallback por ordem: so' inputs sem id (parse da mesma pagina =>
+        // mesma ordem de registro)
+        let mut k_no_id = 0usize;
+        for k in 0..DOM_PREV_N {
+            if DOM_PREV_VALS[k].1 == 0 {
+                if k_no_id == fid { found = Some(k); break; }
+                k_no_id += 1;
+            }
+        }
+    }
+    if let Some(k) = found {
+        let (_, _, pval, plenv, pcur) = DOM_PREV_VALS[k];
+        let n = plenv.min(255) as usize;
+        INPUTS[fid].val[..n].copy_from_slice(&pval[..n]);
+        INPUTS[fid].val_len = plenv.min(255);
+        INPUTS[fid].cursor = pcur.min(plenv.min(255));
+    }
+}
+static mut DOM_PREV_VALS: [([u8;32], u8, [u8;256], u16, u16); MAX_INPUTS] =
+    [([0;32], 0, [0;256], 0, 0); MAX_INPUTS];
+static mut DOM_PREV_N: usize = 0;
+
+/// Sincroniza o registro do host no engine (snapshot para consultas).
+unsafe fn js_dom_push_registry(b: &mut Browser) {
+    let js = match b.js.as_deref_mut() { Some(j) => j, None => return };
+    js.dom_begin();
+    for i in 0..N_DOM_EL {
+        let e = DOM_EL[i];
+        let val: &[u8] = if e.input_idx >= 0 && (e.input_idx as usize) < N_INPUTS {
+            let f = &INPUTS[e.input_idx as usize];
+            &f.val[..f.val_len as usize]
+        } else { &[] };
+        js.dom_push(
+            &e.id[..e.id_len as usize],
+            &e.tag[..e.tag_len as usize],
+            &e.cls[..e.cls_len as usize],
+            &e.text[..e.text_len as usize],
+            val,
+            e.input_idx,
+            e.hidden,
+        );
+    }
+}
+
+/// Valor real dos inputs (INPUTS) -> snapshot do engine, ANTES de rodar
+/// script/timer/evento (edicao do usuario e' visivel para o script).
+unsafe fn js_dom_sync_values(b: &mut Browser) {
+    let js = match b.js.as_deref_mut() { Some(j) => j, None => return };
+    for i in 0..N_DOM_EL {
+        let e = DOM_EL[i];
+        if e.used && e.input_idx >= 0 && (e.input_idx as usize) < N_INPUTS {
+            let f = &INPUTS[e.input_idx as usize];
+            js.dom_set_value_by_input(e.input_idx, &f.val[..f.val_len as usize]);
+        }
+    }
+}
+
+/// Escritas do script (dirty do engine) -> buffers reais do host:
+/// value -> InputField real; text -> registro (visual so' no re-layout);
+/// display -> oculto no draw. Marca DOM_TOUCHED (redraw pelo loop).
+unsafe fn js_dom_apply_writes(b: &mut Browser) {
+    let js = match b.js.as_deref_mut() { Some(j) => j, None => return };
+    for i in 0..js.dom_len() {
+        let d = js.dom_dirty_kind(i);
+        if d == 0 { continue; }
+        let ii = js.dom_input_idx(i);
+        if d & js::DIRTY_VALUE != 0 && ii >= 0 && (ii as usize) < N_INPUTS {
+            let v = js.dom_value(i);
+            let f = &mut INPUTS[ii as usize];
+            let n = v.len().min(255);
+            f.val[..n].copy_from_slice(&v[..n]);
+            f.val_len = n as u16;
+            f.cursor = n as u16;
+        }
+        if d & js::DIRTY_TEXT != 0 && i < N_DOM_EL {
+            // registro apenas: texto de <a> esta' cozido em LINES pelo
+            // layout (limitacao v1 documentada no engine)
+            let t = js.dom_text(i);
+            let n = t.len().min(128);
+            DOM_EL[i].text[..n].copy_from_slice(&t[..n]);
+            DOM_EL[i].text_len = n as u16;
+        }
+        if d & js::DIRTY_DISPLAY != 0 && i < N_DOM_EL {
+            DOM_EL[i].hidden = js.dom_hidden(i);
+        }
+        js.dom_clear_dirty(i);
+        DOM_TOUCHED = true;
+    }
+    dom_recompute_seg_hidden();
+}
+
 // Despacha para o id HTML do elemento (string exata de getElementById) ou,
 // quando o alvo clicado nao tem id conhecido, para `fallback` ("document" em
 // click/input/submit e caixa da home; "window" no teclado geral da pagina).
@@ -4403,6 +4678,10 @@ fn js_dispatch_page(b: &mut Browser, dom_id: &[u8], ty: &str, fallback: &str) ->
     } else {
         core::str::from_utf8(dom_id).ok().filter(|s| !s.is_empty()).unwrap_or(fallback)
     };
+    unsafe {
+        // valor real dos inputs (edicao do usuario) -> snapshot do engine
+        js_dom_sync_values(b);
+    }
     let js = b.js.as_deref_mut().unwrap();
     let mut jar0 = [0u8; 256];
     let j0n = js_jar_snapshot(js, &mut jar0);
@@ -4411,6 +4690,8 @@ fn js_dispatch_page(b: &mut Browser, dom_id: &[u8], ty: &str, fallback: &str) ->
     unsafe {
         js_flush_out(js);
         if ran { js_sync_cookies(js, &b.js_host[..b.js_host_len], &jar0[..j0n]); }
+        // escritas do handler (value/text/display) -> buffers reais
+        js_dom_apply_writes(b);
     }
     ran
 }
@@ -4626,6 +4907,9 @@ unsafe fn run_scripts(b: &mut Browser, html: &[u8], page_url: &[u8]) {
         JS_NAV[..js.nav_len].copy_from_slice(&js.nav[..js.nav_len]);
         JS_NAV_LEN = js.nav_len;
     }
+    // T2: escritas dos scripts de load (value/text/display) -> buffers reais
+    // do host antes do relayout do loop (que preserva valores via carry).
+    js_dom_apply_writes(b);
 }
 unsafe fn navigate_follow(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_hist: bool, post_body: Option<&[u8]>) {
     let mut inp_buf = [0u8; 256];
@@ -4806,6 +5090,13 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                 }
                 // JS da pagina: scripts inline/externos no MESMO Js, que segue vivo em b.js
                 if PAGE_LEN > 0 && !is_dl {
+                    // T2: registro DOM precisa existir ANTES dos scripts da
+                    // pagina (getElementById/querySelector/valores reais no
+                    // load). O relayout do loop principal continua normal
+                    // depois (need_layout).
+                    if desk.w as i32 > 0 {
+                        relayout(b, desk.w as i32);
+                    }
                     run_scripts(b, page_slice(), &full[..fl2]);
                     unsafe {
                         if JS_NAV_LEN > 0 {
@@ -5018,7 +5309,7 @@ unsafe fn collect_images(b: &Browser, w: i32) {
     }
 }
 
-unsafe fn relayout(b: &Browser, w: i32) {
+unsafe fn relayout(b: &mut Browser, w: i32) {
     unsafe {
         if b.page_is_download {
             N_LINES = 0;
@@ -5033,6 +5324,10 @@ unsafe fn relayout(b: &Browser, w: i32) {
         let content_w = (w - 56).max(64);
         let html = page_slice();
         layout_html(html, (content_w / 8) as usize, &b.cur_url[..b.cur_len]);
+        // T2: registro DOM reconstruido -> snapshot sincronizado no engine
+        // (getElementById/querySelector/valores reais sempre veem a pagina
+        // atual; a sessao Js vive em b.js)
+        js_dom_push_registry(b);
         // collect_images(b, w); // desativado: baixar imagens bloqueia a abertura da pagina
     }
 }
@@ -5076,6 +5371,7 @@ fn draw_sig(b: &Browser, w: i32, h: i32, mx: i32, my: i32) -> u64 {
                     if d > 0 { lx += d; }
                 }
                 for si in 0..N_SEGS {
+                    if SEG_HIDDEN[si] { continue; } // T2: oculto sem hover
                     let seg = SEGS[si];
                     if seg.line == li && mx >= lx + (seg.x0 / 8) * cw && mx < lx + ((seg.x1 + 7) / 8) * cw {
                         hov = 200 + si as u64;
@@ -5496,6 +5792,7 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
             // fundo de link sob o cursor
             let mut hov_link = -1i32;
             for si in 0..N_SEGS {
+                if SEG_HIDDEN[si] { continue; } // T2: oculto sem hover
                 let seg = SEGS[si];
                 if seg.line as usize == li
                     && mx >= lx + (seg.x0 / 8) * char_w
@@ -5530,7 +5827,7 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
             // links: azul + sublinhado
             for si in 0..N_SEGS {
                 let seg = SEGS[si];
-                if seg.line as usize != li {
+                if seg.line as usize != li || SEG_HIDDEN[si] {
                     continue;
                 }
                 let s0 = (seg.x0 / 8) as usize;
@@ -5552,7 +5849,7 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
             // campos de formulario: caixa + valor/placeholder atuais
             for si in 0..N_SEGS {
                 let seg = SEGS[si];
-                if seg.line as usize != li || seg.input_id < 0 {
+                if seg.line as usize != li || seg.input_id < 0 || SEG_HIDDEN[si] {
                     continue;
                 }
                 let fid = seg.input_id as usize;
@@ -5581,6 +5878,21 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
                     let cur = (fld.cursor as i32).min(nn as i32);
                     trixie_irongfx::fx_fill(desk, sx + cur * char_w, y - 1, 2, 16, 0x111111);
                 }
+            }
+            // T2: elementos ocultos (style.display=none) nao desenham — o
+            // texto/box deles esta' cozido na linha pelo layout; apaga a faixa
+            for si in 0..N_SEGS {
+                if !SEG_HIDDEN[si] || SEGS[si].line as usize != li {
+                    continue;
+                }
+                let seg = SEGS[si];
+                let s0 = (seg.x0 / 8) as i32;
+                let e0 = ((seg.x1 + 7) / 8) as i32;
+                if e0 <= s0 {
+                    continue;
+                }
+                let sx = lx + s0 * char_w;
+                trixie_irongfx::fx_fill(desk, sx - 3, y - 2, (e0 - s0) * char_w + 6, 20, line_bg);
             }
         }
         // imagens decodificadas (por cima do texto alt)
@@ -6090,6 +6402,7 @@ fn app_main(_args: &[&str]) -> ! {
                             if d > 0 { lx_o += d; }
                         }
                         for si in 0..N_SEGS {
+                            if SEG_HIDDEN[si] { continue; } // T2: oculto nao recebe clique novo
                             let seg = SEGS[si];
                             if seg.input_id >= 0 && seg.line == li && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
                                 let fid = seg.input_id as usize;
@@ -6113,6 +6426,7 @@ fn app_main(_args: &[&str]) -> ! {
                         for si in 0..N_SEGS {
                             let seg = SEGS[si];
                             if seg.line == li && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
+                                if SEG_HIDDEN[si] { continue; } // T2: oculto nao recebe clique novo
                                 let id = seg.link as usize;
                                 if id < N_LINKS {
                                     let mut lid = [0u8; 32];
@@ -6135,7 +6449,7 @@ fn app_main(_args: &[&str]) -> ! {
                 }
             }
             if need_layout && w > 0 && PAGE_LEN > 0 {
-                relayout(&b, w);
+                relayout(&mut b, w);
                 unsafe {
                     let mut ln = Line::new();
                     ln.s(b"[KLOG] WEB layout lines=");
@@ -6181,6 +6495,8 @@ fn app_main(_args: &[&str]) -> ! {
             // vencidos uma vez por iteracao, ANTES do draw. Se rodou callback,
             // invalida a assinatura (have_sig=false) para o bloco abaixo desenhar
             // uma unica vez, sem segundo draw fora do mecanismo de dirty/sig.
+            // T2: valor real dos inputs -> engine (script ve a edicao)
+            js_dom_sync_values(&mut b);
             if let Some(js) = b.js.as_mut() {
                 let mut jar0 = [0u8; 256];
                 let j0n = js_jar_snapshot(js, &mut jar0);
@@ -6192,6 +6508,12 @@ fn app_main(_args: &[&str]) -> ! {
                     js_sync_cookies(js, &b.js_host[..b.js_host_len], &jar0[..j0n]);
                     have_sig = false;
                 }
+            }
+            // T2: escritas dos callbacks de timer -> buffers reais do host
+            js_dom_apply_writes(&mut b);
+            if DOM_TOUCHED {
+                have_sig = false;
+                DOM_TOUCHED = false;
             }
             if w > 0 && h > 0 {
                 let sig = draw_sig(&b, w, h, mx, my);
