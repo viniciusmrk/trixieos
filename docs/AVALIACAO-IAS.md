@@ -170,6 +170,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Pilot .txe no build-disk (Calculadora) | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | build_app_rs opt-in retrocompatível (9 apps seguem ELF), sidecar build/debug fora do stage, limpeza do ELF homônimo, mk_txe com GUI 338x445 no piloto, manifest+exemplo.txpk atualizados; build completo exit 0 e stage verificado (só .txe, magic/CRC ok, zero refs antigas fora do escopo). Runtime fica p/ QEMU do gerente. Sem erros. |
 
+| Wave1 .txe arquivos+instalador+editor | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | Mesmo padrão do piloto nos 3 apps (GUI, geometria default preservada), paths do Arquivos atualizados p/ instalador.txe e editor.txe (corrigindo o path inconsistente do editor), manifests/exemplo coerentes; build completo exit 0, stage só com .txe (magic conferido pelo gerente), grep de refs antigas zerado fora docs históricos. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -185,7 +187,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / deepseek-v4.1-flash | 10 | 10,0 | Média (amostra 10) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 14 | 9,7 | Média (amostra 14) |
+| general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
