@@ -89,6 +89,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Onda3 rt0: terminal+gputest | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | Dep ironui + allocator só após provar a falha de build sem ele; entry naked conferido por objdump no ELF; baselines de warnings comparados em HEAD isolado (terminal 1, gputest 10 — zero novos). Sem erros. |
 
+| Diagnóstico padrão +3 (#PF/#UD spawn shell) | explore (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou por aritmética do CR2 (RAX=13 + disp32 = 0xFFFFFFFF89410033 exato) que o RIP mid-instruction é real (layout do frame é múltiplo de 8, sem ajuste +3); achou o mesmo padrão pré-existente desde BUILD 1818 (tid 6) e o furo NT2 no caminho #PF (sem dump, stop 0x1 genérico). Hipóteses H1 GOT≈H2 stack/frame > H3 texto, com o experimento que as separa. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -104,7 +106,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
 | general | OpenCode Go / deepseek-v4.1-flash | 6 | 9,4 | Média (amostra 6) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
-| explore | OpenCode Go / deepseek-v4.1-flash | 1 | 10,0 | Baixa (amostra 1) |
+| explore | OpenCode Go / deepseek-v4.1-flash | 2 | 10,0 | Média (amostra 2) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
 | general | OpenCode Go / kimi-k3.2-flash | 9 | 9,7 | Média (amostra 9) |
 | explore | OpenCode Go / kimi-k3.2-flash | 1 | 10,0 | Baixa (amostra 1) |
