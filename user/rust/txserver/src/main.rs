@@ -311,10 +311,12 @@ const CMD_MENU: i32 = 3;    /* a1: 0=fechar, 1=abrir menu iniciar */
 const CMD_TOPBAR_HINT: i32 = 4; /* a1: 0=fecha 1=abre menu vol, 2=set vol (a2=0..100), 3=mudo, 4=proxima saida */
 const CMD_WIN_HINT: i32 = 5; /* a1=tid, a2: 1=fechar 2=min 3=max 4=foco */
 const CMD_LAUNCH: i32 = 6;  /* a1=indice do app no dock (DYN) */
+const CMD_LAUNCHED: i32 = 7; /* shell -> comp: a1=idx autostart concluido + re-poll/foco */
 const EV_INPUT: i32 = 11;   /* compositor -> shell: a1=ty a2=key a3=mx a4=my a5=mb */
 const EV_DOCK_CMD: i32 = 9; /* comp -> shell: dock.cfg mudou (varredura sob demanda) */
 const EV_WINS: i32 = 12;    /* comp -> shell: a1=nwin a2=focused_tid */
 const EV_TICK: i32 = 13;    /* comp -> shell: a1=sys_ticks() (10ms) */
+const EV_AUTOSTART: i32 = 14; /* comp -> shell: a1=indice ja' lancado pelo fallback */
 static mut FOCUS_NEWEST: bool = false;
 
 static mut DRV: [BlkInfo; DRV_MAX] = [ZERO_BLK; DRV_MAX];
@@ -1108,6 +1110,21 @@ pub extern "C" fn _start() -> ! {
                                     dock_w = g.2;
                                     SHELL_DOCK_OK = true;
                                     SHELL_DELEGATED = true;
+                                    /* Fase 4.3: entrega ao shell o
+                                     * prefixo do autostart ja' lancado
+                                     * pelo fallback do compositor. O
+                                     * corte e' SHELL_DELEGATED no ponto
+                                     * de disparo (o bloco local abaixo
+                                     * nao roda mais); o shell continua
+                                     * deste indice sem duplicar. */
+                                    shell_push_ev(
+                                        EV_AUTOSTART,
+                                        if AUTOSTART_LOADED { AUTOSTART_IDX } else { 0 },
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    );
                                     dock_force_full = true;
                                     DRV_CHANGED = true;
                                     if SHELL_DOCK_LOGGED == 0 {
@@ -1213,6 +1230,17 @@ pub extern "C" fn _start() -> ! {
                                 launch_app(li);
                             }
                         }
+                    } else if cmd[0] == CMD_LAUNCHED {
+                        /* Fase 4.3: app aberto pelo shell via syscall 47.
+                         * a1 = prefixo do autostart ja' concluido (idx+1):
+                         * avanca o indice do fallback para que um watchdog
+                         * futuro nao relance o que o shell ja' abriu.
+                         * Forca poll imediato e foco da janela mais nova,
+                         * como launch_app faz apos o launch_gui local. */
+                        if cmd[1] > AUTOSTART_IDX {
+                            AUTOSTART_IDX = cmd[1];
+                        }
+                        FOCUS_NEWEST = true;
                     } else if cmd[0] == CMD_TOPBAR_HINT {
                         /* Fase 3+: decisao da topbar (volume/saida de
                          * audio) vem do shell; o compositor executa e
@@ -1383,7 +1411,11 @@ pub extern "C" fn _start() -> ! {
                 AUTOSTART_LOADED = true;
                 AUTOSTART_NEXT = sys_ticks() + 30;
             }
-            if AUTOSTART_IDX < AUTOSTART_N && sys_ticks() >= AUTOSTART_NEXT {
+            // Fase 4.3: o corte e' SHELL_DELEGATED no ponto de disparo.
+            // Delegado -> o shell assume a partir do indice entregue via
+            // EV_AUTOSTART (sem duplicar). Shell nunca delegou -> fallback
+            // do compositor segue como antes.
+            if !SHELL_DELEGATED && AUTOSTART_IDX < AUTOSTART_N && sys_ticks() >= AUTOSTART_NEXT {
                 let entry = AUTOSTART_PATHS[AUTOSTART_IDX as usize];
                 let mut found = false;
                 for i in 0..DYN_N {

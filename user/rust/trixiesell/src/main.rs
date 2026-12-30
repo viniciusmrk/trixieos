@@ -40,6 +40,7 @@ const SC_TICKS: i64 = 18;
 const SC_VFS_READ: i64 = 30;
 const SC_VFS_LIST: i64 = 32;
 const SC_VFS_STAT: i64 = 33;
+const SC_LAUNCH_GUI: i64 = 47;
 const SC_WIN_LIST: i64 = 60;
 const SC_REBOOT: i64 = 40;
 const SC_SHUTDOWN: i64 = 41;
@@ -55,11 +56,13 @@ const CMD_MENU: i32 = 3;      // shell -> comp: a1=0 fecha, 1 abre menu iniciar
 const CMD_TOPBAR_HINT: i32 = 4; // shell -> comp (volume): a1=0 fecha 1 abre menu vol, 2=set(a2=0..100), 3=mudo
 const CMD_WIN_HINT: i32 = 5;  // shell -> comp: a1=tid, a2=1 fecha 2 min 3 max 4 foco
 const CMD_LAUNCH: i32 = 6;    // shell -> comp: a1=indice do app no dock
+const CMD_LAUNCHED: i32 = 7;  // shell -> comp: a1=autostart concluido (idx+1) + re-poll/foco
 const EV_HELLO: i32 = 1;      // compositor -> shell
 const EV_DOCK_CMD: i32 = 9;   // comp -> shell: dock.cfg mudou (varre sob demanda)
 const EV_INPUT: i32 = 11;     // comp -> shell: a1=ty a2=key a3=mx a4=my a5=mb
 const EV_WINS: i32 = 12;      // comp -> shell: a1=nwin, a2=focused_tid
 const EV_TICK: i32 = 13;      // comp -> shell: a1=sys_ticks() (10ms)
+const EV_AUTOSTART: i32 = 14; // comp -> shell: a1=indice ja' lancado pelo fallback
 
 const TOPBAR_H: i32 = 24;
 
@@ -749,6 +752,168 @@ static mut SHELL_NWINS: i32 = 0;
 static mut SHELL_FOCUSED_TID: i32 = 0;
 static mut SHELL_LAST_TICK: i32 = 0;
 
+// ---- Fase 4.3: autostart no shell ----
+// Mesmo arquivo e mesmo formato do parser do TXServer (linha = path,
+// trim de '\r'/espaco no fim, '#' comenta, ate' 16 entradas < 128).
+// Buffers em BSS (stack do processo shell e' desconhecida).
+static mut AUTOSTART_BUF: [u8; 2048] = [0; 2048];
+static mut AUTOSTART_PATHS: [[u8; 128]; 16] = [[0; 128]; 16];
+static mut AUTOSTART_N: i32 = 0;
+static mut AUTOSTART_LOADED: bool = false;
+static mut AUTOSTART_IDX: usize = 0;
+static mut AUTOSTART_NEXT: i64 = 0;
+static mut AUTOSTART_ARMED: bool = false;
+static mut AUTOSTART_DONE: bool = false;
+
+unsafe fn autostart_load() {
+    AUTOSTART_N = 0;
+    let buf = &mut *core::ptr::addr_of_mut!(AUTOSTART_BUF);
+    let n = vfs_read(b"/usuario/trixie/.config/gui/autostart.cfg\0", buf);
+    if n <= 0 {
+        return;
+    }
+    let n = n as usize;
+    buf[n.min(2047)] = 0;
+    let paths = &mut *core::ptr::addr_of_mut!(AUTOSTART_PATHS);
+    let mut i = 0usize;
+    while i < n && AUTOSTART_N < 16 {
+        let ls = i;
+        while i < n && buf[i] != b'\n' {
+            i += 1;
+        }
+        let mut le = i;
+        if i < n {
+            i += 1;
+        }
+        while le > ls && (buf[le - 1] == b'\r' || buf[le - 1] == b' ') {
+            le -= 1;
+        }
+        if le > ls && le - ls < 128 && buf[ls] != b'#' {
+            let d = &mut paths[AUTOSTART_N as usize];
+            d[..le - ls].copy_from_slice(&buf[ls..le]);
+            d[le - ls] = 0;
+            AUTOSTART_N += 1;
+        }
+    }
+}
+
+/// Recebe do TXServer o indice ja' lancado pelo fallback do compositor
+/// (evento EV_AUTOSTART, enviado ao aceitar CMD_DOCK_SET). Carrega o
+/// cfg na primeira vez e arma a execucao escalonada a partir do indice
+/// sem duplicar o que o compositor ja' abriu. O estado persiste entre
+/// restarts da task (estaticos BSS): nao resetar em _start.
+unsafe fn autostart_handoff(idx: i32) {
+    if AUTOSTART_DONE {
+        return;
+    }
+    if !AUTOSTART_LOADED {
+        autostart_load();
+        AUTOSTART_LOADED = true;
+        wlog(b"[trixiesell] autostart: cfg carregado (");
+        wnum(AUTOSTART_N as i64);
+        wlog(b" entradas)\n\0");
+    }
+    let tx = if idx > 0 { idx as usize } else { 0 };
+    if tx > AUTOSTART_IDX {
+        AUTOSTART_IDX = tx;
+    }
+    if AUTOSTART_IDX >= AUTOSTART_N as usize {
+        AUTOSTART_DONE = true;
+        wlog(b"[trixiesell] autostart: fallback txserver ja' lancou ate' idx=");
+        wnum(tx as i64);
+        wlog(b"\n\0");
+        return;
+    }
+    if !AUTOSTART_ARMED {
+        AUTOSTART_ARMED = true;
+        AUTOSTART_NEXT = sc(SC_TICKS, 0, 0, 0, 0, 0, 0) + 30;
+        wlog(b"[trixiesell] autostart: assumido a partir de idx=");
+        wnum(AUTOSTART_IDX as i64);
+        wlog(b"\n\0");
+    }
+}
+
+/// Lanca uma entrada por path via syscall 47 (nao gateada por tid no
+/// kernel). Titulo igual ao autostart antigo do TXServer: se o path
+/// casa com um app do dock usa o titulo do dock; senao basename do path.
+unsafe fn autostart_launch(idx: usize) {
+    let paths = &*core::ptr::addr_of!(AUTOSTART_PATHS);
+    let entry = &paths[idx];
+    let el = slen(entry);
+    let mut title = [0u8; 64];
+    let prev = &*core::ptr::addr_of!(PREV_ENT);
+    let prev_n = PREV_N;
+    let mut dock_match = false;
+    for i in 0..prev_n {
+        let p = &prev[i].path;
+        let pl = slen(p);
+        if pl == el && p[..pl] == entry[..el] {
+            scpy(&mut title, &prev[i].title);
+            dock_match = true;
+            break;
+        }
+    }
+    if !dock_match {
+        let mut start = el;
+        let mut k = el;
+        while k > 0 {
+            if entry[k - 1] == b'/' {
+                start = k;
+                break;
+            }
+            k -= 1;
+        }
+        let mut tl = el - start;
+        if tl > 63 {
+            tl = 63;
+        }
+        for k in 0..tl {
+            title[k] = entry[start + k];
+        }
+        title[tl] = 0;
+    }
+    let rc = sc(
+        SC_LAUNCH_GUI,
+        entry.as_ptr() as i64,
+        title.as_ptr() as i64,
+        0,
+        0,
+        0,
+        0,
+    );
+    if rc == 0 {
+        send_cmd(CMD_LAUNCHED, (idx + 1) as i32, 0);
+        wlog(b"[trixiesell] autostart: app lancado\n\0");
+    } else {
+        wlog(b"[trixiesell] autostart: launch_gui falhou rc=");
+        wnum(rc);
+        wlog(b"\n\0");
+    }
+}
+
+unsafe fn autostart_step(now: i64) {
+    if !AUTOSTART_ARMED || AUTOSTART_DONE {
+        return;
+    }
+    if now < AUTOSTART_NEXT {
+        return;
+    }
+    let idx = AUTOSTART_IDX;
+    if idx >= AUTOSTART_N as usize {
+        AUTOSTART_DONE = true;
+        return;
+    }
+    autostart_launch(idx);
+    AUTOSTART_IDX = idx + 1;
+    if AUTOSTART_IDX >= AUTOSTART_N as usize {
+        AUTOSTART_DONE = true;
+        AUTOSTART_ARMED = false;
+        wlog(b"[trixiesell] autostart: concluido\n\0");
+    } else {
+        AUTOSTART_NEXT = now + 50;
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     unsafe {
@@ -844,12 +1009,19 @@ pub extern "C" fn _start() -> ! {
                         // proprio (o relogio/topbar e o desenho da dock sao geridos pelo compositor).
                         // O EV_TICK e EV_WINS sao coletados aqui como estado complementar/fallback
                         // conforme a especificação da Etapa 4.2.
+                    } else if ev[0] == EV_AUTOSTART {
+                        // Fase 4.3: dock aceito pelo compositor (delegacao
+                        // ativa). ev[1] = indice ja' lancado pelo fallback.
+                        autostart_handoff(ev[1]);
                     }
                 } else {
                     break;
                 }
             }
             let now = sc(SC_TICKS, 0, 0, 0, 0, 0, 0);
+            // Fase 4.3: autostart escalonado (~0,5s entre apps), armado
+            // pelo EV_AUTOSTART apos o dock ser aceito.
+            autostart_step(now);
             // Heartbeat a 2 Hz (ticks em unidades de 10ms: 500ms = 50).
             if now - last_hb_tick >= 50 {
                 sc(SC_SHELL_SEND, CMD_HEARTBEAT as i64, now, 0, 0, 0, 0);
@@ -858,8 +1030,10 @@ pub extern "C" fn _start() -> ! {
             /* Dock SEM polling: varre no startup (acima) e sob demanda
              * via EV_DOCK_CMD (o compositor encaminha o dock_cmd do
              * Configuracoes). Nenhuma varredura periodica consumindo
-             * recursos. Ocioso: 100ms (10 wakes/s, ~nulo). */
-            sc(SC_SLEEP_MS, if drained > 0 { 5 } else { 100 }, 0, 0, 0, 0, 0);
+             * recursos. Ocioso: 100ms (10 wakes/s, ~nulo); durante o
+             * autostart escalonado, 20ms para precisao do intervalo. */
+            let idle_ms = if AUTOSTART_ARMED && !AUTOSTART_DONE { 20 } else { 100 };
+            sc(SC_SLEEP_MS, if drained > 0 { 5 } else { idle_ms }, 0, 0, 0, 0, 0);
         }
     }
 }
