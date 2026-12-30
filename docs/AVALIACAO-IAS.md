@@ -198,13 +198,15 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Sonda sys.h vs kernel (catálogo) | explore (Nvidia / poolside-laguna-xs-2.1) | 6 | 8 | 5 | 10 | **7,1** | Inventário útil com achado real (syscall 92: kernel lê `o` de r12, wrappers passam em r10 — conferido pelo gerente no frame/asm), mas 2 falsos positivos (71/72 têm braço e wrapper com outro nome; 89 está correta a4=r10/a5=r8) e 46 inferido além do texto do header. Sem erros de escrita (somente leitura). |
 
+| Fix syscall 92 lê r10 (não r12) | general (OpenCode Go / GLM-5.3-flash) | 10 | 10 | 10 | 10 | **10,0** | 1 linha: ponteiro de saída do braço 92 passa a ler o campo r10 do SyscallFrame (a4, casamento com push order do syscall_entry e com os dois wrappers); grep confirma sem outro uso de r12 como argumento. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
-| general | OpenCode Go / GLM-5.3-flash | 14 | 9,7 | Média (amostra 14) |
+| general | OpenCode Go / GLM-5.3-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / GLM-5.3-flash | 3 | 9,9 | Média (amostra 3) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
