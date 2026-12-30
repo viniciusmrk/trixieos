@@ -53,6 +53,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | #3/#4-4.3 Autostart no shell + fallback | general (OpenCode Go / deepseek-v4.1-flash) | 8 | 9 | 9 | 10 | **8,9** | Handoff por índice (`EV_AUTOSTART`/`CMD_LAUNCHED`), corte `!SHELL_DELEGATED` no disparo, fallback sem duplicação, gating da syscall 47 conferido. Ressalvas: parser duplicado no shell (~170 linhas, dívida p/ 4.4) e, em config curta, o fallback lança tudo antes do shell subir (5s) — caminho do shell exercita só o restante. Builds limpos. Sem erros. |
 
+| #3/#4-4.4 Limpeza scan_dock morto + doc | general (OpenCode Go / kimi-k3.2-flash) | 10 | 10 | 9 | 10 | **9,8** | Prova grep zero-uso por símbolo (antes/depois) distinguindo homônimos vivos do shell; removeu só o morto do txserver, warnings 29→17 sem novos; doc 7/14/CMD_LOG=8 coerente. Helpers órfãos restantes listados (viraram ticket seguinte), sem expandir escopo. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -69,7 +71,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / deepseek-v4.1-flash | 4 | 9,3 | Média (amostra 4) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
-| general | OpenCode Go / kimi-k3.2-flash | 2 | 9,8 | Média (amostra 2) |
+| general | OpenCode Go / kimi-k3.2-flash | 3 | 9,8 | Média (amostra 3) |
 
 ## Timeouts e desclassificação (monitoramento do gerente)
 
