@@ -69,6 +69,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | PANIC-NT2 Dump+bugcheck de exceção kernel | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Dump serial validado (canônico+presente via walk sem lock) de bytes em RIP + cpu/tid/cr3/rax cru, `at_entry` renomeado, bugcheck 0x100/0x101 com p1=rip p2=cs p3=tid p4=cr3. Sem tabela de dispatch (match) — limitação declarada, sem inventar. Guard não relaxado. Sem erros. |
 
+| P0-A Ponteiros user em syscalls+ELF (expandido) | general (OpenCode Go / GLM-5.3-flash) | 9 | 9 | 9 | 10 | **9,2** | `check/copy_user_cstr` página a página via touch; validação em 1/10/32/42/46/47/60/70/77 e bounds EI_CLASS/DATA/machine/phoff no loader. Limites declarados (string >4095 sem NUL na syscall 1 agora descartada; teto 128 hardcoded na 42). Pendência explícita virou P0-A2 (paths VFS + syscall 2). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -78,7 +80,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 3 | 10,0 | Média (3/3 sem erro) |
 | general | OpenCode Go / muse-ember-1.1 | 3 | 9,9 | Média (3/3 sem erro) |
-| general | OpenCode Go / GLM-5.3-flash | 4 | 9,7 | Média (amostra 4) |
+| general | OpenCode Go / GLM-5.3-flash | 5 | 9,5 | Média (amostra 5) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
