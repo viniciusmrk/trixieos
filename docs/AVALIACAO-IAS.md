@@ -145,6 +145,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Fase1 T1.1/T1.2 hotfixes web | general (OpenCode Go / kimi-k3.2-flash) | 9 | 10 | 9 | 10 | **9,5** | Busca sem NULs (len real do prefixo), // herda https/porta, fragmento fora do request, meta-refresh com delay agendado, show_err por flag explícita nav_error, cadeado só pós-handshake/some em downgrade, POST_MODE eliminado por construção (Option no fetch) e oferta TLS coerente com o SKE. Testes host das funções puras. Sem erros. |
 
+| Engine JS timers/eventos/cookie/Date | general (OpenCode Go / GLM-5.3-flash) | 9 | 10 | 9 | 10 | **9,5** | Timers com fila/deadlines/args/clear, handlers addEventListener/onclick com dispatch, cookie jar no engine, Date via now_ms do host; snapshot de corpo de callback corrige o overwrite de src entre scripts; testes host em 14 grupos. API aditiva compatível. Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -154,7 +156,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 |---|---|---:|---:|---|
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
-| general | OpenCode Go / GLM-5.3-flash | 8 | 9,7 | Média (amostra 8) |
+| general | OpenCode Go / GLM-5.3-flash | 9 | 9,7 | Média (amostra 9) |
 | explore | OpenCode Go / GLM-5.3-flash | 3 | 9,9 | Média (amostra 3) |
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
