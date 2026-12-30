@@ -105,6 +105,39 @@ pub extern "C" fn elf_load_user(
             heap::kfree(buf);
             return -1;
         }
+        // Arquitetura alvo fixa: ELF64 (EI_CLASS=2), little-endian
+        // (EI_DATA=1), EM_X86_64 (62). Sem isso o loader interpretaria
+        // phdrs de outra arquitetura como x86_64.
+        if (*eh).e_ident[4] != 2 || (*eh).e_ident[5] != 1 || (*eh).e_machine != 62 {
+            serial::swrite(b"[KLOG] elf: EI_CLASS/EI_DATA/e_machine nao suportado\n\0".as_ptr());
+            heap::kfree(buf);
+            return -1;
+        }
+        // Tabela de phdrs deve existir e caber inteira no arquivo: sem esses
+        // limites o loop abaixo leria fora do buffer (OOB em ring0).
+        if (*eh).e_phnum == 0 {
+            serial::swrite(b"[KLOG] elf: e_phnum == 0\n\0".as_ptr());
+            heap::kfree(buf);
+            return -1;
+        }
+        if (*eh).e_phoff < 64 {
+            serial::swrite(b"[KLOG] elf: e_phoff < tamanho do Ehdr\n\0".as_ptr());
+            heap::kfree(buf);
+            return -1;
+        }
+        let phoff_end = match ((*eh).e_phoff as u64).checked_add((*eh).e_phnum as u64 * 56u64) {
+            Some(v) => v,
+            None => {
+                serial::swrite(b"[KLOG] elf: overflow e_phoff+e_phnum*56\n\0".as_ptr());
+                heap::kfree(buf);
+                return -1;
+            }
+        };
+        if phoff_end > st.size as u64 {
+            serial::swrite(b"[KLOG] elf: tabela de phdrs fora do arquivo\n\0".as_ptr());
+            heap::kfree(buf);
+            return -1;
+        }
         let entry = (*eh).e_entry;
         if entry == 0 || entry < 0x1000 {
             serial::swrite(b"[KLOG] elf: entry invalido\n\0".as_ptr());

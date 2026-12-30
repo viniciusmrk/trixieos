@@ -368,6 +368,63 @@ fn touch_user_range(addr: u64, len: u64) -> bool {
     true
 }
 
+/// Comprimento de uma C-string de usuário, validada página a página via
+/// touch_user_range ANTES de ler qualquer byte da página: nunca lê memória
+/// não mapeada / sem FLAG_USER, e nunca passa do NUL. Retorna o comprimento
+/// (sem o NUL) ou -1 se o ponteiro é inválido (não-USER, kernel/high) ou a
+/// string não tem NUL dentro de `max` bytes. `max` limita a busca (proteção
+/// contra strings sem terminador).
+fn check_user_cstr(src: *const u8, max: usize) -> isize {
+    if src.is_null() {
+        return -1;
+    }
+    // Guarda-chuva anti-wraparound: endereços >= limite canônico de user
+    // nunca são strings de usuário válidas (touch_user_range rejeitaria).
+    if (src as u64) >= 0x0000_8000_0000_0000 {
+        return -1;
+    }
+    let mut n = 0usize;
+    while n < max {
+        let addr = src as u64 + n as u64;
+        // valida só até o fim da página corrente (a string pode terminar na
+        // borda de página com a página seguinte não mapeada)
+        let page_end = (addr | 0xFFF) + 1;
+        let mut chunk = (page_end - addr) as usize;
+        if chunk > max - n {
+            chunk = max - n;
+        }
+        if !touch_user_range(addr, chunk as u64) {
+            return -1;
+        }
+        // faixa já validada como USER: leitura segura
+        for k in 0..chunk {
+            if unsafe { src.add(n + k).read() } == 0 {
+                return (n + k) as isize;
+            }
+        }
+        n += chunk;
+    }
+    -1
+}
+
+/// Copia uma C-string de usuário para `dst` (buffer de kernel) com validação
+/// página a página (check_user_cstr). Escreve NUL em dst[len]. Retorna o
+/// comprimento copiado (sem NUL) ou -1 sem tocar memória inválida. String
+/// sem NUL dentro de dst.len()-1 bytes = erro.
+fn copy_user_cstr(dst: &mut [u8], src: *const u8) -> isize {
+    if dst.is_empty() {
+        return -1;
+    }
+    let len = check_user_cstr(src, dst.len() - 1);
+    if len < 0 {
+        return -1;
+    }
+    // [src, src+len] já validado byte a byte por check_user_cstr
+    unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), len as usize) };
+    dst[len as usize] = 0;
+    len
+}
+
 #[no_mangle]
 pub extern "C" fn syscall_set_gfx_server_tid(tid: i32) {
     GFX_SERVER_TID.store(tid, Ordering::Relaxed);
@@ -1083,7 +1140,23 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             }
             1 => {
                 if (*f).rdi != 0 {
-                    serial::swrite((*f).rdi as *const u8);
+                    let s = (*f).rdi as *const u8;
+                    if sched::sched_current_cr3() == 0 {
+                        // Chamador ring0 (tarefa de kernel, sem CR3 de user):
+                        // caminho confiável, inalterado.
+                        serial::swrite(s);
+                    } else {
+                        // ring3: valida a string página a página (USER + NUL
+                        // dentro de 4KB) ANTES do swrite — o strlen interno do
+                        // swrite não pode mais correr sobre ponteiro hostil.
+                        if check_user_cstr(s, 4096) < 0 {
+                            return u64::MAX;
+                        }
+                        // Toda a faixa até o NUL foi validada como USER e o
+                        // chamador está bloqueado na syscall: swrite lê só
+                        // bytes validados, no mesmo CR3.
+                        serial::swrite(s);
+                    }
                 }
                 0
             }
@@ -1103,6 +1176,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 let o = (*f).rdi as *mut FbInfoOut;
                 let wn = win_current();
                 if !o.is_null() {
+                    // escreve 16B (FbInfoOut) em ponteiro de user: valida antes
+                    if !touch_user_range(o as u64, core::mem::size_of::<FbInfoOut>() as u64) {
+                        return u64::MAX;
+                    }
                     if !wn.is_null() {
                         (*o).w = (*wn).w as u32;
                         (*o).h = (*wn).h as u32;
@@ -1551,14 +1628,30 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 ext2::vfs_write((*f).rdi as *const u8, (*f).rsi as *const u8, (*f).rdx as usize) as i64 as u64
             }
             32 => {
-                if (*f).rdi == 0 || (*f).rsi == 0 {
+                let path = (*f).rdi as *const u8;
+                let out = (*f).rsi as *mut ext2::VfsNode;
+                let max = (*f).rdx as i32;
+                if path.is_null() || out.is_null() {
                     return u64::MAX;
                 }
-                ext2::vfs_list(
-                    (*f).rdi as *const u8,
-                    (*f).rsi as *mut ext2::VfsNode,
-                    (*f).rdx as i32,
-                ) as i64 as u64
+                // path de user: valida (USER + NUL <= 127) e copia p/ kernel
+                let mut pbuf = [0u8; 128];
+                if copy_user_cstr(&mut pbuf, path) < 0 {
+                    return u64::MAX;
+                }
+                // vfs_list escreve até min(max, entradas do dir) nós de 76B.
+                // Teto de 4096 nós limita a faixa validada (nenhum caller real
+                // passa mais que ~96) e evita touch de faixa absurda.
+                let max_c = if max > 4096 { 4096 } else if max < 0 { 0 } else { max };
+                if max_c > 0
+                    && !touch_user_range(
+                        out as u64,
+                        max_c as u64 * core::mem::size_of::<ext2::VfsNode>() as u64,
+                    )
+                {
+                    return u64::MAX;
+                }
+                ext2::vfs_list(pbuf.as_ptr(), out, max_c) as i64 as u64
             }
             33 => {
                 let mut st = ext2::VfsStat {
@@ -1633,6 +1726,15 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if out.is_null() || max <= 0 {
                     0
                 } else {
+                    // sched_list escreve no máximo min(max, MAX_TASKS) entradas
+                    // (loop interno itera TASKS[0..128]); valida só esse teto.
+                    let n = if max as usize > 128 { 128usize } else { max as usize };
+                    if !touch_user_range(
+                        out as u64,
+                        n as u64 * core::mem::size_of::<sched::SchedTaskInfo>() as u64,
+                    ) {
+                        return u64::MAX;
+                    }
                     sched::sched_list(out, max) as u64
                 }
             }
@@ -1654,23 +1756,43 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
             46 => {
                 let p = (*f).rdi as *const u8;
                 let av = (*f).rsi as *const *const u8;
+                if p.is_null() {
+                    return u64::MAX;
+                }
+                // path: valida (USER + NUL <= 127) e copia para buffer de
+                // kernel; o exec inteiro passa a usar o buffer, nunca o
+                // ponteiro cru.
+                let mut pbuf = [0u8; 128];
+                if copy_user_cstr(&mut pbuf, p) < 0 {
+                    return u64::MAX;
+                }
                 let mut kav = [core::ptr::null::<u8>(); 17];
+                // Buffers de kernel para as strings de argv (2KB, kstack de
+                // 64KB): cada slot do vetor e cada string são validados ANTES
+                // de qualquer leitura. Declarado no escopo do braço: os
+                // ponteiros em kav são consumidos no proc_exec abaixo.
+                let mut abuf = [[0u8; 128]; 16];
                 let mut ac = 0usize;
                 if !av.is_null() {
                     while ac < 16 {
+                        // valida o slot de 8 bytes do vetor argv antes de ler
+                        if !touch_user_range(av.add(ac) as u64, 8) {
+                            return u64::MAX;
+                        }
                         let a = av.add(ac).read();
                         if a.is_null() {
                             break;
                         }
-                        kav[ac] = a;
+                        // valida e copia argv[i] (USER + NUL <= 127)
+                        if copy_user_cstr(&mut abuf[ac], a) < 0 {
+                            return u64::MAX;
+                        }
+                        kav[ac] = abuf[ac].as_ptr();
                         ac += 1;
                     }
                 }
                 kav[ac] = core::ptr::null();
-                if p.is_null() {
-                    return u64::MAX;
-                }
-                proc_exec(p, if ac != 0 { kav.as_ptr() } else { core::ptr::null() }) as i64 as u64
+                proc_exec(pbuf.as_ptr(), if ac != 0 { kav.as_ptr() } else { core::ptr::null() }) as i64 as u64
             }
             47 => {
                 let p = (*f).rdi as *const u8;
@@ -1678,19 +1800,37 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if p.is_null() {
                     return u64::MAX;
                 }
+                // path: valida (USER + NUL <= 127) e copia; falha = erro da
+                // syscall, sem tocar memória inválida.
                 let mut pbuf = [0u8; 128];
-                {
-                    let mut pi = 0usize;
-                    while pi < 127 && p.add(pi).read() != 0 {
-                        pbuf[pi] = p.add(pi).read();
-                        pi += 1;
-                    }
-                    pbuf[pi] = 0;
+                if copy_user_cstr(&mut pbuf, p) < 0 {
+                    return u64::MAX;
                 }
                 let mut tbuf = [0u8; 48];
-                if !title.is_null() && title.read() != 0 {
-                    kstring::strncpy(tbuf.as_mut_ptr(), title, 47);
-                    tbuf[47] = 0;
+                if !title.is_null() {
+                    let tn = copy_user_cstr(&mut tbuf, title);
+                    if tn < 0 {
+                        // Sem NUL em 47 bytes (título longo): valida só os 47
+                        // bytes que strncpy leria e trunca (semântica original).
+                        if !touch_user_range(title as u64, 47) {
+                            return u64::MAX;
+                        }
+                        kstring::strncpy(tbuf.as_mut_ptr(), title, 47);
+                        tbuf[47] = 0;
+                    } else if tn == 0 {
+                        // título vazio: basename do path (comportamento original)
+                        let mut bn = pbuf.as_ptr();
+                        let mut q = pbuf.as_ptr();
+                        while *q != 0 {
+                            if *q == b'/' {
+                                bn = q.add(1);
+                            }
+                            q = q.add(1);
+                        }
+                        kstring::strncpy(tbuf.as_mut_ptr(), bn, 47);
+                        tbuf[47] = 0;
+                    }
+                    // tn > 0: título válido já copiado em tbuf
                 } else {
                     let mut bn = pbuf.as_ptr();
                     let mut q = pbuf.as_ptr();
@@ -1798,6 +1938,15 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 let max = (*f).rsi as i32;
                 if out.is_null() || max <= 0 {
                     return 0;
+                }
+                // escreve até min(max, MAX_APP_WINS) entradas de WinInfo: valida
+                // o array de user antes do primeiro store
+                let cap = if max as usize > MAX_APP_WINS { MAX_APP_WINS } else { max as usize };
+                if !touch_user_range(
+                    out as u64,
+                    cap as u64 * core::mem::size_of::<WinInfo>() as u64,
+                ) {
+                    return u64::MAX;
                 }
                 let mut n = 0usize;
                 for i in 0..MAX_APP_WINS {
@@ -2004,6 +2153,10 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 if o.is_null() {
                     return u64::MAX;
                 }
+                // escreve a struct inteira em ponteiro de user: valida antes
+                if !touch_user_range(o as u64, core::mem::size_of::<CpuStats>() as u64) {
+                    return u64::MAX;
+                }
                 let n = sched::sched_cpu_count();
                 (*o).ncpus = n;
                 (*o).pad = 0;
@@ -2036,6 +2189,18 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                 let o = (*f).rdi as *mut BlkInfo;
                 let max = (*f).rsi as i32;
                 if o.is_null() || max <= 0 {
+                    return u64::MAX;
+                }
+                // escreve até min(max, blk_count()) entradas de BlkInfo: valida
+                // o array de user antes do primeiro memset
+                let cnt = {
+                    let n = blk::blk_count();
+                    let n = if n < 0 { 0usize } else { n as usize };
+                    if max as usize > n { n } else { max as usize }
+                };
+                if cnt > 0
+                    && !touch_user_range(o as u64, cnt as u64 * core::mem::size_of::<BlkInfo>() as u64)
+                {
                     return u64::MAX;
                 }
                 let mut k = 0usize;
