@@ -28,6 +28,8 @@ vale como certeza até ≥3 entregas do mesmo agente/modelo.
 
 | Plano fase 4 TrixieSell (#3/#4-prep) | explore (Google / gemini-3.5-flash-lite) | 7 | 9 | 7 | 10 | **8,1** | Etapas 4.1–4.4 ordenadas com riscos e divergências doc×código corretas, mas plano genérico: payload/throttle de EV_WINS/EV_TICK e fonte de ticks não fechados no código (a implementação terá de especificá-los). Sem erros (somente leitura). |
 
+| #3/#4-4.1 Emissão EV_WINS/EV_TICK | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Diff mínimo (21 linhas, só txserver), gate/throttle espelhados do código existente (`SHELL_DELEGATED`, ~1Hz), fontes reais (sys_win_list/focused_tid/sys_ticks). Incertezas bem declaradas (gate pós-DOCK_SET, unidade do tick vs relógio de parede, lag de 1 iteração). Sem erros. |
+
 Erros de processo (não são do agente): QEMU do gerente em paralelo com o
 de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
@@ -41,6 +43,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 — terminal (#13) em andamento | — | Sem nota até a 1ª entrega |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 1 | 9,2 | Baixa (amostra 1) |
+| general | OpenCode Go / deepseek-v4.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | general | Nvidia / qwen4-35b-a3b | 0 — spec UHCI (E0) em andamento | — | Sem nota até a 1ª entrega |
 
 ## Guia de delegação (derivado das notas)
