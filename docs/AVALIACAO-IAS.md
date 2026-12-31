@@ -341,12 +341,14 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Stacks 512KiB (mk_txe default + ELF legado) | general (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Diff mínimo nos 3 pontos (default 524288 verificado por --verify-elf, ELF 128 páginas, comentário do sched) com trace de coerência do grow nos 3 endereços provando guarda íntegra e heap/BSS inalterados; custo eager declarado (+256KiB/app). Sem erros. |
 
+| Dieta de stack do Web (Layout no heap) | general (OpenCode Go / beam-contributor) | 9 | 10 | 9 | 10 | **9,5** | Maior ofensor confirmado: struct Layout local de ~78KiB (siblings_buf 24×16 ElemInfo) + older_siblings ~3KiB + line_y 2KiB movidos p/ heap (Box via alloc_zeroed com init campo a campo conferido, Vec nos outros dois); caminho navigate→relayout→draw fica ≪256KiB. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / beam-contributor | 4 | 9,5 | Média (amostra 4) — gratuito segundo o usuário; pool preferencial |
-| general | OpenCode Go / beam-contributor | 3 | 9,8 | Média (amostra 3) — fixes pontuais; gratuito segundo o usuário |
+| general | OpenCode Go / beam-contributor | 4 | 9,8 | Média (amostra 4) — fixes pontuais; gratuito segundo o usuário |
 | explore | OpenCode Go / iceman-contributor-free | 3 | 9,7 | Média (amostra 3) — gratuito segundo o usuário; pool preferencial |
 | explore | OpenCode / crux-alpha-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; free no provider, respondeu sem erro |
 | general | OpenCode / crux-alpha-free | 1 | 9,5 | Baixa (amostra 1) — 1ª implementação (flex); free no provider |
