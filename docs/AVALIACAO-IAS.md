@@ -312,11 +312,13 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Mapa host do fetch F3 (divisão Promise) | explore (OpenCode Go / iceman-contributor-free) | 9 | 9 | 10 | 10 | **9,5** | Transporte reutilizável mapeado (http_fetch_into síncrono com redirect molde fetch_script_src, resolvedor parse_url existente), ponto de dreno correto no poll_timers do app_main com o mesmo pós-processamento de dispatch, e fetch_start/resolve/reject confirmados inexistentes no engine. Riscos de bloqueio/reentrância nomeados. Sem erros. |
 
+| Checklist K2 freelists (divisão kernel) | explore (OpenCode Go / beam-contributor) | 9 | 10 | 9 | 10 | **9,5** | Mapeou as estruturas vivas não-rastreadas que o rebuild antigo corrompia (multiboot/módulos, ACPI, framebuffer, initramfs, heap inicial, DMA_BOUNCE, cache blk), o ponto seguro de religar (pós-reservas/marcações, nunca durante alloc) e invariantes por função, com marcos de log exatos conferidos (buddy+bitmap:582, DOUBLE FREE:655, OWNER ERR:681) e critério de rollback de 1 boot. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
-| explore | OpenCode Go / beam-contributor | 2 | 9,8 | Média (amostra 2) — gratuito segundo o usuário; pool preferencial |
+| explore | OpenCode Go / beam-contributor | 3 | 9,7 | Média (amostra 3) — gratuito segundo o usuário; pool preferencial |
 | general | OpenCode Go / beam-contributor | 1 | 10,0 | Baixa (amostra 1) — fix pontual; gratuito segundo o usuário |
 | explore | OpenCode Go / iceman-contributor-free | 2 | 9,8 | Média (amostra 2) — gratuito segundo o usuário; pool preferencial |
 | explore | OpenCode / crux-alpha-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; free no provider, respondeu sem erro |
