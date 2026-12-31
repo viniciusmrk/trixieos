@@ -319,6 +319,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Proposta de design Configurações (teste) | explore (Google / gemini-flash-lite-latest) | 6 | 7 | 5 | 10 | **7,0** | Estrutura (sidebar+cards, tabs) e gaps reais certos (respiro entre cartões, sem scroll, COL_DIM baixo contraste), mas paleta inventada de referência externa em vez das constantes do arquivo (BG/CARD/ACCENT todos errados) e item já existente vendido como novo (raio 8 já usado em :968). V2 cobrada com valores reais. Sem erros de escrita. |
 
+| Proposta design Configurações v2 (teste) | explore (Google / gemini-flash-lite-latest) | 6 | 6 | 7 | 10 | **7,3** | Constantes agora corretas (COL_TEXT2 0xC8C8C8 confere), mas a "fatia 1" só reafirma o que já existe (fundo COL_BG em :1652, raio 8) e perde o scroll que já existe nas abas 1/2/4/5 — nenhum diff de espaçamento provado. Design NÃO provado; único item real (contraste de cabeçalhos) delegado ao Beam. Sem erros de escrita. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -341,7 +343,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Nvidia / nemotron-3-ultra-550b | 7 | 9,1 | Média (amostra 7) — TF-JS/TF-HTML ativa; grátis na prática |
 | general | Nvidia / nemotron-3-ultra-550b | 9 | 9,0 | Média (amostra 9) — implementações web; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
-| explore | Google / gemini-flash-lite-latest | 8 | 8,7 | Média (amostra 8) — TF-JS/TF-HTML ativa; grátis na prática |
+| explore | Google / gemini-flash-lite-latest | 9 | 8,5 | Média (amostra 9) — TF-JS/TF-HTML ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Nvidia / nemotron-3-nano-omni-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemma-4-26b-a4b-it | 1 | 9,8 | Baixa (amostra 1) — sonda mínima; grátis na prática |
