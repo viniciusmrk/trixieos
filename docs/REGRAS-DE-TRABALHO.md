@@ -51,6 +51,12 @@ este registro é a fonte dele daqui para frente.
   HW), commita pequeno/temático com diagnóstico no corpo e faz push.
 - **Permanente:** todo estado relevante (decisões, fluxo, layout de
   imagem) fica registrado neste repo — não só na conversa/sessão.
+- **Tarefas grandes divididas (decisão do usuário):** tarefa grande
+  nunca vai para uma IA só. O gerente reparte em fatias paralelas
+  no pool gratuito (auditorias/specs/checklists somente-leitura em
+  2–4 agentes ao mesmo tempo) com **um único escritor por arquivo**
+  por fase; implementação em etapas com gate do gerente (conferir
+  diff+build, boot quando kernel) antes de liberar a próxima fatia.
 - **Servidor preferido (decisão do usuário):** delegar primeiro para
   **IAs gratuitas na prática** — as que respondem sem erro de
   saldo/token e fora do limite do OpenCode Go (o catálogo não publica
