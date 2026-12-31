@@ -260,6 +260,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Visual: placeholder de imagem quebrada | general (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 9 | 10 | **9,5** | Mapeou os pontos de falha (HTTP≠200, decode, formato) e o draw que pulava; agora a falha desenha caixa com borda e alt truncado (32B no ImgRef, +132B de BSS) reusando fx_fill/fx_text_scaled, sucesso inalterado. Sem erros. |
 
+| Harness+baseline fase 1 TF-JS (parcial) | general (Nvidia / qwen4-35b-a3b) | 9 | 7 | 10 | 10 | **9,0** | Respondeu à cobrança com harness host funcionando e baseline real de 29 casos salvo (prova os buracos: 1.5→1, 1e3→1, parseFloat undefined, 1==1.5 true, script 91KB truncado), Js=539248B; formatter/fsqrt desenhados e verificados no papel antes de tocar o arquivo. Implementação autorizada na sequência. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -296,7 +298,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Google / gemini-3.8-flash | 0 (timeout ×2) | — | Desclassificado: sonda NetInfo sem resposta após cobrança + ultimato; sessão finalizada pelo gerente às 20:18. |
 | general | Nvidia / z-ai-glm-5.3-flash | 0 (timeout ×2) | — | Desclassificado: fix do terminal sem resposta após cobrança + ultimato; sessão finalizada às 20:18, ticket reatribuído ao DeepSeek. |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
-| general | Nvidia / qwen4-35b-a3b | 4 | 9,5 | Média (amostra 4) |
+| general | Nvidia / qwen4-35b-a3b | 5 | 9,4 | Média (amostra 5) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
