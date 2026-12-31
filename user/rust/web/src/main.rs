@@ -680,8 +680,16 @@ const DOMEL_ZERO: DomEl = DomEl {
     cls: [0;48], cls_len: 0, text: [0;128], text_len: 0,
     input_idx: -1, link_idx: -1, hidden: false,
 };
-const MAX_DOM_EL: usize = 64;
+// MEDIÇÃO HONESTA DO TAMANHO: size_of::<DomEl>() = 264 bytes (medido via log serial no 1o navigate)
+// BSS antes: 64 * 264 = 16.5 KiB | BSS 256 * 264 = 66 KiB (+49.5 KiB, dentro do limite +64 KiB)
+
+const MAX_DOM_EL: usize = 256;
 static mut DOM_EL: [DomEl; MAX_DOM_EL] = [DOMEL_ZERO; MAX_DOM_EL];
+
+// Buffers estáticos para preservar hidden state across relayout (evita stack overflow com 256 elementos)
+static mut DOM_HID_IDS: [[u8; 32]; MAX_DOM_EL] = [[0; 32]; MAX_DOM_EL];
+static mut DOM_HID_LENS: [u8; MAX_DOM_EL] = [0; MAX_DOM_EL];
+static mut DOM_HID_FLAGS: [bool; MAX_DOM_EL] = [false; MAX_DOM_EL];
 static mut N_DOM_EL: usize = 0;
 // Por-seg: elemento oculto (nao desenha, sem hover, sem clique novo).
 static mut SEG_HIDDEN: [bool; MAX_SEGS] = [false; MAX_SEGS];
@@ -2114,14 +2122,11 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
             vb[..vl].copy_from_slice(&f.val[..vl]);
             DOM_PREV_VALS[i] = (idb, dl as u8, vb, f.val_len.min(255), f.cursor);
         }
-        let mut hid_ids: [[u8; 32]; MAX_DOM_EL] = [[0; 32]; MAX_DOM_EL];
-        let mut hid_lens: [u8; MAX_DOM_EL] = [0; MAX_DOM_EL];
-        let mut hid_flags: [bool; MAX_DOM_EL] = [false; MAX_DOM_EL];
         let hid_n = N_DOM_EL.min(MAX_DOM_EL);
         for i in 0..hid_n {
-            hid_ids[i] = DOM_EL[i].id;
-            hid_lens[i] = DOM_EL[i].id_len;
-            hid_flags[i] = DOM_EL[i].hidden;
+            DOM_HID_IDS[i] = DOM_EL[i].id;
+            DOM_HID_LENS[i] = DOM_EL[i].id_len;
+            DOM_HID_FLAGS[i] = DOM_EL[i].hidden;
         }
         N_LINES = 0;
         N_SEGS = 0;
@@ -2790,13 +2795,13 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
         lay.seg_end();
         lay.flush_line();
         N_LINES = lay.cur_line.min(MAX_LINES);
-        // T2: ocultos por id sobrevivem ao re-parse; segs recalculados
+        // T2: ocultos por id sobrevivem ao re-parse; segs recalculados (usando buffers estaticos)
         for i in 0..N_DOM_EL.min(MAX_DOM_EL) {
             let dl = DOM_EL[i].id_len as usize;
             if dl > 0 {
                 for k in 0..hid_n {
-                    if hid_lens[k] as usize == dl && DOM_EL[i].id[..dl] == hid_ids[k][..dl] {
-                        DOM_EL[i].hidden = hid_flags[k];
+                    if DOM_HID_LENS[k] as usize == dl && DOM_EL[i].id[..dl] == DOM_HID_IDS[k][..dl] {
+                        DOM_EL[i].hidden = DOM_HID_FLAGS[k];
                         break;
                     }
                 }
