@@ -300,11 +300,14 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Auditoria stacks dos apps .txe | explore (OpenCode Go / beam-contributor) | 9 | 10 | 9 | 10 | **9,5** | Todos os 12 .txe com stack 64KiB e o suspeito certo provado: collect_entries recursiva do Arquivos com [VfsNode;96]≈7,3KiB/frame × até 9 frames ≈65,7KiB > stack (conferido: VfsNode 76B, depth≤8); Editor (~46KiB) e Terminal (~38KiB) logo atrás. Veredito correto: guarda só transforma overflow em fault — a cura é heap/iterativo. Sem erros. |
 
+| Fix stack do Arquivos (nodes no heap) | general (OpenCode Go / beam-contributor) | 10 | 10 | 10 | 10 | **10,0** | 1 linha: [VfsNode;96] sai da stack p/ Vec no heap por frame de recursão (frame de ~7,3KiB vira ~24B de metadados); semântica, limites e ordem idênticos. Build reverificado pelo gerente. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / beam-contributor | 2 | 9,8 | Média (amostra 2) — gratuito segundo o usuário; pool preferencial |
+| general | OpenCode Go / beam-contributor | 1 | 10,0 | Baixa (amostra 1) — fix pontual; gratuito segundo o usuário |
 | explore | OpenCode Go / iceman-contributor-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; gratuito segundo o usuário, respondeu sem erro |
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
