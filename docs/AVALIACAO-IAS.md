@@ -246,6 +246,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Especificação Promise+fetch (TF-JS) | explore (Nvidia / nemotron-3-ultra-550b) | 8 | 10 | 7 | 10 | **8,8** | Desenho coerente (tabela JsPromise, microtasks drenadas em run/poll_timers/dispatch_event, contrato fetch_start/resolve_fetch, fatias F1–F4 com testes), mas subestimou o custo: Val tem ~264B (não 4B) ⇒ Promise+microtasks ≈150KB de heap/sessão, não ~2KB; e o "engine para e devolve controle" do fetch síncrono precisa virar fila de pendentes drenada pelo host. Sem erros de escrita. |
 
+| Instrumentação DIAG-PML4 (origem da corrupção) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | 45 inserções só de logs nos pontos exatos (new/exec_after_elf/release/reap_task/tick_defer/reap_zombies/win_list dead) + análise honesta sem boot: dois vetores nomeados com linha — release sem validar entradas e PMM que detecta double-free mas coalesce mesmo assim (pmm.rs:476); roteiro de boot com separador das classes. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -257,7 +259,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 19 | 9,4 | Média (amostra 19) |
+| general | OpenCode Go / deepseek-v4.1-flash | 20 | 9,4 | Média (amostra 20) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
