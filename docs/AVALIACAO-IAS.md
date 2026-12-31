@@ -241,6 +241,9 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Especificação sintaxe P0 arrow/??/?. (TF-JS) | explore (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 8 | 10 | **9,3** | Tracejou o consumo atual dos três no parser (assign:686-725 perde o `=>`, guarda de `??` em :756 descarta o RHS, postfix lê prop vazia no `?.`) com intervenções mínimas plausíveis; errou a ordem do `?.` (propôs tratar `.?`; o correto é peek `?`+`.` antes do ponto — corrigido pelo gerente no ticket da implementação). Sem erros de escrita. |
 
+| Fix anti-freeze loop de exceção (vmm+idt) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | phys validado antes de cada deref nos walks de vmm_virt_is_user_in/to_phys_in (teto pmm_total_memory, já existente) e guarda de reentrância EXC_DIAG_BUSY nos 3 dumps, sem tocar classificação/formato; builds limpos declarados. Não corrige a origem (PML4 corrompida) — ticket seguinte de instrumentação delegado. Sem erros. |
+| Especificação classes+destructuring (TF-JS) | explore (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 8 | 10 | **9,3** | Tracejou classe virando object literal e `this` descartado (assign:730), param pattern "funcionando por acidente" em parse_func_params, e desenhou herança-por-cópia com `this` temporário em call_func (limites declarados); spec de exemplo tem stub de chave-string inconsistente com o texto. Sem erros de escrita. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -252,11 +255,11 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 18 | 9,4 | Média (amostra 18) |
+| general | OpenCode Go / deepseek-v4.1-flash | 19 | 9,4 | Média (amostra 19) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
-| explore | Nvidia / nemotron-3-ultra-550b | 3 | 9,5 | Média (amostra 3) — TF-JS ativa; grátis na prática |
+| explore | Nvidia / nemotron-3-ultra-550b | 4 | 9,5 | Média (amostra 4) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 4 | 9,2 | Média (amostra 4) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
