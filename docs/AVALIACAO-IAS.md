@@ -274,6 +274,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Tabelas em grade básica (TF-HTML) | general (Nvidia / nemotron-3-ultra-550b) | 8 | 9 | 8 | 10 | **8,8** | 1ª rodada declarou bloqueio provado (errado: o loop tem html+i p/ pré-scan de contagem — corrigido pelo gerente); rodada 2 implementou count_table_cols (profundidade de aninhamento, teto 32KiB, fallback tab-24, aninhada reusa largura do pai) com alvos por coluna. Conta células pelos fechamentos (omissão de </td> subconta) — limitação aceita. Sem erros persistentes. |
 
+| PMM free-lists por ordem (etapa 1 memory manager) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Listas por ordem 0..10 (88B de cabeças, next no offset 0 da página livre) sobre o bitmap como fonte da verdade: alloc com split empurrando buddies, free com coalesce real removendo o buddy da lista, divergência cai p/ rebuild, double-free parcial fora das listas; semântica/API preservadas, sem log em caminho quente. Boot de validação pendente (imagem completa espera a fase 1 do JS compilar). Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -285,7 +287,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 22 | 9,4 | Média (amostra 22) |
+| general | OpenCode Go / deepseek-v4.1-flash | 23 | 9,4 | Média (amostra 23) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
