@@ -665,6 +665,36 @@ static mut INPUTS: [InputField; MAX_INPUTS] = [INPUT_ZERO; MAX_INPUTS];
 static mut N_INPUTS: usize = 0;
 static mut FOCUSED_INPUT: i32 = -1;
 
+/// Select (dropdown) field — reusa infraestrutura de INPUTS para valor/submissão,
+/// mas adiciona array de opções e índice selecionado.
+#[derive(Clone, Copy)]
+struct SelectField {
+    name: [u8; 48],
+    name_len: u16,
+    dom_id: [u8; 32],
+    dom_id_len: u8,
+    // Opções: valor + texto
+    opt_vals: [[u8; 48]; 8],
+    opt_val_lens: [u8; 8],
+    opt_texts: [[u8; 64]; 8],
+    opt_text_lens: [u8; 8],
+    opt_count: u8,
+    selected: u8, // índice da opção selecionada
+    form_idx: i32,
+    method_post: bool,
+}
+const SEL_ZERO: SelectField = SelectField {
+    name: [0; 48], name_len: 0, dom_id: [0; 32], dom_id_len: 0,
+    opt_vals: [[0; 48]; 8], opt_val_lens: [0; 8],
+    opt_texts: [[0; 64]; 8], opt_text_lens: [0; 8],
+    opt_count: 0, selected: 0,
+    form_idx: -1, method_post: false,
+};
+const MAX_SELECTS: usize = 4;
+const SELECT_BASE: i32 = 1000;
+static mut SELECTS: [SelectField; MAX_SELECTS] = [SEL_ZERO; MAX_SELECTS];
+static mut N_SELECTS: usize = 0;
+
 // DOM minimo real (T2): registro construido durante o layout (mesma passada
 // que preenche LINKS/INPUTS), com snapshot minimo por elemento: tag, 1a
 // classe, texto visivel (label/valor/link) e referencia ao InputField quando
@@ -702,6 +732,11 @@ static mut DOM_HID_IDS: [[u8; 32]; MAX_DOM_EL] = [[0; 32]; MAX_DOM_EL];
 static mut DOM_HID_LENS: [u8; MAX_DOM_EL] = [0; MAX_DOM_EL];
 static mut DOM_HID_FLAGS: [bool; MAX_DOM_EL] = [false; MAX_DOM_EL];
 static mut N_DOM_EL: usize = 0;
+
+// SELECT snapshot para persistir selected entre relayouts (por dom_id)
+static mut SEL_HID_IDS: [[u8; 32]; MAX_SELECTS] = [[0; 32]; MAX_SELECTS];
+static mut SEL_HID_LENS: [u8; MAX_SELECTS] = [0; MAX_SELECTS];
+static mut SEL_HID_SELECTED: [u8; MAX_SELECTS] = [0; MAX_SELECTS];
 // Por-seg: elemento oculto (nao desenha, sem hover, sem clique novo).
 static mut SEG_HIDDEN: [bool; MAX_SEGS] = [false; MAX_SEGS];
 // Escritas do script aplicadas pelo host pedem redraw (have_sig=false).
@@ -2457,6 +2492,105 @@ fn count_table_cols(html: &[u8], start_i: usize) -> (usize, usize) {
     // EOF ou limite atingido sem fechar: fallback
     (0, i - start_i)
 }
+
+/// Pré-scan do <select> a partir da posição i (apontando para '<' do '<select>').
+/// Retorna (opt_count, selected_idx, consumed_bytes).
+/// Varre com profundidade de <select> aninhado: só conta option em depth==1.
+/// selected: atributo 'selected' vence; senão primeira option (índice 0).
+/// Para no </select> correspondente, EOF, ou após 16KiB varridos (fallback opt_count=0).
+/// colspan/rowspan N/A. option sem value usa seu texto como valor.
+/// Limite: 8 options, 16KiB scan.
+fn count_select_options(html: &[u8], start_i: usize) -> (usize, usize, usize) {
+    let mut i = start_i;
+    let mut select_depth = 0;
+    let mut opt_count = 0usize;
+    let mut selected_idx = 0usize;
+    let mut first_opt = true;
+    let limit = (start_i + 16 * 1024).min(html.len()); // 16KiB max scan
+    let mut in_tag = false;
+    let mut tag_buf = [0u8; 16];
+    let mut tag_len = 0usize;
+    let mut is_closing = false;
+    let mut in_quotes = false;
+    let mut quote_char = 0u8;
+    let mut in_option = false;
+    let mut option_selected = false;
+
+    while i < limit {
+        let c = html[i];
+        if !in_tag {
+            if c == b'<' {
+                in_tag = true;
+                tag_len = 0;
+                is_closing = false;
+                in_quotes = false;
+            }
+        } else {
+            if in_quotes {
+                if c == quote_char { in_quotes = false; }
+            } else if c == b'"' || c == b'\'' {
+                in_quotes = true;
+                quote_char = c;
+            } else if c == b'>' {
+                // fim da tag
+                let tag_name = &tag_buf[..tag_len];
+                if is_closing {
+                    if tag_len == 6 && eq_ci(tag_name, b"select") {
+                        if select_depth == 1 {
+                            // fechou o select principal
+                            let consumed = i + 1 - start_i;
+                            return (opt_count, selected_idx, consumed);
+                        }
+                        if select_depth > 0 { select_depth -= 1; }
+                    } else if tag_len == 6 && eq_ci(tag_name, b"option") {
+                        if select_depth == 1 && in_option {
+                            // fechou option: se tinha selected, registra
+                            if option_selected {
+                                selected_idx = opt_count - 1;
+                            }
+                            in_option = false;
+                            option_selected = false;
+                        }
+                    }
+                } else {
+                    if tag_len == 6 && eq_ci(tag_name, b"select") {
+                        select_depth += 1;
+                    } else if tag_len == 6 && eq_ci(tag_name, b"option") {
+                        if select_depth == 1 && opt_count < 8 {
+                            in_option = true;
+                            // check selected attribute in the tag we just parsed
+                            // simple approach: if the tag contained 'selected' attr
+                            // We'll scan the raw html from tag start to '>'
+                            let tag_start = i - tag_len - 1;
+                            let mut has_selected = false;
+                            if tag_start < html.len() {
+                                for k in tag_start..i+1 {
+                                    if k + 8 <= html.len() && eq_ci(&html[k..k+8], b"selected") {
+                                        has_selected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if has_selected && opt_count == 0 {
+                                selected_idx = opt_count;
+                            }
+                            in_option = true;
+                            opt_count += 1;
+                        }
+                    }
+                }
+                in_tag = false;
+            } else if c.is_ascii_alphabetic() || c.is_ascii_digit() || c == b'-' {
+                if tag_len < 16 { tag_buf[tag_len] = c; tag_len += 1; }
+            } else if c == b'/' && tag_len == 0 {
+                is_closing = true;
+            }
+        }
+        i += 1;
+    }
+    // EOF ou limite atingido sem fechar: fallback
+    (0, 0, i - start_i)
+}
 fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
     unsafe {
         // T2: valores reais e ocultos definidos por script/usuario precisam
@@ -2477,6 +2611,17 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
             DOM_HID_IDS[i] = DOM_EL[i].id;
             DOM_HID_LENS[i] = DOM_EL[i].id_len;
             DOM_HID_FLAGS[i] = DOM_EL[i].hidden;
+        }
+        // SELECT snapshot: save selected by dom_id for carry-over across relayout
+        let sel_n = N_SELECTS.min(MAX_SELECTS);
+        for i in 0..sel_n {
+            let sel = &SELECTS[i];
+            let dl = sel.dom_id_len as usize;
+            if dl > 0 {
+                SEL_HID_IDS[i] = sel.dom_id;
+                SEL_HID_LENS[i] = sel.dom_id_len;
+                SEL_HID_SELECTED[i] = sel.selected;
+            }
         }
         N_LINES = 0;
         N_SEGS = 0;
@@ -2782,7 +2927,182 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                         lay.table_cell_idx = 0;
                         lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
                     }
-                } else if name.len() == 2 && nm[0] == b'h' && nm[1] >= b'1' && nm[1] <= b'6' {
+                } else if is(b"select") {
+                    if closing {
+                        lay.seg_end();
+                        lay.newline();
+                    } else if N_SELECTS < MAX_SELECTS {
+                        let mut fid = N_SELECTS;
+                        let mut sel = SEL_ZERO;
+                        if let Some(nm) = attr_val(attrs, b"name") {
+                            let n = nm.len().min(47);
+                            sel.name[..n].copy_from_slice(&nm[..n]);
+                            sel.name_len = n as u16;
+                        }
+                        let dn = copy_dom_id(attrs, &mut sel.dom_id);
+                        sel.dom_id_len = dn;
+                        sel.form_idx = lay.form_idx;
+                        sel.method_post = lay.form_method_post;
+                        // PRE-SCAN: scan ahead for options
+                        let (opt_count, selected_idx, _consumed) = count_select_options(html, i);
+                        if opt_count > 0 {
+                            // quick second pass to fill option values/texts
+                            let mut opt_idx = 0;
+                            let mut i2 = i;
+                            let mut sel_depth = 0;
+                            let limit = (i + 16 * 1024).min(html.len());
+                            let mut in_tag = false;
+                            let mut tag_buf = [0u8; 16];
+                            let mut tag_len = 0usize;
+                            let mut is_closing = false;
+                            let mut in_quotes = false;
+                            let mut quote_char = 0u8;
+                            let mut in_option = false;
+                            let mut option_selected = false;
+                            let mut opt_val_len = 0;
+                            let mut opt_text_len = 0;
+                            let mut has_value = false;
+                            let mut opt_val_len = 0;
+                            let mut opt_text_len = 0;
+                            let mut option_value = false;
+
+                            while i2 < limit {
+                                let c = html[i2];
+                                if !in_tag {
+                                    if c == b'<' {
+                                        in_tag = true;
+                                        tag_len = 0;
+                                        is_closing = false;
+                                        in_quotes = false;
+                                    }
+                                } else {
+                                    if in_quotes {
+                                        if c == quote_char { in_quotes = false; }
+                                    } else if c == b'"' || c == b'\'' {
+                                        in_quotes = true;
+                                        quote_char = c;
+                                    } else if c == b'>' {
+                                        let tag_name = &tag_buf[..tag_len];
+                                        if is_closing {
+                                            if tag_len == 6 && eq_ci(tag_name, b"select") {
+                                                if sel_depth == 1 { break; }
+                                                if sel_depth > 0 { sel_depth -= 1; }
+                                            } else if tag_len == 6 && eq_ci(tag_name, b"option") {
+                                                if sel_depth == 1 && in_option {
+                                                    if option_selected { sel.selected = opt_idx as u8; }
+                                                    in_option = false;
+                                                }
+                                            }
+                                        } else {
+                                            if tag_len == 6 && eq_ci(tag_name, b"select") {
+                                                sel_depth += 1;
+                                            } else if tag_len == 6 && eq_ci(tag_name, b"option") {
+                                                if sel_depth == 1 && opt_idx < 8 {
+                                                    in_option = true;
+                                                    option_selected = false;
+                                                    option_value = false;
+                                                    opt_val_len = 0;
+                                                    opt_text_len = 0;
+                                                    // check selected attr in this tag
+                                                    let tag_start = i2 - tag_len - 1;
+                                                    let mut has_selected = false;
+                                                    if tag_start < html.len() {
+                                                        for k in tag_start..i2+1 {
+                                                            if k + 8 <= html.len() && eq_ci(&html[k..k+8], b"selected") {
+                                                                has_selected = true; break;
+                                                            }
+                                                        }
+                                                    }
+                                                    if has_selected { option_selected = true; }
+                                                    // check value attr in tag
+                                                    let mut has_value = false;
+                                                    let mut val_start = 0;
+                                                    let mut val_len = 0;
+                                                    if tag_start < html.len() {
+                                                        for k in tag_start..i2 {
+                                                            if k + 5 <= html.len() && eq_ci(&html[k..k+5], b"value") {
+                                                                has_value = true;
+                                                                val_start = k + 5;
+                                                                while val_start < i2 && (html[val_start] == b' ' || html[val_start] == b'\t' || html[val_start] == b'=') { val_start += 1; }
+                                                                if val_start < i2 && (html[val_start] == b'"' || html[val_start] == b'\'') {
+                                                                    val_start += 1;
+                                                                    let mut v = val_start;
+                                                                    while v < i2 && html[v] != html[val_start-1] && val_len < 47 { v += 1; val_len += 1; }
+                                                                } else {
+                                                                    let mut v = val_start;
+                                                                    while v < i2 && html[v] != b' ' && html[v] != b'\t' && html[v] != b'>' && val_len < 47 { v += 1; val_len += 1; }
+                                                                }
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    if has_value {
+                                                        for k in val_start..val_start+val_len {
+                                                            sel.opt_vals[opt_idx as usize][opt_val_len] = html[k];
+                                                            opt_val_len += 1;
+                                                        }
+                                                    }
+                                                    opt_idx += 1;
+                                                }
+                                            }
+                                        }
+                                        in_tag = false;
+                                    } else if c.is_ascii_alphabetic() || c.is_ascii_digit() || c == b'-' {
+                                        if tag_len < 16 { tag_buf[tag_len] = c; tag_len += 1; }
+                                    } else if c == b'/' && tag_len == 0 {
+                                        is_closing = true;
+                                    }
+                                }
+                                i2 += 1;
+                            }
+                            sel.opt_count = opt_idx as u8;
+                        }
+                        sel.form_idx = lay.form_idx;
+                        sel.method_post = lay.form_method_post;
+                        SELECTS[N_SELECTS] = sel;
+                        let fid = N_SELECTS;
+                        N_SELECTS += 1;
+                        // draw with selected option text
+                        let disp_text = if sel.opt_count > 0 {
+                            &sel.opt_texts[sel.selected as usize][..sel.opt_text_lens[sel.selected as usize] as usize]
+                        } else { b"" };
+                        let mut disp = [0u8; 64];
+                        let mut disp_len = 0usize;
+                        if !disp_text.is_empty() {
+                            disp_len = disp_text.len().min(63);
+                            disp[..disp_len].copy_from_slice(disp_text);
+                        } else {
+                            // fallback placeholder
+                            let fb = b"[select]";
+                            disp_len = fb.len().min(63);
+                            disp[..disp_len].copy_from_slice(fb);
+                        }
+                        dom_reg(&SELECTS[fid].dom_id[..SELECTS[fid].dom_id_len as usize], b"select", attrs, &disp[..disp_len], -1, fid as i32);
+                        lay.input_active = SELECT_BASE + fid as i32;
+                        lay.seg_fg = -1;
+                        lay.seg_start = lay.cur_len;
+                        lay.seg_line = lay.cur_line;
+                        let box_chars = 18;
+                        if lay.cur_len + box_chars >= lay.eff_width && lay.cur_len > 0 {
+                            lay.newline();
+                            lay.seg_start = lay.cur_len;
+                            lay.seg_line = lay.cur_line;
+                        }
+                        if disp_len == 0 {
+                            for _ in 0..box_chars {
+                                lay.put(b' ');
+                            }
+                        } else {
+                            emit_text_words(&mut lay, &disp[..disp_len]);
+                            let used = lay.cur_len.saturating_sub(lay.seg_start);
+                            for _ in used..box_chars {
+                                lay.put(b' ');
+                            }
+                        }
+                        lay.seg_end();
+                        lay.newline();
+                    }
+            } else if name.len() == 2 && nm[0] == b'h' && nm[1] >= b'1' && nm[1] <= b'6' {
                     if !closing {
                         lay.cur_kind = 1;
                         lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
@@ -3193,6 +3513,22 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                 for k in 0..hid_n {
                     if DOM_HID_LENS[k] as usize == dl && DOM_EL[i].id[..dl] == DOM_HID_IDS[k][..dl] {
                         DOM_EL[i].hidden = DOM_HID_FLAGS[k];
+                        break;
+                    }
+                }
+            }
+        }
+        // SELECT snapshot: restore selected by dom_id for carry-over across relayout
+        let sel_n = N_SELECTS.min(MAX_SELECTS);
+        for i in 0..N_SELECTS.min(MAX_SELECTS) {
+            let dl = SELECTS[i].dom_id_len as usize;
+            if dl > 0 {
+                for k in 0..sel_n {
+                    if SEL_HID_LENS[k] as usize == dl && SELECTS[i].dom_id[..dl] == SEL_HID_IDS[k][..dl] {
+                        let restored = SEL_HID_SELECTED[k] as usize;
+                        if restored < SELECTS[i].opt_count as usize {
+                            SELECTS[i].selected = restored as u8;
+                        }
                         break;
                     }
                 }
@@ -6861,6 +7197,7 @@ fn app_main(_args: &[&str]) -> ! {
                         for si in 0..N_SEGS {
                             if SEG_HIDDEN[si] { continue; } // T2: oculto nao recebe clique novo
                             let seg = SEGS[si];
+                            if seg.input_id >= SELECT_BASE { continue; } // select: handled in dedicated loop below
                             if seg.input_id >= 0 && seg.line == li && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
                                 let fid = seg.input_id as usize;
                                 let (idbuf, idlen) = input_dom_id(fid);
@@ -6878,6 +7215,30 @@ fn app_main(_args: &[&str]) -> ! {
                                 let col = if mx > base_x { ((mx - base_x) / cw_o).max(0) } else { 0 };
                                 fld.cursor = (col as u16).min(fld.val_len);
                                 let _ = js_dispatch_page(&mut b, &idbuf[..idlen], "click", "document");
+                            }
+                        }
+                        // handle select click: cycle to next option
+                        for si in 0..N_SEGS {
+                            if SEG_HIDDEN[si] { continue; }
+                            let seg = SEGS[si];
+                            if seg.input_id >= SELECT_BASE && seg.line == li && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
+                                let sid = (seg.input_id - SELECT_BASE) as usize;
+                                if sid < N_SELECTS {
+                                    let (idbuf, idlen) = {
+                                        let s = &SELECTS[sid];
+                                        let n = (s.dom_id_len as usize).min(32);
+                                        let mut buf = [0u8; 32];
+                                        buf[..n].copy_from_slice(&s.dom_id[..n]);
+                                        (buf, n)
+                                    };
+                                    let sel = &mut SELECTS[sid];
+                                    if sel.opt_count > 0 {
+                                        sel.selected = (sel.selected + 1) % sel.opt_count;
+                                        need_layout = true;
+                                        let _ = js_dispatch_page(&mut b, &idbuf[..idlen], "click", "document");
+                                    }
+                                }
+                                break;
                             }
                         }
                         for si in 0..N_SEGS {
