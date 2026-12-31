@@ -929,6 +929,20 @@ pub extern "C" fn proc_last_task_id() -> i32 {
     unsafe { PROC_LAST_TID }
 }
 
+fn diag_hex_u64(v: u64) {
+    let hx = b"0123456789ABCDEF";
+    let mut buf = [0u8; 19];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut i = 15i32;
+    while i >= 0 {
+        buf[(2 + (15 - i)) as usize] = hx[((v >> (i as u32 * 4)) & 0xF) as usize];
+        i -= 1;
+    }
+    buf[18] = 0;
+    serial::swrite(buf.as_ptr());
+}
+
 fn push_user_qword(rsp: &mut u64, pml4: u64, val: u64) {
     *rsp -= 8;
     let pa = vmm::vmm_virt_to_phys_in(pml4 as *mut u64, *rsp);
@@ -1032,6 +1046,9 @@ fn proc_exec_tid(
                 serial::swrite(path);
                 serial::swrite(b"\n\0".as_ptr());
                 return -1;
+            }
+            unsafe {
+                vmm::diag_pml4_log(b"exec_after_elf\0".as_ptr(), pml4, (pml4 as *const u64).read());
             }
             bss_flat = bss_ranges.as_ptr() as *const u64;
         } else {
@@ -2344,6 +2361,9 @@ pub extern "C" fn syscall_handler_c(f: *mut SyscallFrame) -> u64 {
                         irongfx_surfaces_free_owner(dead_tid);
                         irongfx_ctxs_free_owner(dead_tid);
                         irongfx_queues_free_owner(dead_tid);
+                        serial::swrite(b"[KLOG] DIAG-PML4 win_list dead tid=\0".as_ptr());
+                        diag_hex_u64(dead_tid as u64);
+                        serial::swrite(b"\n\0".as_ptr());
                         sched::sched_reap_task(dead_tid);
                         if FOCUSED_APP_TID == dead_tid {
                             FOCUSED_APP_TID = 0;

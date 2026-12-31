@@ -50,6 +50,16 @@ fn vmm_write_hex(v: u64) {
     serial::swrite(digs.as_ptr());
 }
 
+pub(crate) fn diag_pml4_log(tag: *const u8, cr3: u64, e0: u64) {
+    serial::swrite(b"[KLOG] DIAG-PML4 \0".as_ptr());
+    serial::swrite(tag);
+    serial::swrite(b" cr3=\0".as_ptr());
+    vmm_write_hex(cr3);
+    serial::swrite(b" pml4[0]=\0".as_ptr());
+    vmm_write_hex(e0);
+    serial::swrite(b"\n\0".as_ptr());
+}
+
 fn vmm_write_dec(mut v: u64) {
     let mut tmp = [0u8; 20];
     let mut n = 0usize;
@@ -499,6 +509,7 @@ pub extern "C" fn vmm_release_user_pml4(pml4: *mut u64) {
             return;
         }
         let e0 = pml4.read();
+        diag_pml4_log(b"release\0".as_ptr(), pml4 as u64, e0);
         if e0 & FLAG_PRESENT != 0 {
             let pdpt = (e0 & PTE_ADDR_MASK) as *mut u64;
             for pdpti in 0..512 {
@@ -808,6 +819,7 @@ pub extern "C" fn vmm_new_user_pml4() -> *mut u64 {
             }
             pml4.add(i).write((pdpt2 as u64 & PTE_ADDR_MASK) | (e & 0xFFF) | PRIV_BIT);
         }
+        diag_pml4_log(b"new\0".as_ptr(), pml4 as u64, pml4.read());
         pml4
     }
 }

@@ -227,6 +227,9 @@ unsafe fn sched_reap_zombies(fl: &mut u64) {
             }
         }
         if cr3s[i] != 0 {
+            serial::write_raw_cstr(b"[KLOG] DIAG-PML4 reap_zombies cr3=\0".as_ptr());
+            log_hex(b"\0".as_ptr(), cr3s[i]);
+            serial::write_nolock_cstr(b"\n\0".as_ptr());
             vmm::vmm_release_user_pml4(cr3s[i] as *mut u64);
         }
     }
@@ -863,6 +866,14 @@ fn log_hex(tag: *const u8, v_in: u64) {
     serial::write_raw_cstr(hx.as_ptr());
 }
 
+fn diag_pml4_task(where_: *const u8, tid: i32, cr3: u64) {
+    serial::write_raw_cstr(b"[KLOG] DIAG-PML4 \0".as_ptr());
+    serial::write_raw_cstr(where_);
+    log_dec(b" tid=\0".as_ptr(), tid);
+    log_hex(b" cr3=\0".as_ptr(), cr3);
+    serial::write_nolock_cstr(b"\n\0".as_ptr());
+}
+
 fn log_dec(tag: *const u8, v_in: i32) {
     let mut nb = [0u8; 16];
     let mut ni = 0usize;
@@ -1452,6 +1463,7 @@ fn tick_common(f: *mut InterruptFrame, charge_stats: bool) -> u64 {
             }
             if ZOMBIE_N < ZOMBIE_SLOTS {
                 let zn = ZOMBIE_N;
+                diag_pml4_task(b"tick_defer\0".as_ptr(), TASKS[i].id, TASKS[i].cr3);
                 ZOMBIE_CR3[zn] = TASKS[i].cr3;
                 ZOMBIE_STACK_BASE[zn] = TASKS[i].stack_base;
                 ZOMBIE_STACK_PAGES[zn] = TASKS[i].stack_pages;
@@ -2683,6 +2695,7 @@ pub extern "C" fn sched_reap_task(id: i32) {
     }
     sched_lock_release(fl);
     unsafe {
+        diag_pml4_task(b"reap_task\0".as_ptr(), id, cr3);
         if !base.is_null() && pages > 0 {
             for p in 0..pages {
                 pmm::free_page_rust(base.add((p * 4096) as usize));
