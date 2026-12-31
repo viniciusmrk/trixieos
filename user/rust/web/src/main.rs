@@ -5440,10 +5440,12 @@ fn js_dispatch_page(b: &mut Browser, dom_id: &[u8], ty: &str, fallback: &str) ->
 
 unsafe fn run_scripts(b: &mut Browser, html: &[u8], page_url: &[u8]) {
     // Limites prudentes (como CSS/imagens: contagem maxima e ate' 3 redirects por URL).
-    // SCRIPT_MAX_BYTES acompanha MAX_SRC (64 KiB) de js::Js: script maior seria truncado no meio.
-    const MAX_EXT_SCRIPTS: usize = 8;
-    const SCRIPT_MAX_BYTES: usize = 64 * 1024;
-    const SCRIPT_FETCH_CAP: usize = SCRIPT_MAX_BYTES + 64 * 1024; // folga p/ headers HTTP e framing chunked
+    // Engine (js.rs) MAX_SRC = 1 MiB; SCRIPT_MAX_BYTES = 512 KiB (nao 1 MiB) p/ limitar
+    // custo de heap temporario por script (sbuf + cur + meta + redirect chain).
+    // SCRIPT_FETCH_CAP = SCRIPT_MAX_BYTES + 64 KiB (folga p/ headers HTTP e framing chunked).
+    const MAX_EXT_SCRIPTS: usize = 16;
+    const SCRIPT_MAX_BYTES: usize = 512 * 1024;
+    const SCRIPT_FETCH_CAP: usize = SCRIPT_MAX_BYTES + 64 * 1024; // 576 KiB p/ headers HTTP e chunked
 
     fn trim_ws(s: &[u8]) -> &[u8] {
         let mut a = 0usize;
