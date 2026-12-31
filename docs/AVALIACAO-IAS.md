@@ -235,6 +235,10 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Especificação fase 2 limites host (TF-JS) | explore (Google / gemini-flash-lite-latest) | 9 | 8 | 9 | 10 | **9,0** | Achou também MAX_EXT_SCRIPTS=8 e provou os buffers de fetch em heap (Vec sbuf); recomendou crescer MAX_SRC+SCRIPT_MAX_BYTES juntos para 256–512KiB e DOM 64→256/512 com alerta de BSS. Seção de risco de heap curta. Sem erros. |
 
+| Auditoria gaps engine JS (TF-JS) | explore (Nvidia / nemotron-3-ultra-550b) | 10 | 10 | 9 | 10 | **9,8** | Inventário completo existe/falta com linhas (Num i32, sem arrow/classes/destructuring/??/?./módulos/Promise/fetch/XHR/Map/RegExp) e backlog P0–P2 priorizado com esforço, ponto de inserção e teste mínimo por item; notas críticas corretas (sem GC, snapshot de callback, DOM sem árvore). Conferido por amostragem. Sem erros. |
+
+| Custo DOM/engine (TF-JS) | explore (Google / gemini-flash-lite-latest) | 7 | 8 | 6 | 10 | **7,8** | Ordem de crescimento e conclusão BSS×heap corretas (DOM_EL estático com 35+ usos vs Js Boxado), mas errou a conta do JsObj (usou 32 chaves onde MAX_KEYS=16: ~688B, não ~1072B) e assumiu padding de layout C num DomEl sem repr(C). Números devem ser recalculados na implementação. Sem erros de escrita. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -250,9 +254,9 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
-| explore | Nvidia / nemotron-3-ultra-550b | 1 | 9,5 | Baixa (amostra 1) |
+| explore | Nvidia / nemotron-3-ultra-550b | 2 | 9,7 | Média (amostra 2) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
-| explore | Google / gemini-flash-lite-latest | 3 | 9,6 | Média (amostra 3) — TF-JS ativa; grátis na prática |
+| explore | Google / gemini-flash-lite-latest | 4 | 9,2 | Média (amostra 4) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Nvidia / nemotron-3-nano-omni-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemma-4-26b-a4b-it | 1 | 9,8 | Baixa (amostra 1) — sonda mínima; grátis na prática |
