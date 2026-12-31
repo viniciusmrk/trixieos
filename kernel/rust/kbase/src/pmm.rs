@@ -23,6 +23,14 @@ extern "C" {
 
 static mut BITMAP: *mut u8 = core::ptr::null_mut();
 static mut BITMAP_SIZE: u64 = 0;
+// Dono por pagina: 2 bits/pagina em bitmap paralelo alocado logo apos BITMAP
+// (custo = TOTAL_PAGES/4 bytes: ~128 KiB para 2 GiB, teto 4 MiB em 64 GiB).
+static mut OWNER: *mut u8 = core::ptr::null_mut();
+static mut OWNER_SIZE: u64 = 0;
+pub(crate) const OWNER_FREE: u8 = 0;
+pub(crate) const OWNER_KERNEL: u8 = 1;
+pub(crate) const OWNER_USER_PAGES: u8 = 2;
+pub(crate) const OWNER_BOOT: u8 = 3;
 static mut TOTAL_PAGES: u64 = 0;
 static mut FREE_PAGES_COUNT: u64 = 0;
 static mut TOTAL_MEM: u64 = 0;
@@ -34,6 +42,7 @@ static mut PMM_LOCK: u32 = 0;
 const DIAG_LOG_EVERY: u32 = 100;
 static PMM_DFREE_SEEN: AtomicU32 = AtomicU32::new(0);       // double-free no free
 static PMM_HEAPRANGE_SEEN: AtomicU32 = AtomicU32::new(0);   // alloc na faixa do heap
+static PMM_OWNER_SEEN: AtomicU32 = AtomicU32::new(0);        // free com dono errado
 
 fn pmm_diag_gate(counter: &AtomicU32, every: u32) -> u32 {
     let n = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -94,12 +103,34 @@ unsafe fn used_bits_in_run(start: u64, count: u64) -> u64 {
     }
     used
 }
+pub(crate) fn pmm_owner(idx: u64) -> u8 {
+    unsafe {
+        if OWNER.is_null() || idx >= TOTAL_PAGES {
+            return OWNER_FREE;
+        }
+        let b = OWNER.add((idx / 4) as usize).read();
+        (b >> ((idx % 4) * 2)) & 3
+    }
+}
+
+pub(crate) fn pmm_set_owner(idx: u64, tag: u8) {
+    unsafe {
+        if OWNER.is_null() || idx >= TOTAL_PAGES {
+            return;
+        }
+        let p = OWNER.add((idx / 4) as usize);
+        let sh = (idx % 4) * 2;
+        let b = p.read() & !(3u8 << sh);
+        p.write(b | ((tag & 3) << sh));
+    }
+}
+
 unsafe fn mark_run_free(start: u64, count: u64) {
     let mut j = 0u64;
     while j < count {
         let idx = start + j;
         if idx >= TOTAL_PAGES { break; }
-        if bit_test(idx) { bit_clear(idx); FREE_PAGES_COUNT += 1; }
+        if bit_test(idx) { bit_clear(idx); FREE_PAGES_COUNT += 1; pmm_set_owner(idx, OWNER_FREE); }
         j += 1;
     }
 }
@@ -108,7 +139,7 @@ unsafe fn mark_run_used(start: u64, count: u64) {
     while j < count {
         let idx = start + j;
         if idx >= TOTAL_PAGES { break; }
-        if !bit_test(idx) { bit_set(idx); if FREE_PAGES_COUNT > 0 { FREE_PAGES_COUNT -= 1; } }
+        if !bit_test(idx) { bit_set(idx); pmm_set_owner(idx, OWNER_KERNEL); if FREE_PAGES_COUNT > 0 { FREE_PAGES_COUNT -= 1; } }
         j += 1;
     }
 }
@@ -395,6 +426,7 @@ unsafe fn alloc_run(count: u32) -> i64 {
                 let start = run_start;
                 for j in 0..count {
                     bit_set(start + j);
+                    pmm_set_owner(start + j, OWNER_KERNEL);
                 }
                 FREE_PAGES_COUNT -= count;
                 HINT = start + count;
@@ -500,9 +532,12 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
             TOTAL_MEM = 64u64 << 30;
         }
         BITMAP_SIZE = (TOTAL_PAGES + 7) / 8;
+        OWNER_SIZE = (TOTAL_PAGES + 3) / 4;
         let bitmap_addr = (core::ptr::addr_of!(_kernel_end) as u64 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         BITMAP = bitmap_addr as *mut u8;
+        OWNER = ((bitmap_addr + BITMAP_SIZE + 7) & !7u64) as *mut u8;
         kstring::memset(BITMAP, 0xFF, BITMAP_SIZE as usize);
+        kstring::memset(OWNER, 0, OWNER_SIZE as usize);
         FREE_PAGES_COUNT = 0;
         let mut e = entries;
         while (e as usize) < (mmap_end as usize) {
@@ -523,8 +558,21 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
         mark_region(0x40_0000, 0x200_0000 - 0x40_0000, false);
         // Região de carga dos .drv (identidade VA==phys p/ o bump).
         mark_region(MODULE_LOAD_ADDR, MODULE_REGION_SIZE, false);
-        let kernel_end = bitmap_addr + BITMAP_SIZE;
+        let kernel_end = (((OWNER as u64) + OWNER_SIZE) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         mark_region(0x10_0000, kernel_end - 0x10_0000, false);
+        // Marca donos das paginas ja' reservadas/ocupadas antes de qualquer
+        // alloc: boot/firmware/DMA (low 1MB, zona de modulos .drv) = BOOT;
+        // kernel/bitmap/OWNER e demais reservas = KERNEL.
+        let mut oi = 0u64;
+        while oi < TOTAL_PAGES {
+            if bit_test(oi) {
+                let pa = oi * PAGE_SIZE;
+                let boot = pa < 0x10_0000
+                    || (pa >= MODULE_LOAD_ADDR && pa < MODULE_LOAD_ADDR + MODULE_REGION_SIZE);
+                pmm_set_owner(oi, if boot { OWNER_BOOT } else { OWNER_KERNEL });
+            }
+            oi += 1;
+        }
     }
     spinlock::spinlock_init(core::ptr::addr_of_mut!(PMM_LOCK));
     unsafe {
@@ -585,14 +633,15 @@ pub(crate) fn alloc_page_rust() -> *mut u8 {
 }
 
 pub(crate) fn free_pages_rust(page: *mut u8, count: u32) {
+    free_pages_owned(page, count, OWNER_KERNEL);
+}
+
+pub(crate) fn free_pages_owned(page: *mut u8, count: u32, expected: u8) {
     if count == 0 { return; }
     let idx = page as u64 / PAGE_SIZE;
     if idx >= unsafe { TOTAL_PAGES } { return; }
     let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(PMM_LOCK));
     unsafe {
-        // DIAG-HEAP: double-free = algum bit do run já está livre.
-        // Barato: run de 1 página = 1 bit_test; runs maiores pagam o mesmo
-        // loop que o free em si. Loga UMA linha por evento (não por página).
         let cnt = count as u64;
         let already_free: u64 = if cnt == 1 {
             if bit_test(idx) { 0 } else { 1 }
@@ -616,23 +665,49 @@ pub(crate) fn free_pages_rust(page: *mut u8, count: u32) {
                 serial::swrite(b"\n\0".as_ptr());
             }
         }
-        if already_free == 0 {
-            // Caminho normal: run inteira alocada (bits USED), pow2 alinhada
-            // ou nao; buddy_free_coalesce limpa os bits e faz merge logico.
+        let mut wrong_owner = false;
+        let mut j = 0u64;
+        while j < cnt {
+            let pidx = idx + j;
+            if pidx < TOTAL_PAGES && bit_test(pidx) && pmm_owner(pidx) != expected {
+                wrong_owner = true;
+                break;
+            }
+            j += 1;
+        }
+        if wrong_owner {
+            let n = pmm_diag_gate(&PMM_OWNER_SEEN, DIAG_LOG_EVERY);
+            if n != 0 {
+                serial::swrite(b"[KLOG] PMM: OWNER ERR idx=\0".as_ptr());
+                serial_dec(idx);
+                serial::swrite(b" pa=\0".as_ptr());
+                pmm_hex(page as u64);
+                serial::swrite(b" count=\0".as_ptr());
+                serial_dec(cnt);
+                serial::swrite(b" expected=\0".as_ptr());
+                serial_dec(expected as u64);
+                serial::swrite(b" got=\0".as_ptr());
+                serial_dec(pmm_owner(idx) as u64);
+                serial::swrite(b" n=\0".as_ptr());
+                serial_dec(n as u64);
+                serial::swrite(b"\n\0".as_ptr());
+            }
+            // Nunca libera/coalesce run inteira com dono errado: somente
+            // paginas USED bit a bit, como no double-free seguro.
+            let mut k = 0u64;
+            while k < cnt {
+                let pidx = idx + k;
+                if pidx < TOTAL_PAGES && bit_test(pidx) { mark_run_free(pidx, 1); }
+                k += 1;
+            }
+        } else if already_free == 0 {
             buddy_free_coalesce(idx, count as u64);
         } else {
-            // Double-free total ou parcial: NUNCA liberar a run inteira nem
-            // coalescer o bloco duplicado (buddy de ordens power-of-two
-            // alinhadas). O bitmap e' por pagina (bit 1=USED, 0=FREE), entao
-            // libera-se somente cada pagina ainda marcada USED; paginas ja'
-            // livres ficam intocadas e FREE_PAGES_COUNT nao sofre double-add.
-            let mut j = 0u64;
-            while j < cnt {
-                let pidx = idx + j;
-                if pidx < TOTAL_PAGES && bit_test(pidx) {
-                    mark_run_free(pidx, 1);
-                }
-                j += 1;
+            let mut k = 0u64;
+            while k < cnt {
+                let pidx = idx + k;
+                if pidx < TOTAL_PAGES && bit_test(pidx) { mark_run_free(pidx, 1); }
+                k += 1;
             }
         }
     }

@@ -340,6 +340,9 @@ unsafe fn map_page_in_raw(pml4: *mut u64, virt: u64, phys: u64, flags: u64) -> i
         }
         let fl = flags & (FLAG_PRESENT | FLAG_WRITE | FLAG_USER | FLAG_PWT | FLAG_PCD | FLAG_PAT | FLAG_NX);
         pt.add(pt_i as usize).write((phys & PTE_ADDR_MASK) | fl);
+        if pml4 != KERNEL_PML4 && (fl & FLAG_USER) != 0 {
+            crate::pmm::pmm_set_owner((phys & PTE_ADDR_MASK) / PAGE_SIZE, crate::pmm::OWNER_USER_PAGES);
+        }
         0
     }
 }
@@ -502,51 +505,91 @@ pub extern "C" fn vmm_unmap_range_in(pml4: *mut u64, virt: u64, pages: u32) -> i
 
 /// Libera páginas de processo encerrado: só desce em tabelas
 /// PRIV e só libera folhas com phys != virt (identidade não).
+static VMM_RELEASE_BAD: AtomicU32 = AtomicU32::new(0);
+
+fn vmm_release_bad_log(where_: *const u8, va: u64, ent: u64) {
+    let n = vmm_diag_gate(&VMM_RELEASE_BAD, DIAG_LOG_EVERY);
+    if n != 0 {
+        serial::swrite(b"[KLOG] VMM: release entrada invalida \0".as_ptr());
+        serial::swrite(where_);
+        serial::swrite(b" va=\0".as_ptr());
+        vmm_write_hex(va);
+        serial::swrite(b" ent=\0".as_ptr());
+        vmm_write_hex(ent);
+        serial::swrite(b" n=\0".as_ptr());
+        vmm_write_dec(n as u64);
+        serial::swrite(b"\n\0".as_ptr());
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn vmm_release_user_pml4(pml4: *mut u64) {
     unsafe {
         if pml4.is_null() || pml4 == KERNEL_PML4 {
             return;
         }
+        let pml4_phys = pml4 as u64;
+        if !phys_table_ok(pml4_phys) {
+            vmm_release_bad_log(b"pml4\0".as_ptr(), pml4_phys, 0);
+            return;
+        }
         let e0 = pml4.read();
         diag_pml4_log(b"release\0".as_ptr(), pml4 as u64, e0);
         if e0 & FLAG_PRESENT != 0 {
-            let pdpt = (e0 & PTE_ADDR_MASK) as *mut u64;
-            for pdpti in 0..512 {
+            let pdpt_phys = e0 & PTE_ADDR_MASK;
+            if !phys_table_ok(pdpt_phys) {
+                vmm_release_bad_log(b"pdpt\0".as_ptr(), pml4_phys, e0);
+                return;
+            }
+            let pdpt = pdpt_phys as *mut u64;
+            for pdpti in 0..512usize {
                 let pe = pdpt.add(pdpti).read();
-                if pe & FLAG_PRESENT == 0 || pe & PRIV_BIT == 0 {
+                if pe & FLAG_PRESENT == 0 || pe & PRIV_BIT == 0 || pe & (1 << 7) != 0 {
                     continue;
                 }
-                let pd = (pe & PTE_ADDR_MASK) as *mut u64;
-                for pdi in 0..512 {
+                let pd_phys = pe & PTE_ADDR_MASK;
+                if !phys_table_ok(pd_phys) {
+                    vmm_release_bad_log(b"pd\0".as_ptr(), (pdpti as u64) << 30, pe);
+                    continue;
+                }
+                let pd = pd_phys as *mut u64;
+                for pdi in 0..512usize {
                     let pde = pd.add(pdi).read();
                     if pde & FLAG_PRESENT == 0 || pde & (1 << 7) != 0 || pde & PRIV_BIT == 0 {
                         continue;
                     }
-                    let pt = (pde & PTE_ADDR_MASK) as *mut u64;
-                    for pti in 0..512 {
+                    let pt_phys = pde & PTE_ADDR_MASK;
+                    if !phys_table_ok(pt_phys) {
+                        vmm_release_bad_log(b"pt\0".as_ptr(), ((pdpti as u64) << 30) | ((pdi as u64) << 21), pde);
+                        continue;
+                    }
+                    let pt = pt_phys as *mut u64;
+                    for pti in 0..512usize {
                         let le = pt.add(pti).read();
                         if le & FLAG_PRESENT == 0 {
                             continue;
                         }
                         let va = ((pdpti as u64) << 30) | ((pdi as u64) << 21) | ((pti as u64) << 12);
                         let phys = le & PTE_ADDR_MASK;
-                        // Arena IronGFX [0x10000000,0x40000000): páginas
-                        // do winbuf (kernel), nunca liberar aqui.
+                        if !phys_range_ok(phys) {
+                            vmm_release_bad_log(b"leaf\0".as_ptr(), va, le);
+                            continue;
+                        }
                         if va >= 0x1000_0000 && va < 0x4000_0000 {
                             continue;
                         }
                         if phys != va {
-                            pmm::free_page_rust(phys as *mut u8);
+                            crate::pmm::free_pages_owned(
+                                phys as *mut u8, 1, crate::pmm::OWNER_USER_PAGES);
                         }
                     }
-                    pmm::free_page_rust(pt as *mut u8);
+                    crate::pmm::free_pages_owned(pt as *mut u8, 1, crate::pmm::OWNER_KERNEL);
                 }
-                pmm::free_page_rust(pd as *mut u8);
+                crate::pmm::free_pages_owned(pd as *mut u8, 1, crate::pmm::OWNER_KERNEL);
             }
-            pmm::free_page_rust(pdpt as *mut u8);
+            crate::pmm::free_pages_owned(pdpt as *mut u8, 1, crate::pmm::OWNER_KERNEL);
         }
-        pmm::free_page_rust(pml4 as *mut u8);
+        crate::pmm::free_pages_owned(pml4 as *mut u8, 1, crate::pmm::OWNER_KERNEL);
     }
 }
 
