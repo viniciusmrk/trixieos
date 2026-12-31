@@ -77,6 +77,7 @@ static mut BUDDY_READY: bool = false;
 /// O proximo no da lista e' gravado no offset 0 da propria pagina livre;
 /// o bitmap continua sendo a fonte da verdade (listas sao derivadas dele).
 static mut FREE_HEAD: [u64; MAX_ORDER] = [FREE_NONE; MAX_ORDER];
+static mut FREE_TAIL: [u64; MAX_ORDER] = [FREE_NONE; MAX_ORDER];
 
 fn ceil_order(pages: u64) -> usize {
     let mut o = 0usize;
@@ -173,23 +174,56 @@ unsafe fn free_next_set(idx: u64, next: u64) {
     }
 }
 
-unsafe fn list_contains(order: usize, target: u64) -> bool {
-    let mut cur = FREE_HEAD[order];
+/// Insere mantendo a lista ordenada por endereco (head = menor bloco).
+/// Caminho rapido O(1) no tail quando idx > FREE_TAIL (rebuild ascendente e
+/// splits crescentes); insercao fora de ordem faz scan O(n), como o contains.
+unsafe fn list_push(order: usize, idx: u64) {
+    if !list_valid_node(order, idx) { return; }
+    let head = FREE_HEAD[order];
+    if head == FREE_NONE {
+        free_next_set(idx, FREE_NONE);
+        FREE_HEAD[order] = idx;
+        FREE_TAIL[order] = idx;
+        return;
+    }
+    if idx < head {
+        free_next_set(idx, head);
+        FREE_HEAD[order] = idx;
+        return;
+    }
+    let tail = FREE_TAIL[order];
+    if tail != FREE_NONE && idx > tail {
+        free_next_set(tail, idx);
+        free_next_set(idx, FREE_NONE);
+        FREE_TAIL[order] = idx;
+        return;
+    }
+    let mut prev = FREE_NONE;
+    let mut cur = head;
     let mut guard = 0u64;
     while cur != FREE_NONE && guard < TOTAL_PAGES {
-        if cur == target { return true; }
-        if cur >= TOTAL_PAGES { return false; }
+        if cur == idx { return; } // anti-duplicata
+        if cur >= TOTAL_PAGES { return; }
+        if idx < cur {
+            free_next_set(idx, cur);
+            if prev == FREE_NONE { FREE_HEAD[order] = idx; }
+            else { free_next_set(prev, idx); }
+            return;
+        }
+        prev = cur;
         cur = free_next_get(cur);
         guard += 1;
     }
-    false
-}
-
-unsafe fn list_push(order: usize, idx: u64) {
-    if !list_valid_node(order, idx) { return; }
-    if list_contains(order, idx) { return; }
-    free_next_set(idx, FREE_HEAD[order]);
-    FREE_HEAD[order] = idx;
+    // anexa ao fim (tail pode estar defasado em lista corrompida)
+    if prev == FREE_NONE {
+        free_next_set(idx, FREE_NONE);
+        FREE_HEAD[order] = idx;
+    } else {
+        free_next_set(prev, idx);
+        free_next_set(idx, FREE_NONE);
+    }
+    FREE_TAIL[order] = idx;
+    let _ = head;
 }
 
 unsafe fn list_pop(order: usize) -> u64 {
@@ -202,10 +236,17 @@ unsafe fn list_pop(order: usize) -> u64 {
     }
     if !list_valid_node(order, head) {
         FREE_HEAD[order] = FREE_NONE;
+        FREE_TAIL[order] = FREE_NONE;
         return FREE_NONE;
     }
     let next = free_next_get(head);
-    FREE_HEAD[order] = if next == FREE_NONE || (next < TOTAL_PAGES && list_valid_node(order, next)) { next } else { FREE_NONE };
+    if next == FREE_NONE || !(next < TOTAL_PAGES && list_valid_node(order, next)) {
+        FREE_HEAD[order] = FREE_NONE;
+        FREE_TAIL[order] = FREE_NONE;
+    } else {
+        FREE_HEAD[order] = next;
+        if FREE_TAIL[order] == head { FREE_TAIL[order] = next; }
+    }
     head
 }
 
@@ -227,6 +268,11 @@ unsafe fn list_remove(order: usize, target: u64) -> bool {
             } else {
                 free_next_set(prev, next);
             }
+            if next == FREE_NONE {
+                FREE_TAIL[order] = prev;
+            } else if FREE_TAIL[order] == cur {
+                FREE_TAIL[order] = prev;
+            }
             return true;
         }
         prev = cur;
@@ -242,15 +288,10 @@ unsafe fn rebuild_free_lists() {
     let mut o = 0usize;
     while o < MAX_ORDER {
         FREE_HEAD[o] = FREE_NONE;
+        FREE_TAIL[o] = FREE_NONE;
         o += 1;
     }
-    // K2b tentativa 2 (revertida pelo gerente): mesmo com next no array
-    // lateral, popular as listas no init voltou a quebrar o mount EXT2
-    // (primeiras alocacoes via lista — heap/DMA/blk — corrompem o caminho
-    // de disco). Listas seguem só via frees de runtime ate o K2c isolar
-    // qual alocacao via lista quebra o mount.
-    return;
-    #[allow(unreachable_code)]
+
     if BITMAP.is_null() || TOTAL_PAGES == 0 {
         return;
     }
@@ -333,34 +374,43 @@ unsafe fn buddy_alloc(count: u64) -> i64 {
     let order = ceil_order(count);
     if order >= MAX_ORDER { return -1; }
     let sz = order_size(order);
-    // Caminho comum O(1)-ish: procura bloco na lista da ordem pedida ou
-    // em ordem maior e subdivide, empurrando os buddies para listas menores.
-    let mut o = order;
-    while o < MAX_ORDER {
-        loop {
-            let block = list_pop(o);
-            if block == FREE_NONE {
-                break;
+    // Escolhe o bloco de MENOR endereco entre as listas de ordem >= pedida:
+    // reproduz a localidade baixa do scan (nao pega o rabo alto de ordem baixa
+    // se houver bloco maior em endereco menor). Pop no head e' O(1).
+    loop {
+        let mut best_o = MAX_ORDER;
+        let mut best_addr = FREE_NONE;
+        let mut o = order;
+        while o < MAX_ORDER {
+            let h = FREE_HEAD[o];
+            if h != FREE_NONE && h < best_addr {
+                best_addr = h;
+                best_o = o;
             }
-            let bsz = order_size(o);
-            if (block & (bsz - 1)) != 0 || block + bsz > TOTAL_PAGES || !run_is_free(block, bsz) {
-                // fantasma/divergencia: rollback embutido, limpa listas e
-                // devolve -1 para o caller cair no scan linear (bitmap manda).
-                rebuild_free_lists();
-                return -1;
-            }
-            let mut cur = o;
-            while cur > order {
-                cur -= 1;
-                let half = order_size(cur);
-                list_push(cur, block + half);
-            }
-            mark_run_used(block, sz);
-            HINT = block + sz;
-            if HINT >= TOTAL_PAGES { HINT = 0; }
-            return block as i64;
+            o += 1;
         }
-        o += 1;
+        if best_o >= MAX_ORDER {
+            break;
+        }
+        let block = list_pop(best_o);
+        if block == FREE_NONE { continue; }
+        let bsz = order_size(best_o);
+        if (block & (bsz - 1)) != 0 || block + bsz > TOTAL_PAGES || !run_is_free(block, bsz) {
+            // fantasma/divergencia: rollback embutido, limpa listas e
+            // devolve -1 para o caller cair no scan linear (bitmap manda).
+            rebuild_free_lists();
+            return -1;
+        }
+        let mut cur = best_o;
+        while cur > order {
+            cur -= 1;
+            let half = order_size(cur);
+            list_push(cur, block + half);
+        }
+        mark_run_used(block, sz);
+        HINT = block + sz;
+        if HINT >= TOTAL_PAGES { HINT = 0; }
+        return block as i64;
     }
     // Listas vazias: fallback e' o scan linear atual em alloc_run (chamado
     // por alloc_pages_rust), que reconstroi as listas ao achar bloco.
