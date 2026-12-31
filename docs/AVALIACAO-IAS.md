@@ -244,6 +244,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | Fix anti-freeze loop de exceção (vmm+idt) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | phys validado antes de cada deref nos walks de vmm_virt_is_user_in/to_phys_in (teto pmm_total_memory, já existente) e guarda de reentrância EXC_DIAG_BUSY nos 3 dumps, sem tocar classificação/formato; builds limpos declarados. Não corrige a origem (PML4 corrompida) — ticket seguinte de instrumentação delegado. Sem erros. |
 | Especificação classes+destructuring (TF-JS) | explore (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 8 | 10 | **9,3** | Tracejou classe virando object literal e `this` descartado (assign:730), param pattern "funcionando por acidente" em parse_func_params, e desenhou herança-por-cópia com `this` temporário em call_func (limites declarados); spec de exemplo tem stub de chave-string inconsistente com o texto. Sem erros de escrita. |
 
+| Especificação Promise+fetch (TF-JS) | explore (Nvidia / nemotron-3-ultra-550b) | 8 | 10 | 7 | 10 | **8,8** | Desenho coerente (tabela JsPromise, microtasks drenadas em run/poll_timers/dispatch_event, contrato fetch_start/resolve_fetch, fatias F1–F4 com testes), mas subestimou o custo: Val tem ~264B (não 4B) ⇒ Promise+microtasks ≈150KB de heap/sessão, não ~2KB; e o "engine para e devolve controle" do fetch síncrono precisa virar fila de pendentes drenada pelo host. Sem erros de escrita. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -259,7 +261,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
-| explore | Nvidia / nemotron-3-ultra-550b | 4 | 9,5 | Média (amostra 4) — TF-JS ativa; grátis na prática |
+| explore | Nvidia / nemotron-3-ultra-550b | 5 | 9,3 | Média (amostra 5) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 4 | 9,2 | Média (amostra 4) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
