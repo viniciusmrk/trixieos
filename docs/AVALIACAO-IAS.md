@@ -248,6 +248,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Instrumentação DIAG-PML4 (origem da corrupção) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | 45 inserções só de logs nos pontos exatos (new/exec_after_elf/release/reap_task/tick_defer/reap_zombies/win_list dead) + análise honesta sem boot: dois vetores nomeados com linha — release sem validar entradas e PMM que detecta double-free mas coalesce mesmo assim (pmm.rs:476); roteiro de boot com separador das classes. Sem erros. |
 
+| Mapa do harness de testes do engine (TF-JS) | explore (Nvidia / nemotron-3-ultra-550b) | 8 | 9 | 8 | 10 | **8,8** | Provou que as suítes antigas (/tmp/opencode/jstest) não existem mais e especificou harness standalone por include! do js.rs (autossuficiente: APIs new/run/set_now_ms/poll_timers/dispatch_event/dom_* conferidas por amostragem) com tabela de casos por fase pronta para a Qwen executar. Sem erros de escrita. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -263,7 +265,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
-| explore | Nvidia / nemotron-3-ultra-550b | 5 | 9,3 | Média (amostra 5) — TF-JS ativa; grátis na prática |
+| explore | Nvidia / nemotron-3-ultra-550b | 6 | 9,2 | Média (amostra 6) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 4 | 9,2 | Média (amostra 4) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
