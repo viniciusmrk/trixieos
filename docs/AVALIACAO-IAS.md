@@ -329,6 +329,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | K2b freelists com array lateral (FT-K) | general (OpenCode Go / deepseek-v4.1-flash) | 7 | 6 | 7 | 8 | **7,0** | Array lateral correto por construção (nenhuma escrita em página livre, conferido), MAS popular as listas no init voltou a quebrar o mount EXT2 em boot (gate do gerente pegou; revert do gerente revalidado limpo). Causa não era (só) a escrita nas páginas: primeiras alocações via lista no boot já corrompem o caminho de disco. K2c delegada p/ isolar a alocação culpada. |
 
+| K2c freelists ascendentes (FT-K) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Causa isolada nos boots comparativos do gerente (listas LIFO do topo da RAM vs scan baixo; dma_bounce alto quebrava o mount) e corrigida por desenho: listas ordenadas por endereço com cauda por ordem e buddy_alloc escolhendo o menor head entre TODAS as ordens >= pedida (split a partir do bloco baixo) — reproduz a localidade do scan; DIAG-K2C removido por completo. Boot é o juiz. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -344,7 +346,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 30 | 9,2 | Média (amostra 30) |
+| general | OpenCode Go / deepseek-v4.1-flash | 31 | 9,2 | Média (amostra 31) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
