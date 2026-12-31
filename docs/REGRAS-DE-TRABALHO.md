@@ -59,7 +59,11 @@ este registro é a fonte dele daqui para frente.
   Nvidia (qwen4-35b-a3b, nemotron-3-ultra, nemotron-3.5-lightning,
   inkling-2-small, nemotron-3-nano-omni, laguna-xs) e Google
   (gemini-flash-lite-latest, gemma-4-26b-it, gemma-4-31b-it,
-  gemini-3.5-flash-lite explore). A **Z.AI** está FORA (conta sem
+  gemini-3.5-flash-lite explore) e os **contributor gratuitos do
+  OpenCode Go** (`beam-contributor`, `iceman-contributor-free` —
+  aprovados em micro-sondas 10,0 sem erro; tratá-los como pool
+  gratuito preferencial para sondas/auditorias e tickets pequenos
+  escopados). A **Z.AI** está FORA (conta sem
   saldo/pacote em 30/dez, mesmo com o token atualizado). OpenCode Go
   (muse/deepseek/glm/haiku/kimi/qwen3.8/minimax/grok/mimo) consome o
   limite do usuário: só quando muito necessário (kernel crítico sem

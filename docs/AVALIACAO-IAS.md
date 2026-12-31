@@ -296,11 +296,14 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Sonda mínima FxInfo 32B (catálogo) | explore (OpenCode Go / beam-contributor) | 10 | 10 | 10 | 10 | **10,0** | Respondeu sem erro (contributor gratuito segundo o usuário): 32B somados campo a campo com as 3 definições exatas e a divergência real pad(kernel) vs bpp(user) no offset 28, conferido. |
 
+| Sonda mínima MAX_STEPS do JS (catálogo) | explore (OpenCode Go / iceman-contributor-free) | 10 | 10 | 10 | 10 | **10,0** | Respondeu sem erro (contributor gratuito segundo o usuário): definição/reset/run-check/decremento por statement nas linhas exatas (111/381/387/496-497) e comportamento correto (aborta silencioso sem exc, sem travar). Conferido. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / beam-contributor | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; gratuito segundo o usuário, respondeu sem erro |
+| explore | OpenCode Go / iceman-contributor-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; gratuito segundo o usuário, respondeu sem erro |
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
 | general | OpenCode Go / GLM-5.3-flash | 15 | 9,7 | Média (amostra 15) |
