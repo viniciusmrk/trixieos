@@ -307,6 +307,23 @@ Regras:
   a outro servidor, depois de o gerente conferir a árvore (integra ou
   descarta edição parcial, nunca duplica trabalho às cegas).
 
+## Força-tarefa JS (ativa)
+
+Objetivo do usuário: melhorar continuamente o motor JS (`user/rust/web/src/js.rs`)
+rumo a rodar páginas modernas (começando pelo login/home do Google). Frentes:
+
+- **Implementação (dona exclusiva do js.rs):** Qwen4/Nvidia (general).
+  Fase 1: limites de tamanho de script + floats. Próximas fases conforme o
+  backlog: Promise/microtasks, fetch/XHR, expansão de DOM/eventos.
+- **Auditoria do engine:** Nemotron-Ultra/Nvidia (explore) — inventário
+  existe/falta + backlog P0/P1/P2.
+- **Auditoria do host:** Flash-Lite-Latest/Google (explore) — integração
+  main.rs, tetos de buffer/página/DOM e ciclo navigate→scripts.
+
+Regras: um dono por arquivo; entrega conferida (diff+build+testes) antes de
+integrar; ao entregar, o agente recebe a próxima fase (força-tarefa contínua);
+regra dos 5 minutos vale para toda cobrança do gerente.
+
 ## Guia de delegação (derivado das notas)
 
 - **Preferência de servidor (decisão do usuário):** primeiro **Nvidia
