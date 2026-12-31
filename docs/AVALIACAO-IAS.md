@@ -339,6 +339,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fix teto físico (folhas identidade) + stacks 256KiB | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Causa do release-invalida: split da huge identity no topo da pilha cria PT privada com 511 folhas phys==va acima do phys_limit derivado do max_addr — walk pulava range-check antes do guard de identidade; ordem invertida (identidade pula antes), semântica de free inalterada. Stacks: default do mk_txe e ELF legado sobem p/ 256KiB com coerência da recusa de grow provada por trace (fundo declarado ≤ janela). Sem erros. |
 
+| Stacks 512KiB (mk_txe default + ELF legado) | general (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Diff mínimo nos 3 pontos (default 524288 verificado por --verify-elf, ELF 128 páginas, comentário do sched) com trace de coerência do grow nos 3 endereços provando guarda íntegra e heap/BSS inalterados; custo eager declarado (+256KiB/app). Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -355,7 +357,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 33 | 9,2 | Média (amostra 33) |
+| general | OpenCode Go / deepseek-v4.1-flash | 34 | 9,2 | Média (amostra 34) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
