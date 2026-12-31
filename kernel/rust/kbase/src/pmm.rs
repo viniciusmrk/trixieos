@@ -27,6 +27,10 @@ static mut BITMAP_SIZE: u64 = 0;
 // (custo = TOTAL_PAGES/4 bytes: ~128 KiB para 2 GiB, teto 4 MiB em 64 GiB).
 static mut OWNER: *mut u8 = core::ptr::null_mut();
 static mut OWNER_SIZE: u64 = 0;
+// Array lateral das free-lists: 4 B/pagina (u32; FREE_NONE=u32::MAX).
+// Custo: ~2 MiB para 2 GiB detectados; teto 64 MiB em 64 GiB.
+static mut FREE_NEXT: *mut u32 = core::ptr::null_mut();
+static mut FREE_NEXT_SIZE: u64 = 0;
 pub(crate) const OWNER_FREE: u8 = 0;
 pub(crate) const OWNER_KERNEL: u8 = 1;
 pub(crate) const OWNER_USER_PAGES: u8 = 2;
@@ -153,13 +157,29 @@ unsafe fn list_valid_node(order: usize, idx: u64) -> bool {
     true
 }
 
+unsafe fn free_next_get(idx: u64) -> u64 {
+    unsafe {
+        if FREE_NEXT.is_null() || idx >= TOTAL_PAGES { return FREE_NONE; }
+        let v = FREE_NEXT.add(idx as usize).read();
+        if v == u32::MAX { FREE_NONE } else { v as u64 }
+    }
+}
+
+unsafe fn free_next_set(idx: u64, next: u64) {
+    unsafe {
+        if FREE_NEXT.is_null() || idx >= TOTAL_PAGES { return; }
+        let v = if next == FREE_NONE { u32::MAX } else { next as u32 };
+        FREE_NEXT.add(idx as usize).write(v);
+    }
+}
+
 unsafe fn list_contains(order: usize, target: u64) -> bool {
     let mut cur = FREE_HEAD[order];
     let mut guard = 0u64;
     while cur != FREE_NONE && guard < TOTAL_PAGES {
         if cur == target { return true; }
         if cur >= TOTAL_PAGES { return false; }
-        cur = ((cur * PAGE_SIZE) as *const u64).read();
+        cur = free_next_get(cur);
         guard += 1;
     }
     false
@@ -168,8 +188,7 @@ unsafe fn list_contains(order: usize, target: u64) -> bool {
 unsafe fn list_push(order: usize, idx: u64) {
     if !list_valid_node(order, idx) { return; }
     if list_contains(order, idx) { return; }
-    let node = (idx * PAGE_SIZE) as *mut u64;
-    node.write(FREE_HEAD[order]);
+    free_next_set(idx, FREE_HEAD[order]);
     FREE_HEAD[order] = idx;
 }
 
@@ -185,7 +204,7 @@ unsafe fn list_pop(order: usize) -> u64 {
         FREE_HEAD[order] = FREE_NONE;
         return FREE_NONE;
     }
-    let next = ((head * PAGE_SIZE) as *const u64).read();
+    let next = free_next_get(head);
     FREE_HEAD[order] = if next == FREE_NONE || (next < TOTAL_PAGES && list_valid_node(order, next)) { next } else { FREE_NONE };
     head
 }
@@ -201,13 +220,12 @@ unsafe fn list_remove(order: usize, target: u64) -> bool {
         if cur >= TOTAL_PAGES || !list_valid_node(order, cur) {
             return false;
         }
-        let curp = (cur * PAGE_SIZE) as *mut u64;
-        let next = curp.read();
+        let next = free_next_get(cur);
         if cur == target {
             if prev == FREE_NONE {
                 FREE_HEAD[order] = next;
             } else {
-                ((prev * PAGE_SIZE) as *mut u64).write(next);
+                free_next_set(prev, next);
             }
             return true;
         }
@@ -226,13 +244,6 @@ unsafe fn rebuild_free_lists() {
         FREE_HEAD[o] = FREE_NONE;
         o += 1;
     }
-    // REGRESSAO-BOOT (K2 tentativa 2, revertida pelo gerente): popular as
-    // listas escrevendo `next` no offset 0 das paginas livres voltou a
-    // quebrar o mount EXT2 (estruturas vivas marcadas livres no bitmap).
-    // Listas so recebem frees de runtime; reativacao correta exige next
-    // fora das paginas livres (array lateral por pagina) — ticket K2b.
-    return;
-    #[allow(unreachable_code)]
     if BITMAP.is_null() || TOTAL_PAGES == 0 {
         return;
     }
@@ -564,11 +575,14 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
         }
         BITMAP_SIZE = (TOTAL_PAGES + 7) / 8;
         OWNER_SIZE = (TOTAL_PAGES + 3) / 4;
+        FREE_NEXT_SIZE = TOTAL_PAGES * 4;
         let bitmap_addr = (core::ptr::addr_of!(_kernel_end) as u64 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         BITMAP = bitmap_addr as *mut u8;
         OWNER = ((bitmap_addr + BITMAP_SIZE + 7) & !7u64) as *mut u8;
+        FREE_NEXT = (((OWNER as u64) + OWNER_SIZE + 7) & !7u64) as *mut u32;
         kstring::memset(BITMAP, 0xFF, BITMAP_SIZE as usize);
         kstring::memset(OWNER, 0, OWNER_SIZE as usize);
+        kstring::memset(FREE_NEXT as *mut u8, 0xFF, FREE_NEXT_SIZE as usize);
         FREE_PAGES_COUNT = 0;
         let mut e = entries;
         while (e as usize) < (mmap_end as usize) {
@@ -589,7 +603,7 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
         mark_region(0x40_0000, 0x200_0000 - 0x40_0000, false);
         // Região de carga dos .drv (identidade VA==phys p/ o bump).
         mark_region(MODULE_LOAD_ADDR, MODULE_REGION_SIZE, false);
-        let kernel_end = (((OWNER as u64) + OWNER_SIZE) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let kernel_end = (((FREE_NEXT as u64) + FREE_NEXT_SIZE) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         mark_region(0x10_0000, kernel_end - 0x10_0000, false);
         // Marca donos das paginas ja' reservadas/ocupadas antes de qualquer
         // alloc: boot/firmware/DMA (low 1MB, zona de modulos .drv) = BOOT;
