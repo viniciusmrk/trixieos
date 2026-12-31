@@ -6,7 +6,8 @@
 //! funcoes com parametros + funcoes como valor (callback),
 //! recursao limitada, operadores
 //! + - * / % ! && || == != === !== < > <= >= ++ -- += -=,
-//! Math.floor/abs/min/max/round/ceil/random (LCG), parseInt, String(),
+//! Math.floor/abs/min/max/round/ceil/sqrt/random (LCG), parseInt, parseFloat,
+//! String(), Number(), numeros f64 (NumF) com formatacao round-trip,
 //! JSON.parse/JSON.stringify (objetos/arrays/strings/nums/bools/null),
 //! metodos de array: push/pop/join/indexOf/forEach/map/filter,
 //! metodos de string: charAt/indexOf/upper|LowerCase/substring/slice/
@@ -64,22 +65,44 @@
 //! COOKIES: jar fixo de 256 bytes no engine ("n=v" separados por "; ");
 //! document.cookie so' guarda o par n=v (atributos ignorados). Host semeia/
 //! le via set_cookie_jar()/cookie_jar_bytes().
-//! LIMITACOES CONHECIDAS (motor de inteiros):
-//!  - Val::Num e i32: literais decimais sao truncados no parser (ex.: 1.5 -> 1);
-//!    logo Math.floor/ceil/round sao identidade para os valores que o motor
-//!    consegue representar, e Math.random() devolve inteiro em [0,1000)
-//!    (PRNG LCG, seed estatica) em vez de float em [0,1).
-//!  - JSON.parse trunca fracoes/exponentes por causa do Num i32; JSON
-//!    malformado devolve null em vez de lancar excecao.
-//!  - Date.now()/new Date().getTime() devolvem now_ms truncado para i32
-//!    (Num e i32): epoch em ms trunca; use now_ms pequeno (ex.: ms desde
-//!    boot) via set_now_ms se precisar de valor fiel.
+//! LIMITACOES CONHECIDAS (numeros: f64 desde a fase 1 da forca-tarefa):
+//!  - Val::NumF e f64: literais decimais/exponenciais (1.5, 1e3, 2.5e-1)
+//!    sao parseados e preservados; aritmetica/comparacao promovem int->float
+//!    quando qualquer lado e NumF. Literais inteiros de ate 9 digitos
+//!    seguem Val::Num (i32, semantica antiga); inteiros maiores viram NumF.
+//!  - Number->string (fmt_f64): representacao mais curta que round-trip
+//!    (1..=17 digitos significativos; 0.1+0.2 -> "0.30000000000000004",
+//!    3.0 -> "3"). NOTACAO EXPONENCIAL DE SAIDA NAO existe (JS: 1e21 ->
+//!    "1e+21"; aqui: notacao fixa com todos os digitos). Subnormais
+//!    (<1e-308) podem sair aproximados.
+//!  - Math.random() devolve inteiro em [0,1000) (PRNG LCG, seed estatica),
+//!    nao float em [0,1); Math.sqrt em NumF e Newton (bit-trick + 12
+//!    iteracoes, core-only sem libm; pode parar a 1 ulp da raiz exata).
+//!  - JSON.parse aceita fracoes/exponentes (NumF); JSON malformado devolve
+//!    null em vez de lancar excecao.
+//!  - Date.now()/new Date().getTime() devolvem now_ms truncado para i32:
+//!    epoch em ms trunca; use now_ms pequeno (ex.: ms desde boot) via
+//!    set_now_ms se precisar de valor fiel.
+//!  - parseInt segue i32 (semantica JS); ~ em NumF usa a visao i32
+//!    (ToInt32 aproximado, como o JS).
 #![allow(dead_code)]
+
+use alloc::vec::Vec;
 
 const MAX_VARS: usize = 96;
 const MAX_FUNCS: usize = 32;
 const MAX_STR: usize = 256;
-const MAX_SRC: usize = 64 * 1024;
+// Limite do script (fase 1 da forca-tarefa; era 64 KiB em array fixo).
+// `src` agora e Vec<u8> no heap do processo (o Js inteiro ja e Boxado em
+// main.rs via GLOBAL_ALLOC/SbrkAlloc -- nada em BSS) e cresce sob demanda
+// ate este teto. Por que 1 MiB: a pagina de login do Google (~944 KB) tem
+// scripts maiores que 64 KiB, e o mesmo processo ja mantem buffers de 1 MiB
+// no heap (outbuf de download em main.rs) -- ordem de memoria comprovada.
+// run() continua truncando no teto (defensivo: nunca crescimento ilimitado).
+// ATENCAO: o host (run_scripts em main.rs, SCRIPT_MAX_BYTES=64 KiB) ainda
+// limita scripts EXTERNOS por pagina -- ajuste so' do engine (fase 2,
+// ticket separado).
+const MAX_SRC: usize = 1024 * 1024;
 const MAX_STEPS: u32 = 200_000;
 const MAX_LOOP: u32 = 2000;
 const MAX_CALL_DEPTH: u32 = 16;
@@ -104,7 +127,7 @@ pub const DIRTY_DISPLAY: u8 = 4; // script escreveu style.display
 const SNAP_MAX: usize = 512;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Val { Undef, Null, Num(i32), Bool(bool), Str([u8;MAX_STR], u16), Arr(u16), Obj(u16), Func(u16) }
+pub enum Val { Undef, Null, Num(i32), NumF(f64), Bool(bool), Str([u8;MAX_STR], u16), Arr(u16), Obj(u16), Func(u16) }
 
 #[derive(Clone, Copy)]
 struct JsArr { used: bool, len: usize, items: [Val; MAX_ARR_LEN] }
@@ -114,13 +137,29 @@ const ARR0: JsArr = JsArr { used: false, len: 0, items: [Val::Undef; MAX_ARR_LEN
 struct JsObj { used: bool, n: usize, keys: [[u8;24]; MAX_KEYS], kl: [u8; MAX_KEYS], vals: [Val; MAX_KEYS] }
 const OBJ0: JsObj = JsObj { used: false, n: 0, keys: [[0;24]; MAX_KEYS], kl: [0; MAX_KEYS], vals: [Val::Undef; MAX_KEYS] };
 impl Val {
-    pub fn num(&self)->i32{ match *self{Val::Num(n)=>n,Val::Bool(b)=>if b{1}else{0},_=>0} }
-    pub fn truthy(&self)->bool{ match *self{Val::Bool(b)=>b, Val::Num(n)=>n!=0, Val::Str(_,l)=>l>0, Val::Arr(_)=>true, Val::Obj(_)=>true, Val::Func(_)=>true, Val::Null|Val::Undef=>false} }
+    pub fn num(&self)->i32{ match *self{Val::Num(n)=>n,Val::NumF(f)=>f as i32,Val::Bool(b)=>if b{1}else{0},_=>0} }
+    pub fn truthy(&self)->bool{ match *self{Val::Bool(b)=>b, Val::Num(n)=>n!=0, Val::NumF(f)=>f!=0.0 || f.is_nan(), Val::Str(_,l)=>l>0, Val::Arr(_)=>true, Val::Obj(_)=>true, Val::Func(_)=>true, Val::Null|Val::Undef=>false} }
     fn is_str(&self)->bool{ matches!(*self, Val::Str(..)) }
+    /// Numero de qualquer representacao (Num ou NumF): para comparacoes
+    /// que precisam promover int/float juntos.
+    fn is_num(&self)->bool{ matches!(*self, Val::Num(_)|Val::NumF(_)) }
+    fn is_numf(&self)->bool{ matches!(*self, Val::NumF(_)) }
+    /// Coercao f64 de qualquer valor (aproximacao do ToNumber do JS):
+    /// Num/NumF diretos, Bool 1/0, Str pelo prefixo numerico, demais 0.
+    fn numf(&self)->f64 {
+        match *self {
+            Val::Num(n)=>n as f64,
+            Val::NumF(f)=>f,
+            Val::Bool(b)=>if b{1.0}else{0.0},
+            Val::Str(_,l)=>{ let b=self.str_bytes(); parse_num_prefix(&b[..l as usize]).unwrap_or(0.0) }
+            _=>0.0,
+        }
+    }
     fn str_bytes(&self)->&[u8]{ match *self { Val::Str(ref b,l)=>&b[..l as usize], _=>&[] } }
     fn num_of(&self)->i32 {
         match *self {
             Val::Num(n)=>n,
+            Val::NumF(f)=>f as i32,
             Val::Bool(b)=>if b{1}else{0},
             Val::Str(_,0)=>0,
             Val::Str(_,l)=> {
@@ -148,6 +187,7 @@ impl Val {
                 if neg{i-=1;buf[i]=b'-';}
                 let n2=(16-i).min(out.len()); out[..n2].copy_from_slice(&buf[i..i+n2]); n2
             }
+            Val::NumF(f)=> fmt_f64(f, out),
             Val::Bool(true)=>{ let n4=4.min(out.len()); out[..n4].copy_from_slice(&b"true"[..n4]); n4 }
             Val::Bool(false)=>{ let n5=5.min(out.len()); out[..n5].copy_from_slice(&b"false"[..n5]); n5 }
             Val::Null=>{ let n4=4.min(out.len()); out[..n4].copy_from_slice(&b"null"[..n4]); n4 }
@@ -196,7 +236,9 @@ const DOMENT0: DomEnt = DomEnt{ used:false, id:[0;32], il:0, tag:[0;12], tl:0, c
     text:[0;128], xl:0, value:[0;128], vl:0, input_idx:-1, hidden:false, dirty:0 };
 
 pub struct Js {
-    src: [u8; MAX_SRC], src_len: usize, pos: usize,
+    // Vec no heap do processo (Js e Boxado em main.rs via GLOBAL_ALLOC);
+    // cresce sob demanda em run() ate o teto MAX_SRC (defensivo).
+    src: Vec<u8>, src_len: usize, pos: usize,
     vars: [Var; MAX_VARS],
     funcs: [FuncDef; MAX_FUNCS],
     arrs: [JsArr; MAX_ARRS],
@@ -235,7 +277,7 @@ pub struct Js {
 impl Js {
     pub fn new() -> Self {
         Self{
-            src:[0;MAX_SRC],src_len:0,pos:0,
+            src:Vec::new(),src_len:0,pos:0,
             vars:[VAR0;MAX_VARS],funcs:[FN0;MAX_FUNCS],arrs:[ARR0;MAX_ARRS],objs:[OBJ0;MAX_OBJS],
             steps:0,call_depth:0,ret_set:false,ret_val:Val::Undef,brk:false,cont:false,
             exc:false,exc_val:Val::Undef,rng:0x2545F4914F6CDD1D,
@@ -255,8 +297,13 @@ impl Js {
 
     // ---------- execucao ----------
     pub fn run(&mut self, code: &[u8]) {
-        let n = code.len().min(self.src.len());
-        self.src[..n].copy_from_slice(&code[..n]);
+        // Trunca no teto MAX_SRC (defensivo, documentado): script maior
+        // perde a cauda. src e Vec no heap e cresce sob demanda (clear+
+        // extend reusa a capacidade entre scripts; nenhum borrow sobre o
+        // resize -- copy/extend terminam antes de qualquer uso do src).
+        let n = code.len().min(MAX_SRC);
+        self.src.clear();
+        self.src.extend_from_slice(&code[..n]);
         self.src_len=n; self.pos=0;
         self.steps=MAX_STEPS;
         self.ret_set=false; self.brk=false; self.cont=false;
@@ -702,10 +749,10 @@ impl Js {
                 let cur=self.get_var(&id[..n]);
                 let v = match op {
                     b'+' => self.add_vals(cur,r),
-                    b'-' => Val::Num(cur.num().wrapping_sub(r.num())),
-                    b'*' => Val::Num(cur.num().wrapping_mul(r.num())),
-                    b'/' => { let d=r.num(); Val::Num(if d==0{0}else{cur.num()/d}) },
-                    _ => { let d=r.num(); Val::Num(if d==0{0}else{cur.num()%d}) },
+                    b'-' => self.bin_num(b'-',cur,r),
+                    b'*' => self.bin_num(b'*',cur,r),
+                    b'/' => self.bin_num(b'/',cur,r),
+                    _ => self.bin_num(b'%',cur,r),
                 };
                 self.set_var(&id[..n], v);
                 return v;
@@ -802,6 +849,9 @@ impl Js {
         if strict {
             return match (a,b) {
                 (Val::Num(x),Val::Num(y))=>x==y,
+                (Val::NumF(x),Val::NumF(y))=>x==y,
+                (Val::Num(x),Val::NumF(y))=>(x as f64)==y,
+                (Val::NumF(x),Val::Num(y))=>x==(y as f64),
                 (Val::Bool(x),Val::Bool(y))=>x==y,
                 (Val::Null,Val::Null)=>true,
                 (Val::Undef,Val::Undef)=>true,
@@ -823,7 +873,12 @@ impl Js {
             (Val::Null,Val::Undef)|(Val::Undef,Val::Null)=>true,
             (Val::Null,_)|(Val::Undef,_)|(_,Val::Null)|(_,Val::Undef)=>false,
             (Val::Bool(_),x)|(x,Val::Bool(_))=>a.truthy()==x.truthy() || (x.truthy()==a.truthy()),
-            _=>a.num_of()==b.num_of(),
+            _=>{
+                // numeros (int ou float) comparam numericamente; NaN != ate
+                // ele mesmo (semantica JS); demais casais caem na coercao
+                // i32 antiga.
+                if a.is_num() && b.is_num() { a.numf()==b.numf() } else { a.num_of()==b.num_of() }
+            },
         }
     }
     fn rel_(&mut self)->Val {
@@ -844,6 +899,13 @@ impl Js {
             let (xa,ya)=match (a,b){(Val::Str(x,l),Val::Str(y,m))=>((x,l),(y,m)),_=>((unreachable_str(),0),(unreachable_str(),0))};
             return xa.0[..xa.1 as usize] < ya.0[..ya.1 as usize];
         }
+        if a.is_num() && b.is_num() {
+            // comparacao numerica com promocao int->float; NaN em qualquer
+            // lado -> false (JS: toda comparacao com NaN e false)
+            let (x,y)=(a.numf(),b.numf());
+            if x.is_nan() || y.is_nan() { return false; }
+            return x<y;
+        }
         a.num() < b.num()
     }
     fn cmp_le(&self,a:Val,b:Val)->bool{ self.cmp_lt(a,b) || self.vals_eq(a,b,false) }
@@ -857,16 +919,37 @@ impl Js {
             let nb=b.to_str(&mut tmp);
             for &c in &tmp[..nb]{ if sn<MAX_STR{sb[sn]=c;sn+=1;} }
             Val::Str(sb,sn as u16)
+        } else if a.is_numf() || b.is_numf() {
+            // qualquer lado float -> resultado float (0.1+0.2 preservado)
+            Val::NumF(a.numf()+b.numf())
         } else {
             Val::Num(a.num().wrapping_add(b.num()))
         }
+    }
+    /// Aritmetica binaria (- * / %) com promocao float: qualquer lado NumF
+    /// -> resultado NumF com semantica IEEE (x/0 -> Infinity, 0/0 -> NaN,
+    /// x%0 -> NaN, como JS); sem float, mantem EXATAMENTE a semantica
+    /// inteira antiga (wrapping i32; / e % por 0 -> 0).
+    fn bin_num(&self, op:u8, a:Val, b:Val)->Val {
+        if a.is_numf() || b.is_numf() {
+            let (x,y)=(a.numf(),b.numf());
+            return Val::NumF(match op { b'-'=>x-y, b'*'=>x*y, b'/'=>x/y, _=>x%y });
+        }
+        let (x,y)=(a.num(),b.num());
+        Val::Num(match op {
+            b'+'=>x.wrapping_add(y),
+            b'-'=>x.wrapping_sub(y),
+            b'*'=>x.wrapping_mul(y),
+            b'/'=>if y==0 {0} else {x.wrapping_div(y)},
+            _=>if y==0 {0} else {x.wrapping_rem(y)},
+        })
     }
     fn add(&mut self)->Val {
         let mut v=self.mul();
         loop {
             self.skip_ws(); let c=self.peek();
             if c==b'+' && self.peek_at(1)!=b'+' { self.pos+=1; let r=self.mul(); v=self.add_vals(v,r); continue; }
-            if c==b'-' && self.peek_at(1)!=b'-' { self.pos+=1; let r=self.mul(); v=Val::Num(v.num().wrapping_sub(r.num())); continue; }
+            if c==b'-' && self.peek_at(1)!=b'-' { self.pos+=1; let r=self.mul(); v=self.bin_num(b'-',v,r); continue; }
             break;
         }
         v
@@ -875,9 +958,9 @@ impl Js {
         let mut v=self.unary();
         loop {
             self.skip_ws(); let c=self.peek();
-            if c==b'*' { self.pos+=1; let r=self.unary(); v=Val::Num(v.num().wrapping_mul(r.num())); continue; }
-            if c==b'/' { self.pos+=1; let r=self.unary(); let d=r.num(); v=Val::Num(if d==0{0}else{v.num()/d}); continue; }
-            if c==b'%' { self.pos+=1; let r=self.unary(); let d=r.num(); v=Val::Num(if d==0{0}else{v.num()%d}); continue; }
+            if c==b'*' { self.pos+=1; let r=self.unary(); v=self.bin_num(b'*',v,r); continue; }
+            if c==b'/' { self.pos+=1; let r=self.unary(); v=self.bin_num(b'/',v,r); continue; }
+            if c==b'%' { self.pos+=1; let r=self.unary(); v=self.bin_num(b'%',v,r); continue; }
             break;
         }
         v
@@ -885,8 +968,10 @@ impl Js {
     fn unary(&mut self)->Val {
         self.skip_ws();
         if self.peek()==b'!' && self.peek_at(1)!=b'=' { self.pos+=1; let v=self.unary(); return Val::Bool(!v.truthy()); }
-        if self.peek()==b'-' { self.pos+=1; let v=self.unary(); return Val::Num(-v.num()); }
+        if self.peek()==b'-' { self.pos+=1; let v=self.unary(); return if v.is_numf() { Val::NumF(-v.numf()) } else { Val::Num(v.num().wrapping_neg()) }; }
         if self.peek()==b'+' && self.peek_at(1)!=b'+' { self.pos+=1; return self.unary(); }
+        // ~ e bitwise (ToInt32): em NumF usa a visao i32 (truncamento
+        // saturante de `as i32`), aproximando o ToInt32 do JS.
         if self.peek()==b'~' { self.pos+=1; let v=self.unary(); return Val::Num(!v.num()); }
         self.postfix()
     }
@@ -1374,18 +1459,39 @@ impl Js {
             return Val::Str(b,n);
         }
         if c.is_ascii_digit() {
-            let mut v:i64=0;
-            while self.pos<self.src_len && self.src[self.pos].is_ascii_digit(){ v=v*10+(self.src[self.pos]-b'0') as i64; self.pos+=1;}
-            // decimal: x.y
+            // Literal numerico: consome digitos, fracao (.d+) e expoente
+            // (e[E][+-]d+). Inteiro de ate 9 digitos sem fracao/expoente
+            // fica em Val::Num (i32, semantica antiga); o resto (fracao,
+            // expoente ou inteiro maior) vira Val::NumF (f64) via
+            // parse_num_bytes (mantissa i64 ate 18 digitos significativos;
+            // excedentes inteiros viram escala, fracao e descartada na
+            // ordem dos 17 digitos significativos do JS).
+            let start=self.pos;
+            while self.pos<self.src_len && self.src[self.pos].is_ascii_digit() { self.pos+=1; }
+            let mut is_float=false;
             if self.peek()==b'.' && self.peek_at(1).is_ascii_digit() {
-                self.pos+=1;
-                let mut frac=0i64; let mut fd=0i64;
-                while self.pos<self.src_len && self.src[self.pos].is_ascii_digit(){ frac=frac*10+(self.src[self.pos]-b'0') as i64; fd+=1; self.pos+=1;}
-                let mut div=1i64; for _ in 0..fd { div*=10; }
-                v += frac/div;
+                is_float=true; self.pos+=1;
+                while self.pos<self.src_len && self.src[self.pos].is_ascii_digit() { self.pos+=1; }
             }
-            // hex 0x..
-            return Val::Num(v as i32);
+            if self.peek()==b'e' || self.peek()==b'E' {
+                let mut k=1;
+                if self.peek_at(k)==b'+' || self.peek_at(k)==b'-' { k+=1; }
+                if self.peek_at(k).is_ascii_digit() {
+                    is_float=true;
+                    while self.peek_at(k).is_ascii_digit() { k+=1; }
+                    self.pos+=k;
+                }
+            }
+            let lit=&self.src[start..self.pos];
+            if !is_float && lit.len()<=9 {
+                let mut v:i32=0;
+                for &d in lit { v=v.wrapping_mul(10).wrapping_add((d-b'0') as i32); }
+                return Val::Num(v);
+            }
+            return match parse_num_bytes(lit) {
+                Some(f)=>Val::NumF(f),
+                None=>Val::Num(0),
+            };
         }
         if c==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} return v; }
         if c==b'{' {
@@ -1523,7 +1629,7 @@ impl Js {
             if kw==b"typeof" {
                 self.skip_ws();
                 let name2= if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { self.unary() };
-                let t: &[u8] = match name2 { Val::Num(_)=>b"number", Val::Str(..)=>b"string", Val::Bool(_)=>b"boolean", Val::Null=>b"object", Val::Arr(_)=>b"object", Val::Obj(_)=>b"object", Val::Func(_)=>b"function", Val::Undef=>b"undefined" };
+                let t: &[u8] = match name2 { Val::Num(_)|Val::NumF(_)=>b"number", Val::Str(..)=>b"string", Val::Bool(_)=>b"boolean", Val::Null=>b"object", Val::Arr(_)=>b"object", Val::Obj(_)=>b"object", Val::Func(_)=>b"function", Val::Undef=>b"undefined" };
                 let mut b=[0u8;MAX_STR]; b[..t.len()].copy_from_slice(t);
                 return Val::Str(b,t.len() as u16);
             }
@@ -1908,23 +2014,26 @@ impl Js {
                         // pode haver mais args: consome
                         while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
                         if self.peek()==b')' { self.pos+=1; }
-                        // Num e i32 (motor de inteiros): floor/ceil/round sao
-                        // identidade; decimais sao truncados no parser de numero
-                        // (ver limitacoes no header do modulo).
+                        // NumF (f64): floor/ceil/round/abs/min/max reais com
+                        // semantica JS (round: metades para +inf; min/max:
+                        // NaN propaga); inteiros mantem o caminho i32 antigo.
                         let r = match m[..ml].as_ref() {
-                            b"floor" => Val::Num(a.num()),
-                            b"ceil"  => Val::Num(a.num()),
-                            b"round" => Val::Num(a.num()),
-                            b"abs"   => Val::Num(a.num().abs()),
-                            b"min"   => Val::Num(a.num().min(b.num())),
-                            b"max"   => Val::Num(a.num().max(b.num())),
+                            b"floor" => if a.is_numf() { Val::NumF(f_floor(a.numf())) } else { Val::Num(a.num()) },
+                            b"ceil"  => if a.is_numf() { Val::NumF(f_ceil(a.numf())) } else { Val::Num(a.num()) },
+                            b"round" => if a.is_numf() { Val::NumF(js_round(a.numf())) } else { Val::Num(a.num()) },
+                            b"abs"   => if a.is_numf() { Val::NumF(a.numf().abs()) } else { Val::Num(a.num().abs()) },
+                            b"min"   => if a.is_numf()||b.is_numf() { Val::NumF(f64_min(a.numf(),b.numf())) } else { Val::Num(a.num().min(b.num())) },
+                            b"max"   => if a.is_numf()||b.is_numf() { Val::NumF(f64_max(a.numf(),b.numf())) } else { Val::Num(a.num().max(b.num())) },
                             b"random"=> {
                                 // PRNG LCG 64 bits (constantes classicos Knuth),
                                 // seed estatica; devolve inteiro em [0,1000).
                                 self.rng=self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                                 Val::Num(((self.rng>>33)%1000) as i32)
                             }
-                            b"sqrt"  => { let x=a.num(); let mut r=0; if x>0 { while (r+1)*(r+1)<=x { r+=1; } } Val::Num(r) },
+                            b"sqrt"  => {
+                                if a.is_numf() { Val::NumF(fsqrt(a.numf())) }
+                                else { let x=a.num(); let mut r=0; if x>0 { while (r+1)*(r+1)<=x { r+=1; } } Val::Num(r) }
+                            }
                             _=>Val::Undef,
                         };
                         return r;
@@ -1932,8 +2041,8 @@ impl Js {
                 }
                 self.pos=save;
             }
-            // parseInt / String / Number
-            if kw==b"parseInt" || kw==b"String" || kw==b"Number" {
+            // parseInt / String / Number / parseFloat
+            if kw==b"parseInt" || kw==b"String" || kw==b"Number" || kw==b"parseFloat" {
                 self.skip_ws();
                 if self.peek()==b'(' {
                     self.pos+=1;
@@ -1946,7 +2055,27 @@ impl Js {
                         let mut b=[0u8;MAX_STR]; let n=a.to_str(&mut b);
                         return Val::Str(b,n as u16);
                     }
-                    return Val::Num(a.num_of());
+                    if kw==b"parseFloat" {
+                        // JS: prefixo numerico (decimal/exponencial); numero
+                        // direto vira f64; sem prefixo -> NaN (honesto).
+                        return match a {
+                            Val::NumF(f)=>Val::NumF(f),
+                            Val::Num(n)=>Val::NumF(n as f64),
+                            Val::Str(_,l)=>{ let b=a.str_bytes();
+                                match parse_num_prefix(&b[..l as usize]) { Some(f)=>Val::NumF(f), None=>Val::NumF(f64::NAN) } }
+                            _=>Val::NumF(f64::NAN),
+                        };
+                    }
+                    // Number(): numero direto; string coerida por completo
+                    // (decimal/exponencial -> NumF; inteiro i32 fica Num;
+                    // sem digitos -> 0, comportamento antigo honesto).
+                    return match a {
+                        Val::NumF(_)=>a,
+                        Val::Bool(b)=>Val::Num(if b{1}else{0}),
+                        Val::Str(_,l)=>{ let b=a.str_bytes();
+                            match parse_num_prefix(&b[..l as usize]) { Some(f)=>num_val_from_f64(f), None=>Val::Num(0) } }
+                        _=>Val::Num(a.num_of()),
+                    };
                 }
             }
             // chamada de funcao do usuario
@@ -2113,7 +2242,8 @@ impl Js {
     }
 
     // ---------- JSON ----------
-    /// Serializa `v` como JSON em `out` (profundidade max 4; sem floats).
+    /// Serializa `v` como JSON em `out` (profundidade max 4; floats f64
+    /// via fmt_f64 -- representacao round-trip, notacao fixa).
     fn json_str(&self, v:Val, out:&mut [u8], depth:u32)->usize {
         if depth>4 || out.is_empty() { return 0; }
         match v {
@@ -2127,6 +2257,7 @@ impl Js {
                 if neg{i-=1;buf[i]=b'-';}
                 let l=16-i; out[..l].copy_from_slice(&buf[i..]); l
             }
+            Val::NumF(f) => fmt_f64(f, out),
             Val::Str(_,_) => json_str_quoted(v.str_bytes(), out),
             Val::Arr(ai)=>{
                 let a=&self.arrs[ai as usize];
@@ -2163,7 +2294,8 @@ impl Js {
         }
     }
     /// Parse de JSON simples (objetos/arrays/strings/nums/bools/null).
-    /// Malformado -> null. Fracoes/exponentes truncados (Num e i32).
+    /// Malformado -> null. Fracoes/exponentes viram NumF (f64); inteiros
+    /// de ate 9 digitos seguem Num (i32).
     fn json_parse(&mut self, src:&[u8])->Val {
         let mut p=0usize;
         self.json_value(src,&mut p,0)
@@ -2218,18 +2350,35 @@ impl Js {
             }
             b'"' => js_json_string(src,p),
             b'-'|b'0'..=b'9' => {
-                let mut neg=false;
-                if src[*p]==b'-' { neg=true; *p+=1; }
-                let mut n:i64=0;
-                while *p<src.len() && src[*p].is_ascii_digit() { n=n.saturating_mul(10).saturating_add((src[*p]-b'0') as i64); *p+=1; }
-                // fracao: truncada (motor de inteiros)
-                if *p<src.len() && src[*p]==b'.' { *p+=1; while *p<src.len() && src[*p].is_ascii_digit() { *p+=1; } }
-                // expoente: ignorado
-                if *p<src.len() && (src[*p]==b'e'||src[*p]==b'E') { *p+=1; if *p<src.len() && (src[*p]==b'+'||src[*p]==b'-') { *p+=1; } while *p<src.len() && src[*p].is_ascii_digit() { *p+=1; } }
-                let mut v=n;
-                if v>i32::MAX as i64 { v=i32::MAX as i64; }
-                if neg { v=-v; }
-                Val::Num(v as i32)
+                // Numero JSON (gramatica: sinal, inteiro, fracao, expoente):
+                // consome o literal inteiro e decide Num (<=9 digitos sem
+                // fracao/expoente) vs NumF (parse_num_bytes).
+                let start=*p;
+                if src[*p]==b'-' { *p+=1; }
+                while *p<src.len() && src[*p].is_ascii_digit() { *p+=1; }
+                let mut is_float=false;
+                if *p<src.len() && src[*p]==b'.' {
+                    is_float=true; *p+=1;
+                    while *p<src.len() && src[*p].is_ascii_digit() { *p+=1; }
+                }
+                if *p<src.len() && (src[*p]==b'e'||src[*p]==b'E') {
+                    let mut k=1;
+                    if *p+k<src.len() && (src[*p+k]==b'+'||src[*p+k]==b'-') { k+=1; }
+                    if *p+k<src.len() && src[*p+k].is_ascii_digit() {
+                        is_float=true;
+                        while *p+k<src.len() && src[*p+k].is_ascii_digit() { k+=1; }
+                        *p+=k;
+                    }
+                }
+                let lit=&src[start..*p];
+                if !is_float && lit.len()<=9 {
+                    let mut v:i32=0; let mut i=0;
+                    if lit[0]==b'-' { i=1; }
+                    for &d in &lit[i..] { v=v.wrapping_mul(10).wrapping_add((d-b'0') as i32); }
+                    if i==1 { v=v.wrapping_neg(); }
+                    return Val::Num(v);
+                }
+                match parse_num_bytes(lit) { Some(f)=>num_val_from_f64(f), None=>Val::Num(0) }
             }
             b't' => { if *p+4<=src.len() && &src[*p..*p+4]==b"true" { *p+=4; Val::Bool(true) } else { *p+=1; Val::Null } }
             b'f' => { if *p+5<=src.len() && &src[*p..*p+5]==b"false" { *p+=5; Val::Bool(false) } else { *p+=1; Val::Null } }
@@ -2863,6 +3012,9 @@ fn vals_eq_static(a: Val, b: Val, strict: bool) -> bool {
     if strict {
         return match (a,b) {
             (Val::Num(x),Val::Num(y))=>x==y,
+            (Val::NumF(x),Val::NumF(y))=>x==y,
+            (Val::Num(x),Val::NumF(y))=>(x as f64)==y,
+            (Val::NumF(x),Val::Num(y))=>x==(y as f64),
             (Val::Bool(x),Val::Bool(y))=>x==y,
             (Val::Null,Val::Null)=>true,
             (Val::Undef,Val::Undef)=>true,
@@ -2871,7 +3023,263 @@ fn vals_eq_static(a: Val, b: Val, strict: bool) -> bool {
             _=>false,
         };
     }
+    if a.is_num() && b.is_num() { return a.numf()==b.numf(); }
     a.num_of()==b.num_of()
+}
+
+// ---------- helpers numericos (f64, core-only: sem libm) ----------
+// Fase 1 da forca-tarefa: parser de literais/formatador de f64 usados pelo
+// lexer (js.rs primary), JSON, Number/parseFloat, coercoes e to_str.
+
+/// 10^e como f64. Tabela exata para 0..=22 (ultima potencia exata em
+/// f64); acima, multiplicacoes repetidas por 10 (1 arredondamento cada,
+/// erro relativo ~e ulp -- so' usado para |e|>22, raro em literais de
+/// pagina); e>308 -> INFINITY, e<-308 -> 0 (ordem JS: 1e400 -> Infinity,
+/// 1e-400 -> 0). Chamar com e em [-308, 308] (chamadores saturam o parse).
+fn pow10_f64(e: i32) -> f64 {
+    const P: [f64; 23] = [
+        1e0,1e1,1e2,1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12,
+        1e13,1e14,1e15,1e16,1e17,1e18,1e19,1e20,1e21,1e22,
+    ];
+    if e > 308 { return f64::INFINITY; }
+    if e < -308 { return 0.0; }
+    if e < 0 { return 1.0 / pow10_f64(-e); }
+    if e <= 22 { return P[e as usize]; }
+    let mut r = 1.0;
+    for _ in 0..e { r *= 10.0; }
+    r
+}
+
+/// Parse de literal numerico (sinal opcional, digitos, no maximo um '.',
+/// expoente opcional e[E][+-]digitos) em f64. Mantissa em i64 com ate 18
+/// digitos SIGNIFICATIVOS (zeros a esquerda nao consomem orcamento):
+/// digitos inteiros excedentes viram escala (x10^over -- ex.: 1e300 escrito
+/// em notacao fixa round-trip); digitos fracionarios excedentes sao
+/// descartados (ordem dos ~17 digitos significativos do JS) e o divisor
+/// 10^fd conta TODAS as casas da fracao. Divisao/multiplicacoes single-
+/// rounding -> 0.1 e 1.5 saem exatamente arredondados. Sem digitos -> None.
+fn parse_num_bytes(b: &[u8]) -> Option<f64> {
+    let mut i = 0usize;
+    let mut neg = false;
+    if i < b.len() && b[i] == b'-' { neg = true; i += 1; }
+    else if i < b.len() && b[i] == b'+' { i += 1; }
+    let mut mant: i64 = 0;
+    let mut sig = 0i32;   // digitos significativos mantidos (<=18)
+    let mut over = 0i32;  // digitos inteiros excedentes (escala)
+    let mut fd = 0i32;    // total de casas da fracao (divisor)
+    let mut lead = true;  // ainda em zeros a esquerda
+    let mut any = false;  // houve algum digito
+    while i < b.len() && b[i].is_ascii_digit() {
+        let d = (b[i] - b'0') as i64; any = true; i += 1;
+        if lead && d == 0 { continue; }
+        lead = false;
+        if sig < 18 { mant = mant.saturating_mul(10).saturating_add(d); sig += 1; }
+        else { over += 1; }
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            let d = (b[i] - b'0') as i64; any = true; fd += 1; i += 1;
+            if lead && d == 0 { continue; }
+            lead = false;
+            if sig < 18 { mant = mant.saturating_mul(10).saturating_add(d); sig += 1; }
+        }
+    }
+    if !any { return None; }
+    let mut v = mant as f64;
+    if over > 0 { v *= pow10_f64(over); }
+    if fd > 0 { v /= pow10_f64(fd); }
+    // expoente
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        let mut eneg = false;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') { eneg = b[i] == b'-'; i += 1; }
+        let mut ex = 0i32;
+        let mut ex_any = false;
+        while i < b.len() && b[i].is_ascii_digit() {
+            ex = ex.saturating_mul(10).saturating_add((b[i] - b'0') as i32);
+            ex_any = true; i += 1;
+        }
+        if ex_any {
+            if eneg { v /= pow10_f64(ex); } else { v *= pow10_f64(ex); }
+        }
+    }
+    if neg { v = -v; }
+    Some(v)
+}
+
+/// Prefixo numerico de uma string (coercao/parseFloat): sinal, digitos,
+/// fracao opcional, expoente opcional (consumido so' se valido). "1.5x"
+/// -> 1.5; ".5" -> 0.5; "abc"/"" -> None.
+fn parse_num_prefix(b: &[u8]) -> Option<f64> {
+    let mut i = 0usize;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') { i += 1; }
+    let dstart = i;
+    while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+    let int_digits = i - dstart;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+    }
+    if int_digits == 0 && i <= dstart { return None; }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut k = i + 1;
+        if k < b.len() && (b[k] == b'+' || b[k] == b'-') { k += 1; }
+        let estart = k;
+        while k < b.len() && b[k].is_ascii_digit() { k += 1; }
+        if k > estart { i = k; }
+    }
+    parse_num_bytes(&b[..i])
+}
+
+/// f64 -> Val: inteiro em faixa i32 vira Num (preserva a semantica inteira
+/// antiga); o resto NumF. NaN/inf -> NumF.
+fn num_val_from_f64(f: f64) -> Val {
+    if f == f_trunc(f) && f.abs() < 2147483648.0 { Val::Num(f as i32) } else { Val::NumF(f) }
+}
+
+/// Formata f64 como string de numero JS: a representacao MAIS CURTA que
+/// round-trip (tenta 1..=17 digitos significativos e confere com
+/// parse_num_bytes; 0.1+0.2 -> "0.30000000000000004", 1.5 -> "1.5",
+/// 3.0 -> "3", -0.0 -> "0"). Inteiros < 1e15 saem direto como i64.
+/// NaN/Infinity -> "NaN"/"Infinity"/"-Infinity". LIMITACAO DECLARADA:
+/// sem notacao exponencial de saida (1e300 sai com 301 digitos em notacao
+/// fixa); subnormais podem sair aproximados (fallback p=17).
+fn fmt_f64(v: f64, out: &mut [u8]) -> usize {
+    if out.is_empty() { return 0; }
+    if v.is_nan() { let s = b"NaN"; let n = s.len().min(out.len()); out[..n].copy_from_slice(&s[..n]); return n; }
+    if v.is_infinite() {
+        let s: &[u8] = if v < 0.0 { b"-Infinity" } else { b"Infinity" };
+        let n = s.len().min(out.len()); out[..n].copy_from_slice(&s[..n]); return n;
+    }
+    let neg = v.is_sign_negative();
+    let x0 = v.abs();
+    // inteiro em faixa i64-segura: imprime como inteiro (JS: 3.0 -> "3");
+    // -0.0 nao leva sinal (JS: String(-0) == "0").
+    if x0 == f_trunc(x0) && x0 < 1e15 {
+        let mut m = x0 as i64;
+        let mut buf = [0u8; 20]; let mut i = 20usize;
+        if m == 0 { buf[i - 1] = b'0'; i -= 1; }
+        while m > 0 { i -= 1; buf[i] = b'0' + (m % 10) as u8; m /= 10; }
+        let mut o = 0usize;
+        // -0.0 nao leva sinal (JS: String(-0) == "0"); m ja' foi consumido
+        // pelo loop, entao o teste de zero usa x0.
+        if neg && x0 != 0.0 { out[o] = b'-'; o += 1; }
+        let avail = out.len().saturating_sub(o);
+        let n = (20 - i).min(avail);
+        out[o..o + n].copy_from_slice(&buf[i..i + n]);
+        return o + n;
+    }
+    // e10 = floor(log10(x0)) por comparacao com potencias de 10 (core nao
+    // tem log; potencias exatas ate 22, aproximadas acima -- borda de
+    // comparacao so' a menos de ~1e-13 relativo de uma potencia, e o
+    // round-trip abaixo confere o resultado).
+    let mut e10 = 0i32;
+    if x0 >= 1.0 {
+        while e10 < 308 && x0 >= pow10_f64(e10 + 1) { e10 += 1; }
+    } else if x0 > 0.0 {
+        while e10 > -308 && x0 < pow10_f64(e10) { e10 -= 1; }
+    }
+    // mantissa normalizada em [1,10) (divisao unica)
+    let x = x0 / pow10_f64(e10);
+    // string final (com sinal) em tmp; round-trip decide a precision.
+    // tmp: <= 1 sign + 18 digitos + ate 308 zeros de escala + ponto.
+    let mut tmp = [0u8; 340];
+    let mut tn = 0usize;
+    if neg { tmp[tn] = b'-'; tn += 1; }
+    let mut fallback_n = 0usize;
+    for p in 1i32..=17 {
+        let scale = pow10_f64(p - 1);
+        let mut d = f_trunc(x * scale + 0.5) as i64;
+        if d < 1 { d = 1; }
+        let mut dbuf = [0u8; 20]; let mut dn = 0usize;
+        let mut t = d;
+        while t > 0 { dbuf[dn] = b'0' + (t % 10) as u8; dn += 1; t /= 10; }
+        // o loop acima gera digitos do unitario para a frente; os ramos
+        // de montagem consomem dbuf[0..dn] da esquerda para a direita
+        // (mais significativo primeiro) -> inverte aqui.
+        dbuf[..dn].reverse();
+        // valor ~ d x 10^(e10-(p-1)); digitos inteiros k = dn + e10 - p + 1
+        let k = dn as i32 + e10 - p + 1;
+        let mut s = tn; // comeca apos o sinal
+        if k >= dn as i32 {
+            // tudo inteiro: digitos + (k-dn) zeros
+            for j in 0..dn { if s < tmp.len() { tmp[s] = dbuf[j]; s += 1; } }
+            for _ in 0..(k - dn as i32) { if s < tmp.len() { tmp[s] = b'0'; s += 1; } }
+        } else if k <= 0 {
+            // 0.000...digitos (trim de zeros a direita)
+            if s < tmp.len() { tmp[s] = b'0'; s += 1; }
+            if s < tmp.len() { tmp[s] = b'.'; s += 1; }
+            for _ in 0..(-k) { if s < tmp.len() { tmp[s] = b'0'; s += 1; } }
+            for j in 0..dn { if s < tmp.len() { tmp[s] = dbuf[j]; s += 1; } }
+            while s > tn + 2 && tmp[s - 1] == b'0' { s -= 1; }
+        } else {
+            // parte inteira + fracao (trim; remove ponto se fracao vazia)
+            for j in 0..k as usize { if s < tmp.len() { tmp[s] = dbuf[j]; s += 1; } }
+            if s < tmp.len() { tmp[s] = b'.'; s += 1; }
+            for j in k as usize..dn { if s < tmp.len() { tmp[s] = dbuf[j]; s += 1; } }
+            while s > 0 && tmp[s - 1] == b'0' { s -= 1; }
+            if s > 0 && tmp[s - 1] == b'.' { s -= 1; }
+        }
+        if s > tn { fallback_n = s - tn; }
+        // round-trip: parse da string (com sinal) devolve o mesmo f64?
+        let mut rt = [0u8; 340];
+        let ln = s.min(rt.len());
+        rt[..ln].copy_from_slice(&tmp[..ln]);
+        if parse_num_bytes(&rt[..ln]) == Some(v) {
+            let n = s.min(out.len());
+            out[..n].copy_from_slice(&tmp[..n]);
+            return n;
+        }
+    }
+    // fallback (nao deveria ocorrer: 17 digitos round-trip sempre): usa a
+    // ultima string produzida; se nao houve, "0".
+    if fallback_n > 0 {
+        let n = (tn + fallback_n).min(out.len());
+        out[..n].copy_from_slice(&tmp[..n]);
+        return n;
+    }
+    let s = b"0"; let n = s.len().min(out.len()); out[..n].copy_from_slice(&s[..n]); n
+}
+
+/// Math.round do JS: metades para +inf (floor(x+0.5)); NaN -> NaN.
+/// (f64::round de Rust arredondaria metades para longe de zero:
+/// -2.5 -> -3; JS da -2.)
+fn js_round(x: f64) -> f64 { if x.is_nan() { x } else { f_floor(x + 0.5) } }
+
+// trunc/floor/ceil/fract manuais: o core desta toolchain para
+// x86_64-unknown-none NAO expoe os metodos libm (E0599 no build). Por
+// bits: |x|<2^52 trunca os bits fracionarios da mantissa (ex unbiased
+// 0..51 -> shift 1..52); |x|>=2^52 ja' e' inteiro; |x|<1 e subnormais
+// trunca para +-0; inf/nan passam direto.
+fn f_trunc(x: f64) -> f64 {
+    if !x.is_finite() { return x; }
+    let b = x.to_bits();
+    let ax = b & 0x7FFF_FFFF_FFFF_FFFF;  // limpa so' o bit de sinal (64 bits!)
+    if ax < (1023u64 << 52) { return f64::from_bits(b & 0x8000_0000_0000_0000); }  // |x|<1 -> ±0
+    if ax >= (1075u64 << 52) { return x; }                          // |x|>=2^52
+    let exp = (ax >> 52) - 1023;                                    // 0..51
+    let shift = 52 - exp;                                           // 1..52
+    f64::from_bits(b & (!0u64 << shift))
+}
+fn f_floor(x: f64) -> f64 { let t = f_trunc(x); if x < 0.0 && t > x { t - 1.0 } else { t } }
+fn f_ceil(x: f64)  -> f64 { let t = f_trunc(x); if x > 0.0 && t < x { t + 1.0 } else { t } }
+fn f_fract(x: f64) -> f64 { x - f_trunc(x) }
+
+/// Math.min/max com semantica JS (NaN propaga; Rust min/max ignora NaN).
+fn f64_min(x: f64, y: f64) -> f64 { if x.is_nan() || y.is_nan() { f64::NAN } else if x < y { x } else { y } }
+fn f64_max(x: f64, y: f64) -> f64 { if x.is_nan() || y.is_nan() { f64::NAN } else if x > y { x } else { y } }
+
+/// sqrt em core (sem libm): palpite inicial por bit-trick (metade do
+/// expoente + correcao de bias; g(4.0)=2.0 exato) + Newton x12
+/// (convergencia quadratica; pode parar a 1 ulp -- declarado no header).
+/// Semantica JS: sqrt(-x)=NaN, sqrt(0)=0, sqrt(inf)=inf.
+fn fsqrt(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 { return f64::NAN; }
+    if x == 0.0 || x.is_infinite() { return x; }
+    let mut g = f64::from_bits((x.to_bits() >> 1) + (511u64 << 52) + (1u64 << 51));
+    for _ in 0..12 { g = (g + x / g) * 0.5; }
+    g
 }
 
 fn arr_join_str_into(ai: u16, sep: &[u8], arrs: &[JsArr; MAX_ARRS], out: &mut [u8]) -> usize {
