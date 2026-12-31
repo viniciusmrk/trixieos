@@ -544,9 +544,23 @@ pub extern "C" fn vmm_get_cr3() -> u64 {
     read_cr3()
 }
 
+/// Endereco fisico dentro da RAM conhecida do PMM e canonico no espaco
+/// baixo (total do PMM e limitado a 64 GiB no init). Huge pages podem ter
+/// base 0; ponteiros de tabela/folha nao podem ser nulos.
+fn phys_range_ok(addr: u64) -> bool {
+    let total = pmm::pmm_total_memory();
+    (addr & 0xFFF) == 0
+        && addr < total
+        && addr < 0x0000_8000_0000_0000
+}
+
+fn phys_table_ok(addr: u64) -> bool {
+    addr != 0 && phys_range_ok(addr)
+}
+
 #[no_mangle]
 pub extern "C" fn vmm_virt_to_phys_in(pml4: *mut u64, virt: u64) -> u64 {
-    if pml4.is_null() {
+    if pml4.is_null() || !phys_table_ok(pml4 as u64) {
         return 0;
     }
     let pml4_i = ((virt >> 39) & 0x1FF) as usize;
@@ -559,28 +573,52 @@ pub extern "C" fn vmm_virt_to_phys_in(pml4: *mut u64, virt: u64) -> u64 {
         if e & FLAG_PRESENT == 0 {
             return 0;
         }
-        let pdpt = (e & PTE_ADDR_MASK) as *mut u64;
+        let pdpt_phys = e & PTE_ADDR_MASK;
+        if !phys_table_ok(pdpt_phys) {
+            return 0;
+        }
+        let pdpt = pdpt_phys as *mut u64;
         e = pdpt.add(pdpt_i).read();
         if e & FLAG_PRESENT == 0 {
             return 0;
         }
         if e & (1 << 7) != 0 {
-            return (e & 0x000F_FFFC_0000_0000) | (virt & 0x3FFF_FFFF);
+            let base = e & 0x000F_FFFC_0000_0000;
+            if !phys_range_ok(base) {
+                return 0;
+            }
+            return base | (virt & 0x3FFF_FFFF);
         }
-        let pd = (e & PTE_ADDR_MASK) as *mut u64;
+        let pd_phys = e & PTE_ADDR_MASK;
+        if !phys_table_ok(pd_phys) {
+            return 0;
+        }
+        let pd = pd_phys as *mut u64;
         e = pd.add(pd_i).read();
         if e & FLAG_PRESENT == 0 {
             return 0;
         }
         if e & (1 << 7) != 0 {
-            return (e & 0x000F_FFFF_FFE0_0000) | (virt & 0x1F_FFFF);
+            let base = e & 0x000F_FFFF_FFE0_0000;
+            if !phys_range_ok(base) {
+                return 0;
+            }
+            return base | (virt & 0x1F_FFFF);
         }
-        let pt = (e & PTE_ADDR_MASK) as *mut u64;
+        let pt_phys = e & PTE_ADDR_MASK;
+        if !phys_table_ok(pt_phys) {
+            return 0;
+        }
+        let pt = pt_phys as *mut u64;
         e = pt.add(pt_i).read();
         if e & FLAG_PRESENT == 0 {
             return 0;
         }
-        (e & PTE_ADDR_MASK) | off
+        let leaf = e & PTE_ADDR_MASK;
+        if !phys_table_ok(leaf) {
+            return 0;
+        }
+        leaf | off
     }
 }
 
@@ -590,7 +628,7 @@ pub extern "C" fn vmm_virt_to_phys_in(pml4: *mut u64, virt: u64) -> u64 {
 /// (ex.: .text) por engano ou por ponteiro malicioso.
 #[no_mangle]
 pub extern "C" fn vmm_virt_is_user_in(pml4: *mut u64, virt: u64) -> bool {
-    if pml4.is_null() {
+    if pml4.is_null() || !phys_table_ok(pml4 as u64) {
         return false;
     }
     let pml4_i = ((virt >> 39) & 0x1FF) as usize;
@@ -602,25 +640,42 @@ pub extern "C" fn vmm_virt_is_user_in(pml4: *mut u64, virt: u64) -> bool {
         if e & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER) {
             return false;
         }
-        let pdpt = (e & PTE_ADDR_MASK) as *mut u64;
+        let pdpt_phys = e & PTE_ADDR_MASK;
+        if !phys_table_ok(pdpt_phys) {
+            return false;
+        }
+        let pdpt = pdpt_phys as *mut u64;
         let e = pdpt.add(pdpt_i).read();
         if e & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER) {
             return false;
         }
         if e & (1 << 7) != 0 {
-            return true; // 1GiB huge page
+            let base = e & 0x000F_FFFC_0000_0000;
+            return phys_range_ok(base); // 1GiB huge page
         }
-        let pd = (e & PTE_ADDR_MASK) as *mut u64;
+        let pd_phys = e & PTE_ADDR_MASK;
+        if !phys_table_ok(pd_phys) {
+            return false;
+        }
+        let pd = pd_phys as *mut u64;
         let e = pd.add(pd_i).read();
         if e & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER) {
             return false;
         }
         if e & (1 << 7) != 0 {
-            return true; // 2MiB huge page
+            let base = e & 0x000F_FFFF_FFE0_0000;
+            return phys_range_ok(base); // 2MiB huge page
         }
-        let pt = (e & PTE_ADDR_MASK) as *mut u64;
+        let pt_phys = e & PTE_ADDR_MASK;
+        if !phys_table_ok(pt_phys) {
+            return false;
+        }
+        let pt = pt_phys as *mut u64;
         let e = pt.add(pt_i).read();
-        e & (FLAG_PRESENT | FLAG_USER) == (FLAG_PRESENT | FLAG_USER)
+        if e & (FLAG_PRESENT | FLAG_USER) != (FLAG_PRESENT | FLAG_USER) {
+            return false;
+        }
+        phys_table_ok(e & PTE_ADDR_MASK)
     }
 }
 

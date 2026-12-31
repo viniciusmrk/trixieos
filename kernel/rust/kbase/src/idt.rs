@@ -404,6 +404,19 @@ fn dump_rip_bytes_diag(rip: u64, cr3: u64) {
     serial::write_nolock_cstr(b"\n\0".as_ptr());
 }
 
+/// Guarda de reentrancia dos dumps de excecao: se um #GP/#PF ocorrer
+/// durante o proprio dump (ex.: walk de PML4 corrompida), o handler
+/// aninhado NAO recursa no dump e segue para o caminho fatal existente.
+static EXC_DIAG_BUSY: AtomicI32 = AtomicI32::new(0);
+
+fn dump_kernel_exception_diag_guarded(f: *mut InterruptFrame, int_no: u64, rip: u64, cs: u64) {
+    if EXC_DIAG_BUSY.swap(1, Ordering::AcqRel) != 0 {
+        return;
+    }
+    dump_kernel_exception_diag(f, int_no, rip, cs);
+    EXC_DIAG_BUSY.store(0, Ordering::Release);
+}
+
 /// NT2c: dump serial nolock completo para o kill silencioso do guard
 /// bad_user_frame (antes de matar a tarefa). Mesmo estilo de
 /// dump_kernel_exception_diag (NT2b), mas para o frame "corrompido":
@@ -481,6 +494,14 @@ unsafe fn dump_badframe_diag(f: *mut InterruptFrame, int_no: u64, rip: u64, cs: 
 
     serial::write_nolock_cstr(b"[KLOG] badframe: bytes[rip-8..rip+16]=\0".as_ptr());
     dump_rip_bytes_diag(rip, cr3);
+}
+
+fn dump_badframe_diag_guarded(f: *mut InterruptFrame, int_no: u64, rip: u64, cs: u64) {
+    if EXC_DIAG_BUSY.swap(1, Ordering::AcqRel) != 0 {
+        return;
+    }
+    unsafe { dump_badframe_diag(f, int_no, rip, cs) };
+    EXC_DIAG_BUSY.store(0, Ordering::Release);
 }
 
 fn console_hex64(v: u64) {
@@ -619,7 +640,7 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                 serial::write_nolock_cstr(b"\n\0".as_ptr());
                 // NT2c: dump completo ANTES de matar a tarefa (o guard é
                 // silencioso: sem isto não há registradores/bytes/syscall).
-                unsafe { dump_badframe_diag(f, int_no, rip, cs) };
+                dump_badframe_diag_guarded(f, int_no, rip, cs);
             }
             let lock_held = unsafe { sched_lock_held_by_current_cpu() } != 0;
             if !lock_held {
@@ -761,7 +782,7 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
                 }
                 // NT2b: #PF de kernel tambem passa pelo dump + bugcheck
                 // estruturado (nunca tomar SCHED_LOCK aqui: caminho lock-free).
-                dump_kernel_exception_diag(f, int_no, rip, cs);
+                dump_kernel_exception_diag_guarded(f, int_no, rip, cs);
                 let name = EXCEPTION_NAMES[int_no as usize];
                 let mut nmbuf = [0u8; 41];
                 {
@@ -880,7 +901,7 @@ pub extern "C" fn isr_handler(f: *mut InterruptFrame) -> u64 {
         }
         let exc_rip = unsafe { (*f).rip };
         let exc_cs = unsafe { (*f).cs };
-        dump_kernel_exception_diag(f, int_no, exc_rip, exc_cs);
+        dump_kernel_exception_diag_guarded(f, int_no, exc_rip, exc_cs);
         let name = EXCEPTION_NAMES[int_no as usize];
         // &str nao tem NUL: copia p/ um buffer terminado em NUL (antes o
         // write_cstr imprimia a tabela inteira de nomes concatenados).
