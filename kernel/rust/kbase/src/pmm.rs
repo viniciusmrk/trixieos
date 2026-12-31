@@ -175,6 +175,13 @@ unsafe fn rebuild_free_lists() {
         FREE_HEAD[o] = FREE_NONE;
         o += 1;
     }
+    // REGRESSAO-BOOT: nao varrer/escrever next pointers em paginas livres
+    // aqui. O scan inicial populava listas escrevendo no offset 0 de paginas
+    // que ainda podem pertencer a estruturas de boot/estado vivo; o alloc
+    // volta ao scan linear (alloc_run) e as listas so recebem blocos
+    // efetivamente liberados em runtime.
+    return;
+    #[allow(unreachable_code)]
     if BITMAP.is_null() || TOTAL_PAGES == 0 {
         return;
     }
