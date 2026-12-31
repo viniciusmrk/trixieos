@@ -250,6 +250,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Mapa do harness de testes do engine (TF-JS) | explore (Nvidia / nemotron-3-ultra-550b) | 8 | 9 | 8 | 10 | **8,8** | Provou que as suítes antigas (/tmp/opencode/jstest) não existem mais e especificou harness standalone por include! do js.rs (autossuficiente: APIs new/run/set_now_ms/poll_timers/dispatch_event/dom_* conferidas por amostragem) com tabela de casos por fase pronta para a Qwen executar. Sem erros de escrita. |
 
+| Fix PMM double-free não coalesce | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Em free parcial/total o código agora libera só as páginas ainda USED bit a bit (bitmap), sem coalescer bloco duplicado nem double-add no contador; caminho normal e log/gate intactos, sem early-return (lock sempre liberado no fim). Elimina o vetor concreto de entrega dupla de página; origem do freeze segue não reproduzida. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -261,7 +263,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 20 | 9,4 | Média (amostra 20) |
+| general | OpenCode Go / deepseek-v4.1-flash | 21 | 9,4 | Média (amostra 21) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
