@@ -225,6 +225,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Sonda mínima flag NO_WINDOW (catálogo) | explore (Google / gemma-4-26b-a4b-it) | 9 | 10 | 10 | 10 | **9,8** | Respondeu sem erro de saldo/token (grátis na prática): NO_WINDOW=2 (1<<1) em txeexec.rs:14, conferido; a validação citada foi a do mk_txe.py:107, não a do loader. |
 
+| Sonda mínima stack_size default do mk_txe (catálogo) | explore (Google / gemma-4-31b-it) | 10 | 10 | 10 | 10 | **10,0** | Respondeu sem erro de saldo/token (grátis na prática): default 65536 em scripts/mk_txe.py:423, conferido. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -246,6 +248,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Nvidia / nemotron-3-nano-omni-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemma-4-26b-a4b-it | 1 | 9,8 | Baixa (amostra 1) — sonda mínima; grátis na prática |
+| explore | Google / gemma-4-31b-it | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Nvidia / poolside-laguna-xs-2.1 | 1 | 7,1 | Baixa (amostra 1) |
 | explore | OpenCode Go / grok-4.7 | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / mimo-v2.6-flash | 2 | 6,9 | Baixa (amostra 2) — sondas P com formato explícito; ticket de implementação pequeno em andamento |
