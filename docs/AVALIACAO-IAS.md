@@ -302,6 +302,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fix stack do Arquivos (nodes no heap) | general (OpenCode Go / beam-contributor) | 10 | 10 | 10 | 10 | **10,0** | 1 linha: [VfsNode;96] sai da stack p/ Vec no heap por frame de recursão (frame de ~7,3KiB vira ~24B de metadados); semântica, limites e ordem idênticos. Build reverificado pelo gerente. Sem erros. |
 
+| Mapeamento stack-guarda (FT-K) | general (Nvidia / qwen4-35b-a3b) | 9 | 8 | 10 | 10 | **9,3** | Mapa completo conferido: kstack de 16 págs contíguas sem guarda (estouro cai na alocação vizinha do PMM); user stack já tem guarda natural NÃO mapeada destruída pelo demand-grow — correção mínima é recusar o grow p/ stack (morte pela exceção existente). Kernel: guarda por unmap exige split de huge page em vmm.rs (unmap recusa hoje, confirmado) → contenção por página extra morta + canário checado no funil único terminate_task_locked. Desenho E1–E7 aprovado. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -341,7 +343,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Google / gemini-3.8-flash | 0 (timeout ×2) | — | Desclassificado: sonda NetInfo sem resposta após cobrança + ultimato; sessão finalizada pelo gerente às 20:18. |
 | general | Nvidia / z-ai-glm-5.3-flash | 0 (timeout ×2) | — | Desclassificado: fix do terminal sem resposta após cobrança + ultimato; sessão finalizada às 20:18, ticket reatribuído ao DeepSeek. |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
-| general | Nvidia / qwen4-35b-a3b | 7 | 9,5 | Média (amostra 7) |
+| general | Nvidia / qwen4-35b-a3b | 8 | 9,5 | Média (amostra 8) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
