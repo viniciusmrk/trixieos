@@ -412,6 +412,26 @@ validadas em boot: (1) PMM com free-lists por ordem sobre o bitmap
 Dono: DeepSeek (kernel). Nada de boot nesse subsistema sem QEMU do
 gerente entre as etapas.
 
+## Força-tarefa do kernel — estabilidade e velocidade (ativa)
+
+Objetivo do usuário: mais estabilidade e velocidade do kernel, em
+etapas validadas em boot (nada muda duas vezes sem QEMU no meio).
+
+- **K1 dono-por-página + release validado** (DeepSeek): metadado de
+  dono por página no PMM (free barrado com dono errado), validação de
+  cada entrada no walk de `vmm_release_user_pml4`, regiões de
+  boot/firmware marcadas antes de qualquer rebuild.
+- **K-guard stack-guarda** (Qwen4/Nvidia, 1º ticket dela em kernel):
+  página-guarda/canário nas stacks de kernel e usuário via sched.rs.
+- **K2 reativação segura das free-lists do PMM**: só depois do K1
+  validado em boot (o dono-por-página é o pré-requisito que faltava).
+- Fila seguinte: caches por-CPU (slab/heap), serial com FIFO,
+  shootdown de TLB no release, paginação sob demanda.
+
+Regra dos 5 min vale para toda cobrança. Servidor: gratuito primeiro
+(Qwen testada em kernel nesta FT); DeepSeek/OpenCode Go só no PMM
+crítico, com motivo registrado.
+
 ## Guia de delegação (derivado das notas)
 
 - **Preferência de servidor (decisão do usuário):** primeiro **IAs
