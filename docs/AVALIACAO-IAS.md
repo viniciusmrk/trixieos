@@ -262,6 +262,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Harness+baseline fase 1 TF-JS (parcial) | general (Nvidia / qwen4-35b-a3b) | 9 | 7 | 10 | 10 | **9,0** | Respondeu à cobrança com harness host funcionando e baseline real de 29 casos salvo (prova os buracos: 1.5→1, 1e3→1, parseFloat undefined, 1==1.5 true, script 91KB truncado), Js=539248B; formatter/fsqrt desenhados e verificados no papel antes de tocar o arquivo. Implementação autorizada na sequência. Sem erros. |
 
+| Backlog HTML/CSS (TF-HTML) | explore (Google / gemini-flash-lite-latest) | 7 | 7 | 6 | 10 | **7,5** | P0 correto (margens verticais ignoradas) com linhas da cascata, mas inventário com erros provados pelo gerente: JPEG não decodifica (main.rs:2643/5244), `select` não tratado, e :first-child/:last-child existem (sel_pseudo 1319/1728) e foram perdidos; backlog curto (3 itens). Sem erros de escrita. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -280,7 +282,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Nvidia / nemotron-3-ultra-550b | 6 | 9,2 | Média (amostra 6) — TF-JS ativa; grátis na prática |
 | general | Nvidia / nemotron-3-ultra-550b | 2 | 9,3 | Média (amostra 2) — implementações web; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
-| explore | Google / gemini-flash-lite-latest | 4 | 9,2 | Média (amostra 4) — TF-JS ativa; grátis na prática |
+| explore | Google / gemini-flash-lite-latest | 5 | 8,8 | Média (amostra 5) — TF-JS/TF-HTML ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Nvidia / nemotron-3-nano-omni-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemma-4-26b-a4b-it | 1 | 9,8 | Baixa (amostra 1) — sonda mínima; grátis na prática |
