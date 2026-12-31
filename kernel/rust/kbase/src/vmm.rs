@@ -193,8 +193,8 @@ unsafe fn ensure_table(
 pub extern "C" fn vmm_init() {
     unsafe {
         KERNEL_PML4 = (read_cr3() & PTE_ADDR_MASK) as *mut u64;
-        // Estender a identidade para a RAM acima de 4 GiB (2MiB).
-        let total = pmm::pmm_total_memory();
+        // Estender a identidade para a RAM acima de 4 GiB (2MiB): topo fisico.
+        let total = pmm::pmm_phys_limit();
         let pdpt = (KERNEL_PML4.read() & PTE_ADDR_MASK) as *mut u64;
         if !pdpt.is_null() {
             let mut base = 4u64 << 30;
@@ -340,7 +340,11 @@ unsafe fn map_page_in_raw(pml4: *mut u64, virt: u64, phys: u64, flags: u64) -> i
         }
         let fl = flags & (FLAG_PRESENT | FLAG_WRITE | FLAG_USER | FLAG_PWT | FLAG_PCD | FLAG_PAT | FLAG_NX);
         pt.add(pt_i as usize).write((phys & PTE_ADDR_MASK) | fl);
-        if pml4 != KERNEL_PML4 && (fl & FLAG_USER) != 0 {
+        // Promove dono p/ USER_PAGES somente em VA de usuario normal; a arena
+        // FX [0x10000000,0x40000000) mapeia winbufs do kernel (dono KERNEL,
+        // liberados por pmm_free_page), entao nao pode ser promovida aqui.
+        let is_fx_arena = virt >= 0x1000_0000 && virt < 0x4000_0000;
+        if pml4 != KERNEL_PML4 && (fl & FLAG_USER) != 0 && !is_fx_arena {
             crate::pmm::pmm_set_owner((phys & PTE_ADDR_MASK) / PAGE_SIZE, crate::pmm::OWNER_USER_PAGES);
         }
         0
@@ -602,7 +606,7 @@ pub extern "C" fn vmm_get_cr3() -> u64 {
 /// baixo (total do PMM e limitado a 64 GiB no init). Huge pages podem ter
 /// base 0; ponteiros de tabela/folha nao podem ser nulos.
 fn phys_range_ok(addr: u64) -> bool {
-    let total = pmm::pmm_total_memory();
+    let total = pmm::pmm_phys_limit();
     (addr & 0xFFF) == 0
         && addr < total
         && addr < 0x0000_8000_0000_0000

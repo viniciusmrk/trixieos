@@ -841,6 +841,13 @@ pub extern "C" fn pmm_total_memory() -> u64 {
     unsafe { TOTAL_MEM }
 }
 
+/// Teto fisico real (topo do max_addr do mmap arredondado por TOTAL_PAGES).
+/// Diferente de pmm_total_memory (soma das regioes MEM_AVAILABLE): paginas
+/// perto do topo da RAM sao validas apesar de TOTAL_MEM ser menor.
+pub(crate) fn pmm_phys_limit() -> u64 {
+    unsafe { TOTAL_PAGES * PAGE_SIZE }
+}
+
 /// Varredura do bitmap: fonte autoritativa de páginas livres.
 #[no_mangle]
 pub extern "C" fn pmm_free_memory() -> u64 {
