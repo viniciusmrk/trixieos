@@ -473,7 +473,25 @@ pub(crate) fn free_pages_rust(page: *mut u8, count: u32) {
                 serial::swrite(b"\n\0".as_ptr());
             }
         }
-        buddy_free_coalesce(idx, count as u64);
+        if already_free == 0 {
+            // Caminho normal: run inteira alocada (bits USED), pow2 alinhada
+            // ou nao; buddy_free_coalesce limpa os bits e faz merge logico.
+            buddy_free_coalesce(idx, count as u64);
+        } else {
+            // Double-free total ou parcial: NUNCA liberar a run inteira nem
+            // coalescer o bloco duplicado (buddy de ordens power-of-two
+            // alinhadas). O bitmap e' por pagina (bit 1=USED, 0=FREE), entao
+            // libera-se somente cada pagina ainda marcada USED; paginas ja'
+            // livres ficam intocadas e FREE_PAGES_COUNT nao sofre double-add.
+            let mut j = 0u64;
+            while j < cnt {
+                let pidx = idx + j;
+                if pidx < TOTAL_PAGES && bit_test(pidx) {
+                    mark_run_free(pidx, 1);
+                }
+                j += 1;
+            }
+        }
     }
     spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(PMM_LOCK), f);
 }
