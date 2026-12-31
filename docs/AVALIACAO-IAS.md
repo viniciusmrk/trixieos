@@ -337,6 +337,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fix teto físico + promoção FX (FT-K) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | phys_range_ok passa a usar o topo físico (TOTAL_PAGES×4KiB) em vez da soma de regiões — cobre walks e release de uma vez, contabilidade (syscall 69/mem) preservada; OWNER ERR era a arena FX: winbufs do kernel mapeados com FLAG_USER eram promovidos a USER_PAGES no map e liberados como KERNEL pelo irongfx — promoção agora exclui a arena FX, alinhada ao release. Tabela completa de callers no relatório. Sem erros. |
 
+| Fix teto físico (folhas identidade) + stacks 256KiB | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Causa do release-invalida: split da huge identity no topo da pilha cria PT privada com 511 folhas phys==va acima do phys_limit derivado do max_addr — walk pulava range-check antes do guard de identidade; ordem invertida (identidade pula antes), semântica de free inalterada. Stacks: default do mk_txe e ELF legado sobem p/ 256KiB com coerência da recusa de grow provada por trace (fundo declarado ≤ janela). Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -353,7 +355,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 32 | 9,2 | Média (amostra 32) |
+| general | OpenCode Go / deepseek-v4.1-flash | 33 | 9,2 | Média (amostra 33) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
