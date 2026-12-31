@@ -306,6 +306,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Stack-guarda kernel+user (FT-K) | general (Nvidia / qwen4-35b-a3b) | 9 | 10 | 9 | 10 | **9,5** | Kernel: alloc de 17 págs entrega 16 úteis + página-guarda morta com canário de 8B no topo (zero falso positivo provado por trace), free_kstack nos 8 pontos sem vazar guarda, checagem no funil único terminate_task_locked. User: demand-grow recusado p/ janela de stack ⇒ página abaixo do fundo declarado é guarda real não-mapeada e estouro morre pela exceção existente (heap/BSS mantêm grow). Guarda por falha no kernel exigiria split de huge page no vmm — reportado, não editado. Sem erros. |
 
+| Sonda mínima syscall ps/TaskInfo (catálogo) | explore (OpenCode / crux-alpha-free) | 10 | 10 | 10 | 10 | **10,0** | Respondeu sem erro (free no nome/provider): syscall 42, buffer [TaskInfo;32]=2048B no terminal, clamp de 128 no kernel e structs idênticas de 64B nos dois lados — tudo conferido linha a linha. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -313,6 +315,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / beam-contributor | 2 | 9,8 | Média (amostra 2) — gratuito segundo o usuário; pool preferencial |
 | general | OpenCode Go / beam-contributor | 1 | 10,0 | Baixa (amostra 1) — fix pontual; gratuito segundo o usuário |
 | explore | OpenCode Go / iceman-contributor-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; gratuito segundo o usuário, respondeu sem erro |
+| explore | OpenCode / crux-alpha-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; free no provider, respondeu sem erro |
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
 | general | OpenCode Go / GLM-5.3-flash | 15 | 9,7 | Média (amostra 15) |
