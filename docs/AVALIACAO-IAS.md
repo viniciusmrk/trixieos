@@ -294,10 +294,13 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | FT-K1 dono-por-página + release validado | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Tags de dono 2 bits/página (bitmap paralelo dimensionado pela RAM, ~128KiB em 2GiB) marcadas no alloc/map_page_in_raw/init (boot/kernel), free barrado com dono errado no padrão seguro bit-a-bit + log throttled, e release de PML4 validando phys antes de cada deref (subárvore inválida é pulada). Risco residual declarado: mapeamento user fora de map_page_in_raw cairia como KERNEL e seria barrado com log. Sem erros. |
 
+| Sonda mínima FxInfo 32B (catálogo) | explore (OpenCode Go / beam-contributor) | 10 | 10 | 10 | 10 | **10,0** | Respondeu sem erro (contributor gratuito segundo o usuário): 32B somados campo a campo com as 3 definições exatas e a divergência real pad(kernel) vs bpp(user) no offset 28, conferido. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
+| explore | OpenCode Go / beam-contributor | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; gratuito segundo o usuário, respondeu sem erro |
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
 | general | OpenCode Go / GLM-5.3-flash | 15 | 9,7 | Média (amostra 15) |
