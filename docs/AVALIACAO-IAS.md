@@ -239,6 +239,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Custo DOM/engine (TF-JS) | explore (Google / gemini-flash-lite-latest) | 7 | 8 | 6 | 10 | **7,8** | Ordem de crescimento e conclusão BSS×heap corretas (DOM_EL estático com 35+ usos vs Js Boxado), mas errou a conta do JsObj (usou 32 chaves onde MAX_KEYS=16: ~688B, não ~1072B) e assumiu padding de layout C num DomEl sem repr(C). Números devem ser recalculados na implementação. Sem erros de escrita. |
 
+| Especificação sintaxe P0 arrow/??/?. (TF-JS) | explore (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 8 | 10 | **9,3** | Tracejou o consumo atual dos três no parser (assign:686-725 perde o `=>`, guarda de `??` em :756 descarta o RHS, postfix lê prop vazia no `?.`) com intervenções mínimas plausíveis; errou a ordem do `?.` (propôs tratar `.?`; o correto é peek `?`+`.` antes do ponto — corrigido pelo gerente no ticket da implementação). Sem erros de escrita. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -254,7 +256,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
-| explore | Nvidia / nemotron-3-ultra-550b | 2 | 9,7 | Média (amostra 2) — TF-JS ativa; grátis na prática |
+| explore | Nvidia / nemotron-3-ultra-550b | 3 | 9,5 | Média (amostra 3) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 4 | 9,2 | Média (amostra 4) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
