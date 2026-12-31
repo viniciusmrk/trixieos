@@ -321,12 +321,14 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Proposta design Configurações v2 (teste) | explore (Google / gemini-flash-lite-latest) | 6 | 6 | 7 | 10 | **7,3** | Constantes agora corretas (COL_TEXT2 0xC8C8C8 confere), mas a "fatia 1" só reafirma o que já existe (fundo COL_BG em :1652, raio 8) e perde o scroll que já existe nas abas 1/2/4/5 — nenhum diff de espaçamento provado. Design NÃO provado; único item real (contraste de cabeçalhos) delegado ao Beam. Sem erros de escrita. |
 
+| Contraste cabeçalhos Configurações | general (OpenCode Go / beam-contributor) | 10 | 10 | 10 | 10 | **10,0** | Classificou todos os usos de COL_DIM (2 cabeçalhos de cartão/seção → COL_TEXT2; resto mantido por ser texto terciário/ambíguo, declarado) e aplicou exatamente 2 trocas. Build reverificado. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / beam-contributor | 4 | 9,5 | Média (amostra 4) — gratuito segundo o usuário; pool preferencial |
-| general | OpenCode Go / beam-contributor | 1 | 10,0 | Baixa (amostra 1) — fix pontual; gratuito segundo o usuário |
+| general | OpenCode Go / beam-contributor | 2 | 10,0 | Média (amostra 2) — fixes pontuais; gratuito segundo o usuário |
 | explore | OpenCode Go / iceman-contributor-free | 3 | 9,7 | Média (amostra 3) — gratuito segundo o usuário; pool preferencial |
 | explore | OpenCode / crux-alpha-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; free no provider, respondeu sem erro |
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
