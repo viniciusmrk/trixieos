@@ -249,6 +249,10 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Nvidia / nemotron-3-nano-omni-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemma-4-26b-a4b-it | 1 | 9,8 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemma-4-31b-it | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
+| explore | Google / gemini-flash-latest | 0 (timeout ×2) | — | Desclassificado: sonda NetInfo busy ~10h sem entrega; sessão finalizada em 31/dez. |
+| explore | Nvidia / nemotron-3.5-bolt-e4b | 0 (timeout) | — | Suspenso: sonda mínima busy ~10h sem entrega; finalizada em 31/dez; grátis não comprovado. |
+| explore | Nvidia / step-5-preview | 0 (timeout) | — | Suspenso: sonda mínima busy ~10h sem entrega; finalizada em 31/dez; grátis não comprovado. |
+| explore | Google / gemini-pro-latest | 0 (timeout) | — | Suspenso: sonda mínima busy ~10h sem entrega; finalizada em 31/dez; grátis não comprovado. |
 | explore | Nvidia / poolside-laguna-xs-2.1 | 1 | 7,1 | Baixa (amostra 1) |
 | explore | OpenCode Go / grok-4.7 | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / mimo-v2.6-flash | 2 | 6,9 | Baixa (amostra 2) — sondas P com formato explícito; ticket de implementação pequeno em andamento |
@@ -277,6 +281,10 @@ modelo+servidor, mesmo sem culpa do conteúdo.
 | gemini-3.8-flash (Google) | Sonda NetInfo syscall 120 (catálogo) | Cobrada ~20:01, ultimato ~20:16; sem resposta — sessão FINALIZADA pelo gerente às 20:18 a pedido do usuário; sonda descartada | 2 — desclassificado |
 | z-ai-glm-5.3-flash (Nvidia) | Fix help/guards/uptime terminal | Último sinal (edição) 20:04:50, ultimato ~20:16; sem resposta — sessão FINALIZADA pelo gerente às 20:18 a pedido do usuário; edição parcial conferida na árvore e ticket reatribuído ao DeepSeek | 2 — desclassificado |
 | gemini-3.8-flash (Google, general) | Wave .txe Terminal+GPUTest | Sessão `ses_d36e776faffe…` criada 19:35:58, busy sem idle/entrega; localizada no DB do OpenCode e FINALIZADA às 20:31 a pedido do usuário (~55 min sem resposta); nenhuma edição parcial na árvore (git limpo); ticket já estava reatribuído à Qwen4/Nvidia | 1 — suspenso (2º timeout desclassifica; combo explore do mesmo modelo já desclassificado) |
+| gemini-flash-latest (Google) | Sonda NetInfo syscall 120 | Delegada 20:23 de 30/dez, cobrada 20:28; seguiu busy ~10h sem idle/entrega (DB); sessão FINALIZADA na manhã de 31/dez | 2 — desclassificado |
+| nemotron-3.5-bolt-e4b (Nvidia) | Sonda mínima syscall present | Delegada 20:29 de 30/dez; busy ~10h sem idle/entrega (DB); sessão FINALIZADA na manhã de 31/dez; gratuita NÃO comprovada | 1 — suspenso (reteste P) |
+| step-5-preview (Nvidia) | Sonda mínima magic .txe | Delegada 20:29 de 30/dez; busy ~10h sem idle/entrega (DB); sessão FINALIZADA na manhã de 31/dez; gratuita NÃO comprovada | 1 — suspenso (reteste P) |
+| gemini-pro-latest (Google) | Sonda mínima DOCK_RESERVE_PX | Delegada 20:29 de 30/dez; busy ~10h sem idle/entrega (DB); sessão FINALIZADA na manhã de 31/dez; gratuita NÃO comprovada | 1 — suspenso (reteste P) |
 
 Regras:
 
