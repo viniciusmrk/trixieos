@@ -586,6 +586,8 @@ struct PageLine {
     border_top: bool,
     border_bottom: bool,
     border_color: u32,
+    // line-height em pixels (0 = default 16px)
+    line_height: u8,
 }
 const LINE_ZERO: PageLine = PageLine {
     text: [0; 192],
@@ -603,6 +605,7 @@ const LINE_ZERO: PageLine = PageLine {
     border_top: false,
     border_bottom: false,
     border_color: 0,
+    line_height: 0,
 };
 const MAX_LINES: usize = 512;
 static mut PAGE_BG: i32 = -1;
@@ -889,8 +892,10 @@ struct Style {
     border_top: bool,
     border_bottom: bool,
     border_color: i32,
+    // line-height: multiplicador em centésimos (0 = default 16px; 100 = 16px; 200 = 32px, etc.)
+    line_height_mul: u16,
 }
-const STYLE_ZERO: Style = Style { fg: -1, bg: -1, bold: false, hide: false, align: 0, scale: 0, indent: 0, width_chars: 0, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1 };
+const STYLE_ZERO: Style = Style { fg: -1, bg: -1, bold: false, hide: false, align: 0, scale: 0, indent: 0, width_chars: 0, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1, line_height_mul: 0 };
 
 #[derive(Clone, Copy)]
 struct ElemInfo {
@@ -1010,6 +1015,10 @@ impl Layout {
                     ln.border_color = bc;
                 }
             }
+            // line-height: usa o multiplicador do estilo atual (16px * mul / 100), clamp 8..64
+            let mul = self.cur_style.line_height_mul;
+            let lh = if mul > 0 { ((16 * mul as i32) / 100).clamp(8, 64) as u8 } else { 16 };
+            unsafe { LINES[self.cur_line].line_height = lh; }
             self.cur_line += 1;
             self.cur_len = 0;
             self.cur_kind = 0;
@@ -1484,6 +1493,7 @@ struct CssRule {
     border_top: bool,
     border_bottom: bool,
     border_color: i32,
+    line_height_mul: u16,
 }
 const CSS_RULE_ZERO: CssRule = CssRule {
     sel_tag: [0; 24], sel_tag_len: 0, sel_cls: [0; 32], sel_cls_len: 0,
@@ -1493,6 +1503,7 @@ const CSS_RULE_ZERO: CssRule = CssRule {
     anc_direct: 0, sel_pseudo: 0, anc_combinator: 0,
     margin_top_lines: 0, margin_bottom_lines: 0,
     border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1,
+    line_height_mul: 0,
 };
 const MAX_CSS_RULES: usize = 128;
 static mut CSS_RULES: [CssRule; MAX_CSS_RULES] = [CSS_RULE_ZERO; MAX_CSS_RULES];
@@ -1759,7 +1770,7 @@ fn parse_font_size(v: &[u8]) -> i8 {
     }
     if n >= 18 { 2 } else { 1 }
 }
-struct DeclTmp { color: i32, bg: i32, bold: i8, hide: i8, align: i8, scale: i8, indent: i8, width: i8, margin_top_lines: u8, margin_bottom_lines: u8, border_left: bool, border_right: bool, border_top: bool, border_bottom: bool, border_color: i32 }
+struct DeclTmp { color: i32, bg: i32, bold: i8, hide: i8, align: i8, scale: i8, indent: i8, width: i8, margin_top_lines: u8, margin_bottom_lines: u8, border_left: bool, border_right: bool, border_top: bool, border_bottom: bool, border_color: i32, line_height_mul: u16 }
 fn parse_decls(block: &[u8], t: &mut DeclTmp) {
     let mut i = 0usize;
     while i < block.len() {
@@ -1902,6 +1913,20 @@ fn parse_decls(block: &[u8], t: &mut DeclTmp) {
                 else if eq_ci(prop, b"border-right-style") { t.border_right = true; }
                 else if eq_ci(prop, b"border-top-style") { t.border_top = true; }
                 else if eq_ci(prop, b"border-bottom-style") { t.border_bottom = true; }
+            }
+        } else if eq_ci(prop, b"line-height") {
+            // line-height: unitless multiplier (ex.: 1.5) ou px
+            // parse como multiplicador em centésimos: 1.5 -> 150; 2 -> 200; 16px -> 100
+            let mut n: i32 = 0; let mut any = false; let mut neg = false;
+            for &c in val {
+                if c == b'-' && !any { neg = true; }
+                else if c.is_ascii_digit() { n = n.saturating_mul(10).saturating_add((c - b'0') as i32); any = true; }
+                else if c == b'.' && any { /* parte fracionária - já tratada pela multiplicação */ }
+                else if any { break; }
+            }
+            if any {
+                let mul = if n >= 1000 { 1000 } else if n < 0 { 0 } else { n };
+                if neg { t.line_height_mul = 0; } else { t.line_height_mul = mul as u16; }
             }
         } else if eq_ci(prop, b"margin") || eq_ci(prop, b"padding") {
             // shorthand: 1-4 valores. "auto" em horizontal centraliza.
@@ -2076,7 +2101,7 @@ fn parse_css(css: &[u8]) {
             let blk = &css[blk_start..i.min(css.len())];
             i = (i + 1).min(css.len());
             if sel.is_empty() { continue; }
-            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1 };
+            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1, line_height_mul: 0 };
             parse_decls(blk, &mut tmp);
             // seletores separados por virgula
             let mut sp = 0usize;
@@ -2161,6 +2186,7 @@ fn parse_css(css: &[u8]) {
                 r.border_top = tmp.border_top;
                 r.border_bottom = tmp.border_bottom;
                 r.border_color = tmp.border_color;
+                r.line_height_mul = tmp.line_height_mul;
                 CSS_N += 1;
             }
         }
@@ -2246,6 +2272,7 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
             if r.scale >= 0 && r.spec >= b_scale { st.scale = r.scale as u8; b_scale = r.spec; }
             if r.margin_top_lines > 0 && r.spec >= b_indent { st.margin_top_lines = r.margin_top_lines; }
             if r.margin_bottom_lines > 0 && r.spec >= b_indent { st.margin_bottom_lines = r.margin_bottom_lines; }
+            if r.line_height_mul > 0 && r.spec >= b_indent { st.line_height_mul = r.line_height_mul; }
             // bordas: usa b_indent como proxy de especificidade (simplificado)
             if r.border_left && r.spec >= b_indent { st.border_left = true; }
             if r.border_right && r.spec >= b_indent { st.border_right = true; }
@@ -2255,7 +2282,7 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
         }
         let _ = (b_color, b_bg, b_bold, b_hide, b_align, b_scale);
         if !inline.is_empty() {
-            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1 };
+            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1, line_height_mul: 0 };
             parse_decls(inline, &mut tmp);
             if tmp.color >= 0 { st.fg = tmp.color; }
             if tmp.bg >= 0 { st.bg = tmp.bg; }
@@ -2267,6 +2294,7 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
             if tmp.scale >= 0 { st.scale = tmp.scale as u8; }
             if tmp.margin_top_lines > 0 { st.margin_top_lines = tmp.margin_top_lines; }
             if tmp.margin_bottom_lines > 0 { st.margin_bottom_lines = tmp.margin_bottom_lines; }
+            if tmp.line_height_mul > 0 { st.line_height_mul = tmp.line_height_mul; }
             if tmp.border_left { st.border_left = true; }
             if tmp.border_right { st.border_right = true; }
             if tmp.border_top { st.border_top = true; }
@@ -6100,33 +6128,49 @@ fn draw_sig(b: &Browser, w: i32, h: i32, mx: i32, my: i32) -> u64 {
             hov = 100 + ic as u64;
         }
     }
-    unsafe {
-        if my >= TOP_H + 24 {
-            let li = b.scroll + (my - TOP_H - 24) / 16;
-            if li >= 0 && (li as usize) < N_LINES {
-                let line = LINES[li as usize];
-                let cw: i32 = if line.kind == 1 || line.scale == 2 { 16 } else { 8 };
-                let avail: i32 = (w - 56).max(0);
-                let ind: i32 = (line.indent as i32) * 8;
-                let tpx: i32 = (line.len as i32) * cw;
-                let mut lx: i32 = 28 + ind;
-                if line.align == 2 {
-                    let d = (avail - ind - tpx) / 2;
-                    if d > 0 { lx += d; }
-                } else if line.align == 3 {
-                    let d = avail - ind - tpx;
-                    if d > 0 { lx += d; }
+        unsafe {
+            if my >= TOP_H + 24 {
+                // find line index from mouse Y using cumulative line heights
+                let mut y_acc = 0i32;
+                for li_idx in 0..b.scroll {
+                    if (li_idx as usize) < N_LINES { y_acc += LINES[li_idx as usize].line_height as i32; }
                 }
-                for si in 0..N_SEGS {
-                    if SEG_HIDDEN[si] { continue; } // T2: oculto sem hover
-                    let seg = SEGS[si];
-                    if seg.line == li && mx >= lx + (seg.x0 / 8) * cw && mx < lx + ((seg.x1 + 7) / 8) * cw {
-                        hov = 200 + si as u64;
+                let mut li = b.scroll.max(0) as usize;
+                let mut y_pos = 0i32;
+                let my_rel = my - TOP_H - 24;
+                let start_idx = b.scroll.max(0) as usize;
+                for li_idx in start_idx..N_LINES {
+                    let lh = LINES[li_idx].line_height as i32;
+                    if y_pos + lh > my_rel {
+                        break;
+                    }
+                    y_pos += lh;
+                    li = li_idx;
+                }
+                if li >= 0 && (li as usize) < N_LINES {
+                    let line = LINES[li as usize];
+                    let cw: i32 = if line.kind == 1 || line.scale == 2 { 16 } else { 8 };
+                    let avail: i32 = (w - 56).max(0);
+                    let ind: i32 = (line.indent as i32) * 8;
+                    let tpx: i32 = (line.len as i32) * cw;
+                    let mut lx: i32 = 28 + ind;
+                    if line.align == 2 {
+                        let d = (avail - ind - tpx) / 2;
+                        if d > 0 { lx += d; }
+                    } else if line.align == 3 {
+                        let d = avail - ind - tpx;
+                        if d > 0 { lx += d; }
+                    }
+                    for si in 0..N_SEGS {
+                        if SEG_HIDDEN[si] { continue; } // T2: oculto sem hover
+                        let seg = SEGS[si];
+                        if seg.line == li as i32 && mx >= lx + (seg.x0 / 8) * cw && mx < lx + ((seg.x1 + 7) / 8) * cw {
+                            hov = 200 + si as u64;
+                        }
                     }
                 }
             }
         }
-    }
     mix(hov);
     mix(b.scroll as u32 as u64);
     mix(if b.addr_focus { 1 } else { 0 });
@@ -6155,13 +6199,13 @@ fn draw_sig(b: &Browser, w: i32, h: i32, mx: i32, my: i32) -> u64 {
                 mix(fld.val[i] as u64 + 1);
             }
         }
-    }
-    for i in 0..b.addr_len {
-        mix(b.addr[i] as u64 + 1);
-    }
-    mix(0xFFFF);
-    for i in 0..b.status_len {
-        mix(b.status[i] as u64 + 1);
+        for i in 0..b.addr_len {
+            mix(b.addr[i] as u64 + 1);
+        }
+        mix(0xFFFF);
+        for i in 0..b.status_len {
+            mix(b.status[i] as u64 + 1);
+        }
     }
     s
 }
@@ -6386,8 +6430,18 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
         trixie_irongfx::fx_rect(desk, card_x, card_y, card_w, card_h, border);
         let text_x = card_x + 16;
         let text_y0 = card_y + 14;
-        let view_lines = (((card_h - 16) / 16).max(0)) as usize;
+        // Compute view_lines dynamically: how many lines fit in card_h - 16 starting from scroll
         let scroll = (b.scroll.max(0) as usize).min(N_LINES);
+        // Compute view_lines dynamically: how many lines fit in card_h - 16 starting from scroll
+        let max_content_h = (card_h - 16).max(0) as i32;
+        let mut view_lines = 0usize;
+        let mut acc_h = 0i32;
+        for li in scroll..N_LINES {
+            let lh = LINES[li].line_height as i32;
+            if acc_h + lh > max_content_h { break; }
+            acc_h += lh;
+            view_lines += 1;
+        }
         let show_err = b.nav_error;
         if N_LINES == 0 {
             if b.page_is_download {
@@ -6509,13 +6563,30 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
                 HOME_Q_BX = sbx; HOME_Q_BY = sby; HOME_Q_BW = sbw; HOME_Q_BH = sbh;
             }
         }
-        for vi in 0..view_lines {
-            let li = scroll + vi;
-            if li >= N_LINES {
-                break;
+        // helper: compute Y position of line `li` relative to text_y0
+        // by summing line_height of all lines from scroll to li-1
+        let mut line_y = [0i32; 512];
+        {
+            let mut y = 0i32;
+            let mut acc_h = 0i32;
+            let max_content_h = (card_h - 16).max(0) as i32;
+            for li in scroll..N_LINES {
+                let lh = LINES[li].line_height as i32;
+                if acc_h + lh > max_content_h { break; }
+                line_y[li] = y;
+                y += lh;
+                acc_h += lh;
             }
+        }
+        // Draw lines that fit in the viewport
+        let max_content_h = (card_h - 16).max(0) as i32;
+        let mut acc_h = 0i32;
+        for li in scroll..N_LINES {
+            let lh = LINES[li].line_height as i32;
+            if acc_h + lh > max_content_h { break; }
+            acc_h += lh;
             let line = LINES[li];
-            let y = text_y0 + (vi as i32) * 16;
+            let y = text_y0 + line_y[li];
             if line.len == 0 {
                 continue;
             }
@@ -6533,17 +6604,17 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
                 let d = avail_w - ind_px - text_px;
                 if d > 0 { lx += d; }
             }
-            // desenha bordas (modelo 1px por linha)
+            let lh = line.line_height as i32;
             let border_col = if line.border_color != 0 { line.border_color } else { line.fg };
             let content_left = text_x + ind_px;
             let content_right = content_left + avail_w;
             let line_top = y - 2;
-            let line_bottom = y + 14;
+            let line_bottom = y + lh - 2;
             if line.border_left {
-                trixie_irongfx::fx_fill(desk, content_left - 1, line_top, 1, 16, border_col);
+                trixie_irongfx::fx_fill(desk, content_left - 1, line_top, 1, lh, border_col);
             }
             if line.border_right {
-                trixie_irongfx::fx_fill(desk, content_right, line_top, 1, 16, border_col);
+                trixie_irongfx::fx_fill(desk, content_right, line_top, 1, lh, border_col);
             }
             if line.border_top {
                 trixie_irongfx::fx_fill(desk, content_left - 1, line_top - 1, avail_w + 2, 1, border_col);
@@ -6552,7 +6623,7 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
                 trixie_irongfx::fx_fill(desk, content_left - 1, line_bottom, avail_w + 2, 1, border_col);
             }
             if line.has_bg {
-                trixie_irongfx::fx_fill(desk, text_x + ind_px, y - 2, (avail_w - ind_px).max(0), 14, line.bg);
+                trixie_irongfx::fx_fill(desk, text_x + ind_px, y - 2, (avail_w - ind_px).max(0), lh, line.bg);
             }
             // fundo de link sob o cursor
             let mut hov_link = -1i32;
@@ -6667,11 +6738,31 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
                 continue; // ainda nao tentou ou sem dimensao
             }
             let li = r.line;
-            if li < 0 || (li as usize) < scroll || (li as usize) >= scroll + view_lines || (li as usize) >= N_LINES {
+            if li < 0 || (li as usize) < scroll { continue; }
+            // Check if line is within visible viewport using accumulated heights
+            let mut acc_h = 0i32;
+            let max_content_h = (card_h - 16).max(0) as i32;
+            let mut in_view = false;
+            for li_idx in scroll..N_LINES {
+                let lh = LINES[li_idx].line_height as i32;
+                if (li_idx as i32) == li {
+                    if acc_h <= (card_h - 16).max(0) as i32 { in_view = true; }
+                    break;
+                }
+                acc_h += LINES[li_idx].line_height as i32;
+                if acc_h > (card_h - 16).max(0) as i32 { break; }
+            }
+            if !in_view || (li as usize) >= N_LINES {
                 continue;
             }
             let line = LINES[li as usize];
-            let y = text_y0 + ((li as usize - scroll) as i32) * 16;
+            let y = text_y0 + {
+                let mut y = 0i32;
+                for li_idx in scroll..(li as usize) {
+                    y += LINES[li_idx].line_height as i32;
+                }
+                y
+            };
             let cw_i: i32 = if line.kind == 1 || line.scale == 2 { 16 } else { 8 };
             let avail_i: i32 = (card_w - 32).max(0);
             let ind_i: i32 = (line.indent as i32) * 8;
@@ -6736,16 +6827,40 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
                 }
             }
         }
-        // scrollbar
+        // scrollbar: usa altura total real do conteúdo
         if N_LINES > view_lines && view_lines > 0 {
             let sx = card_x + card_w - 11;
             let sy = text_y0;
-            let sh = (view_lines as i32) * 16;
-            trixie_irongfx::fx_fill_rounded(desk, sx, sy, 6, sh, 3, 0xD8E1EE);
-            let frac = (sh * view_lines as i32) / N_LINES as i32;
-            let thumb_h = if frac < 20 { 20 } else { frac };
-            let max_scroll = (N_LINES - view_lines) as i32;
-            let pos = if max_scroll > 0 { (scroll as i32) * (sh - thumb_h) / max_scroll } else { 0 };
+            // altura total do conteúdo = soma dos line_height
+            let total_h: i32 = {
+                let mut h = 0i32;
+                for li in 0..N_LINES {
+                    h += LINES[li].line_height as i32;
+                }
+                h
+            };
+            // viewport height in pixels
+            let viewport_h = {
+                let mut h = 0i32;
+                for li in 0..view_lines {
+                    let li_idx = scroll + li;
+                    if li_idx < N_LINES { h += LINES[li_idx].line_height as i32; }
+                }
+                h
+            };
+            trixie_irongfx::fx_fill_rounded(desk, sx, sy, 6, viewport_h, 3, 0xD8E1EE);
+            let thumb_h = if total_h > 0 { (viewport_h * viewport_h) / total_h } else { viewport_h };
+            let thumb_h = if thumb_h < 20 { 20 } else { thumb_h };
+            let max_scroll = (total_h - viewport_h).max(0);
+            // scroll position in pixels
+            let scroll_px: i32 = {
+                let mut y = 0i32;
+                for li in 0..scroll {
+                    if li < N_LINES { y += LINES[li].line_height as i32; }
+                }
+                y
+            };
+            let pos = if max_scroll > 0 { (scroll_px * (viewport_h - thumb_h)) / max_scroll } else { 0 };
             trixie_irongfx::fx_fill_rounded(desk, sx, sy + pos, 6, thumb_h, 3, 0x5B7DB1);
         }
         // ---- Status & Telemetry Strip (22px) ----
@@ -7180,8 +7295,23 @@ fn app_main(_args: &[&str]) -> ! {
                             }
                         } else { b.set_status(b"Nada para baixar"); }
                     } else if my >= TOP_H + 24 {
-                    // link?
-                    let li = b.scroll + (my - TOP_H - 24) / 16;
+                    // link? find line using cumulative heights
+                    let mut y_acc = 0i32;
+                    for li_idx in 0..b.scroll {
+                        if (li_idx as usize) < N_LINES { y_acc += LINES[li_idx as usize].line_height as i32; }
+                    }
+                    let start_idx = b.scroll.max(0) as usize;
+                    let mut li = start_idx;
+                    let mut y_pos = 0i32;
+                    let my_rel = my - TOP_H - 24;
+                    for li_idx in start_idx..N_LINES {
+                        let lh = LINES[li_idx].line_height as i32;
+                        if y_pos + lh > my_rel {
+                            break;
+                        }
+                        y_pos += lh;
+                        li = li_idx;
+                    }
                     if li >= 0 && (li as usize) < N_LINES {
                         let line_o = LINES[li as usize];
                         let cw_o: i32 = if line_o.kind == 1 || line_o.scale == 2 { 16 } else { 8 };
@@ -7200,7 +7330,7 @@ fn app_main(_args: &[&str]) -> ! {
                             if SEG_HIDDEN[si] { continue; } // T2: oculto nao recebe clique novo
                             let seg = SEGS[si];
                             if seg.input_id >= SELECT_BASE { continue; } // select: handled in dedicated loop below
-                            if seg.input_id >= 0 && seg.line == li && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
+                            if seg.input_id >= 0 && seg.line == li as i32 && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
                                 let fid = seg.input_id as usize;
                                 let (idbuf, idlen) = input_dom_id(fid);
                                 if fid < N_INPUTS && INPUTS[fid].is_submit {
@@ -7223,7 +7353,7 @@ fn app_main(_args: &[&str]) -> ! {
                         for si in 0..N_SEGS {
                             if SEG_HIDDEN[si] { continue; }
                             let seg = SEGS[si];
-                            if seg.input_id >= SELECT_BASE && seg.line == li && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
+                            if seg.input_id >= SELECT_BASE && seg.line == li as i32 && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
                                 let sid = (seg.input_id - SELECT_BASE) as usize;
                                 if sid < N_SELECTS {
                                     let (idbuf, idlen) = {
@@ -7245,7 +7375,7 @@ fn app_main(_args: &[&str]) -> ! {
                         }
                         for si in 0..N_SEGS {
                             let seg = SEGS[si];
-                            if seg.line == li && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
+                            if seg.line == li as i32 && mx >= lx_o + (seg.x0 / 8) * cw_o && mx < lx_o + ((seg.x1 + 7) / 8) * cw_o {
                                 if SEG_HIDDEN[si] { continue; } // T2: oculto nao recebe clique novo
                                 let id = seg.link as usize;
                                 if id < N_LINKS {
