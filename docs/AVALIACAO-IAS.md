@@ -278,6 +278,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Implementação fase 1 engine: floats + src Vec 1MiB (TF-JS) | general (Nvidia / qwen4-35b-a3b) | 9 | 9 | 10 | 10 | **9,5** | NumF(f64) completo com harness antes→depois executado (0.1+0.2=0.30000000000000004 idêntico ao V8, 1e3, parseFloat, JSON decimal, IEEE NaN/Infinity, script 91KB inteiro; arena Js até DIMINUIU 539248→479632B) e correção factual à cobrança do gerente: os 4 erros de build são duplicatas do SelectField WIP de outro agente no main.rs, não do js.rs (provado com jscheck no_std EXIT=0). Build do crate aguarda o fix alheio p/ integrar. Sem erros próprios. |
 
+| <select> básico (TF-HTML) | general (Nvidia / nemotron-3-ultra-550b) | 7 | 8 | 6 | 9 | **7,5** | Pré-scan de options, persistência por dom_id, submit e ciclo por clique funcionais e conferidos; mas a 1ª rodada afirmou encoding/handler inexistentes no código (reprovado com grep), deixou duplicatas quebrando o build alheio, e o gerente corrigiu o dom_id do evento na integração. Warnings novos(cosmeticos) nas linhas do select. Sem erros persistentes após as correções. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -294,7 +296,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 6 | 9,2 | Média (amostra 6) — TF-JS ativa; grátis na prática |
-| general | Nvidia / nemotron-3-ultra-550b | 6 | 9,1 | Média (amostra 6) — implementações web; grátis na prática |
+| general | Nvidia / nemotron-3-ultra-550b | 7 | 8,9 | Média (amostra 7) — implementações web; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 6 | 8,8 | Média (amostra 6) — TF-JS/TF-HTML ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
