@@ -222,9 +222,7 @@ unsafe fn sched_reap_zombies(fl: &mut u64) {
 
     for i in 0..n {
         if !bases[i].is_null() && pages[i] > 0 {
-            for p in 0..pages[i] {
-                pmm::free_page_rust(bases[i].add((p * 4096) as usize));
-            }
+            free_kstack(bases[i], pages[i]); // FT-KERNEL: úteis + guarda
         }
         if cr3s[i] != 0 {
             serial::write_raw_cstr(b"[KLOG] DIAG-PML4 reap_zombies cr3=\0".as_ptr());
@@ -691,19 +689,59 @@ fn is_render_cpu(cpu: i32) -> bool {
 }
 
 const KSTACK_PAGES: u32 = 16; // 64KB: cadeias profundas (present/recover/self-test) + IRQ aninhada
+// FT-KERNEL stack-guard: aloca KSTACK_PAGES + 1 páginas contíguas (PMM); a
+// página extra fica MORTA logo abaixo da base útil devolvida por
+// alloc_kstack (= base_original + KSTACK_GUARD_PAGES*4096). Estouro do
+// stack de kernel cai na página-guarda da própria task em vez da alocação
+// PMM vizinha (corrupção silenciosa contida). Guarda por FALHA (unmap da
+// página no direct-map) NÃO é viável sem vmm.rs: o direct-map do kernel é
+// huge page de 2MiB (vmm_init, PDE com bit 1<<7) e vmm_unmap_page recusa
+// huge page (vmm.rs:435) -- ponto reportado, nada editado fora do escopo.
+// Canário de 8B no topo da página-guarda (stack_base-8): uso legítimo
+// nunca escreve abaixo de stack_base (rsp validity em :987-990), logo só
+// estouro o corrompe; checagem em terminate_task_locked (funil único de
+// morte). Nenhum outro caminho escreve na página-guarda.
+const KSTACK_GUARD_PAGES: u32 = 1;
+// magic arbitrário do canário (bytes 52 41 55 47 53 4B 58 54 em LE).
+const KSTACK_CANARY_MAGIC: u64 = 0x5458_4B53_4755_4152;
 
 fn alloc_kstack(pages_out: *mut u32) -> *mut u8 {
-    let base = pmm::alloc_pages_rust(KSTACK_PAGES);
+    let base = pmm::alloc_pages_rust(KSTACK_PAGES + KSTACK_GUARD_PAGES);
     if base.is_null() {
         if !pages_out.is_null() {
             unsafe { pages_out.write(0) };
         }
         return core::ptr::null_mut();
     }
+    // Canário no topo da página-guarda (adjacente ao fundo do stack útil):
+    // só estouro escreve aqui. ÚNICO escritor da página-guarda.
+    unsafe {
+        let canary = base.add(((KSTACK_GUARD_PAGES * 4096) - 8) as usize) as *mut u64;
+        canary.write(KSTACK_CANARY_MAGIC);
+    }
     if !pages_out.is_null() {
         unsafe { pages_out.write(KSTACK_PAGES) };
     }
-    base
+    // Base ÚTIL: a guarda fica logo abaixo (stack_base - KSTACK_GUARD_PAGES*4096).
+    unsafe { base.add((KSTACK_GUARD_PAGES * 4096) as usize) }
+}
+
+/// Libera o kstack: páginas ÚTEIS + a página-guarda morta logo abaixo da
+/// base. TODOS os free sites de kstack devem usar isto (a base gravada é
+/// sempre a útil -- alloc_kstack devolve base+guarda --; sem o helper a
+/// página-guarda vazaria a cada task).
+fn free_kstack(stack: *mut u8, pages: u32) {
+    if stack.is_null() {
+        return;
+    }
+    unsafe {
+        for i in 0..pages {
+            pmm::free_page_rust(stack.add((i * 4096) as usize));
+        }
+        for g in 0..KSTACK_GUARD_PAGES {
+            pmm::free_page_rust(stack.sub(((KSTACK_GUARD_PAGES - g) * 4096) as usize));
+        }
+    }
 }
 
 unsafe fn setup_idle(cpu: usize, make_current: bool) {
@@ -1948,9 +1986,7 @@ pub extern "C" fn sched_spawn(entry: Option<extern "C" fn()>, name: *const u8) -
     let t = unsafe { alloc_task() };
     if t.is_null() {
         sched_lock_release(fl);
-        for i in 0..ksp {
-            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
-        }
+        free_kstack(stack, ksp); // FT-KERNEL: úteis + guarda
         return -1;
     }
     unsafe {
@@ -2098,31 +2134,23 @@ pub extern "C" fn sched_spawn_user(
     // validações mínimas: evita enfileirar tarefa com RIP/CR3 inválidos (ex.: #UD por RIP=0x10)
     if entry == 0 || entry < 0x1000 {
         sched_lock_release(fl);
-        for i in 0..ksp {
-            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
-        }
+        free_kstack(stack, ksp); // FT-KERNEL: úteis + guarda
         return -1;
     }
     if user_rsp == 0 {
         sched_lock_release(fl);
-        for i in 0..ksp {
-            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
-        }
+        free_kstack(stack, ksp); // FT-KERNEL: úteis + guarda
         return -1;
     }
     if cr3 == 0 || cr3 == unsafe { KERNEL_CR3 } {
         sched_lock_release(fl);
-        for i in 0..ksp {
-            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
-        }
+        free_kstack(stack, ksp); // FT-KERNEL: úteis + guarda
         return -1;
     }
     let t = unsafe { alloc_task() };
     if t.is_null() {
         sched_lock_release(fl);
-        for i in 0..ksp {
-            pmm::free_page_rust(unsafe { stack.add((i * 4096) as usize) });
-        }
+        free_kstack(stack, ksp); // FT-KERNEL: úteis + guarda
         return -1;
     }
     unsafe {
@@ -2247,6 +2275,21 @@ unsafe fn terminate_task_locked(t: *mut Task, code: i32) {
     let st = (*t).state;
     if st == TASK_ZOMBIE || st == TASK_DEAD {
         return; // já terminal: não tocar exit_code/TASK_COUNT
+    }
+    // FT-KERNEL stack-guard: canário da página-guarda do kstack (magic
+    // escrito por alloc_kstack em stack_base-8; uso legítimo nunca escreve
+    // abaixo de stack_base -- rsp validity -- logo só estouro corrompe).
+    // Divergiu = overflow do stack de kernel OCORREU e foi contido na
+    // própria página-guarda da task (alocações vizinhas intactas). Só
+    // detecção via KLOG -- nenhum handler novo; a task segue morrendo pelo
+    // caminho de exceção atual. Idle nunca termina (guarda acima); BSP
+    // kernel-main não tem kstack (stack_base nulo, pula).
+    if !(*t).stack_base.is_null() && (*t).stack_pages > 0 {
+        let canary = (*t).stack_base.sub(8) as *const u64;
+        if canary.read() != KSTACK_CANARY_MAGIC {
+            serial::write_nolock_cstr(b"[KLOG] STACK-GUARD: kstack overflow detectado (canario corrompido) tid=\0".as_ptr());
+            log_hex_nl(b" \0".as_ptr(), (*t).id as u64);
+        }
     }
     (*t).exit_code = code;
     (*t).state = TASK_ZOMBIE;
@@ -2697,9 +2740,7 @@ pub extern "C" fn sched_reap_task(id: i32) {
     unsafe {
         diag_pml4_task(b"reap_task\0".as_ptr(), id, cr3);
         if !base.is_null() && pages > 0 {
-            for p in 0..pages {
-                pmm::free_page_rust(base.add((p * 4096) as usize));
-            }
+            free_kstack(base, pages); // FT-KERNEL: úteis + guarda
         }
         if cr3 != 0 {
             vmm::vmm_release_user_pml4(cr3 as *mut u64);
@@ -2891,9 +2932,7 @@ pub extern "C" fn sched_waitpid(pid: i32, status: *mut i32) -> i32 {
             // Libera recursos fora do SCHED_LOCK.
             unsafe {
                 if !reap_base.is_null() && reap_pages > 0 {
-                    for p in 0..reap_pages {
-                        pmm::free_page_rust(reap_base.add((p * 4096) as usize));
-                    }
+                    free_kstack(reap_base, reap_pages); // FT-KERNEL: úteis + guarda
                 }
                 if reap_cr3 != 0 {
                     vmm::vmm_release_user_pml4(reap_cr3 as *mut u64);
@@ -3303,6 +3342,22 @@ pub extern "C" fn sched_user_demand_grow(addr: u64) -> i32 {
             && page < (*cur).stack_dyn_bottom
         {
             is_stack = true;
+        }
+        // FT-KERNEL stack-guard (user): a página abaixo da janela inicial
+        // de stack NÃO é mapeada. Estouro de stack de usuário vira #PF não
+        // resolvido e o handler existente (idt.rs:809-821) mata a tarefa
+        // ("[KLOG] tarefa morta por excecao" + sched_kill_current) --
+        // nenhum handler novo. Sem isto, o grow mapeava silenciosamente a
+        // página vizinha ao fundo da stack (crescimento até 4MB abaixo do
+        // topo). A janela inicial (16 páginas) coincide com o stack
+        // declarado dos .txe atuais (64KiB -- verificado: todos os 12 .txe
+        // do stage têm stack_size=65536) e do ELF legado (16 páginas):
+        // nenhum app perde capacidade hoje. .txe com stack_size maior: o
+        // loader já mapeia o declarado eagermente (txeexec); o grow abaixo
+        // do declarado é recusado -> guarda na base do stack declarado.
+        // Heap/BSS mantêm o grow (recusa só no ramo is_stack).
+        if is_stack {
+            return 0;
         }
         if page >= 0x4000_0000 && page < (*cur).heap_brk {
             is_heap = true;
