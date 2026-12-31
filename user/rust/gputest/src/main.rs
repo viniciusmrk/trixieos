@@ -291,7 +291,7 @@ fn app_main(_args: &[&str]) -> ! {
         let mut ws: FxSurface = core::mem::zeroed();
         let windowed = trixie_irongfx::fx_init(&mut ws) == 1 && ws.kind == 0;
         if !windowed {
-            let path = b"/system/txserver/bin/gputest\0";
+            let path = b"/system/txserver/bin/gputest.txe\0";
             let title = b"gputest\0";
             let rc = sc(47, path.as_ptr() as i64, title.as_ptr() as i64, 0, 0, 0, 0);
             if rc == 0 {

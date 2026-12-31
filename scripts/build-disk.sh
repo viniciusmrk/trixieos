@@ -69,7 +69,7 @@ build_app_rs() { # crate binname dst [flags win_w win_h txe_name] (cargo obrigat
 build_app_rs arquivos arquivos "$STAGE/aplicativos/Arquivos/bin/arquivos.txe" GUI 0 0 Arquivos
 build_app_rs calculadora calculadora "$STAGE/aplicativos/Calculadora/bin/calculadora.txe" GUI 338 445 Calculadora
 build_app_rs editor editor "$STAGE/aplicativos/Bloco de Notas/bin/editor.txe" GUI 0 0 "Bloco de Notas"
-build_app_rs terminal terminal "$STAGE/aplicativos/Terminal/bin/terminal"
+build_app_rs terminal terminal "$STAGE/aplicativos/Terminal/bin/terminal.txe" GUI 0 0 Terminal
 build_app_rs monitor monitor "$STAGE/aplicativos/Monitor/bin/monitor.txe" GUI 0 0 Monitor
 build_app_rs instalador instalador "$STAGE/aplicativos/Instalador/bin/instalador.txe" GUI 0 0 Instalador
 # Pacote de exemplo p/ testar o Instalador (TXPK da Calculadora)
@@ -93,10 +93,9 @@ cp user/rust/trixiesell/target/x86_64-unknown-none/release/trixiesell "$STAGE/sy
 build_app_rs logsvc logsvc "$STAGE/system/txserver/bin/logsvc.txe" NO_WINDOW 0 0 logsvc
 # dhcp-client: cliente DHCP em userspace, roda como servico no boot.
 build_app_rs dhcpclient dhcp-client "$STAGE/system/txserver/bin/dhcp-client.txe" NO_WINDOW 0 0 dhcp-client
-# gputest: bateria da API IronGFX (roda 1x/boot, veredito no boot.log).
-(cd user/rust/gputest && cargo build --release --target x86_64-unknown-none >/dev/null 2>&1) \
-  || { echo "ERRO: cargo build de user/rust/gputest falhou" >&2; exit 1; }
-cp user/rust/gputest/target/x86_64-unknown-none/release/gputest "$STAGE/system/txserver/bin/gputest"
+# gputest: bateria da API IronGFX (suite em janela; lancada pelo builtin
+# 'gputest' do terminal e self-respawn): .txe.
+build_app_rs gputest gputest "$STAGE/system/txserver/bin/gputest.txe" GUI 0 0 gputest
 # nettest: bateria do servico TCP/IP (roda 1x/boot, veredito no boot.log): .txe.
 build_app_rs nettest nettest "$STAGE/system/txserver/bin/nettest.txe" NO_WINDOW 0 0 nettest
 # web: navegador GUI (HTML+CSS, HTTPS, downloads) — unico navegador, app em /aplicativos/Web

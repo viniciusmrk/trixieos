@@ -2299,7 +2299,7 @@ fn exec_cmd(term: &mut Term, raw: &[u8], cwd: &mut [u8; 128]) {
             term.push(b"GPUTEST: abrindo... (veredito no boot.log)\0");
             let rc = sc(
                 47,
-                b"/system/txserver/bin/gputest\0".as_ptr() as i64,
+                b"/system/txserver/bin/gputest.txe\0".as_ptr() as i64,
                 b"gputest\0".as_ptr() as i64,
                 0,
                 0,
@@ -2488,7 +2488,7 @@ fn app_main(_args: &[&str]) -> ! {
         if fxs.kind != 0 {
             let rc = sc(
                 47,
-                b"/aplicativos/Terminal/bin/terminal\0".as_ptr() as i64,
+                b"/aplicativos/Terminal/bin/terminal.txe\0".as_ptr() as i64,
                 b"Terminal\0".as_ptr() as i64,
                 0,
                 0,
@@ -2509,7 +2509,7 @@ fn app_main(_args: &[&str]) -> ! {
         term.env_set(b"HOME\0", b"/usuario\0");
         term.env_set(b"USER\0", b"root\0");
         term.env_set(b"PATH\0", b"/aplicativos\0");
-        term.env_set(b"SHELL\0", b"/aplicativos/terminal.txpk/bin/terminal\0");
+        term.env_set(b"SHELL\0", b"/aplicativos/Terminal/bin/terminal.txe\0");
         term.hist_load();
         term.pushc(b"TrixieOS Terminal v2\0", 0x7DCFFF);
         term.pushc(
