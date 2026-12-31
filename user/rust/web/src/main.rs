@@ -2565,7 +2565,7 @@ fn lay_push(lay: &mut Layout, tag: &[u8], attrs: &[u8]) {
     let inline = attr_val(attrs, b"style").unwrap_or(b"");
     let is_first = if lay.depth > 0 { lay.stack[lay.depth - 1].child_count == 0 } else { true };
     let mut prev_sibling: Option<ElemInfo> = None;
-    let mut older_siblings: [ElemInfo; 16] = [ELEM_ZERO; 16];
+    let mut older_siblings = alloc::vec![ELEM_ZERO; 16];
     let mut older_count = 0usize;
     if lay.depth > 0 {
         let p_idx = lay.depth - 1;
@@ -2970,46 +2970,57 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
         FOCUSED_INPUT = -1;
         PAGE_BG = -1;
         let base_parsed = parse_url(base_url, None);
-        let mut lay = Layout {
-            width_chars: width_chars.max(8),
-            cur_line: 0,
-            cur_len: 0,
-            cur_kind: 0,
-            link_active: -1,
-            seg_start: 0,
-            seg_line: 0,
-            pre: false,
-            pending_space: false,
-            seg_fg: -1,
-            input_active: -1,
-            form_action: [0; 256],
-            form_action_len: 0,
-            form_idx: -1,
-            form_counter: 0,
-            form_method_post: false,
-            eff_width: width_chars.max(8),
-            stack: [ELEM_ZERO; 24],
-            depth: 0,
-            cur_style: STYLE_ZERO,
-            hidden_depth: 0,
-            bq_depth: 0,
-            list_depth: 0,
-            li_counter: 0,
-            prev_blank: false,
-            siblings_buf: [[ELEM_ZERO; 16]; 24],
-            siblings_count: [0; 24],
-            pending_border_bottom: false,
-            pending_border_bottom_line: 0,
-            pending_border_bottom_color: 0,
-            table_col_w: 0,
-            table_cell_idx: 0,
-            flex_n: 0,
-            flex_justify: 0,
-            flex_owner: FLEX_NO_OWNER,
-            flex_open: FLEX_NO_OPEN,
-            flex_start: [0; FLEX_MAX_ITEMS],
-            flex_end: [0; FLEX_MAX_ITEMS],
-            flex_elem: [FLEX_NO_OWNER; FLEX_MAX_ITEMS],
+        let mut lay = unsafe {
+            let layout = alloc::alloc::Layout::new::<Layout>();
+            let ptr = alloc::alloc::alloc_zeroed(layout) as *mut Layout;
+            if ptr.is_null() {
+                alloc::alloc::handle_alloc_error(layout);
+            }
+            (*ptr).width_chars = width_chars.max(8);
+            (*ptr).cur_line = 0;
+            (*ptr).cur_len = 0;
+            (*ptr).cur_kind = 0;
+            (*ptr).link_active = -1;
+            (*ptr).seg_start = 0;
+            (*ptr).seg_line = 0;
+            (*ptr).pre = false;
+            (*ptr).pending_space = false;
+            (*ptr).seg_fg = -1;
+            (*ptr).input_active = -1;
+            (*ptr).form_action_len = 0;
+            (*ptr).form_idx = -1;
+            (*ptr).form_counter = 0;
+            (*ptr).form_method_post = false;
+            (*ptr).eff_width = width_chars.max(8);
+            (*ptr).depth = 0;
+            (*ptr).cur_style = STYLE_ZERO;
+            (*ptr).hidden_depth = 0;
+            (*ptr).bq_depth = 0;
+            (*ptr).list_depth = 0;
+            (*ptr).li_counter = 0;
+            (*ptr).prev_blank = false;
+            (*ptr).pending_border_bottom = false;
+            (*ptr).pending_border_bottom_line = 0;
+            (*ptr).pending_border_bottom_color = 0;
+            (*ptr).table_col_w = 0;
+            (*ptr).table_cell_idx = 0;
+            (*ptr).flex_n = 0;
+            (*ptr).flex_justify = 0;
+            (*ptr).flex_owner = FLEX_NO_OWNER;
+            (*ptr).flex_open = FLEX_NO_OPEN;
+            for i in 0..24usize {
+                (*ptr).stack[i] = ELEM_ZERO;
+                (*ptr).siblings_count[i] = 0;
+                for j in 0..16usize {
+                    (*ptr).siblings_buf[i][j] = ELEM_ZERO;
+                }
+            }
+            for i in 0..FLEX_MAX_ITEMS {
+                (*ptr).flex_start[i] = 0;
+                (*ptr).flex_end[i] = 0;
+                (*ptr).flex_elem[i] = FLEX_NO_OWNER;
+            }
+            alloc::boxed::Box::from_raw(ptr)
         };
         let mut i = 0usize;
         let mut skip_tag: [u8; 16] = [0; 16];
@@ -6911,7 +6922,7 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
         }
         // helper: compute Y position of line `li` relative to text_y0
         // by summing line_height of all lines from scroll to li-1
-        let mut line_y = [0i32; 512];
+        let mut line_y = alloc::vec![0i32; 512];
         {
             let mut y = 0i32;
             let mut acc_h = 0i32;
