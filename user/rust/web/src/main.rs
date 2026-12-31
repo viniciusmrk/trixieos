@@ -5096,6 +5096,9 @@ unsafe fn navigate(b: &mut Browser, desk: &mut FxSurface, input: &[u8], from_his
                     // depois (need_layout).
                     if desk.w as i32 > 0 {
                         relayout(b, desk.w as i32);
+                        // safety net: título pode vir de meta refresh ou JS futuro
+                        let t = extract_title(page_slice());
+                        if !t.is_empty() { b.set_title(t); }
                     }
                     run_scripts(b, page_slice(), &full[..fl2]);
                     unsafe {
