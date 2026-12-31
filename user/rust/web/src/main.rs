@@ -709,9 +709,12 @@ struct ImgRef {
     sw: u16,
     sh: u16,
     decoded: bool,
+    alt: [u8; 32],
+    alt_len: u8,
 }
 const IMGREF_ZERO: ImgRef = ImgRef {
     url: [0; 256], url_len: 0, line: -1, x0: 0, dw: 0, dh: 0, sw: 0, sh: 0, decoded: false,
+    alt: [0; 32], alt_len: 0,
 };
 const MAX_IMGS: usize = 4;
 const IMG_CAP_W: u32 = 300;
@@ -2642,6 +2645,9 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                         reg_line = lay.cur_line as i32;
                         reg_x0 = 0;
                     }
+                    // captura alt para placeholder (antes de emitir no layout)
+                    let alt_bytes = attr_val(attrs, b"alt").unwrap_or(b"");
+                    let alt_display = if !alt_bytes.is_empty() { alt_bytes } else { b"IMG" };
                     match attr_val(attrs, b"alt") {
                         Some(v) if !v.is_empty() => {
                             lay.emit_char(b'[');
@@ -2668,6 +2674,10 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                                     r.x0 = reg_x0;
                                     r.dw = attr_int(attrs, b"width");
                                     r.dh = attr_int(attrs, b"height");
+                                    // guarda alt truncado para placeholder
+                                    let alen = alt_display.len().min(31);
+                                    r.alt[..alen].copy_from_slice(&alt_display[..alen]);
+                                    r.alt_len = alen as u8;
                                     N_IMGS += 1;
                                     { let mut ln=Line::new(); ln.s(b"[KLOG] WEB imgreg "); ln.s(&ub[..un.min(120)]); ln.emit(); }
                                 }
@@ -5898,11 +5908,11 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
                 trixie_irongfx::fx_fill(desk, sx - 3, y - 2, (e0 - s0) * char_w + 6, 20, line_bg);
             }
         }
-        // imagens decodificadas (por cima do texto alt)
+        // imagens decodificadas (por cima do texto alt) + placeholders para falhas
         for ii in 0..N_IMGS {
             let r = IMGS[ii];
-            if !r.decoded || r.dw == 0 || r.dh == 0 || r.sw == 0 || r.sh == 0 {
-                continue;
+            if !r.decoded || r.dw == 0 || r.dh == 0 {
+                continue; // ainda nao tentou ou sem dimensao
             }
             let li = r.line;
             if li < 0 || (li as usize) < scroll || (li as usize) >= scroll + view_lines || (li as usize) >= N_LINES {
@@ -5932,17 +5942,47 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
             } else {
                 lx_i + (r.x0 / 8) * cw_i
             };
-            trixie_irongfx::fx_blit_rgba_scaled(
-                desk,
-                sx0,
-                y,
-                dw,
-                dh,
-                img_pixels_ptr().add(ii * IMG_SLOT_BYTES),
-                r.sw as i32,
-                r.sh as i32,
-                (r.sw as i32) * 4,
-            );
+            if r.sw != 0 && r.sh != 0 {
+                // sucesso: desenha a imagem decodificada
+                trixie_irongfx::fx_blit_rgba_scaled(
+                    desk,
+                    sx0,
+                    y,
+                    dw,
+                    dh,
+                    img_pixels_ptr().add(ii * IMG_SLOT_BYTES),
+                    r.sw as i32,
+                    r.sh as i32,
+                    (r.sw as i32) * 4,
+                );
+            } else {
+                // falha (HTTP error, decode error, formato nao suportado): placeholder
+                // caixa com borda + texto alt truncado
+                let border_col = if THEME_DARK { 0x888888 } else { 0xAAAAAA };
+                let bg_col = if THEME_DARK { 0x1E1E1E } else { 0xF0F0F0 };
+                let text_col = if THEME_DARK { 0xCCCCCC } else { 0x333333 };
+                // fundo
+                trixie_irongfx::fx_fill(desk, sx0, y, dw, dh, bg_col);
+                // borda (1px) - usa fx_fill para retangulos finos
+                trixie_irongfx::fx_fill(desk, sx0, y, dw, 1, border_col); // topo
+                trixie_irongfx::fx_fill(desk, sx0, y + dh - 1, dw, 1, border_col); // base
+                trixie_irongfx::fx_fill(desk, sx0, y, 1, dh, border_col); // esquerda
+                trixie_irongfx::fx_fill(desk, sx0 + dw - 1, y, 1, dh, border_col); // direita
+                // texto alt centralizado (se couber)
+                if r.alt_len > 0 && dw > 16 && dh > 12 {
+                    let mut alt_buf = [0u8; 32];
+                    let alen = r.alt_len as usize;
+                    alt_buf[..alen].copy_from_slice(&r.alt[..alen]);
+                    alt_buf[alen] = 0;
+                    // calcula posicao centralizada
+                    let tw = (alen as i32) * 8;
+                    let tx = sx0 + (dw - tw) / 2;
+                    let ty = y + (dh - 16) / 2;
+                    if tx >= sx0 && tx + tw <= sx0 + dw && ty >= y && ty + 16 <= y + dh {
+                        trixie_irongfx::fx_text_scaled(desk, tx, ty, alt_buf.as_ptr(), text_col, bg_col, 1);
+                    }
+                }
+            }
         }
         // scrollbar
         if N_LINES > view_lines && view_lines > 0 {
