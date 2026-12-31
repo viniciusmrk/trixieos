@@ -284,6 +284,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Heap segregado por classes (etapa 2 memory manager) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Classes pow2 64B..1GiB (200B de cabeças, next no payload), split ao roubar de classe maior, kfree com detecção de double-free ANTES de inserir e coalesce só da mesma classe com remoção segura; slab ≤1KiB e proteções DIAG-HEAP intactos, API preservada. Custo declarado: estatísticas passam a contar capacidade da classe. Sem erros. |
 
+| Fase 2 host: limites de script (TF-JS) | general (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 9 | 10 | **9,5** | SCRIPT_MAX_BYTES 64→512KiB, FETCH_CAP 576KiB e MAX_EXT_SCRIPTS 8→16, com auditoria sem outros tetos no caminho e pico de heap declarado (~577KiB/script sequencial, sbuf reutilizado); comportamento ≤64KiB inalterado. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -300,7 +302,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 6 | 9,2 | Média (amostra 6) — TF-JS ativa; grátis na prática |
-| general | Nvidia / nemotron-3-ultra-550b | 7 | 8,9 | Média (amostra 7) — implementações web; grátis na prática |
+| general | Nvidia / nemotron-3-ultra-550b | 8 | 9,0 | Média (amostra 8) — implementações web; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 6 | 8,8 | Média (amostra 6) — TF-JS/TF-HTML ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
