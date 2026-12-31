@@ -290,6 +290,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Especificação flexbox no modelo de linhas (TF-HTML) | explore (Nvidia / nemotron-3-ultra-550b) | 8 | 9 | 7 | 10 | **8,5** | Diagnóstico correto do single-pass (medição prévia p/ justify, quebra entre itens p/ wrap) e camadas honestas até a reescrita com árvore de caixas; trace de draw errado (deslocar SEGS não move o texto da linha — justify se faz no layout inserindo espaços, corrigido pelo gerente no ticket de implementação). Sem erros de escrita. |
 
+| Sintaxe P0 arrow/??/?. + MAX_DOM 256 (TF-JS fase 2 engine) | general (Nvidia / qwen4-35b-a3b) | 9 | 10 | 10 | 10 | **9,8** | Arrow (ident/params/bloco/expressão via expr_body, async tolerado), ?? com nullish_() próprio e ?. com consumo íntegro da cadeia + refatoração member_after_dot que corrigiu arr?.[1]; MAX_DOM 64→256 no heap (+69888B = 192×364 medidos); harness 47 casos com zero divergência nos 32 antigos — jscheck no_std verde (crate aguarda main.rs alheio p/ build completo). Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -326,7 +328,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Google / gemini-3.8-flash | 0 (timeout ×2) | — | Desclassificado: sonda NetInfo sem resposta após cobrança + ultimato; sessão finalizada pelo gerente às 20:18. |
 | general | Nvidia / z-ai-glm-5.3-flash | 0 (timeout ×2) | — | Desclassificado: fix do terminal sem resposta após cobrança + ultimato; sessão finalizada às 20:18, ticket reatribuído ao DeepSeek. |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
-| general | Nvidia / qwen4-35b-a3b | 6 | 9,4 | Média (amostra 6) |
+| general | Nvidia / qwen4-35b-a3b | 7 | 9,5 | Média (amostra 7) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
