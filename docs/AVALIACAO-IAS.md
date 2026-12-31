@@ -272,6 +272,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Bordas CSS básicas (TF-HTML) | general (Nvidia / nemotron-3-ultra-550b) | 8 | 10 | 8 | 10 | **9,0** | Parse completo (shorthand/laterais, cor via parse_color, +~3,8KiB) desenhado fiel ao modelo de linhas (left/right por linha, top na 1ª, bottom na última). Duas rodadas de correção do gerente: bottom incondicional no pop + rastreamento global sem aninhamento; depois flush apagando marcação em linha não-flushada — resolvidos com cur_style/stack por elemento e pendente consumido no flush da linha certa. Sem erros persistentes. |
 
+| Tabelas em grade básica (TF-HTML) | general (Nvidia / nemotron-3-ultra-550b) | 8 | 9 | 8 | 10 | **8,8** | 1ª rodada declarou bloqueio provado (errado: o loop tem html+i p/ pré-scan de contagem — corrigido pelo gerente); rodada 2 implementou count_table_cols (profundidade de aninhamento, teto 32KiB, fallback tab-24, aninhada reusa largura do pai) com alvos por coluna. Conta células pelos fechamentos (omissão de </td> subconta) — limitação aceita. Sem erros persistentes. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -288,7 +290,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 6 | 9,2 | Média (amostra 6) — TF-JS ativa; grátis na prática |
-| general | Nvidia / nemotron-3-ultra-550b | 5 | 9,2 | Média (amostra 5) — implementações web; grátis na prática |
+| general | Nvidia / nemotron-3-ultra-550b | 6 | 9,1 | Média (amostra 6) — implementações web; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 6 | 8,8 | Média (amostra 6) — TF-JS/TF-HTML ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
