@@ -233,6 +233,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Diagnóstico freeze #GP ao reabrir Web | general (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou a cadeia completa com nm/objdump: PML4[0] do 2º Web corrompida (phys não-canônico 0x000FFFFFFFFFF000) ⇒ #GP em vmm_virt_is_user_in (0x12bc8b, kernel — não ELF); handler classifica como exceção de kernel (cs=8, rip!=entry) e o dump refaz o mesmo walk ⇒ #GP aninhado recursivo sem guarda, nunca chega ao bugcheck. CR3s distintos descartam reuso direto do mesmo PML4; corrupção pós-free do 1º Web (exit(101) só zumbifica; reap é tardio via win_list) é o candidato. Experimento de 1 boot desenhado. Sem erros. |
 
+| Especificação fase 2 limites host (TF-JS) | explore (Google / gemini-flash-lite-latest) | 9 | 8 | 9 | 10 | **9,0** | Achou também MAX_EXT_SCRIPTS=8 e provou os buffers de fetch em heap (Vec sbuf); recomendou crescer MAX_SRC+SCRIPT_MAX_BYTES juntos para 256–512KiB e DOM 64→256/512 com alerta de BSS. Seção de risco de heap curta. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -250,7 +252,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 1 | 9,5 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
-| explore | Google / gemini-flash-lite-latest | 2 | 9,9 | Média (amostra 2) — sonda mínima + auditoria TF-JS; grátis na prática |
+| explore | Google / gemini-flash-lite-latest | 3 | 9,6 | Média (amostra 3) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Nvidia / nemotron-3-nano-omni-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemma-4-26b-a4b-it | 1 | 9,8 | Baixa (amostra 1) — sonda mínima; grátis na prática |
