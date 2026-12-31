@@ -227,6 +227,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Sonda mínima stack_size default do mk_txe (catálogo) | explore (Google / gemma-4-31b-it) | 10 | 10 | 10 | 10 | **10,0** | Respondeu sem erro de saldo/token (grátis na prática): default 65536 em scripts/mk_txe.py:423, conferido. |
 
+| Wave .txe Terminal+GPUTest | general (Nvidia / qwen4-35b-a3b) | 9 | 10 | 9 | 10 | **9,5** | Conversão mínima dos dois ao padrão opt-in (GUI 0 0 justificado: sem geometria declarada, kernel mantém default), manifest e 4 paths (builtin, 2 self-respawns, $SHELL informativo) atualizados, grep zerado, stage só com .txe e verify-elf 2/2; respondeu à cobrança dos 5 min com parcial honesta e concluiu. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -262,7 +264,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Google / gemini-3.8-flash | 0 (timeout ×2) | — | Desclassificado: sonda NetInfo sem resposta após cobrança + ultimato; sessão finalizada pelo gerente às 20:18. |
 | general | Nvidia / z-ai-glm-5.3-flash | 0 (timeout ×2) | — | Desclassificado: fix do terminal sem resposta após cobrança + ultimato; sessão finalizada às 20:18, ticket reatribuído ao DeepSeek. |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
-| general | Nvidia / qwen4-35b-a3b | 2 | 9,5 | Média (amostra 2) |
+| general | Nvidia / qwen4-35b-a3b | 3 | 9,5 | Média (amostra 3) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
