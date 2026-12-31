@@ -244,6 +244,13 @@ unsafe fn rebuild_free_lists() {
         FREE_HEAD[o] = FREE_NONE;
         o += 1;
     }
+    // K2b tentativa 2 (revertida pelo gerente): mesmo com next no array
+    // lateral, popular as listas no init voltou a quebrar o mount EXT2
+    // (primeiras alocacoes via lista — heap/DMA/blk — corrompem o caminho
+    // de disco). Listas seguem só via frees de runtime ate o K2c isolar
+    // qual alocacao via lista quebra o mount.
+    return;
+    #[allow(unreachable_code)]
     if BITMAP.is_null() || TOTAL_PAGES == 0 {
         return;
     }
