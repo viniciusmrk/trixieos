@@ -832,8 +832,12 @@ struct Style {
     scale: u8,
     indent: u8,
     width_chars: u8,
+    // margens/paddings verticais em linhas (1 linha = 16px)
+    // modelo simplificado: padding vertical SOMA-SE à respectiva margin
+    margin_top_lines: u8,
+    margin_bottom_lines: u8,
 }
-const STYLE_ZERO: Style = Style { fg: -1, bg: -1, bold: false, hide: false, align: 0, scale: 0, indent: 0, width_chars: 0 };
+const STYLE_ZERO: Style = Style { fg: -1, bg: -1, bold: false, hide: false, align: 0, scale: 0, indent: 0, width_chars: 0, margin_top_lines: 0, margin_bottom_lines: 0 };
 
 #[derive(Clone, Copy)]
 struct ElemInfo {
@@ -975,6 +979,57 @@ impl Layout {
         self.seg_end();
         self.flush_line();
         self.prev_blank = true;
+    }
+    /// Emite N linhas em branco com colapso de margens correto:
+    /// - is_top && cur_line == 0: ignora (primeiro bloco: margin-top = 0)
+    /// - hidden_depth > 0: ignora (elemento oculto zera margens)
+    /// - pre mode: NÃO colapsa — emite todas as `lines`
+    /// - caso geral: conta linhas brancas consecutivas JÁ EXISTENTES no fim do conteúdo
+    ///   (varre LINES para trás a partir de cur_line-1; se cur_len>0, existing=0 pois
+    ///   a linha atual ainda não é branca). Emite exatamente max(0, lines - existing).
+    ///   Respeita MAX_LINES via flush_line. Atualiza prev_blank como flush_line já faz.
+    fn emit_margin_lines(&mut self, lines: u8, is_top: bool) {
+        if self.hidden_depth > 0 || lines == 0 { return; }
+        if is_top && self.cur_line == 0 { return; } // primeiro bloco: margin-top = 0
+
+        // Conta linhas brancas consecutivas JÁ EXISTENTES no fim do conteúdo renderizado
+        let mut existing = 0usize;
+        if self.cur_len == 0 {
+            // linha atual está vazia: pode ser parte da sequência de brancas
+            // varre LINES para trás a partir de cur_line-1 (já flushadas)
+            let mut li = self.cur_line;
+            if li > 0 { li -= 1; }
+            while li < MAX_LINES && li > 0 {
+                unsafe { if LINES[li].len == 0 { existing += 1; } else { break; } }
+                li -= 1;
+            }
+            // a linha atual (vazia) também conta se vamos flushar agora
+            // mas NÃO somamos aqui; o flush_line vai criar a próxima
+        } else {
+            existing = 0; // linha atual tem conteúdo -> nenhuma branca "pronta"
+        }
+
+        if self.pre {
+            // modo pre: NÃO colapsa, emite todas as lines
+            let mut remaining = lines as usize;
+            while remaining > 0 && self.cur_line < MAX_LINES {
+                self.seg_end();
+                self.flush_line();
+                remaining -= 1;
+            }
+            return;
+        }
+
+        let needed = lines as usize;
+        if needed <= existing { return; } // colapso: maior já existe
+
+        let to_emit = needed - existing;
+        let mut remaining = to_emit;
+        while remaining > 0 && self.cur_line < MAX_LINES {
+            self.seg_end();
+            self.flush_line(); // prev_blank = true já feito dentro de flush_line
+            remaining -= 1;
+        }
     }
     fn emit_char(&mut self, c: u8) {
         unsafe {
@@ -1323,6 +1378,8 @@ struct CssRule {
     anc_direct: u8, // 1 = combinador filho direto '>' (anc deve ser pai imediato)
     sel_pseudo: u8, // 0=nenhum, 1=hover(ignora), 2=first-child, 3=last-child
     anc_combinator: u8, // 0=descendente, 1='>' (filho direto), 2='+' (irmão adjacente), 3='~' (irmão geral)
+    margin_top_lines: u8,
+    margin_bottom_lines: u8,
 }
 const CSS_RULE_ZERO: CssRule = CssRule {
     sel_tag: [0; 24], sel_tag_len: 0, sel_cls: [0; 32], sel_cls_len: 0,
@@ -1330,6 +1387,7 @@ const CSS_RULE_ZERO: CssRule = CssRule {
     anc_cls: [0; 32], anc_cls_len: 0, spec: 0, color: -1, bg: -1,
     bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1,
     anc_direct: 0, sel_pseudo: 0, anc_combinator: 0,
+    margin_top_lines: 0, margin_bottom_lines: 0,
 };
 const MAX_CSS_RULES: usize = 128;
 static mut CSS_RULES: [CssRule; MAX_CSS_RULES] = [CSS_RULE_ZERO; MAX_CSS_RULES];
@@ -1596,7 +1654,7 @@ fn parse_font_size(v: &[u8]) -> i8 {
     }
     if n >= 18 { 2 } else { 1 }
 }
-struct DeclTmp { color: i32, bg: i32, bold: i8, hide: i8, align: i8, scale: i8, indent: i8, width: i8 }
+struct DeclTmp { color: i32, bg: i32, bold: i8, hide: i8, align: i8, scale: i8, indent: i8, width: i8, margin_top_lines: u8, margin_bottom_lines: u8 }
 fn parse_decls(block: &[u8], t: &mut DeclTmp) {
     let mut i = 0usize;
     while i < block.len() {
@@ -1665,6 +1723,24 @@ fn parse_decls(block: &[u8], t: &mut DeclTmp) {
             }
         } else if eq_ci(prop, b"margin-right") || eq_ci(prop, b"padding-right") {
             // sem indent direito no modelo; apenas não contamina o indent esquerdo
+        } else if eq_ci(prop, b"margin-top") || eq_ci(prop, b"padding-top") {
+            // margin-top/padding-top: px -> linhas (1 linha = 16px), clamp 0..4
+            let mut n: i32 = 0; let mut any = false;
+            for &c in val { if c.is_ascii_digit() { n = n.saturating_mul(10).saturating_add((c - b'0') as i32); any = true; } else if any { break; } }
+            if any {
+                let lines = (n / 16).clamp(0, 4) as u8;
+                if eq_ci(prop, b"margin-top") { t.margin_top_lines = lines.saturating_add(t.margin_top_lines); }
+                else { t.margin_top_lines = lines.saturating_add(t.margin_top_lines); } // padding soma à margin
+            }
+        } else if eq_ci(prop, b"margin-bottom") || eq_ci(prop, b"padding-bottom") {
+            // margin-bottom/padding-bottom: px -> linhas (1 linha = 16px), clamp 0..4
+            let mut n: i32 = 0; let mut any = false;
+            for &c in val { if c.is_ascii_digit() { n = n.saturating_mul(10).saturating_add((c - b'0') as i32); any = true; } else if any { break; } }
+            if any {
+                let lines = (n / 16).clamp(0, 4) as u8;
+                if eq_ci(prop, b"margin-bottom") { t.margin_bottom_lines = lines.saturating_add(t.margin_bottom_lines); }
+                else { t.margin_bottom_lines = lines.saturating_add(t.margin_bottom_lines); } // padding soma à margin
+            }
         } else if eq_ci(prop, b"margin") || eq_ci(prop, b"padding") {
             // shorthand: 1-4 valores. "auto" em horizontal centraliza.
             if contains_ci(val, b"auto") { t.align = 2; }
@@ -1697,6 +1773,29 @@ fn parse_decls(block: &[u8], t: &mut DeclTmp) {
                 let cols = (left_px / 8).clamp(0, 24) as i8;
                 // combina com indent existente (ex.: padding+margin) por soma saturada
                 t.indent = if t.indent < 0 { cols } else { t.indent.saturating_add(cols).min(24) };
+            }
+            // shorthand vertical: extrai top/bottom dos nums capturados
+            // 1 valor: top=bottom=nums[0]
+            // 2 valores: top=bottom=nums[0] (vertical), left/right=nums[1]
+            // 3 valores: top=nums[0], horizontal=nums[1], bottom=nums[2]
+            // 4 valores: top=nums[0], right=nums[1], bottom=nums[2], left=nums[3]
+            if nn >= 1 {
+                let top_px = nums[0];
+                if top_px >= 0 {
+                    let lines = (top_px / 16).clamp(0, 4) as u8;
+                    t.margin_top_lines = lines.saturating_add(t.margin_top_lines);
+                }
+            }
+            let bottom_px = match nn {
+                1 => nums[0],
+                2 => nums[0],
+                3 => nums[2],
+                4 => nums[2],
+                _ => -1,
+            };
+            if bottom_px >= 0 {
+                let lines = (bottom_px / 16).clamp(0, 4) as u8;
+                t.margin_bottom_lines = lines.saturating_add(t.margin_bottom_lines);
             }
         } else if eq_ci(prop, b"width") || eq_ci(prop, b"max-width") {
             // px -> colunas de 8px; % tratado como largura relativa
@@ -1815,7 +1914,7 @@ fn parse_css(css: &[u8]) {
             let blk = &css[blk_start..i.min(css.len())];
             i = (i + 1).min(css.len());
             if sel.is_empty() { continue; }
-            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1 };
+            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0 };
             parse_decls(blk, &mut tmp);
             // seletores separados por virgula
             let mut sp = 0usize;
@@ -1893,6 +1992,8 @@ fn parse_css(css: &[u8]) {
                 r.anc_direct = anc_direct;
                 r.anc_combinator = anc_combinator;
                 r.sel_pseudo = target.pseudo;
+                r.margin_top_lines = tmp.margin_top_lines;
+                r.margin_bottom_lines = tmp.margin_bottom_lines;
                 CSS_N += 1;
             }
         }
@@ -1976,10 +2077,12 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
             if r.align >= 0 && r.spec >= b_align { st.align = r.align as u8; b_align = r.spec; }
             if r.indent >= 0 && r.spec >= b_indent { st.indent = r.indent as u8; b_indent = r.spec; }
             if r.scale >= 0 && r.spec >= b_scale { st.scale = r.scale as u8; b_scale = r.spec; }
+            if r.margin_top_lines > 0 && r.spec >= b_indent { st.margin_top_lines = r.margin_top_lines; }
+            if r.margin_bottom_lines > 0 && r.spec >= b_indent { st.margin_bottom_lines = r.margin_bottom_lines; }
         }
         let _ = (b_color, b_bg, b_bold, b_hide, b_align, b_scale);
         if !inline.is_empty() {
-            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1 };
+            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0 };
             parse_decls(inline, &mut tmp);
             if tmp.color >= 0 { st.fg = tmp.color; }
             if tmp.bg >= 0 { st.bg = tmp.bg; }
@@ -1989,6 +2092,8 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
             if tmp.indent >= 0 { st.indent = tmp.indent as u8; }
             if tmp.width >= 0 { st.width_chars = tmp.width as u8; }
             if tmp.scale >= 0 { st.scale = tmp.scale as u8; }
+            if tmp.margin_top_lines > 0 { st.margin_top_lines = tmp.margin_top_lines; }
+            if tmp.margin_bottom_lines > 0 { st.margin_bottom_lines = tmp.margin_bottom_lines; }
         }
     }
     st
@@ -2296,22 +2401,22 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                     }
                 }
                 if is(b"ul") || is(b"ol") {
-                    lay.newline();
-                    if closing {
-                        if lay.list_depth > 0 { lay.list_depth -= 1; }
-                        lay.li_counter = 0;
-                        lay.newline();
-                    } else {
+                    if !closing {
                         lay.list_depth += 1;
                         lay.li_counter = 0;
+                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
+                    } else {
+                        if lay.list_depth > 0 { lay.list_depth -= 1; }
+                        lay.li_counter = 0;
+                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
                     }
                 } else if is(b"blockquote") {
-                    if closing {
-                        lay.newline();
-                        if lay.bq_depth > 0 { lay.bq_depth -= 1; }
-                    } else {
+                    if !closing {
                         lay.bq_depth += 1;
-                        lay.newline();
+                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
+                    } else {
+                        if lay.bq_depth > 0 { lay.bq_depth -= 1; }
+                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
                     }
                 } else if is(b"td") || is(b"th") {
                     if !closing && lay.cur_len > 0 {
@@ -2387,16 +2492,19 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                     || is(b"aside")
                     || is(b"figure")
                 {
-                    lay.newline();
-                    if closing {
-                        lay.newline();
+                    if !closing {
+                        // abertura do bloco: margin-top (colapsa, primeiro bloco ignora)
+                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
+                    } else {
+                        // fechamento do bloco: margin-bottom (colapsa com próximo)
+                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
                     }
                 } else if name.len() == 2 && nm[0] == b'h' && nm[1] >= b'1' && nm[1] <= b'6' {
-                    lay.newline();
                     if !closing {
                         lay.cur_kind = 1;
+                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
                     } else {
-                        lay.newline();
+                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
                     }
                 } else if is(b"a") {
                     if closing {
