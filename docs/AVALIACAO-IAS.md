@@ -314,13 +314,16 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Checklist K2 freelists (divisão kernel) | explore (OpenCode Go / beam-contributor) | 9 | 10 | 9 | 10 | **9,5** | Mapeou as estruturas vivas não-rastreadas que o rebuild antigo corrompia (multiboot/módulos, ACPI, framebuffer, initramfs, heap inicial, DMA_BOUNCE, cache blk), o ponto seguro de religar (pós-reservas/marcações, nunca durante alloc) e invariantes por função, com marcos de log exatos conferidos (buddy+bitmap:582, DOUBLE FREE:655, OWNER ERR:681) e critério de rollback de 1 boot. Sem erros. |
 
+| Auditoria fronteiras flex (divisão) | explore (OpenCode Go / iceman-contributor-free) | 9 | 10 | 9 | 10 | **9,5** | Mapeou nascimento/morte dos itens sobre o WIP atual da Crux (push/pop/flush) e as 3 armadilhas reais: emit_margin_lines flushando no meio do item, item partido pela quebra natural, e flex aninhado sobrescrevendo o estado global sem restaurar o pai — todas repassadas à implementadora. Sem erros. |
+| Auditoria consumidores SEGS (divisão flex) | explore (OpenCode Go / beam-contributor) | 8 | 9 | 8 | 10 | **8,8** | Unidades confirmadas (SEG em px, consumidores convertem) e ajuste único no flush (deslocar x0/x1 dos SEGS à direita de cada inserção), com atenção à criação dos SEGS flex pré-shift; linhas citadas já derivaram com o WIP em edição. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
-| explore | OpenCode Go / beam-contributor | 3 | 9,7 | Média (amostra 3) — gratuito segundo o usuário; pool preferencial |
+| explore | OpenCode Go / beam-contributor | 4 | 9,5 | Média (amostra 4) — gratuito segundo o usuário; pool preferencial |
 | general | OpenCode Go / beam-contributor | 1 | 10,0 | Baixa (amostra 1) — fix pontual; gratuito segundo o usuário |
-| explore | OpenCode Go / iceman-contributor-free | 2 | 9,8 | Média (amostra 2) — gratuito segundo o usuário; pool preferencial |
+| explore | OpenCode Go / iceman-contributor-free | 3 | 9,7 | Média (amostra 3) — gratuito segundo o usuário; pool preferencial |
 | explore | OpenCode / crux-alpha-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; free no provider, respondeu sem erro |
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
