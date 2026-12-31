@@ -254,6 +254,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Mapeamento fase 1 TF-JS (limites+floats) | general (Nvidia / qwen4-35b-a3b) | 10 | 8 | 10 | 10 | **9,5** | Respondeu à cobrança dos 5 min com parcial honesta 100% mapeada e linhas conferidas: MAX_SRC 64KiB com truncamento em run():258 (Js já Boxado no heap — crescer não toca BSS), host pula externo >64KiB mas inline só trunca no engine; floats inexistentes de fato (decimal truncado no lexer :1385, expoente não consumido, JSON trunca). Plano próprio next: Vec em src + teto 1MiB e variante NumF(f64) com formatter round-trip sem libm. Sem erros. |
 
+| Fix serial intercalado (atomicidade de escrita) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Achou o vazamento real: swrite/syscall1 já eram atômicos sob SERIAL_LOCK, mas write_raw_cstr (sched) e write_nolock_cstr (exceções) escreviam sem lock; agora dono-por-CPU com bypass p/ exceção (sem deadlock) e try-acquire nos caminhos nolock. Atomicidade por chamada, não por linha lógica composta — declarado. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -265,7 +267,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 21 | 9,4 | Média (amostra 21) |
+| general | OpenCode Go / deepseek-v4.1-flash | 22 | 9,4 | Média (amostra 22) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
