@@ -286,6 +286,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fase 2 host: limites de script (TF-JS) | general (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 9 | 10 | **9,5** | SCRIPT_MAX_BYTES 64→512KiB, FETCH_CAP 576KiB e MAX_EXT_SCRIPTS 8→16, com auditoria sem outros tetos no caminho e pico de heap declarado (~577KiB/script sequencial, sbuf reutilizado); comportamento ≤64KiB inalterado. Sem erros. |
 
+| Line-height no modelo de linhas (TF-HTML) | general (Nvidia / nemotron-3-ultra-550b) | 8 | 10 | 8 | 10 | **9,0** | Parse unitless/px na cascata, altura por linha (+512B), Y cumulativo único p/ draw/hit-test/scrollbar; 1ª versão mantinha view_lines por contagem fixa (overflow do card com lh>1 — achado do gerente), corrigida com view_lines efetivo por altura e clamp no draw. Limitações declaradas (sem em/rem/%, pre ignora). Sem erros persistentes. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -302,7 +304,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 6 | 9,2 | Média (amostra 6) — TF-JS ativa; grátis na prática |
-| general | Nvidia / nemotron-3-ultra-550b | 8 | 9,0 | Média (amostra 8) — implementações web; grátis na prática |
+| general | Nvidia / nemotron-3-ultra-550b | 9 | 9,0 | Média (amostra 9) — implementações web; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 6 | 8,8 | Média (amostra 6) — TF-JS/TF-HTML ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
