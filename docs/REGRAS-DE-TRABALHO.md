@@ -52,14 +52,18 @@ este registro é a fonte dele daqui para frente.
 - **Permanente:** todo estado relevante (decisões, fluxo, layout de
   imagem) fica registrado neste repo — não só na conversa/sessão.
 - **Servidor preferido (decisão do usuário):** delegar primeiro para
-  **Nvidia e Google** (não consomem o limite do OpenCode Go do
-  usuário; combos são por modelo+servidor — ex.: o GLM desclassificado
-  era o da Nvidia, o da Z.AI/OpenCode Go é outro combo). A **Z.AI**
-  entrou na preferência, mas em 30/dez os 3 modelos testados
-  (glm-5.4, glm-5.3-flash, glm-5.3 via provider `zai`) falharam 2×:
-  primeiro `token expired or incorrect`; após o usuário atualizar o
-  token, `Insufficient balance or no resource package` — preferência
-  suspensa até a conta ter saldo/pacote. OpenCode Go só quando for muito necessário (ex.:
+  **IAs gratuitas na prática** — as que respondem sem erro de
+  saldo/token e fora do limite do OpenCode Go (o catálogo não publica
+  pricing; "grátis" é empírico: respondeu à sonda = está no pool,
+  erro de saldo/token = fora até regularizar). Pool gratuito provado:
+  Nvidia (qwen4-35b-a3b, nemotron-3-ultra, nemotron-3.5-lightning,
+  inkling-2-small, nemotron-3-nano-omni, laguna-xs) e Google
+  (gemini-flash-lite-latest, gemma-4-26b-it, gemma-4-31b-it,
+  gemini-3.5-flash-lite explore). A **Z.AI** está FORA (conta sem
+  saldo/pacote em 30/dez, mesmo com o token atualizado). OpenCode Go
+  (muse/deepseek/glm/haiku/kimi/qwen3.8/minimax/grok/mimo) consome o
+  limite do usuário: só quando muito necessário (kernel crítico sem
+  alternativa gratuita provada), registrando o motivo no ticket. OpenCode Go só quando for muito necessário (ex.:
   diagnóstico crítico de kernel sem equivalente disponível nesses
   servidores) — e o ticket registra o motivo. Combos suspensos/
   desclassificados (`docs/AVALIACAO-IAS.md`) continuam fora do pool,

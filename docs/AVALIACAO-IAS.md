@@ -404,7 +404,12 @@ gerente entre as etapas.
 
 ## Guia de delegação (derivado das notas)
 
-- **Preferência de servidor (decisão do usuário):** primeiro **Nvidia
+- **Preferência de servidor (decisão do usuário):** primeiro **IAs
+  gratuitas na prática** (respondem sem erro de saldo/token, fora do
+  limite OpenCode Go): Nvidia/Google provados na lista de pools;
+  modelo novo só entra após micro-sonda sem erro de billing. Z.AI
+  fora por falta de saldo/pacote. OpenCode Go só quando muito
+  necessário. Histórico: primeiro **Nvidia
   e Google** (não consomem o limite OpenCode Go); Z.AI entrou, mas os
   3 modelos testados (zai/glm-5.4, zai/glm-5.3-flash, zai/glm-5.3)
   falharam de imediato 2×: `token expired or incorrect` e, após o
