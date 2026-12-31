@@ -185,27 +185,28 @@ struct Editor {
     bhpos: i32,
 }
 impl Editor {
-    fn new() -> Self {
-        Editor {
-            lines: [[0; NC + 1]; NL],
-            nlines: 1,
-            cur_l: 0,
-            cur_c: 0,
-            scroll_y: 0,
-            fpath: [0; 128],
-            status: [0; 80],
-            dirty: false,
-            modal: M_NONE,
-            browse_dir: [0; 128],
-            fname: [0; 64],
-            fcur: 0,
-            ents: [VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 }; 64],
-            entc: 0,
-            sel: 0,
-            bscroll: 0,
-            bhist: [[0; 128]; 16],
-            bhcount: 0,
-            bhpos: 0,
+    // Aloca a struct inteira no heap (sem construir um temporario de ~46KiB
+    // na stack): alloc_zeroed garante lines/ents/bhist zerados.
+    fn new() -> alloc::boxed::Box<Self> {
+        unsafe {
+            let layout = alloc::alloc::Layout::new::<Self>();
+            let ptr = alloc::alloc::alloc_zeroed(layout) as *mut Self;
+            if ptr.is_null() {
+                alloc::alloc::handle_alloc_error(layout);
+            }
+            (*ptr).nlines = 1;
+            (*ptr).cur_l = 0;
+            (*ptr).cur_c = 0;
+            (*ptr).scroll_y = 0;
+            (*ptr).dirty = false;
+            (*ptr).modal = M_NONE;
+            (*ptr).fcur = 0;
+            (*ptr).entc = 0;
+            (*ptr).sel = 0;
+            (*ptr).bscroll = 0;
+            (*ptr).bhcount = 0;
+            (*ptr).bhpos = 0;
+            alloc::boxed::Box::from_raw(ptr)
         }
     }
     fn set_status(&mut self, s: &[u8]) {
@@ -223,7 +224,7 @@ impl Editor {
     }
     fn load_file(&mut self, path: &[u8]) -> i32 {
         unsafe {
-            let mut buf = [0u8; 8192];
+            let mut buf = alloc::vec![0u8; 8192];
             let r = sys_vfs_read(path, &mut buf[..8191]);
             if r < 0 {
                 return -1;
@@ -279,7 +280,7 @@ impl Editor {
     }
     fn save_file(&mut self, path: &[u8]) -> i32 {
         unsafe {
-            let mut buf = [0u8; 8192];
+            let mut buf = alloc::vec![0u8; 8192];
             let mut p = 0usize;
             for i in 0..self.nlines as usize {
                 let mut j = 0usize;
