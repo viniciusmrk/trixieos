@@ -280,6 +280,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | <select> básico (TF-HTML) | general (Nvidia / nemotron-3-ultra-550b) | 7 | 8 | 6 | 9 | **7,5** | Pré-scan de options, persistência por dom_id, submit e ciclo por clique funcionais e conferidos; mas a 1ª rodada afirmou encoding/handler inexistentes no código (reprovado com grep), deixou duplicatas quebrando o build alheio, e o gerente corrigiu o dom_id do evento na integração. Warnings novos(cosmeticos) nas linhas do select. Sem erros persistentes após as correções. |
 
+| Diagnóstico+mitigação regressão de boot PMM | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Achou no serial o que o gerente não viu no grep: partição não montou (EXT2 nao encontrado após alloc do blk cache via scan+rebuild em runtime) — launch_graphics_server nem rodou. Mitigação: rebuild_free_lists só limpa cabeças (sem escrever next em páginas livres no init/fallback); alocações iniciais voltam ao scan, listas só recebem frees de runtime. Causa exata da página corrompida segue aberta p/ experimento seguinte. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -291,7 +293,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 23 | 9,4 | Média (amostra 23) |
+| general | OpenCode Go / deepseek-v4.1-flash | 24 | 9,4 | Média (amostra 24) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
