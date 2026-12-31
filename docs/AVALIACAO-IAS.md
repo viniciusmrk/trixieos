@@ -308,6 +308,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Sonda mínima syscall ps/TaskInfo (catálogo) | explore (OpenCode / crux-alpha-free) | 10 | 10 | 10 | 10 | **10,0** | Respondeu sem erro (free no nome/provider): syscall 42, buffer [TaskInfo;32]=2048B no terminal, clamp de 128 no kernel e structs idênticas de 64B nos dois lados — tudo conferido linha a linha. |
 
+| Spec inserção justify (divisão flex) | explore (Google / gemini-flash-lite-latest) | 9 | 10 | 9 | 10 | **9,5** | Matemática fechada (free sobre o conteúdo, inserções de trás p/ frente, resto do space-between nos últimos gaps, SEG deslocado ×8px) com os tetos reais conferidos (PageLine.text=192B em main.rs:573). Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -330,7 +332,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Nvidia / nemotron-3-ultra-550b | 7 | 9,1 | Média (amostra 7) — TF-JS/TF-HTML ativa; grátis na prática |
 | general | Nvidia / nemotron-3-ultra-550b | 9 | 9,0 | Média (amostra 9) — implementações web; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
-| explore | Google / gemini-flash-lite-latest | 6 | 8,8 | Média (amostra 6) — TF-JS/TF-HTML ativa; grátis na prática |
+| explore | Google / gemini-flash-lite-latest | 7 | 8,9 | Média (amostra 7) — TF-JS/TF-HTML ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Nvidia / nemotron-3-nano-omni-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemma-4-26b-a4b-it | 1 | 9,8 | Baixa (amostra 1) — sonda mínima; grátis na prática |
