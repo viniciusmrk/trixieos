@@ -894,8 +894,14 @@ struct Style {
     border_color: i32,
     // line-height: multiplicador em centésimos (0 = default 16px; 100 = 16px; 200 = 32px, etc.)
     line_height_mul: u16,
+    // flexbox (fatia 1): display:flex/inline-flex ativa container de eixo
+    // unico row. justify_content: 0=flex-start, 1=center, 2=flex-end,
+    // 3=space-between. O justify real e' aplicado por INSERCAO de espacos
+    // no flush da linha (nao pelo align de draw); ver Layout::flex_justify_line.
+    is_flex: bool,
+    justify_content: u8,
 }
-const STYLE_ZERO: Style = Style { fg: -1, bg: -1, bold: false, hide: false, align: 0, scale: 0, indent: 0, width_chars: 0, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1, line_height_mul: 0 };
+const STYLE_ZERO: Style = Style { fg: -1, bg: -1, bold: false, hide: false, align: 0, scale: 0, indent: 0, width_chars: 0, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1, line_height_mul: 0, is_flex: false, justify_content: 0 };
 
 #[derive(Clone, Copy)]
 struct ElemInfo {
@@ -953,7 +959,24 @@ struct Layout {
     // tabelas em grade (pre-scan ncols)
     table_col_w: usize,
     table_cell_idx: usize,
+    // flexbox fatia 1: grupo de ITENS FLEX DA LINHA corrente. start/end sao
+    // offsets absolutos em chars dentro de LINES[cur_line].text (antes da
+    // insercao de justify). O grupo e' line-scoped: flex_justify_line() aplica
+    // os espacos no flush e flex_after_flush_split() reinicia (com split do
+    // item que cruza a quebra). Max FLEX_MAX_ITEMS itens por linha; acima
+    // disso os itens excedentes NAO sao registrados e fluem como inline comum
+    // (comportamento atual) — limitacao declarada desta fatia.
+    flex_n: u8,
+    flex_justify: u8,
+    flex_owner: usize,  // indice na stack do container flex dono; FLEX_NO_OWNER = nenhum
+    flex_open: u8,      // indice do item ainda aberto (fim pendente); FLEX_NO_OPEN = nenhum
+    flex_start: [u8; FLEX_MAX_ITEMS],
+    flex_end: [u8; FLEX_MAX_ITEMS],
+    flex_elem: [usize; FLEX_MAX_ITEMS],
 }
+const FLEX_MAX_ITEMS: usize = 16;
+const FLEX_NO_OPEN: u8 = 255;
+const FLEX_NO_OWNER: usize = usize::MAX;
 impl Layout {
     /// Largura util: menor width do stack (cap), respeitando escala.
     fn apply_eff_width(&mut self) {
@@ -969,6 +992,195 @@ impl Layout {
         }
         self.eff_width = wc;
     }
+    /// Flex fatia 1, etapa 1: verdadeiro se o elemento do tag em processamento
+    /// e' FILHO DIRETO de um container `display:flex` (eixo row unico).
+    ///
+    /// Chamar DEPOIS de lay_push (tag de abertura) ou lay_pop (fechamento),
+    /// pois e' isso que define quem e' o topo/ pai:
+    /// - abertura apos push: o elemento esta' em stack[depth-1] e o pai em
+    ///   stack[depth-2];
+    /// - fechamento apos pop: lay_pop reduz depth para o indice do elemento
+    ///   fechado, entao o pai continua em stack[depth-1].
+    ///
+    /// Nao existe estado flex global no Layout: o container e' apenas um
+    /// ElemInfo com style.is_flex na stack. Logo, flex aninhado funciona e
+    /// fechar o container interno revela/restaura o pai automaticamente
+    /// (ponto 2 da auditoria Iceman). Tags void/skip nao passam por
+    /// push/pop e nao devem chamar este helper.
+    fn flex_item_boundary(&self, closing: bool) -> bool {
+        if closing {
+            self.depth > 0 && self.stack[self.depth - 1].style.is_flex
+        } else {
+            self.depth >= 2 && self.stack[self.depth - 2].style.is_flex
+        }
+    }
+    /// Reseta o grupo de fronteiras da linha (nao mexe no buffer).
+    fn flex_reset_group(&mut self) {
+        self.flex_n = 0;
+        self.flex_justify = 0;
+        self.flex_owner = FLEX_NO_OWNER;
+        self.flex_open = FLEX_NO_OPEN;
+        self.flex_start = [0; FLEX_MAX_ITEMS];
+        self.flex_end = [0; FLEX_MAX_ITEMS];
+        self.flex_elem = [FLEX_NO_OWNER; FLEX_MAX_ITEMS];
+    }
+    /// Abertura de container flex: o container passa a ser o dono de um grupo
+    /// novo (a lista e' line-scoped). Se um grupo de ancestral ja' tinha itens
+    /// na mesma linha, eles deixam de ser redistribuidos (limitacao: flex
+    /// aninhado compartilhando a MESMA linha nao compoe justifies; o estado do
+    /// ancestral na stack nao e' perdido e ele volta a valer apos o pop).
+    fn flex_on_container_push(&mut self, container_idx: usize, justify: u8) {
+        self.flex_reset_group();
+        self.flex_owner = container_idx;
+        self.flex_justify = justify;
+    }
+    /// Registra um filho direto (nao-flex) do container flex corrente.
+    /// `item_idx` = indice do elemento-item na stack (stack[item_idx]).
+    fn flex_register_item(&mut self, parent_idx: usize, justify: u8, item_idx: usize, at_char: usize) {
+        if self.flex_n == 0 {
+            // primeiro item do grupo: captura dono/justify do container
+            self.flex_owner = parent_idx;
+            self.flex_justify = justify;
+        }
+        if self.flex_owner != parent_idx {
+            // grupo ja' pertence a outro container (ancestral/inner na mesma
+            // linha): nao mistura fronteiras; o item segue como inline comum.
+            return;
+        }
+        let n = self.flex_n as usize;
+        if n >= FLEX_MAX_ITEMS {
+            // estouro de 16 itens/linha: comportamento atual para os demais
+            return;
+        }
+        let p = at_char.min(255) as u8;
+        self.flex_start[n] = p;
+        self.flex_end[n] = p;
+        self.flex_elem[n] = item_idx;
+        self.flex_open = n as u8;
+        self.flex_n = (n + 1) as u8;
+    }
+    /// Fecha a fronteira do item cujo elemento stack e' `elem_idx` (no pop).
+    fn flex_close_item(&mut self, elem_idx: usize, at_char: usize) {
+        let n = self.flex_n as usize;
+        for k in 0..n {
+            if self.flex_elem[k] == elem_idx {
+                self.flex_end[k] = at_char.min(255) as u8;
+                if self.flex_open == k as u8 {
+                    self.flex_open = FLEX_NO_OPEN;
+                }
+                break;
+            }
+        }
+    }
+    /// Justifica a linha corrente INSERINDO espacos no buffer (chamado no
+    /// flush, antes de cur_line/cur_len resetarem). Move bytes de tras para
+    /// frente e desloca x0/x1 dos SEGS a direita de cada ponto de insercao
+    /// pelo deslocamento acumulado em chars x 8 (SEG e' guardado em PX).
+    ///
+    /// Regras (fatia 1): center = free/2 no inicio do grupo; flex-end = free
+    /// no inicio; space-between = free/(n-1) gaps entre itens (resto nos
+    /// ultimos gaps); n<=1 em space-between cai em start. Folga <=0 nao muda.
+    /// O `indent` da linha e' desenhado a parte (ln.indent -> ind_px) e NAO
+    /// vive no buffer, entao inserir no char 0 ja' fica "apos o indent".
+    fn flex_justify_line(&mut self, ln: &mut PageLine) {
+        let n = self.flex_n as usize;
+        if n == 0 { return; }
+        // item ainda aberto (cruzou o flush): fecha o fragmento no fim da linha
+        if self.flex_open != FLEX_NO_OPEN {
+            let k = self.flex_open as usize;
+            if k < n {
+                self.flex_end[k] = (self.cur_len.min(255)) as u8;
+            }
+        }
+        let content_len = (ln.len as usize).min(self.cur_len);
+        // teto real do buffer (192) e do wrap hard (190): nunca estourar.
+        let cap = ln.text.len().saturating_sub(2);
+        let target_w = self.eff_width.min(cap);
+        let free = target_w.saturating_sub(content_len);
+        if free == 0 { return; }
+
+        // Monta insercoes (posicao original em chars, qtd de espacos),
+        // ordenadas por posicao crescente.
+        let mut ins_p: [usize; FLEX_MAX_ITEMS] = [0; FLEX_MAX_ITEMS];
+        let mut ins_g: [usize; FLEX_MAX_ITEMS] = [0; FLEX_MAX_ITEMS];
+        let mut ni = 0usize;
+        let j = self.flex_justify;
+        if j == 1 {
+            // center: free/2 no inicio do grupo (primeira fronteira)
+            let anchor = self.flex_start[0] as usize;
+            let g = free / 2;
+            if g > 0 && ni < FLEX_MAX_ITEMS { ins_p[ni]=anchor; ins_g[ni]=g; ni+=1; }
+        } else if j == 2 {
+            // flex-end: todo free no inicio do grupo
+            let anchor = self.flex_start[0] as usize;
+            if free > 0 && ni < FLEX_MAX_ITEMS { ins_p[ni]=anchor; ins_g[ni]=free; ni+=1; }
+        } else if j == 3 && n >= 2 {
+            // space-between: free dividido em (n-1) gaps; resto nos ultimos
+            let gaps = n - 1;
+            let base = free / gaps;
+            let rem = free % gaps;
+            for gi in 0..gaps {
+                // gap gi fica ANTES do item gi+1
+                let p = self.flex_start[gi + 1] as usize;
+                let extra = if gi >= gaps - rem { 1 } else { 0 };
+                let g = base + extra;
+                if g > 0 && ni < FLEX_MAX_ITEMS { ins_p[ni]=p; ins_g[ni]=g; ni+=1; }
+            }
+        }
+        // j==0 flex-start (ou space-between com n==1): sem insercao.
+        if ni == 0 { return; }
+
+        // Aplica de TRAS PARA FRENTE para posicoes originais permanecerem validas.
+        let mut len = content_len;
+        unsafe {
+            for ii in (0..ni).rev() {
+                let p = ins_p[ii].min(len);
+                let g = ins_g[ii];
+                if len + g > cap { continue; }
+                // memmove manual: text[p..len] -> text[p+g..len+g]
+                let mut i = len;
+                while i > p {
+                    i -= 1;
+                    ln.text[i + g] = ln.text[i];
+                }
+                for k in 0..g { ln.text[p + k] = b' '; }
+                len += g;
+                // desloca SEGS da linha com inicio >= p pelo gap (px = chars*8)
+                let shift = (g as i32) * 8;
+                for s in 0..N_SEGS {
+                    if SEGS[s].line == self.cur_line as i32 && SEGS[s].x0 / 8 >= p as i32 {
+                        SEGS[s].x0 += shift;
+                        SEGS[s].x1 += shift;
+                    }
+                }
+            }
+        }
+        ln.len = len as u16;
+    }
+    /// Apos o flush: se o item aberto cruzou a quebra, reabre fronteira em 0
+    /// na linha nova; senao descarta o grupo (a linha ja' foi justificada).
+    fn flex_after_flush_split(&mut self) {
+        if self.flex_open != FLEX_NO_OPEN && self.flex_n > 0 {
+            // o mesmo item continua: novo grupo de 1 fronteira [0,0]
+            let elem = self.flex_elem[self.flex_open as usize];
+            let justify = self.flex_justify;
+            let owner = self.flex_owner;
+            self.flex_reset_group();
+            self.flex_justify = justify;
+            self.flex_owner = owner;
+            self.flex_n = 1;
+            self.flex_open = 0;
+            self.flex_start[0] = 0;
+            self.flex_end[0] = 0;
+            self.flex_elem[0] = elem;
+        } else {
+            // preserva owner/justify do container para itens seguintes da
+            // MESMA linha apos flush causado por margem entre itens? A linha
+            // mudou; o proximo item comeca grupo novo. Limpa tudo; o registro
+            // do proximo item recaptura do estilo do pai.
+            self.flex_reset_group();
+        }
+    }
     fn flush_line(&mut self) {
         unsafe {
             if self.cur_line < MAX_LINES {
@@ -978,6 +1190,11 @@ impl Layout {
                 }
                 ln.len = self.cur_len as u16;
                 ln.kind = self.cur_kind;
+
+                // Flex fatia 1: justify real por insercao de espacos no buffer
+                // (e shift de SEGS), antes de bordas/desenho. So' atua se a
+                // linha tem itens flex registrados.
+                self.flex_justify_line(ln);
 
                 // border-left/right: OR sobre toda a stack (ancestral persiste nos filhos)
                 let mut has_left = false;
@@ -1023,6 +1240,8 @@ impl Layout {
             self.cur_len = 0;
             self.cur_kind = 0;
             self.pending_space = false;
+            // flex: item que cruzou o flush reabre fronteira em 0 na linha nova
+            self.flex_after_flush_split();
             self.apply_eff_width();
         }
     }
@@ -1494,6 +1713,10 @@ struct CssRule {
     border_bottom: bool,
     border_color: i32,
     line_height_mul: u16,
+    // display:flex (tri-state: -1 nao declarado, 0 nao-flex, 1 flex)
+    is_flex: i8,
+    // justify-content (tri-state: -1 nao declarado; senao 0/1/2/3)
+    justify_content: i8,
 }
 const CSS_RULE_ZERO: CssRule = CssRule {
     sel_tag: [0; 24], sel_tag_len: 0, sel_cls: [0; 32], sel_cls_len: 0,
@@ -1504,6 +1727,8 @@ const CSS_RULE_ZERO: CssRule = CssRule {
     margin_top_lines: 0, margin_bottom_lines: 0,
     border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1,
     line_height_mul: 0,
+    is_flex: -1,
+    justify_content: -1,
 };
 const MAX_CSS_RULES: usize = 128;
 static mut CSS_RULES: [CssRule; MAX_CSS_RULES] = [CSS_RULE_ZERO; MAX_CSS_RULES];
@@ -1770,7 +1995,7 @@ fn parse_font_size(v: &[u8]) -> i8 {
     }
     if n >= 18 { 2 } else { 1 }
 }
-struct DeclTmp { color: i32, bg: i32, bold: i8, hide: i8, align: i8, scale: i8, indent: i8, width: i8, margin_top_lines: u8, margin_bottom_lines: u8, border_left: bool, border_right: bool, border_top: bool, border_bottom: bool, border_color: i32, line_height_mul: u16 }
+struct DeclTmp { color: i32, bg: i32, bold: i8, hide: i8, align: i8, scale: i8, indent: i8, width: i8, margin_top_lines: u8, margin_bottom_lines: u8, border_left: bool, border_right: bool, border_top: bool, border_bottom: bool, border_color: i32, line_height_mul: u16, is_flex: i8, justify_content: i8 }
 fn parse_decls(block: &[u8], t: &mut DeclTmp) {
     let mut i = 0usize;
     while i < block.len() {
@@ -1813,15 +2038,33 @@ fn parse_decls(block: &[u8], t: &mut DeclTmp) {
                 if any { t.bold = if n >= 600 { 1 } else { 0 }; }
             }
         } else if eq_ci(prop, b"display") {
+            // display:none esconde (hide). display:flex/inline-flex liga o
+            // container flex row da fatia 1. Tri-state em is_flex: -1 nao
+            // declarado, 0 display nao-flex declarado, 1 flex.
             t.hide = if eq_ci(val, b"none") { 1 } else { 0 };
+            if eq_ci(val, b"flex") || eq_ci(val, b"inline-flex") {
+                t.is_flex = 1;
+            } else {
+                // qualquer outro display (block/inline/none/...) declara
+                // explicitamente NAO-flex; o default -1 so resta quando a
+                // propriedade display nao aparece no bloco.
+                t.is_flex = 0;
+            }
         } else if eq_ci(prop, b"visibility") {
             if eq_ci(val, b"hidden") || eq_ci(val, b"collapse") { t.hide = 1; }
             else if eq_ci(val, b"visible") { t.hide = 0; }
         } else if eq_ci(prop, b"justify-content") {
-            // flex: mapeia o alinhamento horizontal
-            if eq_ci(val, b"center") { t.align = 2; }
-            else if eq_ci(val, b"flex-end") || eq_ci(val, b"right") || eq_ci(val, b"end") { t.align = 3; }
-            else if eq_ci(val, b"flex-start") || eq_ci(val, b"left") || eq_ci(val, b"start") { t.align = 1; }
+            // Flex fatia 1: justify-content com campo PROPRIO (nao mexe no
+            // text-align). Codigos em Style.justify_content:
+            //   0 flex-start/start/left (default), 1 center,
+            //   2 flex-end/end/right, 3 space-between.
+            // O efeito visual e' insercao de espacos no flush da linha do
+            // container (Layout::flex_justify_line), nunca alinhamento no draw.
+            // Valor desconhecido cai em flex-start (0) declarado.
+            if eq_ci(val, b"center") { t.justify_content = 1; }
+            else if eq_ci(val, b"flex-end") || eq_ci(val, b"end") || eq_ci(val, b"right") { t.justify_content = 2; }
+            else if eq_ci(val, b"space-between") { t.justify_content = 3; }
+            else { t.justify_content = 0; } // flex-start/start/left
         } else if eq_ci(prop, b"text-align") {
             if eq_ci(val, b"center") { t.align = 2; }
             else if eq_ci(val, b"right") { t.align = 3; }
@@ -2101,7 +2344,7 @@ fn parse_css(css: &[u8]) {
             let blk = &css[blk_start..i.min(css.len())];
             i = (i + 1).min(css.len());
             if sel.is_empty() { continue; }
-            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1, line_height_mul: 0 };
+            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1, line_height_mul: 0, is_flex: -1, justify_content: -1 };
             parse_decls(blk, &mut tmp);
             // seletores separados por virgula
             let mut sp = 0usize;
@@ -2187,6 +2430,8 @@ fn parse_css(css: &[u8]) {
                 r.border_bottom = tmp.border_bottom;
                 r.border_color = tmp.border_color;
                 r.line_height_mul = tmp.line_height_mul;
+                r.is_flex = tmp.is_flex;
+                r.justify_content = tmp.justify_content;
                 CSS_N += 1;
             }
         }
@@ -2216,6 +2461,8 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
     unsafe {
         let (mut b_color, mut b_bg, mut b_bold, mut b_hide, mut b_align, mut b_scale) = (0u16, 0u16, 0u16, 0u16, 0u16, 0u16);
         let mut b_indent = 0u16;
+        let mut b_flex = 0u16; // especificidade do display:flex
+        let mut b_justify = 0u16; // especificidade do justify-content
         for ri in 0..CSS_N {
             let r = &CSS_RULES[ri];
             if r.sel_pseudo == 2 && !is_first { continue; } // :first-child
@@ -2273,6 +2520,10 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
             if r.margin_top_lines > 0 && r.spec >= b_indent { st.margin_top_lines = r.margin_top_lines; }
             if r.margin_bottom_lines > 0 && r.spec >= b_indent { st.margin_bottom_lines = r.margin_bottom_lines; }
             if r.line_height_mul > 0 && r.spec >= b_indent { st.line_height_mul = r.line_height_mul; }
+            // display:flex: tri-state com sua propria especificidade
+            if r.is_flex >= 0 && r.spec >= b_flex { st.is_flex = r.is_flex == 1; b_flex = r.spec; }
+            // justify-content: so' faz sentido em container flex, mas e' cascateado
+            if r.justify_content >= 0 && r.spec >= b_justify { st.justify_content = r.justify_content as u8; b_justify = r.spec; }
             // bordas: usa b_indent como proxy de especificidade (simplificado)
             if r.border_left && r.spec >= b_indent { st.border_left = true; }
             if r.border_right && r.spec >= b_indent { st.border_right = true; }
@@ -2282,7 +2533,7 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
         }
         let _ = (b_color, b_bg, b_bold, b_hide, b_align, b_scale);
         if !inline.is_empty() {
-            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1, line_height_mul: 0 };
+            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1, line_height_mul: 0, is_flex: -1, justify_content: -1 };
             parse_decls(inline, &mut tmp);
             if tmp.color >= 0 { st.fg = tmp.color; }
             if tmp.bg >= 0 { st.bg = tmp.bg; }
@@ -2295,6 +2546,9 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
             if tmp.margin_top_lines > 0 { st.margin_top_lines = tmp.margin_top_lines; }
             if tmp.margin_bottom_lines > 0 { st.margin_bottom_lines = tmp.margin_bottom_lines; }
             if tmp.line_height_mul > 0 { st.line_height_mul = tmp.line_height_mul; }
+            // inline style tem prioridade maxima; so aplica se display veio declarado
+            if tmp.is_flex >= 0 { st.is_flex = tmp.is_flex == 1; }
+            if tmp.justify_content >= 0 { st.justify_content = tmp.justify_content as u8; }
             if tmp.border_left { st.border_left = true; }
             if tmp.border_right { st.border_right = true; }
             if tmp.border_top { st.border_top = true; }
@@ -2372,13 +2626,36 @@ fn lay_push(lay: &mut Layout, tag: &[u8], attrs: &[u8]) {
     lay.cur_style = style;
     lay.apply_eff_width();
     if style.hide { lay.hidden_depth += 1; }
+    // ---- Flex fatia 1: registro de container/item ----
+    // O contexto do container vive na stack (ElemInfo.style); nao ha modo
+    // global a ser corrompido por flex aninhado. A lista de fronteiras e'
+    // line-scoped (campos flex_* do Layout).
+    if style.is_flex {
+        // Este elemento e' um container flex: passa a ser o dono de um grupo
+        // novo (itens do ancestral ainda nao flushados deixam de ser
+        // redistribuidos — limitacao de flex aninhado na MESMA linha).
+        lay.flex_on_container_push(lay.depth - 1, style.justify_content);
+    } else if lay.depth >= 2 {
+        let parent_idx = lay.depth - 2;
+        if lay.stack[parent_idx].style.is_flex {
+            // Filho direto nao-flex: registra a fronteira inicial no char
+            // corrente. Margens verticais do item sao ignoradas (branch de
+            // bloco consulta flex_item_boundary e pula emit_margin_lines).
+            let jc = lay.stack[parent_idx].style.justify_content;
+            lay.flex_register_item(parent_idx, jc, lay.depth - 1, lay.cur_len);
+        }
+    }
 }
 fn lay_pop(lay: &mut Layout, tag: &[u8]) {
     let mut d = lay.depth;
+    let mut pop_idx = FLEX_NO_OWNER;
+    let mut pop_is_flex = false;
     while d > 0 {
         d -= 1;
         let t = &lay.stack[d].tag[..lay.stack[d].tag_len as usize];
         if eq_ci(t, tag) {
+            pop_idx = d;
+            pop_is_flex = lay.stack[d].style.is_flex;
             // só aplica border-bottom se ESTE elemento tiver border_bottom no estilo
             let elem_style = lay.stack[d].style;
             if elem_style.border_bottom {
@@ -2403,6 +2680,38 @@ fn lay_pop(lay: &mut Layout, tag: &[u8]) {
             }
             lay.depth = d;
             break;
+        }
+    }
+    // ---- Flex fatia 1: fechamento de item / container ----
+    if pop_idx != FLEX_NO_OWNER {
+        let clen = lay.cur_len;
+        // Se o elemento fechado era um item direto registrado, fecha a fronteira.
+        lay.flex_close_item(pop_idx, clen);
+        if pop_is_flex {
+            // Container flex fechando: aninhado se ainda ha' ancestral flex.
+            let mut anc = FLEX_NO_OWNER;
+            let mut aj = 0u8;
+            for k in (0..lay.depth).rev() {
+                if lay.stack[k].style.is_flex {
+                    anc = k;
+                    aj = lay.stack[k].style.justify_content;
+                    break;
+                }
+            }
+            if anc != FLEX_NO_OWNER {
+                // Container INTERNO: commita a linha dele agora (justify no
+                // flush) antes de o pai retomar, e entao restaura o config do
+                // ancestral (a stack de ElemInfo ja' preserva o estilo do pai;
+                // aqui so' o grupo line-scoped e' rearmado).
+                if lay.flex_owner == pop_idx && lay.flex_n > 0 && lay.cur_len > 0 {
+                    lay.newline();
+                }
+                lay.flex_reset_group();
+                lay.flex_owner = anc;
+                lay.flex_justify = aj;
+            }
+            // Container flex TOP (sem ancestral flex): nao flusha aqui; o grupo
+            // persiste ate' o flush da linha (wrap/margem/EOF).
         }
     }
     lay.hidden_depth = 0;
@@ -2619,6 +2928,7 @@ fn count_select_options(html: &[u8], start_i: usize) -> (usize, usize, usize) {
     // EOF ou limite atingido sem fechar: fallback
     (0, 0, i - start_i)
 }
+
 fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
     unsafe {
         // T2: valores reais e ocultos definidos por script/usuario precisam
@@ -2693,6 +3003,13 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
             pending_border_bottom_color: 0,
             table_col_w: 0,
             table_cell_idx: 0,
+            flex_n: 0,
+            flex_justify: 0,
+            flex_owner: FLEX_NO_OWNER,
+            flex_open: FLEX_NO_OPEN,
+            flex_start: [0; FLEX_MAX_ITEMS],
+            flex_end: [0; FLEX_MAX_ITEMS],
+            flex_elem: [FLEX_NO_OWNER; FLEX_MAX_ITEMS],
         };
         let mut i = 0usize;
         let mut skip_tag: [u8; 16] = [0; 16];
@@ -2824,22 +3141,26 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                     }
                 }
                 if is(b"ul") || is(b"ol") {
+                    // flex etapa1: ul/ol filho direto de container flex nao
+                    // emite margem vertical de abertura/fechamento (item row).
+                    let flex_item = lay.flex_item_boundary(closing);
                     if !closing {
                         lay.list_depth += 1;
                         lay.li_counter = 0;
-                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
+                        if !flex_item { lay.emit_margin_lines(lay.cur_style.margin_top_lines, true); }
                     } else {
                         if lay.list_depth > 0 { lay.list_depth -= 1; }
                         lay.li_counter = 0;
-                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
+                        if !flex_item { lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false); }
                     }
                 } else if is(b"blockquote") {
+                    let flex_item = lay.flex_item_boundary(closing);
                     if !closing {
                         lay.bq_depth += 1;
-                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
+                        if !flex_item { lay.emit_margin_lines(lay.cur_style.margin_top_lines, true); }
                     } else {
                         if lay.bq_depth > 0 { lay.bq_depth -= 1; }
-                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
+                        if !flex_item { lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false); }
                     }
                 } else if is(b"td") || is(b"th") {
                     if !closing && lay.cur_len > 0 {
@@ -2870,7 +3191,11 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                 } else if is(b"br") && !closing {
                     lay.newline();
                 } else if is(b"li") {
-                    lay.newline();
+                    // flex etapa1: <li> filho direto de <ul/ol style=display:flex>
+                    // vira item row e nao forca newline de abertura/fechamento.
+                    if !lay.flex_item_boundary(closing) {
+                        lay.newline();
+                    }
                     if !closing {
                         lay.li_counter += 1;
                         // lista numerada <ol> mais proxima na pilha?
@@ -2922,12 +3247,31 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                     || is(b"aside")
                     || is(b"figure")
                 {
-                    if !closing {
-                        // abertura do bloco: margin-top (colapsa, primeiro bloco ignora)
-                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
-                    } else {
-                        // fechamento do bloco: margin-bottom (colapsa com próximo)
-                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
+                    // Flex fatia 1, etapa 1 (regra do item): filho DIRETO de
+                    // container flex row NAO emite margem vertical de
+                    // abertura/fechamento — e' isso que impede a separacao em
+                    // linhas via emit_margin_lines (unico mecanismo de quebra
+                    // desses blocos hoje; ver achado do commit 1bf1aa9). As
+                    // margens verticais do item sao ignoradas nesta fatia.
+                    // Itens continuam no fluxo inline (espacos do HTML valem).
+                    // O justify (start/center/end/space-between) e' aplicado no
+                    // flush por flex_justify_line usando as fronteiras
+                    // registradas no push/pop.
+                    // TODO FORA DESTA FATIA: wrap ENTRE ITENS (hoje itens
+                    // longos quebram como texto comum e a fronteira e'
+                    // partida), gap proprietario, order, align-items e
+                    // flex-grow/flex-shrink; suprimir whitespace de texto entre
+                    // itens flex; flex aninhado compartilhando a MESMA linha
+                    // (hoje cada container interno faz flush no fechamento).
+                    let flex_item = lay.flex_item_boundary(closing);
+                    if !flex_item {
+                        if !closing {
+                            // abertura do bloco: margin-top (colapsa, primeiro bloco ignora)
+                            lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
+                        } else {
+                            // fechamento do bloco: margin-bottom (colapsa com próximo)
+                            lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
+                        }
                     }
                 } else if is(b"tr") {
                     if !closing {
@@ -3131,11 +3475,13 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                         lay.newline();
                     }
             } else if name.len() == 2 && nm[0] == b'h' && nm[1] >= b'1' && nm[1] <= b'6' {
+                    // flex etapa1: heading como item direto nao quebra via margem
+                    let flex_item = lay.flex_item_boundary(closing);
                     if !closing {
                         lay.cur_kind = 1;
-                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
+                        if !flex_item { lay.emit_margin_lines(lay.cur_style.margin_top_lines, true); }
                     } else {
-                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
+                        if !flex_item { lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false); }
                     }
                 } else if is(b"a") {
                     if closing {
