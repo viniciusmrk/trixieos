@@ -276,6 +276,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | PMM free-lists por ordem (etapa 1 memory manager) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Listas por ordem 0..10 (88B de cabeças, next no offset 0 da página livre) sobre o bitmap como fonte da verdade: alloc com split empurrando buddies, free com coalesce real removendo o buddy da lista, divergência cai p/ rebuild, double-free parcial fora das listas; semântica/API preservadas, sem log em caminho quente. Boot de validação pendente (imagem completa espera a fase 1 do JS compilar). Sem erros. |
 
+| Implementação fase 1 engine: floats + src Vec 1MiB (TF-JS) | general (Nvidia / qwen4-35b-a3b) | 9 | 9 | 10 | 10 | **9,5** | NumF(f64) completo com harness antes→depois executado (0.1+0.2=0.30000000000000004 idêntico ao V8, 1e3, parseFloat, JSON decimal, IEEE NaN/Infinity, script 91KB inteiro; arena Js até DIMINUIU 539248→479632B) e correção factual à cobrança do gerente: os 4 erros de build são duplicatas do SelectField WIP de outro agente no main.rs, não do js.rs (provado com jscheck no_std EXIT=0). Build do crate aguarda o fix alheio p/ integrar. Sem erros próprios. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -312,7 +314,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Google / gemini-3.8-flash | 0 (timeout ×2) | — | Desclassificado: sonda NetInfo sem resposta após cobrança + ultimato; sessão finalizada pelo gerente às 20:18. |
 | general | Nvidia / z-ai-glm-5.3-flash | 0 (timeout ×2) | — | Desclassificado: fix do terminal sem resposta após cobrança + ultimato; sessão finalizada às 20:18, ticket reatribuído ao DeepSeek. |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
-| general | Nvidia / qwen4-35b-a3b | 5 | 9,4 | Média (amostra 5) |
+| general | Nvidia / qwen4-35b-a3b | 6 | 9,4 | Média (amostra 6) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
