@@ -1080,7 +1080,7 @@ pub extern "C" fn vmm_map_anon(pml4: *mut u64, addr_hint: u64, len: u64, prot: u
                 break;
             }
             if map_page_in_raw(pml4, base + i * PAGE_SIZE, pg as u64, flags) != 0 {
-                pmm::free_page_rust(pg);
+                crate::pmm::free_pages_owned(pg, 1, crate::pmm::OWNER_KERNEL);
                 break;
             }
             mapped += 1;
@@ -1091,7 +1091,8 @@ pub extern "C" fn vmm_map_anon(pml4: *mut u64, addr_hint: u64, len: u64, prot: u
             for k in 0..mapped {
                 let phys = user_pt_clear(pml4, base + k * PAGE_SIZE);
                 if phys != 0 {
-                    pmm::free_page_rust(phys as *mut u8);
+                    let own = if flags & FLAG_USER != 0 { crate::pmm::OWNER_USER_PAGES } else { crate::pmm::OWNER_KERNEL };
+                    crate::pmm::free_pages_owned(phys as *mut u8, 1, own);
                 }
             }
             if addr_hint == 0 {
@@ -1141,7 +1142,7 @@ pub extern "C" fn vmm_unmap_user_range(pml4: *mut u64, addr: u64, len: u64) -> i
             }
             any = true;
             if phys != va && !(va >= 0x1000_0000 && va < 0x4000_0000) {
-                pmm::free_page_rust(phys as *mut u8);
+                crate::pmm::free_pages_owned(phys as *mut u8, 1, crate::pmm::OWNER_USER_PAGES);
             }
             if mine {
                 invlpg(va);

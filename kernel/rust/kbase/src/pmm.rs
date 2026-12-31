@@ -144,10 +144,30 @@ unsafe fn mark_run_used(start: u64, count: u64) {
     }
 }
 
-unsafe fn list_push(order: usize, idx: u64) {
-    if order >= MAX_ORDER || idx >= TOTAL_PAGES {
-        return;
+unsafe fn list_valid_node(order: usize, idx: u64) -> bool {
+    if order >= MAX_ORDER || idx >= TOTAL_PAGES { return false; }
+    let sz = order_size(order);
+    if (idx & (sz - 1)) != 0 { return false; }
+    if bit_test(idx) { return false; }
+    if pmm_owner(idx) != OWNER_FREE { return false; }
+    true
+}
+
+unsafe fn list_contains(order: usize, target: u64) -> bool {
+    let mut cur = FREE_HEAD[order];
+    let mut guard = 0u64;
+    while cur != FREE_NONE && guard < TOTAL_PAGES {
+        if cur == target { return true; }
+        if cur >= TOTAL_PAGES { return false; }
+        cur = ((cur * PAGE_SIZE) as *const u64).read();
+        guard += 1;
     }
+    false
+}
+
+unsafe fn list_push(order: usize, idx: u64) {
+    if !list_valid_node(order, idx) { return; }
+    if list_contains(order, idx) { return; }
     let node = (idx * PAGE_SIZE) as *mut u64;
     node.write(FREE_HEAD[order]);
     FREE_HEAD[order] = idx;
@@ -161,12 +181,12 @@ unsafe fn list_pop(order: usize) -> u64 {
     if head == FREE_NONE {
         return FREE_NONE;
     }
-    if head >= TOTAL_PAGES {
+    if !list_valid_node(order, head) {
         FREE_HEAD[order] = FREE_NONE;
         return FREE_NONE;
     }
     let next = ((head * PAGE_SIZE) as *const u64).read();
-    FREE_HEAD[order] = if next == FREE_NONE || next < TOTAL_PAGES { next } else { FREE_NONE };
+    FREE_HEAD[order] = if next == FREE_NONE || (next < TOTAL_PAGES && list_valid_node(order, next)) { next } else { FREE_NONE };
     head
 }
 
@@ -178,7 +198,7 @@ unsafe fn list_remove(order: usize, target: u64) -> bool {
     let mut cur = FREE_HEAD[order];
     let mut guard = 0u64;
     while cur != FREE_NONE && guard < TOTAL_PAGES {
-        if cur >= TOTAL_PAGES {
+        if cur >= TOTAL_PAGES || !list_valid_node(order, cur) {
             return false;
         }
         let curp = (cur * PAGE_SIZE) as *mut u64;
@@ -206,19 +226,12 @@ unsafe fn rebuild_free_lists() {
         FREE_HEAD[o] = FREE_NONE;
         o += 1;
     }
-    // REGRESSAO-BOOT: nao varrer/escrever next pointers em paginas livres
-    // aqui. O scan inicial populava listas escrevendo no offset 0 de paginas
-    // que ainda podem pertencer a estruturas de boot/estado vivo; o alloc
-    // volta ao scan linear (alloc_run) e as listas so recebem blocos
-    // efetivamente liberados em runtime.
-    return;
-    #[allow(unreachable_code)]
     if BITMAP.is_null() || TOTAL_PAGES == 0 {
         return;
     }
     let mut idx = 0u64;
     while idx < TOTAL_PAGES {
-        if bit_test(idx) {
+        if bit_test(idx) || pmm_owner(idx) != OWNER_FREE {
             idx += 1;
             continue;
         }
@@ -227,9 +240,17 @@ unsafe fn rebuild_free_lists() {
         while oo > 0 {
             oo -= 1;
             let sz = order_size(oo);
-            if (idx & (sz - 1)) == 0 && idx + sz <= TOTAL_PAGES && run_is_free(idx, sz) {
-                best = oo;
-                break;
+            if (idx & (sz - 1)) == 0 && idx + sz <= TOTAL_PAGES
+                && run_is_free(idx, sz)
+            {
+                // bloco inteiro precisa ser FREE no owner tambem
+                let mut ok = true;
+                let mut j = 0u64;
+                while j < sz {
+                    if pmm_owner(idx + j) != OWNER_FREE { ok = false; break; }
+                    j += 1;
+                }
+                if ok { best = oo; break; }
             }
         }
         list_push(best, idx);
@@ -298,7 +319,10 @@ unsafe fn buddy_alloc(count: u64) -> i64 {
             }
             let bsz = order_size(o);
             if (block & (bsz - 1)) != 0 || block + bsz > TOTAL_PAGES || !run_is_free(block, bsz) {
-                continue; // entrada fantasma/divergente: bitmap manda, descarta
+                // fantasma/divergencia: rollback embutido, limpa listas e
+                // devolve -1 para o caller cair no scan linear (bitmap manda).
+                rebuild_free_lists();
+                return -1;
             }
             let mut cur = o;
             while cur > order {
@@ -576,8 +600,9 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
     }
     spinlock::spinlock_init(core::ptr::addr_of_mut!(PMM_LOCK));
     unsafe {
-        BUDDY_READY = true;
+        BUDDY_READY = false;
         rebuild_free_lists();
+        BUDDY_READY = true;
     }
     serial::swrite(b"[KLOG] PMM buddy+bitmap inicializado total=\0".as_ptr());
     serial_dec(unsafe { TOTAL_MEM } / (1024 * 1024));
