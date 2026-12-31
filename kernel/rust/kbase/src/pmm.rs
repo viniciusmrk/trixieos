@@ -226,6 +226,13 @@ unsafe fn rebuild_free_lists() {
         FREE_HEAD[o] = FREE_NONE;
         o += 1;
     }
+    // REGRESSAO-BOOT (K2 tentativa 2, revertida pelo gerente): popular as
+    // listas escrevendo `next` no offset 0 das paginas livres voltou a
+    // quebrar o mount EXT2 (estruturas vivas marcadas livres no bitmap).
+    // Listas so recebem frees de runtime; reativacao correta exige next
+    // fora das paginas livres (array lateral por pagina) — ticket K2b.
+    return;
+    #[allow(unreachable_code)]
     if BITMAP.is_null() || TOTAL_PAGES == 0 {
         return;
     }
