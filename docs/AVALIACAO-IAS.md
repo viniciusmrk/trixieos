@@ -292,6 +292,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Sintaxe P0 arrow/??/?. + MAX_DOM 256 (TF-JS fase 2 engine) | general (Nvidia / qwen4-35b-a3b) | 9 | 10 | 10 | 10 | **9,8** | Arrow (ident/params/bloco/expressão via expr_body, async tolerado), ?? com nullish_() próprio e ?. com consumo íntegro da cadeia + refatoração member_after_dot que corrigiu arr?.[1]; MAX_DOM 64→256 no heap (+69888B = 192×364 medidos); harness 47 casos com zero divergência nos 32 antigos — jscheck no_std verde (crate aguarda main.rs alheio p/ build completo). Sem erros. |
 
+| FT-K1 dono-por-página + release validado | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Tags de dono 2 bits/página (bitmap paralelo dimensionado pela RAM, ~128KiB em 2GiB) marcadas no alloc/map_page_in_raw/init (boot/kernel), free barrado com dono errado no padrão seguro bit-a-bit + log throttled, e release de PML4 validando phys antes de cada deref (subárvore inválida é pulada). Risco residual declarado: mapeamento user fora de map_page_in_raw cairia como KERNEL e seria barrado com log. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -303,7 +305,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 25 | 9,4 | Média (amostra 25) |
+| general | OpenCode Go / deepseek-v4.1-flash | 26 | 9,4 | Média (amostra 26) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
