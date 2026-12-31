@@ -580,6 +580,12 @@ struct PageLine {
     align: u8, // 0/1 esquerda, 2 centro, 3 direita
     indent: u8,
     scale: u8, // 1 normal, 2 grande
+    // bordas por linha (modelo simplificado)
+    border_left: bool,
+    border_right: bool,
+    border_top: bool,
+    border_bottom: bool,
+    border_color: u32,
 }
 const LINE_ZERO: PageLine = PageLine {
     text: [0; 192],
@@ -592,6 +598,11 @@ const LINE_ZERO: PageLine = PageLine {
     align: 1,
     indent: 0,
     scale: 1,
+    border_left: false,
+    border_right: false,
+    border_top: false,
+    border_bottom: false,
+    border_color: 0,
 };
 const MAX_LINES: usize = 512;
 static mut PAGE_BG: i32 = -1;
@@ -836,8 +847,15 @@ struct Style {
     // modelo simplificado: padding vertical SOMA-SE à respectiva margin
     margin_top_lines: u8,
     margin_bottom_lines: u8,
+    // bordas (modelo simplificado por linhas)
+    // apenas border-left/right como barras verticais 1px; border-top/bottom como linhas horizontais
+    border_left: bool,
+    border_right: bool,
+    border_top: bool,
+    border_bottom: bool,
+    border_color: i32,
 }
-const STYLE_ZERO: Style = Style { fg: -1, bg: -1, bold: false, hide: false, align: 0, scale: 0, indent: 0, width_chars: 0, margin_top_lines: 0, margin_bottom_lines: 0 };
+const STYLE_ZERO: Style = Style { fg: -1, bg: -1, bold: false, hide: false, align: 0, scale: 0, indent: 0, width_chars: 0, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1 };
 
 #[derive(Clone, Copy)]
 struct ElemInfo {
@@ -852,10 +870,12 @@ struct ElemInfo {
     child_count: u16,
     is_first: bool,
     is_last: bool,
+    block_border_start_line: usize, // para border-bottom no lay_pop
 }
 const ELEM_ZERO: ElemInfo = ElemInfo {
     tag: [0; 16], tag_len: 0, cls: [0; 64], cls_len: 0, id: [0; 48], id_len: 0,
     hidden: false, style: STYLE_ZERO, child_count: 0, is_first: false, is_last: false,
+    block_border_start_line: 0,
 };
 
 struct Layout {
@@ -886,6 +906,10 @@ struct Layout {
     list_depth: usize,
     li_counter: i32,
     prev_blank: bool,
+    // pending border-bottom para linha ainda não flushada (cur_len>0 no pop)
+    pending_border_bottom: bool,
+    pending_border_bottom_line: usize,
+    pending_border_bottom_color: u32,
 }
 impl Layout {
     /// Largura util: menor width do stack (cap), respeitando escala.
@@ -911,6 +935,42 @@ impl Layout {
                 }
                 ln.len = self.cur_len as u16;
                 ln.kind = self.cur_kind;
+
+                // border-left/right: OR sobre toda a stack (ancestral persiste nos filhos)
+                let mut has_left = false;
+                let mut has_right = false;
+                for d in 0..self.depth {
+                    let s = self.stack[d].style;
+                    if s.border_left { has_left = true; }
+                    if s.border_right { has_right = true; }
+                }
+                ln.border_left = has_left;
+                ln.border_right = has_right;
+
+                // border-top: apenas na primeira linha do elemento atual (topo da stack)
+                let style_top = self.cur_style;
+                let is_first_line = if self.depth > 0 {
+                    let elem = &self.stack[self.depth - 1];
+                    self.cur_line == elem.block_border_start_line
+                } else { false };
+                ln.border_top = style_top.border_top && is_first_line;
+
+                // border-bottom: consuma pendente se esta for a linha alvo
+                if self.pending_border_bottom && self.cur_line == self.pending_border_bottom_line {
+                    ln.border_bottom = true;
+                    ln.border_color = self.pending_border_bottom_color;
+                    // desarma
+                    self.pending_border_bottom = false;
+                } else {
+                    ln.border_bottom = false;
+                    // border_color: mais interno na stack com color>=0, senão 0
+                    let mut bc = 0u32;
+                    for d in (0..self.depth).rev() {
+                        let c = self.stack[d].style.border_color;
+                        if c >= 0 { bc = c as u32; break; }
+                    }
+                    ln.border_color = bc;
+                }
             }
             self.cur_line += 1;
             self.cur_len = 0;
@@ -1380,6 +1440,12 @@ struct CssRule {
     anc_combinator: u8, // 0=descendente, 1='>' (filho direto), 2='+' (irmão adjacente), 3='~' (irmão geral)
     margin_top_lines: u8,
     margin_bottom_lines: u8,
+    // bordas
+    border_left: bool,
+    border_right: bool,
+    border_top: bool,
+    border_bottom: bool,
+    border_color: i32,
 }
 const CSS_RULE_ZERO: CssRule = CssRule {
     sel_tag: [0; 24], sel_tag_len: 0, sel_cls: [0; 32], sel_cls_len: 0,
@@ -1388,6 +1454,7 @@ const CSS_RULE_ZERO: CssRule = CssRule {
     bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1,
     anc_direct: 0, sel_pseudo: 0, anc_combinator: 0,
     margin_top_lines: 0, margin_bottom_lines: 0,
+    border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1,
 };
 const MAX_CSS_RULES: usize = 128;
 static mut CSS_RULES: [CssRule; MAX_CSS_RULES] = [CSS_RULE_ZERO; MAX_CSS_RULES];
@@ -1654,7 +1721,7 @@ fn parse_font_size(v: &[u8]) -> i8 {
     }
     if n >= 18 { 2 } else { 1 }
 }
-struct DeclTmp { color: i32, bg: i32, bold: i8, hide: i8, align: i8, scale: i8, indent: i8, width: i8, margin_top_lines: u8, margin_bottom_lines: u8 }
+struct DeclTmp { color: i32, bg: i32, bold: i8, hide: i8, align: i8, scale: i8, indent: i8, width: i8, margin_top_lines: u8, margin_bottom_lines: u8, border_left: bool, border_right: bool, border_top: bool, border_bottom: bool, border_color: i32 }
 fn parse_decls(block: &[u8], t: &mut DeclTmp) {
     let mut i = 0usize;
     while i < block.len() {
@@ -1740,6 +1807,63 @@ fn parse_decls(block: &[u8], t: &mut DeclTmp) {
                 let lines = (n / 16).clamp(0, 4) as u8;
                 if eq_ci(prop, b"margin-bottom") { t.margin_bottom_lines = lines.saturating_add(t.margin_bottom_lines); }
                 else { t.margin_bottom_lines = lines.saturating_add(t.margin_bottom_lines); } // padding soma à margin
+            }
+        } else if eq_ci(prop, b"border-left") || eq_ci(prop, b"border-right") || eq_ci(prop, b"border-top") || eq_ci(prop, b"border-bottom") {
+            // border-*-width/style/color shorthand simples: se valor contém número >0 -> tem borda
+            // cor: parse_color se houver; estilo: solid/dashed -> sólido (dashed = TODO)
+            let mut has_width = false;
+            for &c in val { if c.is_ascii_digit() { has_width = true; break; } }
+            if has_width {
+                if eq_ci(prop, b"border-left") { t.border_left = true; }
+                else if eq_ci(prop, b"border-right") { t.border_right = true; }
+                else if eq_ci(prop, b"border-top") { t.border_top = true; }
+                else if eq_ci(prop, b"border-bottom") { t.border_bottom = true; }
+                // tenta extrair cor do valor
+                let color = parse_color(val);
+                if color >= 0 { t.border_color = color; }
+            }
+        } else if eq_ci(prop, b"border") {
+            // shorthand border: width style color (qualquer ordem)
+            // detecta largura (número)
+            let mut has_width = false;
+            for &c in val { if c.is_ascii_digit() { has_width = true; break; } }
+            if has_width {
+                t.border_left = true; t.border_right = true; t.border_top = true; t.border_bottom = true;
+                let color = parse_color(val);
+                if color >= 0 { t.border_color = color; }
+            }
+        } else if eq_ci(prop, b"border-color") {
+            let color = parse_color(val);
+            if color >= 0 { t.border_color = color; }
+        } else if eq_ci(prop, b"border-width") {
+            let mut has_width = false;
+            for &c in val { if c.is_ascii_digit() { has_width = true; break; } }
+            if has_width {
+                t.border_left = true; t.border_right = true; t.border_top = true; t.border_bottom = true;
+            }
+        } else if eq_ci(prop, b"border-style") {
+            // solid/dashed -> sólido (dashed = TODO documentado)
+            if contains_ci(val, b"solid") || contains_ci(val, b"dashed") {
+                t.border_left = true; t.border_right = true; t.border_top = true; t.border_bottom = true;
+            }
+        } else if eq_ci(prop, b"border-left-width") || eq_ci(prop, b"border-right-width") || eq_ci(prop, b"border-top-width") || eq_ci(prop, b"border-bottom-width") {
+            let mut has_width = false;
+            for &c in val { if c.is_ascii_digit() { has_width = true; break; } }
+            if has_width {
+                if eq_ci(prop, b"border-left-width") { t.border_left = true; }
+                else if eq_ci(prop, b"border-right-width") { t.border_right = true; }
+                else if eq_ci(prop, b"border-top-width") { t.border_top = true; }
+                else if eq_ci(prop, b"border-bottom-width") { t.border_bottom = true; }
+            }
+        } else if eq_ci(prop, b"border-left-color") || eq_ci(prop, b"border-right-color") || eq_ci(prop, b"border-top-color") || eq_ci(prop, b"border-bottom-color") {
+            let color = parse_color(val);
+            if color >= 0 { t.border_color = color; }
+        } else if eq_ci(prop, b"border-left-style") || eq_ci(prop, b"border-right-style") || eq_ci(prop, b"border-top-style") || eq_ci(prop, b"border-bottom-style") {
+            if contains_ci(val, b"solid") || contains_ci(val, b"dashed") {
+                if eq_ci(prop, b"border-left-style") { t.border_left = true; }
+                else if eq_ci(prop, b"border-right-style") { t.border_right = true; }
+                else if eq_ci(prop, b"border-top-style") { t.border_top = true; }
+                else if eq_ci(prop, b"border-bottom-style") { t.border_bottom = true; }
             }
         } else if eq_ci(prop, b"margin") || eq_ci(prop, b"padding") {
             // shorthand: 1-4 valores. "auto" em horizontal centraliza.
@@ -1914,7 +2038,7 @@ fn parse_css(css: &[u8]) {
             let blk = &css[blk_start..i.min(css.len())];
             i = (i + 1).min(css.len());
             if sel.is_empty() { continue; }
-            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0 };
+            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1 };
             parse_decls(blk, &mut tmp);
             // seletores separados por virgula
             let mut sp = 0usize;
@@ -1994,6 +2118,11 @@ fn parse_css(css: &[u8]) {
                 r.sel_pseudo = target.pseudo;
                 r.margin_top_lines = tmp.margin_top_lines;
                 r.margin_bottom_lines = tmp.margin_bottom_lines;
+                r.border_left = tmp.border_left;
+                r.border_right = tmp.border_right;
+                r.border_top = tmp.border_top;
+                r.border_bottom = tmp.border_bottom;
+                r.border_color = tmp.border_color;
                 CSS_N += 1;
             }
         }
@@ -2079,10 +2208,16 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
             if r.scale >= 0 && r.spec >= b_scale { st.scale = r.scale as u8; b_scale = r.spec; }
             if r.margin_top_lines > 0 && r.spec >= b_indent { st.margin_top_lines = r.margin_top_lines; }
             if r.margin_bottom_lines > 0 && r.spec >= b_indent { st.margin_bottom_lines = r.margin_bottom_lines; }
+            // bordas: usa b_indent como proxy de especificidade (simplificado)
+            if r.border_left && r.spec >= b_indent { st.border_left = true; }
+            if r.border_right && r.spec >= b_indent { st.border_right = true; }
+            if r.border_top && r.spec >= b_indent { st.border_top = true; }
+            if r.border_bottom && r.spec >= b_indent { st.border_bottom = true; }
+            if r.border_color >= 0 && r.spec >= b_indent { st.border_color = r.border_color; }
         }
         let _ = (b_color, b_bg, b_bold, b_hide, b_align, b_scale);
         if !inline.is_empty() {
-            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0 };
+            let mut tmp = DeclTmp { color: -1, bg: -1, bold: -1, hide: -1, align: -1, scale: -1, indent: -1, width: -1, margin_top_lines: 0, margin_bottom_lines: 0, border_left: false, border_right: false, border_top: false, border_bottom: false, border_color: -1 };
             parse_decls(inline, &mut tmp);
             if tmp.color >= 0 { st.fg = tmp.color; }
             if tmp.bg >= 0 { st.bg = tmp.bg; }
@@ -2094,6 +2229,11 @@ fn resolve_style(tag: &[u8], cls: &[u8], id: &[u8], inline: &[u8], ancestors: &[
             if tmp.scale >= 0 { st.scale = tmp.scale as u8; }
             if tmp.margin_top_lines > 0 { st.margin_top_lines = tmp.margin_top_lines; }
             if tmp.margin_bottom_lines > 0 { st.margin_bottom_lines = tmp.margin_bottom_lines; }
+            if tmp.border_left { st.border_left = true; }
+            if tmp.border_right { st.border_right = true; }
+            if tmp.border_top { st.border_top = true; }
+            if tmp.border_bottom { st.border_bottom = true; }
+            if tmp.border_color >= 0 { st.border_color = tmp.border_color; }
         }
     }
     st
@@ -2159,6 +2299,8 @@ fn lay_push(lay: &mut Layout, tag: &[u8], attrs: &[u8]) {
         }
     }
 
+    // grava linha inicial para border-bottom no lay_pop
+    e.block_border_start_line = lay.cur_line;
     lay.stack[lay.depth] = e;
     lay.depth += 1;
     lay.cur_style = style;
@@ -2171,6 +2313,28 @@ fn lay_pop(lay: &mut Layout, tag: &[u8]) {
         d -= 1;
         let t = &lay.stack[d].tag[..lay.stack[d].tag_len as usize];
         if eq_ci(t, tag) {
+            // só aplica border-bottom se ESTE elemento tiver border_bottom no estilo
+            let elem_style = lay.stack[d].style;
+            if elem_style.border_bottom {
+                let start_line = lay.stack[d].block_border_start_line;
+                // última linha do bloco: cur_line se cur_len>0 (linha em andamento), senão cur_line-1
+                let last_line_idx = if lay.cur_len > 0 { lay.cur_line } else { lay.cur_line.saturating_sub(1) };
+                // válido se a última linha >= start_line (permite start_line=0 para bloco de 1 linha na linha 0)
+                if last_line_idx < MAX_LINES && last_line_idx >= start_line {
+                    if lay.cur_len > 0 {
+                        // linha ainda não flushada -> arma pendente para o próximo flush_line
+                        lay.pending_border_bottom = true;
+                        lay.pending_border_bottom_line = last_line_idx;
+                        lay.pending_border_bottom_color = if elem_style.border_color >= 0 { elem_style.border_color as u32 } else { 0 };
+                    } else {
+                        // linha já flushada -> marca direto
+                        unsafe {
+                            LINES[last_line_idx].border_bottom = true;
+                            LINES[last_line_idx].border_color = if elem_style.border_color >= 0 { elem_style.border_color as u32 } else { 0 };
+                        }
+                    }
+                }
+            }
             lay.depth = d;
             break;
         }
@@ -2179,6 +2343,7 @@ fn lay_pop(lay: &mut Layout, tag: &[u8]) {
     for e in &lay.stack[..lay.depth] {
         if e.hidden { lay.hidden_depth += 1; }
     }
+    // cur_style já aponta para o pai (ou STYLE_ZERO se depth=0)
     lay.cur_style = if lay.depth > 0 { lay.stack[lay.depth - 1].style } else { STYLE_ZERO };
     lay.apply_eff_width();
 }
@@ -2270,6 +2435,9 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
             prev_blank: false,
             siblings_buf: [[ELEM_ZERO; 16]; 24],
             siblings_count: [0; 24],
+            pending_border_bottom: false,
+            pending_border_bottom_line: 0,
+            pending_border_bottom_color: 0,
         };
         let mut i = 0usize;
         let mut skip_tag: [u8; 16] = [0; 16];
@@ -5911,6 +6079,24 @@ unsafe fn draw(b: &Browser, desk: &mut FxSurface, w: i32, h: i32, mx: i32, my: i
             } else if line.align == 3 {
                 let d = avail_w - ind_px - text_px;
                 if d > 0 { lx += d; }
+            }
+            // desenha bordas (modelo 1px por linha)
+            let border_col = if line.border_color != 0 { line.border_color } else { line.fg };
+            let content_left = text_x + ind_px;
+            let content_right = content_left + avail_w;
+            let line_top = y - 2;
+            let line_bottom = y + 14;
+            if line.border_left {
+                trixie_irongfx::fx_fill(desk, content_left - 1, line_top, 1, 16, border_col);
+            }
+            if line.border_right {
+                trixie_irongfx::fx_fill(desk, content_right, line_top, 1, 16, border_col);
+            }
+            if line.border_top {
+                trixie_irongfx::fx_fill(desk, content_left - 1, line_top - 1, avail_w + 2, 1, border_col);
+            }
+            if line.border_bottom {
+                trixie_irongfx::fx_fill(desk, content_left - 1, line_bottom, avail_w + 2, 1, border_col);
             }
             if line.has_bg {
                 trixie_irongfx::fx_fill(desk, text_x + ind_px, y - 2, (avail_w - ind_px).max(0), 14, line.bg);
