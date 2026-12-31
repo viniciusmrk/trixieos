@@ -8,6 +8,16 @@
 //! optional chaining ?. (?.prop / ?.[] / ?.(); base null/undef curto-
 //! circuita a cadeia sem executar; escrita o?.x=1 segue o descarte
 //! silencioso de membro),
+//! PROMISE CORE (F1+F2): Promise pending/fulfilled/rejected (imutavel apos
+//! settle; resolve/reject idempotentes), .then/.catch/.finally (promise
+//! FILHA por encadeamento; callback ausente propaga; retorno resolve/
+//! rejeita a filha; excecao rejeita; finally roda em ambos e propaga o
+//! original -- throw no finally rejeita), Promise.resolve (devolve a
+//! própria promise)/reject/all minimos, new Promise(executor sincrono com
+//! resolve/reject; executor que lanca => reject), microtasks em fila
+//! circular (dreno SO no fim de run/poll_timers/dispatch_event, nunca no
+//! meio de call_func; budget de steps: estouro mantem a fila p/ o proximo
+//! dreno). Sem GC: slots nao reciclados na sessao.
 //! funcoes com parametros + funcoes como valor (callback),
 //! recursao limitada, operadores
 //! + - * / % ! && || == != === !== < > <= >= ++ -- += -=,
@@ -90,6 +100,21 @@
 //!    set_now_ms se precisar de valor fiel.
 //!  - parseInt segue i32 (semantica JS); ~ em NumF usa a visao i32
 //!    (ToInt32 aproximado, como o JS).
+//! PROMISE (limitacoes declaradas):
+//!  - Sem GC: MAX_PROMISES slots nao reciclados na sessao; estouro de
+//!    tabela/fila (64)/pool Psnap (16)/reacoes (2 por promise) degrada p/
+//!    no-op/reject honesto (nunca panic).
+//!  - resolve/reject do executor sao slots FuncDef builtin (nome marcador +
+//!    promise_bind, ring sobre MAX_FUNCS): guarda-los em variavel e usa-los
+//!    depois de outro new Promise pode mirar a promise MAIS NOVA (engine sem
+//!    closures). Uso sincrono no executor (o caso de pagina) e exato.
+//!  - Resolver com a própria promise => reject TypeError (razao string
+//!    simulada); adocao ciclica entre promises distintas => ambas pending
+//!    (deadlock honesto, sem loop).
+//!  - Promise.all: 4 ops concorrentes x 8 itens; item sem slot de reacao
+//!    deixa a op pendente (declarado).
+//!  - Dreno com steps estourado mantem a fila para o proximo dreno
+//!    (semantica do budget existente, declarada no ticket).
 #![allow(dead_code)]
 
 use alloc::vec::Vec;
@@ -133,9 +158,48 @@ pub const DIRTY_DISPLAY: u8 = 4; // script escreveu style.display
 // que SNAP_MAX nao sao fotografados (fallback: valem so' enquanto src nao
 // mudar).
 const SNAP_MAX: usize = 512;
+// ---------- PROMISE CORE (F1+F2) ----------
+// CONTA DE BYTES (alvo do gerente: total novo <= ~128 KiB na arena; o Js
+// e' Box no heap do processo, nada em BSS). Medidos no harness:
+// Val=264B (Str 258B + tag/align; variantes u16 nao crescem o payload),
+// DomEnt=364B. Delta medido de size_of::<Js> com Promise: +37864B (~37KiB):
+//   JsReaction (sem snapshot inline -- pool compartilhado):
+//     used+ran+kind+aux (4) + cb_f/cb_r/child (6) + pool_f/pool_r (2)
+//     = 12B com align
+//   JsPromise: used/state/n_reactions (4) + value (264) + 2x JsReaction (24)
+//     = 296B com align  =>  64 x 296B              = 18.6 KiB
+//   Pool Psnap (foto de callback de reacao em contexto timer/handler,
+//   mesma regra snap_capture dos timers):
+//     16 x (body 512 + params 96 + pls/pn/bs/be/ok ~26) = 16 x 624B = 9.8 KiB
+//   fila microtasks (circular) 64 x 2B              = 128 B
+//   promise_bind (builtin resolve/reject) 32 x 2B   = 64 B
+//   Promise.all: 4 ops x 8 itens x 272B (Val)       = 8.5 KiB + meta ~64B
+//   TOTAL ~37.5 KiB  << 128 KiB (size_of::<Js> medido no harness confirma).
+// LIMITES declarados: sem GC -- slots de promise nao reciclados na sessao;
+// estouro de tabela/fila/pool/reacoes degrada p/ no-op/reject (nunca panic).
+const MAX_PROMISES: usize = 64;
+const MAX_PROM_REACTIONS: usize = 2;
+const MAX_MICROTASKS: usize = 64;
+const MAX_PSNAP: usize = 16;
+const MAX_ALL_OPS: usize = 4;
+const MAX_ALL_ITEMS: usize = 8;
+// kinds de reacao
+const PR_THEN: u8 = 1;     // .then/.catch: cb_f no fulfilled, cb_r no rejected (ausente = propaga)
+const PR_FINALLY: u8 = 4;  // .finally: cb em ambos; propaga o original (throw => reject)
+const PR_PROP: u8 = 8;     // propaga so' (adocao de promise pelo resolve/then)
+const PR_COLLECT: u8 = 16; // Promise.all: item (aux&0xF) coleta na op (aux>>4)
+
+/// Razão TypeError padronizada (string simulada; engine sem objetos Error
+/// p/ promises). Função livre (não toca o engine) p/ poder ser usada como
+/// argumento de chamadas &mut self sem conflito de borrow.
+fn type_err_str(msg:&[u8])->Val{
+    let mut sb=[0u8;MAX_STR]; let n=msg.len().min(MAX_STR);
+    sb[..n].copy_from_slice(&msg[..n]);
+    Val::Str(sb, n as u16)
+}
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Val { Undef, Null, Num(i32), NumF(f64), Bool(bool), Str([u8;MAX_STR], u16), Arr(u16), Obj(u16), Func(u16) }
+pub enum Val { Undef, Null, Num(i32), NumF(f64), Bool(bool), Str([u8;MAX_STR], u16), Arr(u16), Obj(u16), Func(u16), Promise(u16) }
 
 #[derive(Clone, Copy)]
 struct JsArr { used: bool, len: usize, items: [Val; MAX_ARR_LEN] }
@@ -146,7 +210,7 @@ struct JsObj { used: bool, n: usize, keys: [[u8;24]; MAX_KEYS], kl: [u8; MAX_KEY
 const OBJ0: JsObj = JsObj { used: false, n: 0, keys: [[0;24]; MAX_KEYS], kl: [0; MAX_KEYS], vals: [Val::Undef; MAX_KEYS] };
 impl Val {
     pub fn num(&self)->i32{ match *self{Val::Num(n)=>n,Val::NumF(f)=>f as i32,Val::Bool(b)=>if b{1}else{0},_=>0} }
-    pub fn truthy(&self)->bool{ match *self{Val::Bool(b)=>b, Val::Num(n)=>n!=0, Val::NumF(f)=>f!=0.0 || f.is_nan(), Val::Str(_,l)=>l>0, Val::Arr(_)=>true, Val::Obj(_)=>true, Val::Func(_)=>true, Val::Null|Val::Undef=>false} }
+    pub fn truthy(&self)->bool{ match *self{Val::Bool(b)=>b, Val::Num(n)=>n!=0, Val::NumF(f)=>f!=0.0 || f.is_nan(), Val::Str(_,l)=>l>0, Val::Arr(_)=>true, Val::Obj(_)=>true, Val::Func(_)=>true, Val::Promise(_)=>true, Val::Null|Val::Undef=>false} }
     fn is_str(&self)->bool{ matches!(*self, Val::Str(..)) }
     /// Numero de qualquer representacao (Num ou NumF): para comparacoes
     /// que precisam promover int/float juntos.
@@ -201,6 +265,7 @@ impl Val {
             Val::Null=>{ let n4=4.min(out.len()); out[..n4].copy_from_slice(&b"null"[..n4]); n4 }
             Val::Undef=>{ let n9=9.min(out.len()); out[..n9].copy_from_slice(&b"undefined"[..n9]); n9 }
             Val::Func(_)=>{ let n8=8.min(out.len()); out[..n8].copy_from_slice(&b"function"[..n8]); n8 }
+            Val::Promise(_)=>{ let s=b"[object Promise]"; let n=s.len().min(out.len()); out[..n].copy_from_slice(&s[..n]); n }
         }
     }
 }
@@ -234,6 +299,26 @@ struct JsHandler { used: bool, target: [u8;32], target_len: u8, ty: [u8;16], ty_
     snap_ok: bool, snap_bs: usize, snap_be: usize, snap_params: [[u8;24];4], snap_pls: [u8;4], snap_pn: u8, snap_body: [u8;SNAP_MAX] }
 const HANDLER0: JsHandler = JsHandler{ used:false, target:[0;32], target_len:0, ty:[0;16], ty_len:0, cb:Val::Undef,
     snap_ok:false, snap_bs:0, snap_be:0, snap_params:[[0;24];4], snap_pls:[0;4], snap_pn:0, snap_body:[0;SNAP_MAX] };
+
+/// Reacao de .then/.catch/.finally (PROMISE CORE). Callbacks sao slots
+/// FuncDef (baratos, sem Val grande); em contexto timer/handler a foto vai
+/// pro pool compartilhado (pool_f/pool_r), mesma regra snap_capture dos
+/// timers. u16::MAX/u8::MAX = ausente.
+#[derive(Clone, Copy)]
+struct JsReaction { used: bool, ran: bool, kind: u8, cb_f: u16, cb_r: u16, child: u16, pool_f: u8, pool_r: u8, aux: u8 }
+const REACT0: JsReaction = JsReaction { used:false, ran:false, kind:0, cb_f:u16::MAX, cb_r:u16::MAX, child:u16::MAX, pool_f:u8::MAX, pool_r:u8::MAX, aux:0 };
+
+/// Promise: pending(0)/fulfilled(1)/rejected(2); estado imutavel apos settle.
+#[derive(Clone, Copy)]
+struct JsPromise { used: bool, state: u8, n_reactions: u8, value: Val, reactions: [JsReaction; MAX_PROM_REACTIONS] }
+const PROM0: JsPromise = JsPromise { used:false, state:0, n_reactions:0, value:Val::Undef, reactions:[REACT0; MAX_PROM_REACTIONS] };
+
+/// Foto de callback de reacao em contexto timer/handler (pool compartilhado
+/// de MAX_PSNAP slots; liberada apos a reacao rodar -- reacao roda 1x,
+/// settle e imutavel).
+#[derive(Clone, Copy)]
+struct Psnap { used: bool, bs: usize, be: usize, params: [[u8;24];4], pls: [u8;4], pn: u8, body: [u8;SNAP_MAX], body_len: usize, ok: bool }
+const PSNAP0: Psnap = Psnap { used:false, bs:0, be:0, params:[[0;24];4], pls:[0;4], pn:0, body:[0;SNAP_MAX], body_len:0, ok:false };
 
 /// Entrada do registro DOM (snapshot do host). value/texto vem do layout;
 /// escritas do script marcam dirty para o host aplicar nos buffers reais.
@@ -280,6 +365,14 @@ pub struct Js {
     // slot fixo do objeto de evento (reaproveitado entre dispatches; sem GC
     // no engine, alocar um por dispatch esgotaria MAX_OBJS). u16::MAX = nulo.
     event_obj: u16,
+    // PROMISE CORE (F1+F2): ver CONTA DE BYTES nas constantes
+    promises: [JsPromise; MAX_PROMISES],
+    micro_q: [u16; MAX_MICROTASKS], micro_head: usize, micro_count: usize,
+    psnaps: [Psnap; MAX_PSNAP],
+    promise_bind: [u16; MAX_FUNCS], builtin_cursor: usize,
+    in_snapshot: bool,
+    all_active: [bool; MAX_ALL_OPS], all_promise: [u16; MAX_ALL_OPS],
+    all_vals: [[Val; MAX_ALL_ITEMS]; MAX_ALL_OPS], all_got: [u8; MAX_ALL_OPS], all_n: [u8; MAX_ALL_OPS],
 }
 
 impl Js {
@@ -300,6 +393,13 @@ impl Js {
             obj_dom_elem:[-1;MAX_OBJS],obj_dom_style:[-1;MAX_OBJS],
             dom:[DOMENT0;MAX_DOM],dom_n:0,
             event_obj:u16::MAX,
+            promises:[PROM0;MAX_PROMISES],
+            micro_q:[u16::MAX;MAX_MICROTASKS],micro_head:0,micro_count:0,
+            psnaps:[PSNAP0;MAX_PSNAP],
+            promise_bind:[u16::MAX;MAX_FUNCS],builtin_cursor:0,
+            in_snapshot:false,
+            all_active:[false;MAX_ALL_OPS],all_promise:[u16::MAX;MAX_ALL_OPS],
+            all_vals:[[Val::Undef;MAX_ALL_ITEMS];MAX_ALL_OPS],all_got:[0;MAX_ALL_OPS],all_n:[0;MAX_ALL_OPS],
         }
     }
 
@@ -325,6 +425,10 @@ impl Js {
         }
         // excecao nao capturada: reporta e encerra o script
         if self.exc { self.report_uncaught(); }
+        // PROMISE CORE: drena microtasks no FIM do script (nunca no meio de
+        // call_func). steps estourado no meio mantem a fila p/ o proximo
+        // dreno (poll_timers/dispatch_event/proximo run).
+        self.drain_microtasks();
     }
 
     /// Reporta excecao nao capturada no out ([KLOG]) e limpa o estado de
@@ -886,6 +990,7 @@ impl Js {
                 (Val::Undef,Val::Undef)=>true,
                 (Val::Arr(x),Val::Arr(y))=>x==y,
                 (Val::Obj(x),Val::Obj(y))=>x==y,
+                (Val::Promise(x),Val::Promise(y))=>x==y,
                 (Val::Str(..),Val::Str(..))=>{
                     let (xa,la)=match a{Val::Str(x,l)=>(x,l),_=>(unreachable_str(),0)};
                     let (xb,lb)=match b{Val::Str(x,l)=>(x,l),_=>(unreachable_str(),0)};
@@ -1242,6 +1347,23 @@ impl Js {
     }
 
     fn call_method(&mut self, recv:Val, m:&[u8], args:&[Val])->Val {
+        // PROMISE CORE (F1+F2): .then/.catch/.finally
+        if let Val::Promise(pi)=recv {
+            if m==b"then" {
+                let onf=args.first().copied().unwrap_or(Val::Undef);
+                let onr=args.get(1).copied().unwrap_or(Val::Undef);
+                return self.promise_then(pi, onf, onr);
+            }
+            if m==b"catch" {
+                let onc=args.first().copied().unwrap_or(Val::Undef);
+                return self.promise_then(pi, Val::Undef, onc);
+            }
+            if m==b"finally" {
+                let onx=args.first().copied().unwrap_or(Val::Undef);
+                return self.promise_finally(pi, onx);
+            }
+            return Val::Undef;
+        }
         // metodos de array
         if let Val::Arr(ai)=recv {
             if m==b"push" { for &a in args { self.arr_push(ai, a); } return Val::Num(self.arrs[ai as usize].len as i32); }
@@ -1655,6 +1777,14 @@ impl Js {
                         if let Val::Obj(oi)=o { self.obj_set(oi,b"time",Val::Num(self.now_ms as i32)); }
                         return o;
                     }
+                    // new Promise(executor) (PROMISE CORE F1+F2): executor
+                    // chamado SINCRONAMENTE com (resolve, reject); executor
+                    // que lanca => reject (ver new_promise).
+                    if cl==7 && &ctor[..7]==b"Promise" {
+                        let mut exec=Val::Undef;
+                        if self.peek()==b'(' { self.pos+=1; if self.peek()!=b')' { exec=self.assign(); } self.skip_ws(); if self.peek()==b')'{self.pos+=1;} }
+                        return self.new_promise(exec);
+                    }
                     // new <ctor>: Date/Error tem caminho proprio acima. Para
                     // os demais: parse generico dos args (barato, caminho
                     // existente) e resultado honesto:
@@ -1685,7 +1815,7 @@ impl Js {
             if kw==b"typeof" {
                 self.skip_ws();
                 let name2= if self.peek()==b'(' { self.pos+=1; let v=self.expr(); self.skip_ws(); if self.peek()==b')'{self.pos+=1;} v } else { self.unary() };
-                let t: &[u8] = match name2 { Val::Num(_)|Val::NumF(_)=>b"number", Val::Str(..)=>b"string", Val::Bool(_)=>b"boolean", Val::Null=>b"object", Val::Arr(_)=>b"object", Val::Obj(_)=>b"object", Val::Func(_)=>b"function", Val::Undef=>b"undefined" };
+                let t: &[u8] = match name2 { Val::Num(_)|Val::NumF(_)=>b"number", Val::Str(..)=>b"string", Val::Bool(_)=>b"boolean", Val::Null=>b"object", Val::Arr(_)=>b"object", Val::Obj(_)=>b"object", Val::Func(_)=>b"function", Val::Promise(_)=>b"object", Val::Undef=>b"undefined" };
                 let mut b=[0u8;MAX_STR]; b[..t.len()].copy_from_slice(t);
                 return Val::Str(b,t.len() as u16);
             }
@@ -2097,6 +2227,47 @@ impl Js {
                 }
                 self.pos=save;
             }
+            // Promise.resolve/reject/all (PROMISE CORE F1+F2, minimos)
+            if kw==b"Promise" {
+                let save=self.pos;
+                if self.eat(b".") {
+                    let (m,ml)=self.ident();
+                    self.skip_ws();
+                    if self.peek()==b'(' {
+                        self.pos+=1;
+                        self.skip_ws();
+                        // Arg vazio (Promise.resolve()): NAO chamar assign() --
+                        // o fallback do primary consumiria o ')' e o postfix
+                        // encadearia o resto (ex.: .then(...)) como membro do
+                        // Undef, comendo a cadeia. Undef = sem arg (spec JS).
+                        let a=if self.peek()==b')' { Val::Undef } else { self.assign() };
+                        self.skip_ws();
+                        while self.peek()==b',' { self.pos+=1; let _=self.assign(); self.skip_ws(); }
+                        if self.peek()==b')' { self.pos+=1; }
+                        if ml==7 && &m[..7]==b"resolve" {
+                            // resolve de promise existente devolve ELA MESMA
+                            return match a {
+                                Val::Promise(pi)=>Val::Promise(pi),
+                                other=>match self.promise_new() {
+                                    Some(pi)=>{ self.promise_settle(pi,1,other); Val::Promise(pi) }
+                                    None=>Val::Undef,
+                                },
+                            };
+                        }
+                        if ml==6 && &m[..6]==b"reject" {
+                            return match self.promise_new() {
+                                Some(pi)=>{ self.promise_settle(pi,2,a); Val::Promise(pi) }
+                                None=>Val::Undef,
+                            };
+                        }
+                        if ml==3 && &m[..3]==b"all" {
+                            return self.promise_all(a);
+                        }
+                        return Val::Undef;
+                    }
+                }
+                self.pos=save;
+            }
             // parseInt / String / Number / parseFloat
             if kw==b"parseInt" || kw==b"String" || kw==b"Number" || kw==b"parseFloat" {
                 self.skip_ws();
@@ -2182,6 +2353,21 @@ impl Js {
     fn call_func(&mut self, fi:usize, args:&[Val])->Val {
         if !self.funcs[fi].used { return Val::Undef; }
         if self.call_depth >= MAX_CALL_DEPTH { return Val::Undef; }
+        // builtin resolve/reject (new Promise executor): nome marcador +
+        // promise_bind. Resolve/reject com a promise do executor.
+        let fname=&self.funcs[fi].name[..self.funcs[fi].name_len as usize];
+        if fname==b"__tixe_resolve__" {
+            let pi=self.promise_bind[fi];
+            let v=args.first().copied().unwrap_or(Val::Undef);
+            self.promise_resolve(pi, v);
+            return Val::Undef;
+        }
+        if fname==b"__tixe_reject__" {
+            let pi=self.promise_bind[fi];
+            let v=args.first().copied().unwrap_or(Val::Undef);
+            self.promise_reject(pi, v);
+            return Val::Undef;
+        }
         let body_start=self.funcs[fi].body_start; let body_end=self.funcs[fi].body_end;
         let pn=self.funcs[fi].param_n as usize;
         // salva valores antigos dos parametros
@@ -2445,7 +2631,7 @@ impl Js {
     fn json_str(&self, v:Val, out:&mut [u8], depth:u32)->usize {
         if depth>4 || out.is_empty() { return 0; }
         match v {
-            Val::Null|Val::Undef|Val::Func(_) => { let s=&b"null"[..]; out[..s.len()].copy_from_slice(s); s.len() }
+            Val::Null|Val::Undef|Val::Func(_)|Val::Promise(_) => { let s=&b"null"[..]; out[..s.len()].copy_from_slice(s); s.len() }
             Val::Bool(true) => { let s=&b"true"[..]; out[..s.len()].copy_from_slice(s); s.len() }
             Val::Bool(false)=> { let s=&b"false"[..]; out[..s.len()].copy_from_slice(s); s.len() }
             Val::Num(x) => {
@@ -2903,32 +3089,389 @@ impl Js {
     /// Se o slot foi reciclado por um run() posterior, o snapshot garante o
     /// callback original. Sem snapshot (corpo > SNAP_MAX): executa o corpo
     /// atual do slot (so' seguro enquanto src nao mudar).
-    fn call_func_snapshot(&mut self, fi:usize, args:&[Val], bs:usize, be:usize, params:&[[u8;24];4], pls:&[u8;4], pn:u8, body:&[u8;SNAP_MAX], body_len:usize, ok:bool){
-        if fi>=MAX_FUNCS || !self.funcs[fi].used { return; }
+    fn call_func_snapshot(&mut self, fi:usize, args:&[Val], bs:usize, be:usize, params:&[[u8;24];4], pls:&[u8;4], pn:u8, body:&[u8;SNAP_MAX], body_len:usize, ok:bool)->Val{
+        if fi>=MAX_FUNCS || !self.funcs[fi].used { return Val::Undef; }
         let (sbs,sbe)=(self.funcs[fi].body_start, self.funcs[fi].body_end);
         let (sp,sl_,spn)=(self.funcs[fi].params, self.funcs[fi].param_lens, self.funcs[fi].param_n);
+        let rv; // definite-init: todo caminho atribui (sem init nunca lida)
         if ok {
             self.funcs[fi].body_start=bs; self.funcs[fi].body_end=be;
             self.funcs[fi].params=*params; self.funcs[fi].param_lens=*pls; self.funcs[fi].param_n=pn;
             if body_len>0 {
                 let n=be-bs;
-                // salva/restaura a faixa no buffer src (buffer tem MAX_SRC fixo)
+                // salva/restaura a faixa no buffer src (Vec no heap; teto MAX_SRC)
                 let mut save2=[0u8;SNAP_MAX];
                 save2[..n].copy_from_slice(&self.src[bs..be]);
                 self.src[bs..be].copy_from_slice(&body[..n]);
                 let slen=self.src_len;
                 if be>slen { self.src_len=be; }
-                self.call_func(fi, args);
+                rv=self.call_func(fi, args);
                 if be>slen { self.src_len=slen; }
                 self.src[bs..be].copy_from_slice(&save2[..n]);
             } else {
-                self.call_func(fi, args); // corpo vazio fotografado
+                rv=self.call_func(fi, args); // corpo vazio fotografado
             }
             self.funcs[fi].body_start=sbs; self.funcs[fi].body_end=sbe;
             self.funcs[fi].params=sp; self.funcs[fi].param_lens=sl_; self.funcs[fi].param_n=spn;
         } else {
-            self.call_func(fi, args); // fallback sem foto
+            rv=self.call_func(fi, args); // fallback sem foto
         }
+        rv // (fase PROMISE: reacoes precisam do valor de retorno do callback)
+    }
+
+    // ---------- PROMISE CORE (F1+F2) ----------
+    // (type_err_str e' funcao livre logo abaixo do impl — ver fora)
+    // Estados pending(0)/fulfilled(1)/rejected(2); IMUTAVEIS apos settle;
+    // resolve/reject idempotentes. Microtasks: fila circular drenada no fim
+    // de run()/poll_timers()/dispatch_event() (NUNCA no meio de call_func);
+    // orcamento de steps: se estourar no meio do drain, a fila fica para o
+    // proximo dreno (semantica declarada). Callbacks em contexto
+    // timer/handler usam o snapshot existente (pool Psnap, regra
+    // snap_capture dos timers); inline usam o src (valido durante o run).
+    // Resolver com a própria promise (slot) => reject TypeError (razao
+    // string simulada, declarado); adocao de outra promise => reacao PROP.
+
+    fn promise_new(&mut self)->Option<u16>{
+        for i in 0..MAX_PROMISES {
+            if !self.promises[i].used {
+                self.promises[i]=PROM0;
+                self.promises[i].used=true;
+                return Some(i as u16);
+            }
+        }
+        None // tabela cheia: sem GC/recycling na sessao (declarado)
+    }
+
+    fn promise_settle(&mut self, pi:u16, state:u8, value:Val){
+        if (pi as usize)>=MAX_PROMISES { return; }
+        let p=&mut self.promises[pi as usize];
+        if !p.used || p.state!=0 { return; } // idempotente/imutavel
+        p.state=state; p.value=value;
+        self.micro_push(pi);
+    }
+
+    fn promise_resolve(&mut self, pi:u16, value:Val){
+        if (pi as usize)>=MAX_PROMISES { return; }
+        if !self.promises[pi as usize].used || self.promises[pi as usize].state!=0 { return; }
+        if let Val::Promise(vi)=value {
+            if vi==pi {
+                // resolver com a propria promise: TypeError (razao string)
+                self.promise_settle(pi, 2, type_err_str(b"TypeError: self-resolution"));
+                return;
+            }
+            // adocao: pi segue vi (reacao PROP em vi; pi fica pending)
+            self.promise_add_prop(vi, pi);
+            return;
+        }
+        self.promise_settle(pi, 1, value);
+    }
+    fn promise_reject(&mut self, pi:u16, reason:Val){ self.promise_settle(pi, 2, reason); }
+
+    fn promise_add_reaction(&mut self, pi:u16, r:JsReaction)->bool{
+        if (pi as usize)>=MAX_PROMISES { return false; }
+        let p=&mut self.promises[pi as usize];
+        if !p.used { return false; }
+        if (p.n_reactions as usize)>=MAX_PROM_REACTIONS { return false; }
+        let ri=p.n_reactions as usize;
+        p.reactions[ri]=r;
+        p.n_reactions+=1;
+        true
+    }
+
+    /// Reacao PROP (adocao): target segue o estado/valor de vi.
+    fn promise_add_prop(&mut self, vi:u16, target:u16){
+        let mut r=REACT0; r.used=true; r.kind=PR_PROP; r.child=target;
+        let settled=(vi as usize)<MAX_PROMISES && self.promises[vi as usize].state!=0;
+        if self.promise_add_reaction(vi, r) {
+            if settled { self.micro_push(vi); }
+        } else {
+            // sem slot em vi: reject do target (declarado)
+            self.promise_reject(target, type_err_str(b"TypeError: no reaction slots for adoption"));
+        }
+    }
+
+    fn psnap_alloc(&mut self, fi:u16)->u8{
+        for i in 0..MAX_PSNAP {
+            if !self.psnaps[i].used {
+                // captura em locais (snap_capture e' &self; o slot e' &mut)
+                let mut bs=0usize; let mut be=0usize;
+                let mut params=[[0u8;24];4]; let mut pls=[0;4]; let mut pn=0u8;
+                let mut body=[0u8;SNAP_MAX]; let mut bl=0usize; let mut ok=false;
+                self.snap_capture(fi as usize, &mut bs, &mut be, &mut params, &mut pls, &mut pn, &mut body, &mut bl, &mut ok);
+                let s=&mut self.psnaps[i];
+                *s=PSNAP0; s.used=true;
+                s.bs=bs; s.be=be; s.params=params; s.pls=pls; s.pn=pn; s.body=body; s.body_len=bl; s.ok=ok;
+                return i as u8;
+            }
+        }
+        u8::MAX // pool cheio: fallback p/ src (risco de stale declarado)
+    }
+    fn psnap_release(&mut self, i:u8){ if i!=u8::MAX { self.psnaps[i as usize]=PSNAP0; } }
+
+    fn micro_push(&mut self, pi:u16){
+        if self.micro_count>=MAX_MICROTASKS { return; } // estouro = drop (declarado)
+        let idx=(self.micro_head+self.micro_count)%MAX_MICROTASKS;
+        self.micro_q[idx]=pi;
+        self.micro_count+=1;
+    }
+    fn micro_pop(&mut self)->u16{
+        let pi=self.micro_q[self.micro_head];
+        self.micro_head=(self.micro_head+1)%MAX_MICROTASKS;
+        self.micro_count-=1;
+        pi
+    }
+
+    /// Dreno da fila de microtasks (fim de run/poll_timers/dispatch_event).
+    /// Entrada da fila e' consumida (pop) somente quando TODAS as reacoes
+    /// pendentes da promise rodarem: se o budget de steps estourar no meio,
+    /// a fila fica intacta e o proximo dreno continua de onde parou (reações
+    /// ja rodadas sao puladas pela flag `ran`). `ran` evita execucao dupla:
+    /// uma promise pode entrar na fila mais de uma vez (settle empurra;
+    /// .then posterior em promise ja settled empurra de novo).
+    fn drain_microtasks(&mut self){
+        while self.micro_count>0 {
+            if self.steps==0 { break; } // budget estourado: fila fica p/ o proximo dreno
+            let pi=self.micro_q[self.micro_head]; // peek: so consome quando completo
+            if (pi as usize)>=MAX_PROMISES { self.micro_pop(); continue; }
+            let state=self.promises[pi as usize].state;
+            if state==0 { self.micro_pop(); continue; }
+            let nrec=self.promises[pi as usize].n_reactions as usize;
+            let mut done=true;
+            for ri in 0..nrec {
+                if self.steps==0 { done=false; break; }
+                self.steps-=1;
+                let r=self.promises[pi as usize].reactions[ri]; // copia
+                if !r.used || r.ran { continue; }
+                self.promises[pi as usize].reactions[ri].ran=true; // marca ANTES (reentrancia)
+                self.promise_run_reaction(pi, r, state);
+            }
+            if done { self.micro_pop(); } else { break; }
+        }
+    }
+
+    fn promise_run_reaction(&mut self, pi:u16, r:JsReaction, state:u8){
+        let child=r.child;
+        match r.kind {
+            PR_PROP=>{
+                let v=self.promises[pi as usize].value;
+                if state==1 { self.promise_resolve(child, v); } else { self.promise_reject(child, v); }
+            }
+            PR_THEN=>{
+                let cb=if state==1 { r.cb_f } else { r.cb_r };
+                let v=self.promises[pi as usize].value;
+                if cb==u16::MAX {
+                    // callback ausente: propaga valor/razao (spec)
+                    if state==1 { self.promise_resolve(child, v); } else { self.promise_reject(child, v); }
+                } else {
+                    let out=self.call_reaction_cb(cb, if state==1 { r.pool_f } else { r.pool_r }, &[v]);
+                    if self.exc {
+                        // excecao do callback: rejeita a filha (spec)
+                        let ev=self.exc_val; self.exc=false; self.exc_val=Val::Undef;
+                        self.promise_reject(child, ev);
+                    } else if state==1 { self.promise_resolve(child, out); }
+                    else { self.promise_reject(child, out); }
+                }
+            }
+            PR_FINALLY=>{
+                let v=self.promises[pi as usize].value;
+                if r.cb_f!=u16::MAX {
+                    let _=self.call_reaction_cb(r.cb_f, r.pool_f, &[v]);
+                    if self.exc {
+                        // throw no finally: rejeita a filha (spec)
+                        let ev=self.exc_val; self.exc=false; self.exc_val=Val::Undef;
+                        self.psnap_release(r.pool_f); self.psnap_release(r.pool_r);
+                        self.promise_reject(child, ev);
+                        return;
+                    }
+                }
+                // propaga o estado original (finally nao troca valor/razao)
+                if state==1 { self.promise_resolve(child, v); } else { self.promise_reject(child, v); }
+            }
+            PR_COLLECT=>{
+                let op=(r.aux>>4) as usize; let idx=(r.aux&0xF) as usize;
+                if op<MAX_ALL_OPS && self.all_active[op] && idx<MAX_ALL_ITEMS {
+                    if state==1 {
+                        self.all_vals[op][idx]=self.promises[pi as usize].value;
+                        self.all_got[op]=self.all_got[op].saturating_add(1);
+                        if self.all_got[op] as usize>=self.all_n[op] as usize { self.all_finish_op(op); }
+                    } else {
+                        // primeira rejeicao vence (settle e' idempotente)
+                        self.all_active[op]=false;
+                        let reason=self.promises[pi as usize].value;
+                        self.promise_reject(self.all_promise[op], reason);
+                    }
+                }
+            }
+            _=>{}
+        }
+        // libera o snapshot (reacao roda 1x so' -- settle e' imutavel)
+        self.psnap_release(r.pool_f);
+        self.psnap_release(r.pool_r);
+    }
+
+    /// Chama o callback de uma reacao: pool (contexto timer/handler) ou src
+    /// (inline). in_snapshot durante a chamada via pool: encadeamentos
+    /// (.then dentro do callback fotografado) tambem sao fotografados.
+    fn call_reaction_cb(&mut self, cb:u16, pool:u8, args:&[Val])->Val{
+        if pool!=u8::MAX {
+            let s=self.psnaps[pool as usize]; // copia
+            if s.ok {
+                self.in_snapshot=true;
+                let rv=self.call_func_snapshot(cb as usize, args, s.bs, s.be, &s.params, &s.pls, s.pn, &s.body, s.body_len, true);
+                self.in_snapshot=false;
+                return rv;
+            }
+        }
+        self.call_func(cb as usize, args)
+    }
+
+    /// .then(onF, onR)/.catch(onR): promise FILHA. Callback ausente
+    /// (nao-Func) propaga; retorno resolve/rejeita a filha; excecao rejeita.
+    fn promise_then(&mut self, pi:u16, onf:Val, onr:Val)->Val{
+        let child=match self.promise_new() { Some(c)=>c, None=>return Val::Undef };
+        let has_f=matches!(onf, Val::Func(_));
+        let has_r=matches!(onr, Val::Func(_));
+        let mut r=REACT0;
+        r.used=true;
+        r.kind=if has_f||has_r { PR_THEN } else { PR_PROP };
+        r.child=child;
+        if has_f { if let Val::Func(f)=onf { r.cb_f=f; } }
+        if has_r { if let Val::Func(f)=onr { r.cb_r=f; } }
+        if self.in_snapshot {
+            if r.cb_f!=u16::MAX { r.pool_f=self.psnap_alloc(r.cb_f); }
+            if r.cb_r!=u16::MAX { r.pool_r=self.psnap_alloc(r.cb_r); }
+        }
+        let settled=(pi as usize)<MAX_PROMISES && self.promises[pi as usize].state!=0;
+        if self.promise_add_reaction(pi, r) && settled { self.micro_push(pi); }
+        Val::Promise(child)
+    }
+
+    /// .finally(onX): roda em ambos os estados e PROPAGA o original
+    /// (throw no finally rejeita a filha -- spec).
+    fn promise_finally(&mut self, pi:u16, onc:Val)->Val{
+        let child=match self.promise_new() { Some(c)=>c, None=>return Val::Undef };
+        let mut r=REACT0;
+        r.used=true; r.kind=PR_FINALLY; r.child=child;
+        if matches!(onc, Val::Func(_)) { if let Val::Func(f)=onc { r.cb_f=f; } }
+        if self.in_snapshot && r.cb_f!=u16::MAX { r.pool_f=self.psnap_alloc(r.cb_f); }
+        let settled=(pi as usize)<MAX_PROMISES && self.promises[pi as usize].state!=0;
+        if self.promise_add_reaction(pi, r) && settled { self.micro_push(pi); }
+        Val::Promise(child)
+    }
+
+    /// new Promise(executor): executor chamado SINCRONAMENTE com (resolve,
+    /// reject) como funcoes reais do engine (slots FuncDef builtin com nome
+    /// marcador + promise_bind). Executor que lanca => reject (excecao
+    /// consumida pela promise).
+    fn new_promise(&mut self, exec:Val)->Val{
+        let pi=match self.promise_new() { Some(p)=>p, None=>return Val::Undef };
+        match exec {
+            Val::Func(fi)=>{
+                let rs=self.builtin_alloc(b"__tixe_resolve__", pi);
+                let rj=self.builtin_alloc(b"__tixe_reject__", pi);
+                if rs==u16::MAX || rj==u16::MAX {
+                    self.promise_reject(pi, type_err_str(b"TypeError: no func slots"));
+                } else {
+                    let args=[Val::Func(rs), Val::Func(rj)];
+                    let _=self.call_func(fi as usize, &args);
+                    if self.exc {
+                        let ev=self.exc_val; self.exc=false; self.exc_val=Val::Undef;
+                        self.promise_reject(pi, ev);
+                    }
+                }
+            }
+            _=>{
+                self.promise_reject(pi, type_err_str(b"TypeError: executor is not a function"));
+            }
+        }
+        Val::Promise(pi)
+    }
+
+    fn builtin_alloc(&mut self, marker:&[u8], pi:u16)->u16{
+        // ring sobre MAX_FUNCS reaproveitando slots builtin (nome marcador);
+        // slots de usuario (used sem marcador) NUNCA sao tocados. Limitacao
+        // (declarada): resolve/reject guardado em variavel e usado depois de
+        // outro new Promise pode mirar a promise mais nova (sem closures).
+        for k in 0..MAX_FUNCS {
+            let i=(self.builtin_cursor+k)%MAX_FUNCS;
+            let fl=self.funcs[i].name_len as usize;
+            let is_marker=fl==marker.len() && &self.funcs[i].name[..fl]==marker;
+            if !self.funcs[i].used || is_marker {
+                self.funcs[i]=FN0;
+                self.funcs[i].used=true;
+                let n=marker.len().min(32);
+                self.funcs[i].name[..n].copy_from_slice(&marker[..n]);
+                self.funcs[i].name_len=n as u8;
+                self.promise_bind[i]=pi;
+                self.builtin_cursor=(i+1)%MAX_FUNCS;
+                return i as u16;
+            }
+        }
+        u16::MAX
+    }
+
+    /// Promise.all minimo: array de promises/valores; resolve com array de
+    /// valores NA ORDEM, rejeita na primeira rejeicao; vazio resolve [].
+    /// MAX_ALL_OPS ops concorrentes x MAX_ALL_ITEMS itens (declarado).
+    fn promise_all(&mut self, items:Val)->Val{
+        let all_p=match self.promise_new() { Some(p)=>p, None=>return Val::Undef };
+        let (ai,n)=match items {
+            Val::Arr(ri)=>{ let l=self.arrs[ri as usize].len; (ri, l) },
+            _=>{
+                self.promise_reject(all_p, type_err_str(b"TypeError: Promise.all requires an array"));
+                return Val::Promise(all_p);
+            }
+        };
+        if n==0 {
+            let out=match self.arr_new() { Val::Arr(x)=>x, _=>return Val::Undef };
+            self.promise_settle(all_p, 1, Val::Arr(out));
+            return Val::Promise(all_p);
+        }
+        if n>MAX_ALL_ITEMS {
+            self.promise_reject(all_p, type_err_str(b"TypeError: Promise.all > 8 items"));
+            return Val::Promise(all_p);
+        }
+        let op=match (0..MAX_ALL_OPS).find(|o| !self.all_active[*o]) {
+            Some(o)=>o,
+            None=>{
+                self.promise_reject(all_p, type_err_str(b"TypeError: no all slots"));
+                return Val::Promise(all_p);
+            }
+        };
+        self.all_active[op]=true;
+        self.all_promise[op]=all_p;
+        self.all_got[op]=0;
+        self.all_n[op]=n as u8;
+        for i in 0..n {
+            let item=self.arrs[ai as usize].items[i];
+            self.all_vals[op][i]=Val::Undef;
+            if let Val::Promise(pi)=item {
+                if pi==all_p {
+                    self.all_active[op]=false;
+                    self.promise_reject(all_p, type_err_str(b"TypeError: cyclic Promise.all"));
+                    return Val::Promise(all_p);
+                }
+                let mut r=REACT0;
+                r.used=true; r.kind=PR_COLLECT; r.child=all_p;
+                r.aux=((op as u8)<<4) | (i as u8);
+                let settled=(pi as usize)<MAX_PROMISES && self.promises[pi as usize].state!=0;
+                if self.promise_add_reaction(pi, r) && settled { self.micro_push(pi); }
+                // sem slot em pi: declarado -- item fica pendente (all nao completa)
+            } else {
+                self.all_vals[op][i]=item;
+                self.all_got[op]=self.all_got[op].saturating_add(1);
+            }
+        }
+        if self.all_got[op] as usize>=self.all_n[op] as usize { self.all_finish_op(op); }
+        Val::Promise(all_p)
+    }
+    fn all_finish_op(&mut self, op:usize){
+        let n=self.all_n[op] as usize;
+        let out=match self.arr_new() { Val::Arr(x)=>x, _=>{ self.all_active[op]=false; return } };
+        for i in 0..n { self.arr_push(out, self.all_vals[op][i]); }
+        self.all_active[op]=false;
+        let ap=self.all_promise[op];
+        self.promise_settle(ap, 1, Val::Arr(out));
     }
 
     /// Dispara timers vencidos (deadline <= now_ms) em ordem de deadline.
@@ -2962,12 +3505,20 @@ impl Js {
             }
             if let Val::Func(fi)=t.cb {
                 let t2=t; // copia local (snapshot tambem)
-                self.call_func_snapshot(fi as usize, &t2.args[..t2.arg_n], t2.snap_bs, t2.snap_be, &t2.snap_params, &t2.snap_pls, t2.snap_pn, &t2.snap_body, if t2.snap_ok { t2.snap_be.saturating_sub(t2.snap_bs).min(SNAP_MAX) } else { 0 }, t2.snap_ok);
+                // in_snapshot: promises/reates criadas DENTRO do callback de
+                // timer fotografam os callbacks (pool Psnap) em vez de valer
+                // dos offsets do src (que sera restaurado ao sair do callback).
+                self.in_snapshot=true;
+                let _rv=self.call_func_snapshot(fi as usize, &t2.args[..t2.arg_n], t2.snap_bs, t2.snap_be, &t2.snap_params, &t2.snap_pls, t2.snap_pn, &t2.snap_body, if t2.snap_ok { t2.snap_be.saturating_sub(t2.snap_bs).min(SNAP_MAX) } else { 0 }, t2.snap_ok);
+                self.in_snapshot=false;
                 if self.exc { self.report_uncaught(); }
                 ran=true;
             }
             if self.steps==0 { break; } // rajada limitada pelo budget de steps
         }
+        // PROMISE CORE: drena microtasks pos-timers (promessas nascidas em
+        // callbacks de timer; as inline ja drenaram no fim do run()).
+        self.drain_microtasks();
         ran
     }
 
@@ -2992,11 +3543,17 @@ impl Js {
             if h.ty_len as usize != tyb.len() { continue; }
             if &h.ty[..tyb.len()]!=tyb { continue; }
             if let Val::Func(fi)=h.cb {
-                self.call_func_snapshot(fi as usize, &[ev], h.snap_bs, h.snap_be, &h.snap_params, &h.snap_pls, h.snap_pn, &h.snap_body, if h.snap_ok { h.snap_be.saturating_sub(h.snap_bs).min(SNAP_MAX) } else { 0 }, h.snap_ok);
+                // in_snapshot: mesma regra dos timers (pool Psnap p/ reacoes
+                // criadas dentro do handler).
+                self.in_snapshot=true;
+                let _rv=self.call_func_snapshot(fi as usize, &[ev], h.snap_bs, h.snap_be, &h.snap_params, &h.snap_pls, h.snap_pn, &h.snap_body, if h.snap_ok { h.snap_be.saturating_sub(h.snap_bs).min(SNAP_MAX) } else { 0 }, h.snap_ok);
+                self.in_snapshot=false;
                 if self.exc { self.report_uncaught(); }
                 ran=true;
             }
         }
+        // PROMISE CORE: drena microtasks pos-handlers.
+        self.drain_microtasks();
         ran
     }
     /// Objeto de evento minimo {type, target}. Slot fixo reaproveitado entre
