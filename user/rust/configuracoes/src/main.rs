@@ -2168,7 +2168,7 @@ fn app_main(_args: &[&str]) -> ! {
                     CX0 + 20,
                     ry + 14,
                     b"Especificacoes do dispositivo\0".as_ptr(),
-                    COL_DIM,
+                    COL_TEXT2,
                     COL_CARD,
                     1,
                 );
@@ -2230,7 +2230,7 @@ fn app_main(_args: &[&str]) -> ! {
                 }
                 ui_kv(&mut fxs, CX0, cw, ry, b"Memoria de video\0", &ln, maxv);
                 ry += ROW_KV;
-                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, ry + 14, b"Informacoes\0".as_ptr(), COL_DIM, COL_CARD, 1);
+                trixie_irongfx::fx_text_scaled(&mut fxs, CX0 + 20, ry + 14, b"Informacoes\0".as_ptr(), COL_TEXT2, COL_CARD, 1);
                 ry += ROW_KV;
                 ln = [0u8; 200];
                 scat(&mut ln, b"IronGFX \0");
