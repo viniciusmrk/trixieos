@@ -268,6 +268,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | DOM host 64→256 medido (TF-HTML) | general (Nvidia / nemotron-3-ultra-550b) | 9 | 10 | 9 | 9 | **9,3** | Mediu size_of::<DomEl>()=264 via log do compilador (não assumiu layout), cresceu p/ 256 dentro do orçamento (+49,5KiB) e ainda moveu buffers de hidden de stack (~8,7KiB/frame) p/ estáticos BSS — total +58KiB BSS com stack aliviado; log de medição removido pelo gerente antes de integrar. Sem erros. |
 
+| Margens verticais CSS + fix colapso (TF-HTML) | general (Nvidia / nemotron-3-ultra-550b) | 8 | 10 | 8 | 10 | **9,0** | Parse+cascata+emissão completos (campos no Style/CssRule, shorthand com top/bottom, hide zera, topo clampado); 1ª versão do colapso errava margem isolada (teste só cobria caso pré-semeado — achado do gerente); fix por varredura de brancas existentes fecha os 6 casos tracejados. Build limpo. Sem erros persistentes. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -284,7 +286,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 6 | 9,2 | Média (amostra 6) — TF-JS ativa; grátis na prática |
-| general | Nvidia / nemotron-3-ultra-550b | 3 | 9,3 | Média (amostra 3) — implementações web; grátis na prática |
+| general | Nvidia / nemotron-3-ultra-550b | 4 | 9,2 | Média (amostra 4) — implementações web; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 6 | 8,8 | Média (amostra 6) — TF-JS/TF-HTML ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
