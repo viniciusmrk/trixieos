@@ -310,13 +310,15 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Spec inserção justify (divisão flex) | explore (Google / gemini-flash-lite-latest) | 9 | 10 | 9 | 10 | **9,5** | Matemática fechada (free sobre o conteúdo, inserções de trás p/ frente, resto do space-between nos últimos gaps, SEG deslocado ×8px) com os tetos reais conferidos (PageLine.text=192B em main.rs:573). Sem erros. |
 
+| Mapa host do fetch F3 (divisão Promise) | explore (OpenCode Go / iceman-contributor-free) | 9 | 9 | 10 | 10 | **9,5** | Transporte reutilizável mapeado (http_fetch_into síncrono com redirect molde fetch_script_src, resolvedor parse_url existente), ponto de dreno correto no poll_timers do app_main com o mesmo pós-processamento de dispatch, e fetch_start/resolve/reject confirmados inexistentes no engine. Riscos de bloqueio/reentrância nomeados. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / beam-contributor | 2 | 9,8 | Média (amostra 2) — gratuito segundo o usuário; pool preferencial |
 | general | OpenCode Go / beam-contributor | 1 | 10,0 | Baixa (amostra 1) — fix pontual; gratuito segundo o usuário |
-| explore | OpenCode Go / iceman-contributor-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; gratuito segundo o usuário, respondeu sem erro |
+| explore | OpenCode Go / iceman-contributor-free | 2 | 9,8 | Média (amostra 2) — gratuito segundo o usuário; pool preferencial |
 | explore | OpenCode / crux-alpha-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; free no provider, respondeu sem erro |
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
