@@ -19,6 +19,66 @@ struct HeapBlock {
 
 const BLOCK_SZ: usize = core::mem::size_of::<HeapBlock>();
 
+// ---------- classes segregadas (bloco total = header + payload, pow2) ----------
+const CLASS_MIN: usize = 6;    // 64 B  (header 24 B + payload 40 B)
+const CLASS_MAX: usize = 30;   // 1 GiB
+const NCLASSES: usize = CLASS_MAX - CLASS_MIN + 1; // 25 * 8 = 200 B BSS
+static mut CLASS_FREE: [*mut HeapBlock; NCLASSES] = [core::ptr::null_mut(); NCLASSES];
+
+#[inline]
+fn class_size(c: usize) -> usize { 1usize << c }
+#[inline]
+fn class_payload(c: usize) -> usize { class_size(c) - BLOCK_SZ }
+fn class_of_total(total: usize) -> Option<usize> {
+    if total > class_size(CLASS_MAX) { return None; }
+    let mut c = CLASS_MIN;
+    while c <= CLASS_MAX && class_size(c) < total { c += 1; }
+    if c <= CLASS_MAX { Some(c) } else { None }
+}
+#[inline]
+unsafe fn class_next(blk: *mut HeapBlock) -> *mut HeapBlock {
+    unsafe { *((blk as *mut u8).add(BLOCK_SZ) as *const *mut HeapBlock) }
+}
+#[inline]
+unsafe fn set_class_next(blk: *mut HeapBlock, next: *mut HeapBlock) {
+    unsafe { *((blk as *mut u8).add(BLOCK_SZ) as *mut *mut HeapBlock) = next; }
+}
+unsafe fn class_push(c: usize, blk: *mut HeapBlock) {
+    unsafe {
+        let slot = c - CLASS_MIN;
+        set_class_next(blk, CLASS_FREE[slot]);
+        CLASS_FREE[slot] = blk;
+    }
+}
+unsafe fn class_pop(c: usize) -> *mut HeapBlock {
+    unsafe {
+        let slot = c - CLASS_MIN;
+        let b = CLASS_FREE[slot];
+        if !b.is_null() {
+            CLASS_FREE[slot] = class_next(b);
+        }
+        b
+    }
+}
+/// Remocao O(n) na lista da classe (free-lists singly-linked via payload).
+unsafe fn class_remove(c: usize, target: *mut HeapBlock) -> bool {
+    unsafe {
+        let slot = c - CLASS_MIN;
+        let mut prev: *mut HeapBlock = core::ptr::null_mut();
+        let mut cur = CLASS_FREE[slot];
+        while !cur.is_null() {
+            if cur == target {
+                if prev.is_null() { CLASS_FREE[slot] = class_next(cur); }
+                else { set_class_next(prev, class_next(cur)); }
+                return true;
+            }
+            prev = cur;
+            cur = class_next(cur);
+        }
+        false
+    }
+}
+
 static mut HEAP_HEAD: *mut HeapBlock = core::ptr::null_mut();
 static mut HEAP_LOCK: u32 = 0;
 
@@ -219,8 +279,6 @@ unsafe fn heap_coalesce_all() {
         while !cur.is_null() && !(*cur).next.is_null() {
             let next = (*cur).next;
             if (*cur).magic != HEAP_MAGIC || (*next).magic != HEAP_MAGIC {
-                // DIAG-HEAP: nomeia o bloco ruim (cur ou next) e classifica
-                // o conteúdo na mesma linha; throttle igual ao do kmalloc.
                 let bad = if (*cur).magic != HEAP_MAGIC { cur } else { next };
                 let n = diag_log_gate(&HEAP_CORRUPT_SEEN, CORRUPT_LOG_EVERY);
                 if n != 0 {
@@ -228,31 +286,60 @@ unsafe fn heap_coalesce_all() {
                 }
                 return;
             }
-            if (*cur).free != 0
-                && (*next).free != 0
-                && next as *mut u8 == (cur as *mut u8).add(BLOCK_SZ + (*cur).size)
-            {
-                (*cur).size += BLOCK_SZ + (*next).size;
-                (*cur).next = (*next).next;
-                changed = true;
-            } else {
-                cur = next;
+            if (*cur).free != 0 && (*next).free != 0 {
+                let total_cur = BLOCK_SZ + (*cur).size;
+                let total_nxt = BLOCK_SZ + (*next).size;
+                if total_cur == total_nxt
+                    && next as *mut u8 == (cur as *mut u8).add(total_cur)
+                {
+                    if let Some(c) = class_of_total(total_cur) {
+                        if c < CLASS_MAX && class_remove(c, cur) && class_remove(c, next) {
+                            (*cur).size = class_size(c + 1) - BLOCK_SZ;
+                            (*cur).next = (*next).next;
+                            class_push(c + 1, cur);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
             }
+            cur = next;
         }
     }
 }
 
+unsafe fn insert_region(base: *mut u8, mut bytes: usize) {
+    let mut off = 0usize;
+    while bytes >= class_size(CLASS_MIN) {
+        let mut c = CLASS_MAX;
+        while c > CLASS_MIN && class_size(c) > bytes { c -= 1; }
+        let sz = class_size(c);
+        let blk = unsafe { base.add(off) } as *mut HeapBlock;
+        unsafe {
+            (*blk).magic = HEAP_MAGIC;
+            (*blk).free = 1;
+            (*blk).size = sz - BLOCK_SZ;
+            heap_insert_block(blk);
+            class_push(c, blk);
+        }
+        off += sz;
+        bytes -= sz;
+    }
+}
+
 unsafe fn heap_grow(min_size: usize) {
-    let mut pages = (min_size + BLOCK_SZ + PAGE_SIZE - 1) / PAGE_SIZE;
+    let need = min_size + BLOCK_SZ;
+    if need > class_size(CLASS_MAX) { return; }
+    let mut pages = (need + PAGE_SIZE - 1) / PAGE_SIZE;
     if pages < 4 { pages = 4; }
-    // Primeiro: run contíguo único via PMM (kmalloc de MBs não depende de sorte).
+    // arredonda paginas para pow2 para o run contiguo virar UM bloco de classe
+    let mut p2 = 1usize;
+    while p2 < pages { p2 <<= 1; }
+    if p2 > class_size(CLASS_MAX) / PAGE_SIZE { return; }
+    pages = p2;
     let contig = pmm::alloc_pages_rust(pages as u32);
     if !contig.is_null() {
-        let blk = contig as *mut HeapBlock;
-        (*blk).magic = HEAP_MAGIC;
-        (*blk).free = 1;
-        (*blk).size = pages * PAGE_SIZE - BLOCK_SZ;
-        heap_insert_block(blk);
+        insert_region(contig, pages * PAGE_SIZE);
         heap_coalesce_all();
         return;
     }
@@ -268,25 +355,16 @@ unsafe fn heap_grow(min_size: usize) {
         if next == base.add(got * PAGE_SIZE) {
             got += 1;
         } else {
-            let blk = base as *mut HeapBlock;
-            (*blk).magic = HEAP_MAGIC;
-            (*blk).free = 1;
-            (*blk).size = got * PAGE_SIZE - BLOCK_SZ;
-            heap_insert_block(blk);
+            insert_region(base, got * PAGE_SIZE);
             base = next;
             got = 1;
         }
     }
-    let blk = base as *mut HeapBlock;
-    (*blk).magic = HEAP_MAGIC;
-    (*blk).free = 1;
-    (*blk).size = got * PAGE_SIZE - BLOCK_SZ;
-    heap_insert_block(blk);
+    insert_region(base, got * PAGE_SIZE);
     heap_coalesce_all();
 }
 
 fn u64_to_dec(mut v: u64, buf: &mut [u8; 20]) -> usize {
-    if v == 0 { buf[0]=b'0'; return 1; }
     let mut tmp=[0u8;20]; let mut n=0usize;
     while v>0 { tmp[n]=(b'0'+(v%10) as u8); n+=1; v/=10; }
     for i in 0..n { buf[i]=tmp[n-1-i]; }
@@ -317,7 +395,11 @@ pub extern "C" fn heap_log_stats() {
 
 #[no_mangle]
 pub extern "C" fn heap_init() {
-    unsafe { HEAP_HEAD = core::ptr::null_mut(); }
+    unsafe {
+        HEAP_HEAD = core::ptr::null_mut();
+        let mut i = 0usize;
+        while i < NCLASSES { CLASS_FREE[i] = core::ptr::null_mut(); i += 1; }
+    }
     spinlock::spinlock_init(core::ptr::addr_of_mut!(HEAP_LOCK));
     spinlock::spinlock_init(core::ptr::addr_of_mut!(SLAB_LOCK));
     let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(HEAP_LOCK));
@@ -327,73 +409,66 @@ pub extern "C" fn heap_init() {
     heap_log_stats();
 }
 
+unsafe fn heap_alloc_from_class(need_class: usize, size: usize) -> *mut u8 {
+    unsafe {
+        let mut c = need_class;
+        while c <= CLASS_MAX {
+            let mut b = class_pop(c);
+            while !b.is_null() && (*b).magic != HEAP_MAGIC {
+                let n = diag_log_gate(&HEAP_CORRUPT_SEEN, CORRUPT_LOG_EVERY);
+                if n != 0 { heap_corrupt_log(b"kmalloc\0", b, n); }
+                b = class_pop(c);
+            }
+            if !b.is_null() {
+                // split ate a classe needed, devolvendo metades a classe menor
+                let mut cur_c = c;
+                while cur_c > need_class {
+                    cur_c -= 1;
+                    let half = class_size(cur_c);
+                    let split = (b as *mut u8).add(half) as *mut HeapBlock;
+                    (*split).magic = HEAP_MAGIC;
+                    (*split).free = 1;
+                    (*split).size = class_payload(cur_c);
+                    heap_insert_block(split);
+                    class_push(cur_c, split);
+                    (*b).size = class_payload(cur_c);
+                }
+                (*b).free = 0;
+                let _ = size;
+                return (b as *mut u8).add(BLOCK_SZ);
+            }
+            c += 1;
+        }
+        core::ptr::null_mut()
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn kmalloc(size_in: usize) -> *mut u8 {
     if size_in == 0 { return core::ptr::null_mut(); }
     let size = (size_in + 7) & !7usize;
-    // tenta slab para alocacoes pequenas (menos fragmentacao/mais rapido)
     if size <= 1024 {
         let p = unsafe { slab_alloc(size) };
         if !p.is_null() { return p; }
-        // fallback para heap
     }
+    let need = size.saturating_add(BLOCK_SZ);
+    let need_class = match class_of_total(need) { Some(c) => c, None => return core::ptr::null_mut() };
     let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(HEAP_LOCK));
     unsafe {
-        let mut best: *mut HeapBlock = core::ptr::null_mut();
-        let mut cur = HEAP_HEAD;
-        while !cur.is_null() {
-            if (*cur).magic != HEAP_MAGIC {
-                spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(HEAP_LOCK), f);
-                // DIAG-HEAP: pa/magic/dump+classe do bloco na própria linha,
-                // com throttle (1ª sempre, depois 1 a cada 100; `n` = total).
-                let n = diag_log_gate(&HEAP_CORRUPT_SEEN, CORRUPT_LOG_EVERY);
-                if n != 0 {
-                    heap_corrupt_log(b"kmalloc\0", cur, n);
-                }
-                return core::ptr::null_mut();
-            }
-            if (*cur).free != 0 && (*cur).size >= size {
-                if best.is_null() || (*cur).size < (*best).size {
-                    best = cur;
-                    if (*cur).size == size { break; }
-                }
-            }
-            cur = (*cur).next;
-        }
-        if best.is_null() {
+        let mut p = heap_alloc_from_class(need_class, size);
+        if p.is_null() {
             heap_grow(size);
-            cur = HEAP_HEAD;
-            while !cur.is_null() {
-                if (*cur).free != 0 && (*cur).size >= size {
-                    if best.is_null() || (*cur).size < (*best).size { best = cur; }
-                }
-                cur = (*cur).next;
-            }
+            p = heap_alloc_from_class(need_class, size);
         }
-        if !best.is_null() {
-            if (*best).size >= size + BLOCK_SZ + 16 {
-                let split = (best as *mut u8).add(BLOCK_SZ + size) as *mut HeapBlock;
-                (*split).magic = HEAP_MAGIC;
-                (*split).free = 1;
-                (*split).size = (*best).size - size - BLOCK_SZ;
-                (*split).next = (*best).next;
-                (*best).next = split;
-                (*best).size = size;
-            }
-            (*best).free = 0;
-            spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(HEAP_LOCK), f);
-            return (best as *mut u8).add(BLOCK_SZ);
-        }
+        spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(HEAP_LOCK), f);
+        p
     }
-    spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(HEAP_LOCK), f);
-    core::ptr::null_mut()
 }
 
 #[no_mangle]
 pub extern "C" fn kfree(ptr: *mut u8) {
     if ptr.is_null() { return; }
     unsafe {
-        // slab allocation?
         let sh = ptr.sub(SLAB_HDR_SZ) as *mut SlabHdr;
         if (*sh).magic == SLAB_MAGIC {
             slab_free_ptr(ptr);
@@ -402,7 +477,6 @@ pub extern "C" fn kfree(ptr: *mut u8) {
     }
     let blk = unsafe { (ptr.sub(BLOCK_SZ)) as *mut HeapBlock };
     if unsafe { (*blk).magic } != HEAP_MAGIC {
-        // DIAG-HEAP: mesmo gate de corrupção do kmalloc/coalesce.
         let n = diag_log_gate(&HEAP_CORRUPT_SEEN, CORRUPT_LOG_EVERY);
         if n != 0 {
             serial::swrite(b"[KLOG] HEAP BAD MAGIC kfree pa=\0".as_ptr());
@@ -417,7 +491,6 @@ pub extern "C" fn kfree(ptr: *mut u8) {
     unsafe {
         if (*blk).free != 0 {
             spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(HEAP_LOCK), f);
-            // DIAG-HEAP: double-free no heap; PA do bloco na linha.
             let n = diag_log_gate(&HEAP_DFREE_SEEN, CORRUPT_LOG_EVERY);
             if n != 0 {
                 serial::swrite(b"[KLOG] HEAP DOUBLE FREE pa=\0".as_ptr());
@@ -429,7 +502,35 @@ pub extern "C" fn kfree(ptr: *mut u8) {
             return;
         }
         (*blk).free = 1;
-        heap_coalesce_all();
+        // Coalesce real com o proximo fisico adjacente apenas se mesmo
+        // tamanho/classe, livre, e removivel da lista da classe com seguranca.
+        let cur = blk;
+        loop {
+            let total = BLOCK_SZ + (*cur).size;
+            let c = match class_of_total(total) { Some(v) => v, None => break };
+            if c >= CLASS_MAX { break; }
+            let nxt = (*cur).next;
+            if nxt.is_null() || nxt as *mut u8 != (cur as *mut u8).add(total) {
+                break;
+            }
+            if (*nxt).magic != HEAP_MAGIC {
+                let n = diag_log_gate(&HEAP_CORRUPT_SEEN, CORRUPT_LOG_EVERY);
+                if n != 0 { heap_corrupt_log(b"coalesce\0", nxt, n); }
+                break;
+            }
+            if (*nxt).free == 0 || BLOCK_SZ + (*nxt).size != total {
+                break;
+            }
+            if !class_remove(c, nxt) {
+                break;
+            }
+            (*cur).size = class_size(c + 1) - BLOCK_SZ;
+            (*cur).next = (*nxt).next;
+        }
+        let total = BLOCK_SZ + (*cur).size;
+        if let Some(c) = class_of_total(total) {
+            class_push(c, cur);
+        }
     }
     spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(HEAP_LOCK), f);
 }
