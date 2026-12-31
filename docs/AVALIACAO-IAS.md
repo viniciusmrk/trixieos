@@ -252,6 +252,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fix PMM double-free não coalesce | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Em free parcial/total o código agora libera só as páginas ainda USED bit a bit (bitmap), sem coalescer bloco duplicado nem double-add no contador; caminho normal e log/gate intactos, sem early-return (lock sempre liberado no fim). Elimina o vetor concreto de entrega dupla de página; origem do freeze segue não reproduzida. Sem erros. |
 
+| Mapeamento fase 1 TF-JS (limites+floats) | general (Nvidia / qwen4-35b-a3b) | 10 | 8 | 10 | 10 | **9,5** | Respondeu à cobrança dos 5 min com parcial honesta 100% mapeada e linhas conferidas: MAX_SRC 64KiB com truncamento em run():258 (Js já Boxado no heap — crescer não toca BSS), host pula externo >64KiB mas inline só trunca no engine; floats inexistentes de fato (decimal truncado no lexer :1385, expoente não consumido, JSON trunca). Plano próprio next: Vec em src + teto 1MiB e variante NumF(f64) com formatter round-trip sem libm. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -287,7 +289,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Google / gemini-3.8-flash | 0 (timeout ×2) | — | Desclassificado: sonda NetInfo sem resposta após cobrança + ultimato; sessão finalizada pelo gerente às 20:18. |
 | general | Nvidia / z-ai-glm-5.3-flash | 0 (timeout ×2) | — | Desclassificado: fix do terminal sem resposta após cobrança + ultimato; sessão finalizada às 20:18, ticket reatribuído ao DeepSeek. |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
-| general | Nvidia / qwen4-35b-a3b | 3 | 9,5 | Média (amostra 3) |
+| general | Nvidia / qwen4-35b-a3b | 4 | 9,5 | Média (amostra 4) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
