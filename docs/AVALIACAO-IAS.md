@@ -256,6 +256,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Fix serial intercalado (atomicidade de escrita) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Achou o vazamento real: swrite/syscall1 já eram atômicos sob SERIAL_LOCK, mas write_raw_cstr (sched) e write_nolock_cstr (exceções) escreviam sem lock; agora dono-por-CPU com bypass p/ exceção (sem deadlock) e try-acquire nos caminhos nolock. Atomicidade por chamada, não por linha lógica composta — declarado. Sem erros. |
 
+| Visual: título da página (1ª implementação) | general (Nvidia / nemotron-3-ultra-550b) | 8 | 9 | 9 | 10 | **9,0** | Mapeou que título na tab strip (extract_title+navigate) e scrollbar proporcional já existiam; adicionou safety net pós-relayout de 3 linhas (cobre meta refresh) e provou que não há syscall runtime de título (tab strip custom substitui a title bar). A melhoria visual concreta (placeholder de imagem quebrada) foi delegada na sequência. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -272,6 +274,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 6 | 9,2 | Média (amostra 6) — TF-JS ativa; grátis na prática |
+| general | Nvidia / nemotron-3-ultra-550b | 1 | 9,0 | Baixa (amostra 1) — 1ª implementação; grátis na prática |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemini-flash-lite-latest | 4 | 9,2 | Média (amostra 4) — TF-JS ativa; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
