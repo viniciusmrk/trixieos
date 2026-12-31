@@ -358,6 +358,21 @@ Regras: um dono por arquivo; entrega conferida (diff+build+testes) antes de
 integrar; ao entregar, o agente recebe a próxima fase (força-tarefa contínua);
 regra dos 5 minutos vale para toda cobrança do gerente.
 
+## Força-tarefa HTML/CSS (ativa)
+
+Objetivo do usuário: melhorar continuamente o motor HTML/CSS do Web
+(`user/rust/web/src/main.rs`) — parser, cascata CSS, layout por linhas e
+registro DOM, rumo a páginas modernas legíveis (login do Google incluso).
+
+- **Implementação (dono do main.rs):** Nemotron-Ultra/Nvidia (general).
+  Primeira fatia: MAX_DOM_EL 64→256 medido (tamanho real do DomEl via
+  compilador, teto de BSS novo ~64KiB, auditoria de usos que assumem 64).
+- **Auditoria/backlog:** Flash-Lite-Latest/Google (explore) — inventário
+  tags/propriedades × faltas, backlog P0–P2 com esforço/risco/teste.
+
+Mesmas regras da TF-JS: um dono por arquivo (js.rs é da Qwen), entrega
+conferida antes de integrar, fila contínua por fatias, regra dos 5 min.
+
 ## Guia de delegação (derivado das notas)
 
 - **Preferência de servidor (decisão do usuário):** primeiro **Nvidia
