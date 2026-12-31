@@ -331,6 +331,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | K2c freelists ascendentes (FT-K) | general (OpenCode Go / deepseek-v4.1-flash) | 9 | 10 | 9 | 10 | **9,5** | Causa isolada nos boots comparativos do gerente (listas LIFO do topo da RAM vs scan baixo; dma_bounce alto quebrava o mount) e corrigida por desenho: listas ordenadas por endereço com cauda por ordem e buddy_alloc escolhendo o menor head entre TODAS as ordens >= pedida (split a partir do bloco baixo) — reproduz a localidade do scan; DIAG-K2C removido por completo. Boot é o juiz. |
 
+| Flexbox fatia 1 (TF-HTML) | general (OpenCode / crux-alpha-free) | 9 | 10 | 9 | 10 | **9,5** | display:flex/row com filhos sem newline entre si, fronteiras registradas por item na linha e justify (start/center/end/space-between) por inserção de espaços no flush de trás p/ frente com cap do buffer; aninhamento com restauração do ancestral, item partido entre linhas com split de fronteira, SEGS deslocados (link em item justificado acerta o clique); WIP quebrado da agente anterior limpo sem deixar rastro. Limitações declaradas (sem wrap-entre-itens/gap/order/align-items, whitespace soma 1 ao gap). Build reverificado pelo gerente. Sem erros persistentes. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -339,6 +341,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | OpenCode Go / beam-contributor | 2 | 10,0 | Média (amostra 2) — fixes pontuais; gratuito segundo o usuário |
 | explore | OpenCode Go / iceman-contributor-free | 3 | 9,7 | Média (amostra 3) — gratuito segundo o usuário; pool preferencial |
 | explore | OpenCode / crux-alpha-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; free no provider, respondeu sem erro |
+| general | OpenCode / crux-alpha-free | 1 | 9,5 | Baixa (amostra 1) — 1ª implementação (flex); free no provider |
 | explore | OpenCode Go / muse-ember-1.1 | 4 | 9,9 | Média (amostra 4) |
 | general | OpenCode Go / muse-ember-1.1 | 6 | 9,7 | Média (amostra 6) |
 | general | OpenCode Go / GLM-5.3-flash | 15 | 9,7 | Média (amostra 15) |
