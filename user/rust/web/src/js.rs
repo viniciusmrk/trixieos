@@ -3,6 +3,11 @@
 //! Suporta: literais number/string/bool/null/undefined, var/let/const,
 //! if/else (com else-if), while, for, for-of, break/continue, return,
 //! ternario cond ? a : b (aninhado), throw/try-catch-finally,
+//! arrow functions ([async] x=>expr, (a,b)=>{...}; async ignorado, sem
+//! this lexico; corpo de expressao com retorno implicito), nullish ??,
+//! optional chaining ?. (?.prop / ?.[] / ?.(); base null/undef curto-
+//! circuita a cadeia sem executar; escrita o?.x=1 segue o descarte
+//! silencioso de membro),
 //! funcoes com parametros + funcoes como valor (callback),
 //! recursao limitada, operadores
 //! + - * / % ! && || == != === !== < > <= >= ++ -- += -=,
@@ -115,8 +120,11 @@ const MAX_TIMERS: usize = 64;
 const MAX_TIMER_ARGS: usize = 4;
 const MAX_EVENTS: usize = 64;
 const MAX_COOKIE: usize = 256;
-// DOM minimo real (T2): snapshot do registro do host
-const MAX_DOM: usize = 64;
+// DOM minimo real (T2): snapshot do registro do host. 64->256 (fase 2 da
+// forca-tarefa): o host ja' sustenta 256 elementos desde a TF-HTML e o Js
+// e' Box no heap do processo (nada em BSS); custo medido em
+// size_of::<Js>() (ver relatorio da fase).
+const MAX_DOM: usize = 256;
 pub const DIRTY_VALUE: u8 = 1;   // script escreveu el.value
 pub const DIRTY_TEXT: u8 = 2;    // script escreveu textContent/innerText
 pub const DIRTY_DISPLAY: u8 = 4; // script escreveu style.display
@@ -202,8 +210,8 @@ pub struct Var { name:[u8;32], name_len:u8, val:Val, used:bool }
 const VAR0: Var = Var{name:[0;32],name_len:0,val:Val::Undef,used:false};
 
 #[derive(Clone, Copy)]
-pub struct FuncDef { name:[u8;32], name_len:u8, body_start:usize, body_end:usize, params:[ [u8;24];4], param_lens:[u8;4], param_n:u8, used:bool }
-const FN0: FuncDef = FuncDef{name:[0;32],name_len:0,body_start:0,body_end:0,params:[[0;24];4],param_lens:[0;4],param_n:0,used:false};
+pub struct FuncDef { name:[u8;32], name_len:u8, body_start:usize, body_end:usize, params:[ [u8;24];4], param_lens:[u8;4], param_n:u8, used:bool, expr_body:bool }
+const FN0: FuncDef = FuncDef{name:[0;32],name_len:0,body_start:0,body_end:0,params:[[0;24];4],param_lens:[0;4],param_n:0,used:false,expr_body:false};
 
 #[derive(Clone, Copy)]
 pub struct Kv { pub k:[u8;32], pub kl:u8, pub v:[u8;128], pub vl:u8, pub used:bool }
@@ -719,6 +727,9 @@ impl Js {
 
     fn assign(&mut self)->Val {
         self.skip_ws();
+        // Arrow function (P0, ANTES do lvalue): [async] ident => corpo |
+        // [async] (params) => corpo. Ver try_arrow (falha = pos restaurada).
+        if let Some(v)=self.try_arrow() { return v; }
         // ++x / --x
         if (self.peek()==b'+'&&self.peek_at(1)==b'+') || (self.peek()==b'-'&&self.peek_at(1)==b'-') {
             let inc = self.peek()==b'+';
@@ -781,13 +792,31 @@ impl Js {
         v
     }
 
-    fn or_(&mut self)->Val {
+    /// `??` nullish (P0): devolve o lado esquerdo se ele NAO for null/undef,
+    /// senao o direito; associativo a esquerda (null??1??2 -> 1).
+    /// Precedencia: mais fraca que || (or_ chama nullish_).
+    /// LIMITACAO declarada: JS proibe misturar ?? com &&/|| sem parenteses
+    /// (SyntaxError); nesta fase a mistura e' aceita sem erro. `??=` nao e'
+    /// suportado (consumir `??` e deixar `=` solto desincroniza; raro).
+    fn nullish_(&mut self)->Val {
         let mut v=self.ternary_();
+        loop {
+            self.skip_ws();
+            if self.peek()==b'?' && self.peek_at(1)==b'?' {
+                self.pos+=2;
+                let r=self.ternary_();
+                v = match v { Val::Null|Val::Undef => r, _ => v };
+            } else { break; }
+        }
+        v
+    }
+    fn or_(&mut self)->Val {
+        let mut v=self.nullish_();
         loop {
             self.skip_ws();
             if self.peek()==b'|' && self.peek_at(1)==b'|' {
                 self.pos+=2;
-                let r=self.ternary_();
+                let r=self.nullish_();
                 v=Val::Bool(v.truthy()||r.truthy());
             } else { break; }
         }
@@ -976,67 +1005,94 @@ impl Js {
         self.postfix()
     }
 
+    /// Logica de membro DEPOIS de um ponto (ja consumido o '.' ou o "?."
+    /// de optional chaining com base viva): length / chamada de metodo /
+    /// leitura-escrita de propriedade (DOM real T2 tem prioridade) /
+    /// membro desconhecido (Undef, consumido -- ex.: el.style.display).
+    /// Extraido do postfix na fase 2 (P0) p/ ser compartilhado pelo `?.`.
+    fn member_after_dot(&mut self, v:Val)->Val {
+        let (m,ml)=self.ident();
+        // propriedades conhecidas
+        if ml==6 && &m[..6]==b"length" {
+            return match v { Val::Str(_,l)=>Val::Num(l as i32), Val::Arr(ai)=>Val::Num(self.arrs[ai as usize].len as i32), _=>Val::Num(0) };
+        }
+        // metodo?
+        self.skip_ws();
+        if self.peek()==b'(' {
+            self.pos+=1;
+            let mut args=[Val::Undef;4]; let mut an=0usize;
+            loop {
+                self.skip_ws();
+                if self.peek()==b')' { self.pos+=1; break; }
+                if self.pos>=self.src_len { break; }
+                let a=self.assign();
+                if an<4 { args[an]=a; an+=1; }
+                self.skip_ws();
+                if self.peek()==b',' { self.pos+=1; continue; }
+                if self.peek()==b')' { self.pos+=1; break; }
+                break;
+            }
+            return self.call_method(v,&m[..ml],&args[..an]);
+        }
+        // objeto: leitura/escrita de propriedade
+        if let Val::Obj(oi)=v {
+            self.skip_ws();
+            if self.peek()==b'=' && self.peek_at(1)!=b'=' {
+                self.pos+=1;
+                let nv=self.assign();
+                // DOM real (T2): value/textContent/innerText/display
+                // vao para o registro (host aplica); handler on* idem;
+                // demais: propriedade comum do objeto.
+                if !self.dom_prop_set(oi, &m[..ml], nv) && !self.dom_style_set(oi, &m[..ml], nv) {
+                    self.obj_set(oi, &m[..ml], nv);
+                    // el.onclick/onload/oninput = fn: registra handler
+                    self.maybe_register_on_handler(oi, &m[..ml], nv);
+                }
+                return nv;
+            } else {
+                // leitura: registro DOM tem prioridade (value/text/id/
+                // style.display reais); sem match, propriedade comum
+                let d=self.dom_prop_get(oi,&m[..ml]);
+                let ds=self.dom_style_get(oi,&m[..ml]);
+                return if !matches!(d, Val::Undef) { d }
+                    else if !matches!(ds, Val::Undef) { ds }
+                    else { self.obj_get(oi, &m[..ml]) };
+            }
+        }
+        // membro desconhecido: consome e devolve Undef
+        Val::Undef
+    }
+
     /// primary + cadeia de membros/chamadas.
     fn postfix(&mut self)->Val {
         let mut v=self.primary();
         loop {
             self.skip_ws();
+            // Optional chaining `?.` (P0): ?.prop / ?.[] / ?.(). Base
+            // null/undef -> curto-circuito: consome a cadeia inteira sem
+            // executar (skip_chain_tail) e devolve Undef. Base viva: consome
+            // o '?' e o fluxo '.'/'[' abaixo segue normal. Escritas
+            // `o?.x = 1` em base nula caem no descarte silencioso de membro
+            // de assign() (declarado).
+            if self.peek()==b'?' && self.peek_at(1)==b'.' {
+                if matches!(v, Val::Null|Val::Undef) {
+                    self.pos+=2;
+                    self.skip_chain_tail();
+                    v=Val::Undef;
+                    continue;
+                }
+                // base viva: consome "?." INTEIRO; ?.[] / ?.() caem nos
+                // ramos de indexacao/chamada abaixo (v intacto); ?.nome
+                // reusa a logica de membro do ramo '.' (ja' sem o ponto).
+                self.pos+=2;
+                if self.peek()!=b'[' && self.peek()!=b'(' {
+                    v=self.member_after_dot(v);
+                    continue;
+                }
+            }
             if self.peek()==b'.' {
                 self.pos+=1;
-                let (m,ml)=self.ident();
-                // propriedades conhecidas
-                if ml==6 && &m[..6]==b"length" {
-                    v = match v { Val::Str(_,l)=>Val::Num(l as i32), Val::Arr(ai)=>Val::Num(self.arrs[ai as usize].len as i32), _=>Val::Num(0) };
-                    continue;
-                }
-                // metodo?
-                self.skip_ws();
-                if self.peek()==b'(' {
-                    self.pos+=1;
-                    let mut args=[Val::Undef;4]; let mut an=0usize;
-                    loop {
-                        self.skip_ws();
-                        if self.peek()==b')' { self.pos+=1; break; }
-                        if self.pos>=self.src_len { break; }
-                        let a=self.assign();
-                        if an<4 { args[an]=a; an+=1; }
-                        self.skip_ws();
-                        if self.peek()==b',' { self.pos+=1; continue; }
-                        if self.peek()==b')' { self.pos+=1; break; }
-                        break;
-                    }
-                    v=self.call_method(v,&m[..ml],&args[..an]);
-                    continue;
-                }
-                // objeto: leitura/escrita de propriedade
-                if let Val::Obj(oi)=v {
-                    self.skip_ws();
-                    if self.peek()==b'=' && self.peek_at(1)!=b'=' {
-                        self.pos+=1;
-                        let nv=self.assign();
-                        // DOM real (T2): value/textContent/innerText/display
-                        // vao para o registro (host aplica); handler on* idem;
-                        // demais: propriedade comum do objeto.
-                        if !self.dom_prop_set(oi, &m[..ml], nv) && !self.dom_style_set(oi, &m[..ml], nv) {
-                            self.obj_set(oi, &m[..ml], nv);
-                            // el.onclick/onload/oninput = fn: registra handler
-                            self.maybe_register_on_handler(oi, &m[..ml], nv);
-                        }
-                        v=nv;
-                    } else {
-                        // leitura: registro DOM tem prioridade (value/text/id/
-                        // style.display reais); sem match, propriedade comum
-                        let d=self.dom_prop_get(oi,&m[..ml]);
-                        let ds=self.dom_style_get(oi,&m[..ml]);
-                        v = if !matches!(d, Val::Undef) { d }
-                            else if !matches!(ds, Val::Undef) { ds }
-                            else { self.obj_get(oi, &m[..ml]) };
-                    }
-                    continue;
-                }
-                // membro desconhecido: consome e segue (ex.: el.style.display)
-                // atribuicao a membro e feita em assign()
-                v=Val::Undef;
+                v=self.member_after_dot(v);
                 continue;
             }
             if self.peek()==b'[' {
@@ -2147,9 +2203,16 @@ impl Js {
         self.ret_set=false; self.ret_val=Val::Undef; self.brk=false; self.cont=false;
         self.call_depth+=1;
         self.pos=body_start;
-        self.exec_block();
+        // Arrow com corpo de expressao (expr_body, P0): retorno IMPLICITO
+        // do valor da expressao (sem return explicito). Demais corpos
+        // (function/block): exec_block + return explicito.
+        let rv = if self.funcs[fi].expr_body {
+            self.expr()
+        } else {
+            self.exec_block();
+            if self.ret_set { self.ret_val } else { Val::Undef }
+        };
         self.call_depth-=1;
-        let rv = if self.ret_set { self.ret_val } else { Val::Undef };
         // restaura
         for i in 0..pn {
             let pl=self.funcs[fi].param_lens[i] as usize;
@@ -2215,6 +2278,141 @@ impl Js {
         }
         None
     }
+    /// Tenta parsear uma arrow function a partir de self.pos; Some(Func) se
+    /// casar, None restaurando a posicao (nao consome nada se falhar).
+    /// Formas: [async] ident => corpo  |  [async] ( params ) => corpo.
+    /// - async e' tolerado e IGNORADO (function comum); o engine nao tem
+    ///   this, logo nao ha this lexico.
+    /// - Corpo { ... }: stmts normais (find_block_end + def_anon).
+    /// - Corpo de expressao: retorno implicito via FuncDef.expr_body; o fim
+    ///   e' achado por scan_expr_end (stop em , ; ) ] } de nivel 0).
+    /// - Params via def_anon/parse_func_params (backward scan do '(' a
+    ///   partir do corpo); na forma `ident =>` (sem lista de params) o
+    ///   param e' zerado depois (o backward scan pegaria o proprio ident).
+    /// LIMITACOES: "async" sem espaco/parentes depois nao e' tratado como
+    /// prefixo (`async=>x` desincroniza; raro em pagina).
+    fn try_arrow(&mut self)->Option<Val>{
+        let save=self.pos;
+        // [async] opcional (exige espaco ou '(' depois: "async (" / "async x")
+        if self.peek()==b'a' && self.peek_at(1)==b's' && self.peek_at(2)==b'y' && self.peek_at(3)==b'n' && self.peek_at(4)==b'c' {
+            let nx=self.peek_at(5);
+            if nx==b' '||nx==b'\t'||nx==b'\n'||nx==b'\r'||nx==b'(' {
+                self.pos+=5;
+                self.skip_ws();
+            }
+        }
+        let paren_form;
+        let mut arrow_param:[u8;24]=[0;24];
+        let mut arrow_plen:u8=0;
+        if self.peek()==b'(' {
+            paren_form=true;
+            self.pos+=1;
+            while self.pos<self.src_len && self.src[self.pos]!=b')' { self.pos+=1; }
+            if self.pos>=self.src_len { self.pos=save; return None; }
+            self.pos+=1;
+        } else if self.peek().is_ascii_alphabetic()||self.peek()==b'_'||self.peek()==b'$' {
+            paren_form=false;
+            let (name,n)=self.ident();
+            let c=n.min(24);
+            arrow_param[..c].copy_from_slice(&name[..c]);
+            arrow_plen=c as u8;
+        } else { self.pos=save; return None; }
+        self.skip_ws();
+        if self.pos+1>=self.src_len || self.src[self.pos]!=b'=' || self.src[self.pos+1]!=b'>' {
+            self.pos=save; return None;
+        }
+        self.pos+=2;
+        self.skip_ws();
+        if self.pos>=self.src_len { self.pos=save; return None; }
+        let mut params=[[0u8;24];4]; let mut pls=[0u8;4]; let mut pn=0u8;
+        let (bs,be,expr_body);
+        if self.peek()==b'{' {
+            bs=self.pos;
+            be=self.find_block_end(bs);
+            expr_body=false;
+        } else {
+            bs=self.pos;
+            be=self.scan_expr_end(bs);
+            if be<=bs { self.pos=save; return None; }
+            expr_body=true;
+        }
+        match self.def_anon(bs,be,&mut params,&mut pls,&mut pn) {
+            Some(i)=>{
+                self.funcs[i as usize].expr_body=expr_body;
+                if !paren_form {
+                    // Forma `ident =>`: parse_func_params so' conhece a
+                    // lista entre parenteses (o backward scan do corpo pode
+                    // ate' pegar um '(' estranho do contexto); registra o
+                    // identificador antes do "=>" como unico param.
+                    let f=&mut self.funcs[i as usize];
+                    f.param_n=1;
+                    f.params[0]=arrow_param;
+                    f.param_lens[0]=arrow_plen;
+                }
+                self.pos=be;
+                Some(Val::Func(i))
+            }
+            None=>{ self.pos=save; None }
+        }
+    }
+
+    /// Fim de um corpo de expressao de arrow: avanca de bs com profundidade
+    /// de ()[]{} e strings, parando em ',' ';' ')' ']' '}' de nivel 0 (ou
+    /// src_len). So' varre o fonte, nao avalia.
+    fn scan_expr_end(&self, bs:usize)->usize{
+        let mut i=bs; let mut d=0i32;
+        while i<self.src_len {
+            let c=self.src[i];
+            if c==b'(' || c==b'[' || c==b'{' { d+=1; }
+            else if c==b')' || c==b']' || c==b'}' { if d==0 { return i; } d-=1; }
+            else if (c==b',' || c==b';') && d==0 { return i; }
+            else if c==b'"' || c==b'\'' {
+                let q=c; i+=1;
+                while i<self.src_len { if self.src[i]==b'\\' { i+=2; continue; } if self.src[i]==q { break; } i+=1; }
+            }
+            else if c==b'/' && i+1<self.src_len && self.src[i+1]==b'/' { while i<self.src_len && self.src[i]!=b'\n' { i+=1; } }
+            else if c==b'/' && i+1<self.src_len && self.src[i+1]==b'*' { i+=2; while i+1<self.src_len && !(self.src[i]==b'*'&&self.src[i+1]==b'/') { i+=1; } i=(i+2).min(self.src_len); }
+            i+=1;
+        }
+        i
+    }
+
+    /// Consome um grupo balanceado (abrir..fechar correspondente) pulando
+    /// strings com escape -- sem avaliar nada (curto-circuito de optional
+    /// chaining).
+    fn skip_balanced(&mut self, open:u8, close:u8){
+        let mut d=0i32;
+        while self.pos<self.src_len {
+            let c=self.src[self.pos];
+            if c==open { d+=1; self.pos+=1; }
+            else if c==close { d-=1; self.pos+=1; if d==0 { return; } }
+            else if c==b'"' || c==b'\'' {
+                let q=c; self.pos+=1;
+                while self.pos<self.src_len {
+                    let ch=self.src[self.pos]; self.pos+=1;
+                    if ch==b'\\' { self.pos+=1; continue; }
+                    if ch==q { break; }
+                }
+            }
+            else { self.pos+=1; }
+        }
+    }
+
+    /// Cauda de uma cadeia de optional chaining apos o curto-circuito de
+    /// base null/undef: consome [.|?.] (ident | [..] | (..)) repetidamente
+    /// SEM executar (JS nao avalia nada depois do ?. com base nula).
+    fn skip_chain_tail(&mut self){
+        loop {
+            self.skip_ws();
+            if self.peek()==b'?' && self.peek_at(1)==b'.' { self.pos+=2; }
+            else if self.peek()==b'.' { self.pos+=1; }
+            else if self.peek()!=b'[' && self.peek()!=b'(' { break; }
+            if self.peek()==b'[' { self.skip_balanced(b'[', b']'); }
+            else if self.peek()==b'(' { self.skip_balanced(b'(', b')'); }
+            else { let _=self.ident(); }
+        }
+    }
+
     /// Parametros: entre '(' antes do inicio do corpo e ')'
     fn parse_func_params(&mut self, start:usize, end:usize, params:&mut [[u8;24];4], param_lens:&mut [u8;4], param_n:&mut u8){
         *param_n=0;
