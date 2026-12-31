@@ -385,6 +385,15 @@ registro DOM, rumo a páginas modernas legíveis (login do Google incluso).
 Mesmas regras da TF-JS: um dono por arquivo (js.rs é da Qwen), entrega
 conferida antes de integrar, fila contínua por fatias, regra dos 5 min.
 
+## Memory manager do kernel (upgrade incremental aprovado)
+
+Decisão do usuário: NÃO trocar o gerenciador inteiro; evoluir em etapas
+validadas em boot: (1) PMM com free-lists por ordem sobre o bitmap
+(fonte da verdade), preservando API e o fix de double-free;
+(2) heap com segregação por classes de tamanho sobre o first-fit atual.
+Dono: DeepSeek (kernel). Nada de boot nesse subsistema sem QEMU do
+gerente entre as etapas.
+
 ## Guia de delegação (derivado das notas)
 
 - **Preferência de servidor (decisão do usuário):** primeiro **Nvidia
