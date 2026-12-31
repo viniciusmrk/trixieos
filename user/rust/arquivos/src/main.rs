@@ -555,7 +555,7 @@ fn mkdir_p(path: &[u8]) {
 /// `prefix` e' o caminho ja' montado (com '/' final).
 fn collect_entries(dir: &[u8], prefix: &mut Vec<u8>, depth: u32, out: &mut Vec<(Vec<u8>, Vec<u8>)>) -> bool {
     if depth > 8 || out.len() > 1024 { return false; }
-    let mut nodes: [VfsNode; 96] = [VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 }; 96];
+    let mut nodes = vec![VfsNode { name: [0; 64], inode: 0, ty: 0, size: 0 }; 96];
     let n = unsafe { sys_vfs_list(dir, &mut nodes, 96) };
     if n < 0 { return false; }
     let mut i = 0i32;
