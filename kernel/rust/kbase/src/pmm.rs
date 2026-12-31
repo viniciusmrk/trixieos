@@ -58,7 +58,12 @@ fn pmm_hex(v: u64) {
 
 // ---- Buddy coalescing (bitmap-backed, seguro com API atual) ----
 const MAX_ORDER: usize = 11; // ate 1024 paginas (4MB)
+const FREE_NONE: u64 = u64::MAX;
 static mut BUDDY_READY: bool = false;
+/// Cabecas das free-lists por ordem (indice de pagina fisica; 11*8=88B BSS).
+/// O proximo no da lista e' gravado no offset 0 da propria pagina livre;
+/// o bitmap continua sendo a fonte da verdade (listas sao derivadas dele).
+static mut FREE_HEAD: [u64; MAX_ORDER] = [FREE_NONE; MAX_ORDER];
 
 fn ceil_order(pages: u64) -> usize {
     let mut o = 0usize;
@@ -108,28 +113,133 @@ unsafe fn mark_run_used(start: u64, count: u64) {
     }
 }
 
+unsafe fn list_push(order: usize, idx: u64) {
+    if order >= MAX_ORDER || idx >= TOTAL_PAGES {
+        return;
+    }
+    let node = (idx * PAGE_SIZE) as *mut u64;
+    node.write(FREE_HEAD[order]);
+    FREE_HEAD[order] = idx;
+}
+
+unsafe fn list_pop(order: usize) -> u64 {
+    if order >= MAX_ORDER {
+        return FREE_NONE;
+    }
+    let head = FREE_HEAD[order];
+    if head == FREE_NONE {
+        return FREE_NONE;
+    }
+    if head >= TOTAL_PAGES {
+        FREE_HEAD[order] = FREE_NONE;
+        return FREE_NONE;
+    }
+    let next = ((head * PAGE_SIZE) as *const u64).read();
+    FREE_HEAD[order] = if next == FREE_NONE || next < TOTAL_PAGES { next } else { FREE_NONE };
+    head
+}
+
+unsafe fn list_remove(order: usize, target: u64) -> bool {
+    if order >= MAX_ORDER {
+        return false;
+    }
+    let mut prev = FREE_NONE;
+    let mut cur = FREE_HEAD[order];
+    let mut guard = 0u64;
+    while cur != FREE_NONE && guard < TOTAL_PAGES {
+        if cur >= TOTAL_PAGES {
+            return false;
+        }
+        let curp = (cur * PAGE_SIZE) as *mut u64;
+        let next = curp.read();
+        if cur == target {
+            if prev == FREE_NONE {
+                FREE_HEAD[order] = next;
+            } else {
+                ((prev * PAGE_SIZE) as *mut u64).write(next);
+            }
+            return true;
+        }
+        prev = cur;
+        cur = next;
+        guard += 1;
+    }
+    false
+}
+
+/// Reconstroi as listas a partir do bitmap (fonte da verdade): decompoe
+/// cada regiao livre em blocos pow2 alinhados maximos, sem sobreposicao.
+unsafe fn rebuild_free_lists() {
+    let mut o = 0usize;
+    while o < MAX_ORDER {
+        FREE_HEAD[o] = FREE_NONE;
+        o += 1;
+    }
+    if BITMAP.is_null() || TOTAL_PAGES == 0 {
+        return;
+    }
+    let mut idx = 0u64;
+    while idx < TOTAL_PAGES {
+        if bit_test(idx) {
+            idx += 1;
+            continue;
+        }
+        let mut best = 0usize;
+        let mut oo = MAX_ORDER;
+        while oo > 0 {
+            oo -= 1;
+            let sz = order_size(oo);
+            if (idx & (sz - 1)) == 0 && idx + sz <= TOTAL_PAGES && run_is_free(idx, sz) {
+                best = oo;
+                break;
+            }
+        }
+        list_push(best, idx);
+        idx += order_size(best);
+    }
+}
+
 /// Libera run e tenta coalescer com buddy (ordens power-of-two).
-unsafe fn buddy_free_coalesce(mut idx: u64, mut count: u64) {
-    // libera o range real
+unsafe fn buddy_free_coalesce(idx: u64, count: u64) {
+    // libera o range real no bitmap
     mark_run_free(idx, count);
     if !BUDDY_READY { return; }
-    // normaliza para ordem buddy (apenas quando pow2 e alinhado)
-    if !is_pow2(count) { return; }
+    // A listas representam blocos pow2 alinhados. Se o free nao for um
+    // desses (count nao-pow2, desalinhado ou ordem > MAX_ORDER), nao
+    // inventa entrada: reconstroi a decomposicao canonica do bitmap.
+    if !is_pow2(count) {
+        rebuild_free_lists();
+        return;
+    }
     let mut order = ceil_order(count);
-    if order >= MAX_ORDER { return; }
-    // sobe coalescendo buddies livres
+    if order >= MAX_ORDER || (idx & (count - 1)) != 0 {
+        rebuild_free_lists();
+        return;
+    }
+    let mut start = idx;
+    // Coalesce real: sobe enquanto o buddy esta livre no bitmap E na lista
+    // da mesma ordem; remove o buddy da lista e insere o bloco unido no fim.
     while order + 1 < MAX_ORDER {
         let sz = order_size(order);
-        if (idx % sz) != 0 { break; }
-        let buddy = idx ^ sz;
-        if buddy + sz > TOTAL_PAGES { break; }
-        if !run_is_free(buddy, sz) { break; }
-        // buddy já está livre no bitmap; apenas merge lógico (mantemos bitmap livre)
-        if buddy < idx { idx = buddy; }
-        count = sz * 2;
+        let buddy = start ^ sz;
+        if buddy + sz > TOTAL_PAGES {
+            break;
+        }
+        if !run_is_free(buddy, sz) {
+            break;
+        }
+        if !list_remove(order, buddy) {
+            // Bitmap e lista divergiram (ex.: double-free parcial antigo):
+            // bitmap manda; reconstroi tudo e nao coalesce esta vez.
+            rebuild_free_lists();
+            return;
+        }
+        if buddy < start {
+            start = buddy;
+        }
         order += 1;
     }
-    let _ = count; // bitmap já reflete; coalescência aqui reduz fragmentação lógica
+    list_push(order, start);
 }
 
 /// Aloca bloco buddy (pow2) procurando alinhado por ordem.
@@ -139,21 +249,34 @@ unsafe fn buddy_alloc(count: u64) -> i64 {
     let order = ceil_order(count);
     if order >= MAX_ORDER { return -1; }
     let sz = order_size(order);
-    // busca alinhada por ordem
-    let mut idx: u64 = (HINT / sz) * sz;
-    let mut examined: u64 = 0;
-    while examined < TOTAL_PAGES {
-        if idx + sz <= TOTAL_PAGES && run_is_free(idx, sz) {
-            mark_run_used(idx, sz);
-            HINT = idx + sz;
+    // Caminho comum O(1)-ish: procura bloco na lista da ordem pedida ou
+    // em ordem maior e subdivide, empurrando os buddies para listas menores.
+    let mut o = order;
+    while o < MAX_ORDER {
+        loop {
+            let block = list_pop(o);
+            if block == FREE_NONE {
+                break;
+            }
+            let bsz = order_size(o);
+            if (block & (bsz - 1)) != 0 || block + bsz > TOTAL_PAGES || !run_is_free(block, bsz) {
+                continue; // entrada fantasma/divergente: bitmap manda, descarta
+            }
+            let mut cur = o;
+            while cur > order {
+                cur -= 1;
+                let half = order_size(cur);
+                list_push(cur, block + half);
+            }
+            mark_run_used(block, sz);
+            HINT = block + sz;
             if HINT >= TOTAL_PAGES { HINT = 0; }
-            return idx as i64;
+            return block as i64;
         }
-        idx += sz;
-        if idx + sz > TOTAL_PAGES { idx = 0; }
-        examined += sz;
-        if examined == 0 { break; }
+        o += 1;
     }
+    // Listas vazias: fallback e' o scan linear atual em alloc_run (chamado
+    // por alloc_pages_rust), que reconstroi as listas ao achar bloco.
     -1
 }
 
@@ -397,7 +520,10 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
         mark_region(0x10_0000, kernel_end - 0x10_0000, false);
     }
     spinlock::spinlock_init(core::ptr::addr_of_mut!(PMM_LOCK));
-    unsafe { BUDDY_READY = true; }
+    unsafe {
+        BUDDY_READY = true;
+        rebuild_free_lists();
+    }
     serial::swrite(b"[KLOG] PMM buddy+bitmap inicializado total=\0".as_ptr());
     serial_dec(unsafe { TOTAL_MEM } / (1024 * 1024));
     serial::swrite(b" MiB livres=\0".as_ptr());
@@ -410,7 +536,17 @@ pub(crate) fn alloc_pages_rust(count: u32) -> *mut u8 {
     let f = spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(PMM_LOCK));
     let idx = unsafe {
         let b = buddy_alloc(count as u64);
-        if b >= 0 { b } else { alloc_run(count) }
+        if b >= 0 {
+            b
+        } else {
+            let r = alloc_run(count);
+            if r >= 0 {
+                // Fallback scan pode ter consumido paginas de blocos listados
+                // ou count nao-pow2: ressincroniza listas a partir do bitmap.
+                rebuild_free_lists();
+            }
+            r
+        }
     };
     spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(PMM_LOCK), f);
     if idx < 0 { return core::ptr::null_mut(); }
