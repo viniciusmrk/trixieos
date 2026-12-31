@@ -910,6 +910,9 @@ struct Layout {
     pending_border_bottom: bool,
     pending_border_bottom_line: usize,
     pending_border_bottom_color: u32,
+    // tabelas em grade (pre-scan ncols)
+    table_col_w: usize,
+    table_cell_idx: usize,
 }
 impl Layout {
     /// Largura util: menor width do stack (cap), respeitando escala.
@@ -2377,6 +2380,83 @@ fn attr_int(attrs: &[u8], name: &[u8]) -> u16 {
         None => 0,
     }
 }
+
+/// Pré-scan da tabela a partir da posição i (apontando para '<' do '<table>').
+/// Retorna (ncols, bytes_consumidos_ate_fechamento).
+/// Varre com profundidade de <table> aninhada: só conta td/th em depth==1.
+/// ncols = máximo de células (td+th de abertura) entre os <tr>.
+/// Para no </table> correspondente, EOF, ou após 32KiB varridos (fallback ncols=0).
+/// colspan/rowspan NÃO suportados: célula com colspan conta 1.
+fn count_table_cols(html: &[u8], start_i: usize) -> (usize, usize) {
+    let mut i = start_i;
+    let mut table_depth = 0;
+    let mut tr_depth = 0;
+    let mut max_cols = 0usize;
+    let mut cols_this_row = 0usize;
+    let limit = (start_i + 32 * 1024).min(html.len()); // 32KiB max scan
+    let mut in_tag = false;
+    let mut tag_buf = [0u8; 16];
+    let mut tag_len = 0usize;
+    let mut is_closing = false;
+    let mut in_quotes = false;
+    let mut quote_char = 0u8;
+
+    while i < limit {
+        let c = html[i];
+        if !in_tag {
+            if c == b'<' {
+                in_tag = true;
+                tag_len = 0;
+                is_closing = false;
+                in_quotes = false;
+            }
+        } else {
+            if in_quotes {
+                if c == quote_char { in_quotes = false; }
+            } else if c == b'"' || c == b'\'' {
+                in_quotes = true;
+                quote_char = c;
+            } else if c == b'>' {
+                // fim da tag
+                let tag_name = &tag_buf[..tag_len];
+                if is_closing {
+                    if tag_len == 5 && eq_ci(tag_name, b"table") {
+                        if table_depth == 1 {
+                            if cols_this_row > max_cols { max_cols = cols_this_row; }
+                            let consumed = i + 1 - start_i;
+                            return (max_cols, consumed);
+                        }
+                        if table_depth > 0 { table_depth -= 1; }
+                    } else if tag_len == 2 && eq_ci(tag_name, b"tr") {
+                        if table_depth == 1 && tr_depth == 1 {
+                            if cols_this_row > max_cols { max_cols = cols_this_row; }
+                            cols_this_row = 0;
+                            tr_depth = 0;
+                        }
+                    } else if tag_len == 2 && eq_ci(tag_name, b"td") {
+                        if table_depth == 1 && tr_depth == 1 { cols_this_row += 1; }
+                    } else if tag_len == 2 && eq_ci(tag_name, b"th") {
+                        if table_depth == 1 && tr_depth == 1 { cols_this_row += 1; }
+                    }
+                } else {
+                    if tag_len == 5 && eq_ci(tag_name, b"table") {
+                        table_depth += 1;
+                    } else if tag_len == 2 && eq_ci(tag_name, b"tr") {
+                        if table_depth == 1 { tr_depth = 1; }
+                    }
+                }
+                in_tag = false;
+            } else if c.is_ascii_alphabetic() || c.is_ascii_digit() || c == b'-' {
+                if tag_len < 16 { tag_buf[tag_len] = c; tag_len += 1; }
+            } else if c == b'/' && tag_len == 0 {
+                is_closing = true;
+            }
+        }
+        i += 1;
+    }
+    // EOF ou limite atingido sem fechar: fallback
+    (0, i - start_i)
+}
 fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
     unsafe {
         // T2: valores reais e ocultos definidos por script/usuario precisam
@@ -2438,6 +2518,8 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
             pending_border_bottom: false,
             pending_border_bottom_line: 0,
             pending_border_bottom_color: 0,
+            table_col_w: 0,
+            table_cell_idx: 0,
         };
         let mut i = 0usize;
         let mut skip_tag: [u8; 16] = [0; 16];
@@ -2588,10 +2670,19 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                     }
                 } else if is(b"td") || is(b"th") {
                     if !closing && lay.cur_len > 0 {
-                        // coluna simples: alinha ao proximo "tab" de 24 chars
-                        let target = ((lay.cur_len / 24) + 1) * 24;
-                        while lay.cur_len < target && lay.cur_len + 1 < lay.eff_width {
-                            lay.put(b' ');
+                        if lay.table_col_w > 0 {
+                            // grade: alvo = (cell_idx+1) * col_w (absoluto em cur_len)
+                            let target = (lay.table_cell_idx + 1) * lay.table_col_w;
+                            while lay.cur_len < target && lay.cur_len + 1 < lay.eff_width {
+                                lay.put(b' ');
+                            }
+                            lay.table_cell_idx += 1; // incrementa só neste nível (aninhada reusa col_w do pai)
+                        } else {
+                            // fallback: tab 24 chars
+                            let target = ((lay.cur_len / 24) + 1) * 24;
+                            while lay.cur_len < target && lay.cur_len + 1 < lay.eff_width {
+                                lay.put(b' ');
+                            }
                         }
                         if lay.cur_len == 0 || (lay.cur_len % 24) != 0 {
                             // fallback: ao menos um espaco
@@ -2652,10 +2743,8 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                     || is(b"article")
                     || is(b"header")
                     || is(b"footer")
-                    || is(b"tr")
                     || is(b"ul")
                     || is(b"ol")
-                    || is(b"table")
                     || is(b"main")
                     || is(b"aside")
                     || is(b"figure")
@@ -2665,6 +2754,32 @@ fn layout_html(html: &[u8], width_chars: usize, base_url: &[u8]) {
                         lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
                     } else {
                         // fechamento do bloco: margin-bottom (colapsa com próximo)
+                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
+                    }
+                } else if is(b"tr") {
+                    if !closing {
+                        // nova linha: zera índice de célula
+                        lay.table_cell_idx = 0;
+                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
+                    } else {
+                        lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
+                    }
+                } else if is(b"table") {
+                    if !closing {
+                        // abertura: pré-scan para obter ncols
+                        let (ncols, _consumed) = count_table_cols(html, i);
+                        if ncols > 0 {
+                            let col_w = (lay.eff_width / ncols).max(4);
+                            lay.table_col_w = col_w.min(lay.eff_width);
+                        } else {
+                            lay.table_col_w = 0; // fallback 24
+                        }
+                        lay.table_cell_idx = 0;
+                        lay.emit_margin_lines(lay.cur_style.margin_top_lines, true);
+                    } else {
+                        // fechamento: reseta estado de tabela
+                        lay.table_col_w = 0;
+                        lay.table_cell_idx = 0;
                         lay.emit_margin_lines(lay.cur_style.margin_bottom_lines, false);
                     }
                 } else if name.len() == 2 && nm[0] == b'h' && nm[1] >= b'1' && nm[1] <= b'6' {
