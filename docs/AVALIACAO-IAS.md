@@ -323,6 +323,8 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Contraste cabeçalhos Configurações | general (OpenCode Go / beam-contributor) | 10 | 10 | 10 | 10 | **10,0** | Classificou todos os usos de COL_DIM (2 cabeçalhos de cartão/seção → COL_TEXT2; resto mantido por ser texto terciário/ambíguo, declarado) e aplicou exatamente 2 trocas. Build reverificado. Sem erros. |
 
+| Promise core F1+F2 (TF-JS) | general (Nvidia / qwen4-35b-a3b) | 9 | 10 | 10 | 10 | **9,8** | JsPromise+microtasks com contas de bytes medidas (+37KiB de arena, Js 549520→587384), then/catch/finally encadeando, resolve/reject/all, executor síncrono; achou e corrigiu 3 bugs do próprio desenho (microtask dupla via flag ran, reações perdidas via peek no budget, arg vazio comendo a cadeia) + 1 classe pré-existente declarada (Math/String/Number com arg vazio). Harness 65 casos zero divergência; crate web verde reconfirmado pelo gerente. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -363,7 +365,7 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | explore | Google / gemini-3.8-flash | 0 (timeout ×2) | — | Desclassificado: sonda NetInfo sem resposta após cobrança + ultimato; sessão finalizada pelo gerente às 20:18. |
 | general | Nvidia / z-ai-glm-5.3-flash | 0 (timeout ×2) | — | Desclassificado: fix do terminal sem resposta após cobrança + ultimato; sessão finalizada às 20:18, ticket reatribuído ao DeepSeek. |
 | explore | OpenCode Go / deepseek-v4.1-flash | 12 | 10,0 | Média (amostra 12) |
-| general | Nvidia / qwen4-35b-a3b | 9 | 9,5 | Média (amostra 9) |
+| general | Nvidia / qwen4-35b-a3b | 10 | 9,5 | Média (amostra 10) |
 | general | OpenCode Go / qwen3.8-flash | 1 | 10,0 | Baixa (amostra 1) |
 | general | OpenCode Go / kimi-k3.2-flash | 15 | 9,7 | Média (amostra 15) |
 | explore | OpenCode Go / kimi-k3.2-flash | 4 | 10,0 | Média (amostra 4) |
