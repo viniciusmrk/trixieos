@@ -333,12 +333,14 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Flexbox fatia 1 (TF-HTML) | general (OpenCode / crux-alpha-free) | 9 | 10 | 9 | 10 | **9,5** | display:flex/row com filhos sem newline entre si, fronteiras registradas por item na linha e justify (start/center/end/space-between) por inserção de espaços no flush de trás p/ frente com cap do buffer; aninhamento com restauração do ancestral, item partido entre linhas com split de fronteira, SEGS deslocados (link em item justificado acerta o clique); WIP quebrado da agente anterior limpo sem deixar rastro. Limitações declaradas (sem wrap-entre-itens/gap/order/align-items, whitespace soma 1 ao gap). Build reverificado pelo gerente. Sem erros persistentes. |
 
+| Fix stack do Editor (heap) | general (OpenCode Go / beam-contributor) | 9 | 10 | 9 | 10 | **9,5** | Struct do Editor (~46KiB) passa a Box via alloc_zeroed e buffers de load/save viram Vec no heap; nenhum frame >~1KiB no caminho principal, semântica idêntica (build reverificado pelo gerente). Cura a morte por estouro de stack vista na sessão interativa. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
 |---|---|---:|---:|---|
 | explore | OpenCode Go / beam-contributor | 4 | 9,5 | Média (amostra 4) — gratuito segundo o usuário; pool preferencial |
-| general | OpenCode Go / beam-contributor | 2 | 10,0 | Média (amostra 2) — fixes pontuais; gratuito segundo o usuário |
+| general | OpenCode Go / beam-contributor | 3 | 9,8 | Média (amostra 3) — fixes pontuais; gratuito segundo o usuário |
 | explore | OpenCode Go / iceman-contributor-free | 3 | 9,7 | Média (amostra 3) — gratuito segundo o usuário; pool preferencial |
 | explore | OpenCode / crux-alpha-free | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; free no provider, respondeu sem erro |
 | general | OpenCode / crux-alpha-free | 1 | 9,5 | Baixa (amostra 1) — 1ª implementação (flex); free no provider |
