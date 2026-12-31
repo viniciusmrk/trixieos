@@ -3,11 +3,14 @@
 //! drenado para /var/log/boot.log pelo logsvc (userspace).
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicI32, Ordering};
 
 const COM1: u16 = 0x3F8;
 const BOOTLOG_MAX: usize = 128 * 1024;
 
 static mut SERIAL_LOCK: u32 = 0;
+/// CPU dona do SERIAL_LOCK (reentrancia no mesmo contexto/CPU).
+static SERIAL_OWNER: AtomicI32 = AtomicI32::new(-1);
 static mut BOOTLOG: [u8; BOOTLOG_MAX] = [0; BOOTLOG_MAX];
 static mut BOOTLOG_LEN: u32 = 0;
 static mut BOOTLOG_FLUSHED: u32 = 0;
@@ -85,7 +88,7 @@ fn bootlog_put(c: u8) {
     }
 }
 
-pub(crate) fn write_raw_cstr(s: *const u8) {
+fn write_raw_cstr_unlocked(s: *const u8) {
     let mut p = s;
     loop {
         let c = unsafe { p.read() };
@@ -102,6 +105,30 @@ pub(crate) fn write_raw_cstr(s: *const u8) {
     }
 }
 
+fn serial_owner_acquire() -> u64 {
+    let f = crate::spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(SERIAL_LOCK));
+    SERIAL_OWNER.store(crate::smp::smp_cpu_index_rust(), Ordering::Release);
+    f
+}
+
+fn serial_owner_release(f: u64) {
+    SERIAL_OWNER.store(-1, Ordering::Release);
+    crate::spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(SERIAL_LOCK), f);
+}
+
+pub(crate) fn write_raw_cstr(s: *const u8) {
+    // Callers que ja' detem SERIAL_LOCK (serial_lock_begin/swrite) seguem
+    // no mesmo contexto/CPU; os demais ganham o lock da string inteira.
+    let cpu = crate::smp::smp_cpu_index_rust();
+    if SERIAL_OWNER.load(Ordering::Acquire) == cpu {
+        write_raw_cstr_unlocked(s);
+        return;
+    }
+    let f = serial_owner_acquire();
+    write_raw_cstr_unlocked(s);
+    serial_owner_release(f);
+}
+
 #[no_mangle]
 pub extern "C" fn serial_write_raw(s: *const u8) {
     // Usa caminho com lock para proteger o bootlog.
@@ -110,20 +137,20 @@ pub extern "C" fn serial_write_raw(s: *const u8) {
 
 #[no_mangle]
 pub extern "C" fn serial_lock_begin(fl: *mut u64) {
-    let f = crate::spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(SERIAL_LOCK));
+    let f = serial_owner_acquire();
     unsafe { fl.write(f) };
 }
 
 #[no_mangle]
 pub extern "C" fn serial_lock_end(fl: u64) {
-    crate::spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(SERIAL_LOCK), fl);
+    serial_owner_release(fl);
 }
 
 /// Escrita com lock (o caminho normal dos logs do kernel).
 pub(crate) fn swrite(s: *const u8) {
-    let f = crate::spinlock::spinlock_acquire_irqsave(core::ptr::addr_of_mut!(SERIAL_LOCK));
-    write_raw_cstr(s);
-    crate::spinlock::spinlock_release_irqrestore(core::ptr::addr_of_mut!(SERIAL_LOCK), f);
+    let f = serial_owner_acquire();
+    write_raw_cstr_unlocked(s);
+    serial_owner_release(f);
 }
 
 #[no_mangle]
@@ -131,10 +158,7 @@ pub extern "C" fn serial_write(s: *const u8) {
     swrite(s);
 }
 
-pub(crate) fn write_nolock_cstr(s: *const u8) {
-    // Caminho seguro para contexto de interrupção (IRQs desabilitadas):
-    // escrita direta na UART (0x3F8), sem lock; usa poll curto (write_char)
-    // para não descartar chars quando a TX não está pronta imediatamente.
+fn write_nolock_cstr_unlocked(s: *const u8) {
     let mut p = s;
     loop {
         let c = unsafe { p.read() };
@@ -146,6 +170,29 @@ pub(crate) fn write_nolock_cstr(s: *const u8) {
         }
         write_char(c);
         p = unsafe { p.add(1) };
+    }
+}
+
+pub(crate) fn write_nolock_cstr(s: *const u8) {
+    // Excecao/IRQ nao pode bloquear no SERIAL_LOCK: tenta pegar o lock da
+    // string inteira; se ocupado (pelo proprio contexto interrompido ou por
+    // outra CPU), bypass direto para nunca deadlockar.
+    let cpu = crate::smp::smp_cpu_index_rust();
+    if SERIAL_OWNER.load(Ordering::Acquire) == cpu {
+        write_nolock_cstr_unlocked(s);
+        return;
+    }
+    let mut f: u64 = 0;
+    if crate::spinlock::spinlock_try_acquire_irqsave(
+        core::ptr::addr_of_mut!(SERIAL_LOCK),
+        &mut f,
+    ) != 0
+    {
+        SERIAL_OWNER.store(cpu, Ordering::Release);
+        write_nolock_cstr_unlocked(s);
+        serial_owner_release(f);
+    } else {
+        write_nolock_cstr_unlocked(s);
     }
 }
 
