@@ -229,6 +229,10 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 
 | Wave .txe Terminal+GPUTest | general (Nvidia / qwen4-35b-a3b) | 9 | 10 | 9 | 10 | **9,5** | Conversão mínima dos dois ao padrão opt-in (GUI 0 0 justificado: sem geometria declarada, kernel mantém default), manifest e 4 paths (builtin, 2 self-respawns, $SHELL informativo) atualizados, grep zerado, stage só com .txe e verify-elf 2/2; respondeu à cobrança dos 5 min com parcial honesta e concluiu. Sem erros. |
 
+| Auditoria host Web (TF-JS) | explore (Google / gemini-flash-lite-latest) | 9 | 10 | 10 | 10 | **9,8** | Mapeou navigate→relayout→run_scripts e todos os tetos com linhas conferidas: MAX_SRC/SCRIPT_MAX_BYTES 64KiB (script maior é truncado/pulado), MAX_DOM_EL/MAX_DOM 64, PAGE_CAP 100MiB, MAX_TIMERS/EVENTS 64, MAX_OBJS 32/MAX_VARS 96; fetch/XHR/Promise inexistentes no engine. Sem erros. |
+
+| Diagnóstico freeze #GP ao reabrir Web | general (OpenCode Go / deepseek-v4.1-flash) | 10 | 10 | 10 | 10 | **10,0** | Provou a cadeia completa com nm/objdump: PML4[0] do 2º Web corrompida (phys não-canônico 0x000FFFFFFFFFF000) ⇒ #GP em vmm_virt_is_user_in (0x12bc8b, kernel — não ELF); handler classifica como exceção de kernel (cs=8, rip!=entry) e o dump refaz o mesmo walk ⇒ #GP aninhado recursivo sem guarda, nunca chega ao bugcheck. CR3s distintos descartam reuso direto do mesmo PML4; corrupção pós-free do 1º Web (exit(101) só zumbifica; reap é tardio via win_list) é o candidato. Experimento de 1 boot desenhado. Sem erros. |
+
 ## Por agente/servidor (agregado)
 
 | Agente | Servidor / modelo | Entregas | Nota média | Confiança |
@@ -240,13 +244,13 @@ de scratch travou a imagem (write lock) — originou a regra "um QEMU por vez".
 | general | Nvidia / kimi-k3.1-pro | 0 (timeout) | — | Tentativa falha: timeout no servidor, sessão interrompida pelo gerente, nenhuma edição entregue; ticket reatribuído ao DeepSeek. Não delegar sem reteste. |
 | explore | Google / gemini-3.5-flash-lite | 1 | 8,1 | Baixa (amostra 1) |
 | general | Google / gemini-3.5-flash-lite | 2 ok + 2 reprovadas (R2) | 6,1 | Suspenso para implementação após 2 falhas no mesmo ticket (sem diff; prova falsa sem ler a constante). Só reteste P de leitura/auditoria. |
-| general | OpenCode Go / deepseek-v4.1-flash | 17 | 9,4 | Média (amostra 17) |
+| general | OpenCode Go / deepseek-v4.1-flash | 18 | 9,4 | Média (amostra 18) |
 | explore | OpenCode Go / minimax-m3.1-flash | 1 | 9,5 | Baixa (amostra 1) |
 | explore | OpenCode Go / claude-haiku-5-5 | 1 | 9,5 | Baixa (amostra 1) |
 | general | OpenCode Go / claude-haiku-5-5 | 1 | 9,2 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3-ultra-550b | 1 | 9,5 | Baixa (amostra 1) |
 | explore | Nvidia / nemotron-3.5-lightning-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
-| explore | Google / gemini-flash-lite-latest | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
+| explore | Google / gemini-flash-lite-latest | 2 | 9,9 | Média (amostra 2) — sonda mínima + auditoria TF-JS; grátis na prática |
 | explore | Nvidia / inkling-2-small | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Nvidia / nemotron-3-nano-omni-30b | 1 | 10,0 | Baixa (amostra 1) — sonda mínima; grátis na prática |
 | explore | Google / gemma-4-26b-a4b-it | 1 | 9,8 | Baixa (amostra 1) — sonda mínima; grátis na prática |
