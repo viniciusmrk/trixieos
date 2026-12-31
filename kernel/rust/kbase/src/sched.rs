@@ -3344,7 +3344,7 @@ pub extern "C" fn sched_user_demand_grow(addr: u64) -> i32 {
             is_stack = true;
         }
         // FT-KERNEL stack-guard (user): o loader mapeia eagermente o stack
-        // declarado (.txe stack_size=256KiB no default; ELF legado 64 paginas)
+        // declarado (.txe stack_size=512KiB no default; ELF legado 128 paginas)
         // e o fundo declarado e' sempre <= stack_dyn_bottom (= top-16p), pois
         // stack_size >= 64KiB. Assim qualquer fault ABAIXO do fundo declarado
         // cai em page < stack_dyn_bottom e (dentro do teto de 4MiB do loader)

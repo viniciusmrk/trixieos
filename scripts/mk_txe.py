@@ -420,7 +420,7 @@ def main(argv=None):
     p.add_argument("--win-h", type=lambda s: int(s, 0), default=0)
     p.add_argument("--win-min-w", type=lambda s: int(s, 0), default=0)
     p.add_argument("--win-min-h", type=lambda s: int(s, 0), default=0)
-    p.add_argument("--stack-size", type=lambda s: int(s, 0), default=262144)
+    p.add_argument("--stack-size", type=lambda s: int(s, 0), default=524288)
     p.add_argument("--heap-initial", type=lambda s: int(s, 0), default=0)
     p.add_argument("--base", type=lambda s: int(s, 0), default=DEFAULT_BASE)
     p.add_argument("--abi-version", type=lambda s: int(s, 0), default=1)

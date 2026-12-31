@@ -1,5 +1,5 @@
 //! Carregador ELF de usuário (porta de elf.c): PT_LOADs em novo
-//! PML4, BSS sob demanda (demand pager), pilha de 256KB no topo
+//! PML4, BSS sob demanda (demand pager), pilha de 512KB no topo
 //! de 2GB (cresce até 4MB via fault).
 
 use crate::ext2;
@@ -320,7 +320,7 @@ pub extern "C" fn elf_load_user(
             return -1;
         }
         let stack_top = 0x0000_0000_8000_0000u64;
-        let mut va = stack_top - 64 * 0x1000;
+        let mut va = stack_top - 128 * 0x1000;
         while va < stack_top {
             let pg = pmm::alloc_page_rust();
             if pg.is_null() {
