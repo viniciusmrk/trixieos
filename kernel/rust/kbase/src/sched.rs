@@ -3343,19 +3343,16 @@ pub extern "C" fn sched_user_demand_grow(addr: u64) -> i32 {
         {
             is_stack = true;
         }
-        // FT-KERNEL stack-guard (user): a página abaixo da janela inicial
-        // de stack NÃO é mapeada. Estouro de stack de usuário vira #PF não
-        // resolvido e o handler existente (idt.rs:809-821) mata a tarefa
-        // ("[KLOG] tarefa morta por excecao" + sched_kill_current) --
-        // nenhum handler novo. Sem isto, o grow mapeava silenciosamente a
-        // página vizinha ao fundo da stack (crescimento até 4MB abaixo do
-        // topo). A janela inicial (16 páginas) coincide com o stack
-        // declarado dos .txe atuais (64KiB -- verificado: todos os 12 .txe
-        // do stage têm stack_size=65536) e do ELF legado (16 páginas):
-        // nenhum app perde capacidade hoje. .txe com stack_size maior: o
-        // loader já mapeia o declarado eagermente (txeexec); o grow abaixo
-        // do declarado é recusado -> guarda na base do stack declarado.
-        // Heap/BSS mantêm o grow (recusa só no ramo is_stack).
+        // FT-KERNEL stack-guard (user): o loader mapeia eagermente o stack
+        // declarado (.txe stack_size=256KiB no default; ELF legado 64 paginas)
+        // e o fundo declarado e' sempre <= stack_dyn_bottom (= top-16p), pois
+        // stack_size >= 64KiB. Assim qualquer fault ABAIXO do fundo declarado
+        // cai em page < stack_dyn_bottom e (dentro do teto de 4MiB do loader)
+        // em page >= top-4MiB -> is_stack=true -> recusa. Paginas entre o
+        // fundo declarado e a janela de 16p ja estao mapeadas (fault nao e'
+        // de ausencia). Se stack_size == 4MiB, page < top-4MiB nao entra em
+        // is_stack e tambem nao e' heap/BSS -> recusa natural. Heap/BSS
+        // mantem o grow (fora da faixa top-4MiB..top).
         if is_stack {
             return 0;
         }

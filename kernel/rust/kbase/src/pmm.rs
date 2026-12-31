@@ -630,6 +630,14 @@ pub extern "C" fn pmm_init(mb_info_addr: u32) {
         if TOTAL_MEM > (64u64 << 30) {
             TOTAL_MEM = 64u64 << 30;
         }
+        // DIAG-PMM (uma vez no boot): topo real do mmap x teto usado no VMM.
+        serial::swrite(b"[KLOG] DIAG-PMM max_addr=\0".as_ptr());
+        pmm_hex(max_addr);
+        serial::swrite(b" total_pages=\0".as_ptr());
+        serial_dec(TOTAL_PAGES);
+        serial::swrite(b" phys_limit=\0".as_ptr());
+        pmm_hex(TOTAL_PAGES * PAGE_SIZE);
+        serial::swrite(b"\n\0".as_ptr());
         BITMAP_SIZE = (TOTAL_PAGES + 7) / 8;
         OWNER_SIZE = (TOTAL_PAGES + 3) / 4;
         FREE_NEXT_SIZE = TOTAL_PAGES * 4;

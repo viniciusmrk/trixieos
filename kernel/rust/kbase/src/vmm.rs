@@ -575,17 +575,23 @@ pub extern "C" fn vmm_release_user_pml4(pml4: *mut u64) {
                         }
                         let va = ((pdpti as u64) << 30) | ((pdi as u64) << 21) | ((pti as u64) << 12);
                         let phys = le & PTE_ADDR_MASK;
-                        if !phys_range_ok(phys) {
-                            vmm_release_bad_log(b"leaf\0".as_ptr(), va, le);
+                        // Folhas de identidade do kernel (phys == va) nao pertencem
+                        // ao processo: sao puladas antes do range check/log. O split
+                        // de huge identity no topo da pilha cria uma PT privada com
+                        // 511 folhas de identidade acima de pmm_phys_limit (regiao
+                        // reservada no topo do mmap), que nao sao owned pelo PML4.
+                        if phys == va {
                             continue;
                         }
                         if va >= 0x1000_0000 && va < 0x4000_0000 {
                             continue;
                         }
-                        if phys != va {
-                            crate::pmm::free_pages_owned(
-                                phys as *mut u8, 1, crate::pmm::OWNER_USER_PAGES);
+                        if !phys_range_ok(phys) {
+                            vmm_release_bad_log(b"leaf\0".as_ptr(), va, le);
+                            continue;
                         }
+                        crate::pmm::free_pages_owned(
+                            phys as *mut u8, 1, crate::pmm::OWNER_USER_PAGES);
                     }
                     crate::pmm::free_pages_owned(pt as *mut u8, 1, crate::pmm::OWNER_KERNEL);
                 }
